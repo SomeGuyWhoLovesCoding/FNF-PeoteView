@@ -6,7 +6,7 @@ import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 /**
 	The note sprite of the note system. This is also used for the receptor.
 
-	F23 GPU PAYLOAD DIET (48 -> 32 bytes/element, -33%):
+	F23 GPU PAYLOAD DIET (52 -> 36 bytes/element, -31%):
 	The macro rules that shaped this layout (peote-view v1.0.8):
 	  - a field without @const ALWAYS costs buffer bytes, even when a
 	    @formula makes the stored value redundant;
@@ -17,15 +17,12 @@ import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 	  - an attribute that is simply OMITTED resolves to its identity
 	    default in the texture-layer math (texPos/texSize: 0/100 = no
 	    slice/zoom; texSlot on a slotless texture: never sampled).
-	Removed, with the proof each is dead:
-	  - `r` (rotation): never written anywhere (notes don't rotate and
-	    the playfield display is never rotated — display.r is only ever
-	    reset to 0). Now `@const @formula("uDisplayRotation(0.0)")`:
-	    zero bytes, identical rendering, and if the display is ever
-	    rotated the passthrough still applies.
-	  - `c` (color): never written (always 0xFFFFFFFF). `@const` now —
-	    the shader gets vec4(1.0) and the `why()` color formula is
-	    unchanged.
+	Kept as LIVE storage (user requirement — gameplay may rotate
+	  notes / tint receptors, so `r` and `c` stay real 4-byte
+	  attributes feeding the uDisplayRotation passthrough and the
+	  `why()` color formula):
+	  - `r` (rotation), `c` (color).
+	  Removed, with the proof each is dead:
 	  - `texSlot`: the game's textures are created slotless (slotsX=1,
 	    slotsY=1), so slot 0 is the identity; the field was never set
 	    to anything but 0.
@@ -56,13 +53,13 @@ class Note implements Element {
 	@varying @sizeY @const @formula("clipHeight * scale") public var h:Int;
 	@varying @custom @set("properties") public var scale:Float = 1.0;
 
-	// never rotated; keep the display-rotation passthrough at 0 bytes
+	// LIVE (user requirement): per-note rotation via the uDisplayRotation passthrough
 	@rotation @formula("uDisplayRotation(r)") public var r:Float;
 
 	@pivotX @const @formula("clipWidth * 0.5") public var px:Int;
 	@pivotY @const @formula("clipHeight * 0.5") public var py:Int;
 
-	// never tinted — vec4(1.0) is baked into the shader
+	// LIVE (user requirement): receptors can be tinted via the why() color formula
 	@color public var c:Color = 0xFFFFFFFF;
 
 	@varying @custom @set("properties") public var initialAlpha(default, set):Float = 1.0;

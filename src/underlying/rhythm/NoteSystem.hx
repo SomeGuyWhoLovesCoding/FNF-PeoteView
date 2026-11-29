@@ -263,11 +263,6 @@ class NoteSystem {
 					canMess = true;
 				if (canMess && !editorRender) {
 					receptor.updateAnimation(noteTime);
-					// F8: receptor clip writes (@set("properties") fields via
-					// press/reset/confirm) are flushed by renderNotes' blanket
-					// update — flag it so an animation on a frame with zero
-					// pooled notes still uploads.
-					notePool.notesDirty = true;
 				}
 			}
 		}
@@ -277,9 +272,6 @@ class NoteSystem {
 		// Editor mode always uses its own songPosition (startedCountdown is
 		// false there); the latency split below is the vanilla gameplay path.
 		var t = parent.playfieldEditorMode ? parent.songPosition : (parent.startedCountdown ? parent.noteTime : parent.songPosition);
-		// beginFrame BEFORE refreshRendering: the receptor animations below
-		// raise the notesDirty flag, and beginFrame() is what resets it —
-		// the other order would wipe the flag the receptors just raised.
 		notePool.beginFrame();
 		refreshRendering(t);
 
@@ -300,23 +292,24 @@ class NoteSystem {
 		// Pooled elements had their @set("properties") fields modified in-place.
 		// Flush all pending CPU→GPU changes so the new positions/alphas/etc.
 		// actually take effect this frame.
-		// F8: only flush when something was acquired/written this frame.
+		// F8 REVERT (user request): update() runs EVERY frame again. The
+		// dirty-gating skipped the blanket re-upload on frames where no
+		// pooled note/sustain was acquired — but receptor state writes
+		// (press/confirm/reset via updateAnimation) happen OUTSIDE the
+		// pool's acquire path, so on receptors-only frames the flags
+		// stayed false and receptor animations never reached the GPU.
 		// peote's Buffer.update() rewrites the byte range of ALL contained
-		// elements from offset 0 — it is not a dirty upload — so calling it
-		// on an idle frame re-uploads every receptor for nothing.
-		if (notePool.notesDirty) {
-			try
-				notesBuf.update()
-			catch (e) {
-				trace('notesBuf.update failed: $e');
-			}
+		// elements from offset 0 — one full-buffer SubData per frame is
+		// the price of the blanket flush; correctness wins.
+		try
+			notesBuf.update()
+		catch (e) {
+			trace('notesBuf.update failed: $e');
 		}
-		if (notePool.sustainsDirty) {
-			try
-				sustainsBuf.update()
-			catch (e) {
-				trace('sustainsBuf.update failed: $e');
-			}
+		try
+			sustainsBuf.update()
+		catch (e) {
+			trace('sustainsBuf.update failed: $e');
 		}
 	}
 

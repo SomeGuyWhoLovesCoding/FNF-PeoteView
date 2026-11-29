@@ -88,15 +88,6 @@ class NotePool {
 	// desyncing the counters (the "element leak forever after" bug).
 	var frameOpen:Bool = false;
 
-	// F8: set by acquireNote/acquireSustain and by the render loops'
-	// element writes. Cleared in endFrame(). When false at flush time,
-	// renderNotes() skips the blanket notesBuf.update() / sustainsBuf.update()
-	// re-upload (peote's update() rewrites the byte range of ALL contained
-	// elements from offset 0 — not a dirty upload — so skipping it when
-	// nothing moved is a full-buffer SubData saved per frame).
-	var notesDirty:Bool = false;
-	var sustainsDirty:Bool = false;
-
 	// F9: bumped every time an active element is released, so holders of
 	// pooled sprites (Receptor.noteToHit_sprite) can detect that the sprite
 	// they cached was recycled to the free stack and re-acquired by an
@@ -378,8 +369,6 @@ class NotePool {
 		noteSlot = 0;
 		sustainSlot = 0;
 		frameOpen = true;
-		notesDirty = false;
-		sustainsDirty = false;
 	}
 
 	/**
@@ -391,7 +380,6 @@ class NotePool {
 	 * lazy grow; all rendering is in-place property writes afterwards.
 	 */
 	function acquireNote():Note {
-		notesDirty = true;
 		var slot = noteSlot++;
 		if (slot < noteStore.length)
 			return noteStore[slot];
@@ -417,7 +405,6 @@ class NotePool {
 	 * sit directly behind the note buffer's, the intended layering.
 	 */
 	function acquireSustain():Sustain {
-		sustainsDirty = true;
 		var slot = sustainSlot++;
 		if (slot < sustainStore.length)
 			return sustainStore[slot];
