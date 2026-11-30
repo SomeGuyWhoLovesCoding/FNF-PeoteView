@@ -1,7 +1,7 @@
 package underlying.rhythm;
 
 import sys.FileSystem;
-import tooling.TextureSystem;
+import tooling.fun.TextureSystem;
 
 using StringTools;
 

@@ -172,7 +172,7 @@ class Tools {
 		var contents = File.getContent(fontPath);
 		var data = haxe.Json.parse(contents);
 
-		var parsedData:Array<render.text.TextCharData> = [for (i in 0...257) [0, 0, 0, 0, 0, 0, 0]];
+		var parsedData:Array<sprites.text.TextCharData> = [for (i in 0...257) [0, 0, 0, 0, 0, 0, 0]];
 		var padding:Array<Int> = data.info.padding;
 		var chars = data.chars;
 		for (i in 0...chars.length) {

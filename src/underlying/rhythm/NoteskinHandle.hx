@@ -3,7 +3,7 @@ package underlying.rhythm;
 import haxe.Json;
 import sys.io.File;
 import sys.FileSystem;
-import tooling.TextureSystem;
+import tooling.fun.TextureSystem;
 
 /**
 	Noteskin handle class.

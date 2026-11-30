@@ -3,7 +3,7 @@ package underlying.overlay;
 import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
-import render.text.TextCharSprite;
+import sprites.text.TextCharSprite;
 import underlying.overlay.*;
 import underlying.overlay.FreeplayAlphabet;
 

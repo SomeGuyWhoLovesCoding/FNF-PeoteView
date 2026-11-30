@@ -2,8 +2,8 @@ package gameplay;
 
 import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
-import render.RepeatSprite;
-import render.text.Text;
+import sprites.RepeatSprite;
+import sprites.text.Text;
 
 /**
 	The editor's input-instructions window (F1 / triple-click).

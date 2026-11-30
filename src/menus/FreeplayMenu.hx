@@ -5,7 +5,7 @@ import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
 import lime.ui.MouseWheelMode;
-import handler.MenuInput;
+import menus.handler.MenuInput;
 
 /**
 	The freeplay submenu.

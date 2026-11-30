@@ -5,7 +5,7 @@ import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
 import lime.ui.MouseWheelMode;
-import handler.MenuInput;
+import menus.handler.MenuInput;
 
 /**
 	Editor sub-menu that lets the player pick an editor to open.

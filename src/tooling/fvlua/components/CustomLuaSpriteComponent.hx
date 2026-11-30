@@ -1,6 +1,6 @@
 package tooling.fvlua.components;
 
-import render.text.TextAlign;
+import sprites.text.TextAlign;
 import sys.FileSystem;
 
 using StringTools;

@@ -3,8 +3,8 @@ package gameplay;
 import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
-import render.RepeatSprite;
-import render.text.Text;
+import sprites.RepeatSprite;
+import sprites.text.Text;
 
 /**
 	The playfield editor's exit popup (F8 / ESC).
@@ -33,7 +33,7 @@ class EditorExitPopup {
 	var opened(default, null):Bool = false;
 
 	/** Selected option index (0..2). */
-	var nav:handler.Navigation = new handler.Navigation();
+	var nav:menus.handler.Navigation = new menus.handler.Navigation();
 
 	// --- Elements (plain colored rects; the editor's visual language) ---
 	var backdrop:RepeatSprite;

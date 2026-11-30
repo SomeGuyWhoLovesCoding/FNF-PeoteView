@@ -14,11 +14,10 @@ import underlying.data.gameplay.*;
 import underlying.data.SaveData;
 
 // RENDERING
-import render.*;
-import render.actor.*;
-import render.display.*;
-import render.text.*;
 import sprites.*;
+import sprites.actor.*;
+import sprites.display.*;
+import sprites.text.*;
 
 // RENDER MODE
 import ffmpeg.*;
@@ -39,7 +38,7 @@ import gameplay.*;
 import underlying.overlay.*;
 
 // INPUT & HANDLER
-import handler.*;
+import menus.handler.*;
 
 // UNDERLYING STUFF
 import underlying.*;
@@ -50,6 +49,7 @@ import underlying.rhythm.*;
 
 // TOOLING & INFRASTRUCTURE
 import tooling.*;
+import tooling.fun.*;
 import tooling.fvlua.*;
 import tooling.fvlua.components.*;
 
