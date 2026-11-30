@@ -1052,8 +1052,10 @@ class PlayField {
 		luaCall('stopSongPost', formatCustomSongName(header.title), header.difficulty);
 		luaCall('postStopSong', formatCustomSongName(header.title), header.difficulty); // alternative syntax
 
-		// Editor mode returns to the main menu like gameplay does.
-		Main.switchState(MAIN_MENU);
+		// Returns to whatever menu this song session was started from —
+		// the main menu for gameplay picks, the editor menu when the chart
+		// editor was entered through EditorMenu (Main.songExitState).
+		Main.switchState(Main.songExitState);
 	}
 
 	function gameOver(header:Header, lane:Int) {

@@ -122,10 +122,23 @@ class FreeplayMenu extends MenuInput {
 	override function close() {
 		opened = false;
 
-		var mm = Main.current.mainMenu;
-		if (mm != null) {
-			MainMenu.selectedAlpha = 1.0;
-			Main.current.stateMachine.setFocus(mm);
+		// Hand input back to the menu of the state this picker was opened
+		// over: the main menu for a normal freeplay, the editor menu when
+		// the Chart Editor entry opened it. Without the editor-menu branch
+		// that menu never regains focus (nothing else rebinds input while
+		// the EDITOR_MENU state lives) and the game softlocks behind the
+		// fading song list.
+		switch (Main.current.currentState) {
+			case EDITOR_MENU:
+				var em = Main.current.editorMenu;
+				if (em != null)
+					Main.current.stateMachine.setFocus(em);
+			default:
+				var mm = Main.current.mainMenu;
+				if (mm != null) {
+					MainMenu.selectedAlpha = 1.0;
+					Main.current.stateMachine.setFocus(mm);
+				}
 		}
 	}
 
@@ -176,6 +189,10 @@ class FreeplayMenu extends MenuInput {
 		// subset instead of the gameplay stack.
 		PlayField.editorModeNext = pickForEditor;
 		File.setEditorMode(pickForEditor);
+		// Remember where this song/editor session exits to (pause EXIT,
+		// the editor's exit popup, song end): the editor menu for editor
+		// picks, the main menu for everything else.
+		Main.songExitState = pickForEditor ? EDITOR_MENU : MAIN_MENU;
 		pickForEditor = false;
 		Main.switchState(GAMEPLAY);
 	}

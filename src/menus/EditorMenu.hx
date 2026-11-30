@@ -25,6 +25,7 @@ class EditorMenu extends MenuInput {
 	// ── Cached buffers & programs ─────────────────────────────────────────
 	static var backgroundBuf:Buffer<Sprite>;
 	static var backgroundProg:CustomProgram;
+	static var backgroundSprite:Sprite;
 
 	static var optionTexts:Array<Text> = [];
 	static var markupTxt:Text;
@@ -35,6 +36,21 @@ class EditorMenu extends MenuInput {
 	// Lerp state for smooth markup movement
 	static var markupYLerp:Float = 0.0;
 	static var alphaLerps:Array<Float> = [];
+
+	// ── Whole-menu dim (Chart Editor song pick) ───────────────────────────
+	/**
+		The Chart Editor entry opens the freeplay picker straight over this
+		menu. While the picker is open, EVERYTHING here (background, option
+		texts, markup) lerps down to DIMMED_ALPHA so the song list owns the
+		screen, and lerps back up once it closes. Driven from update() off
+		freeplayMenu.opened, so backing out of the picker (fade-out) and
+		picking a song (state switch) both restore/tear down correctly
+		without any extra bookkeeping here.
+	**/
+	static inline var DIMMED_ALPHA:Float = 0.3;
+	static var dimLerp:Float = 1.0;
+	/** Last dim value actually pushed to the background element + markup (skips idle buffer/text work). */
+	static var dimApplied:Float = 1.0;
 
 	function new() {}
 
@@ -52,6 +68,7 @@ class EditorMenu extends MenuInput {
 				bg.clipWidth = bg.clipSizeX = bg.w = Main.INITIAL_WIDTH;
 				bg.clipHeight = bg.clipSizeY = bg.h = Main.INITIAL_HEIGHT;
 				bg.c.setRGB(66, 66, 86);
+				backgroundSprite = bg;
 				backgroundBuf.addElement(bg);
 				backgroundBuf.updateElement(bg);
 			}
@@ -120,6 +137,15 @@ class EditorMenu extends MenuInput {
 
 		markupTxt.alpha = 1.0;
 
+		// Whole-menu dim starts fully lit (a previous editor-menu instance
+		// may have been torn down mid-dim when a chart was picked).
+		dimLerp = 1.0;
+		dimApplied = 1.0;
+		if (backgroundSprite != null) {
+			backgroundSprite.c.aF = 1.0;
+			backgroundBuf.updateElement(backgroundSprite);
+		}
+
 		// The state machine focuses this menu right after init() returns.
 
 		actions = [
@@ -150,9 +176,25 @@ class EditorMenu extends MenuInput {
 		markupYLerp = Tools.lerp(markupYLerp, targetY, t);
 		markupTxt.y = markupYLerp;
 
-		// Lerp option text alpha (selected = bright, others = dimmed)
+		// Whole-menu dim: while the Chart Editor's freeplay picker is open
+		// over this menu, fade everything down to make space for the song
+		// list (see DIMMED_ALPHA above). update() runs regardless of input
+		// focus, so the menu dims/un-dims itself with the picker's life.
+		var pickerOpen = Main.current.freeplayMenu != null && Main.current.freeplayMenu.opened;
+		dimLerp = Tools.lerp(dimLerp, pickerOpen ? DIMMED_ALPHA : 1.0, t);
+		if (Math.abs(dimLerp - dimApplied) > 0.001) {
+			dimApplied = dimLerp;
+			if (backgroundSprite != null) {
+				backgroundSprite.c.aF = dimLerp;
+				backgroundBuf.updateElement(backgroundSprite);
+			}
+			markupTxt.alpha = dimLerp;
+		}
+
+		// Lerp option text alpha (selected = bright, others = dimmed),
+		// scaled by the whole-menu dim.
 		for (i in 0...optionTexts.length) {
-			var targetAlpha:Float = (i == editorIndex) ? 1.0 : 0.5;
+			var targetAlpha:Float = ((i == editorIndex) ? 1.0 : 0.5) * dimLerp;
 			var a = alphaLerps[i] = Tools.lerp(alphaLerps[i], targetAlpha, t);
 			//BOTTLENECK: mid per-frame Text.alpha setter loops every char of each option text + GPU-uploads 3 buffers/frame | FIX: lerp into a local value, apply only when the alpha actually changed
 			optionTexts[i].alpha = a;

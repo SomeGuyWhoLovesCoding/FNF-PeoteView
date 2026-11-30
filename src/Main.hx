@@ -138,8 +138,19 @@ class Main extends Application {
 
 	static var songChosen:String = "";
 
+	/**
+		The state a song session returns to when it ends (pause-screen EXIT,
+		the chart editor's exit popup, Lua endSong/exitSong, the song running
+		to its end, game-over go-back). Defaults to MAIN_MENU;
+		FreeplayMenu.enter repoints it at EDITOR_MENU when the Chart Editor
+		entry routed the pick through the editor menu, so leaving that
+		editor restores the menu the player came from instead of dropping
+		them on the main menu.
+	**/
+	static var songExitState:StateSelection = MAIN_MENU;
+
 	static public dynamic function uponSongExit() {
-		switchState(MAIN_MENU);
+		switchState(songExitState);
 	}
 
 	static public function switchState(newState:StateSelection, skipTransition:Bool = false) {

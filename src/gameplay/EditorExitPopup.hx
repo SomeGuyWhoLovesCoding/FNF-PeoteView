@@ -14,7 +14,10 @@ import sprites.text.Text;
 	                           debug-key toggle path: editorModeNext flip
 	                           + state restart)
 	  1 — Exit to Menu       → Main.uponSongExit() (the pause menu's
-	                           EXIT does exactly this)
+	                           EXIT does exactly this; returns to the
+	                           menu the song/editor session was started
+	                           from — the editor menu when it was
+	                           entered through EditorMenu)
 	  2 — Exit to Title Screen → PLACEHOLDER: the same as Exit to Menu
 	                           (no titlescreen state exists yet — see
 	                           StateSelection)

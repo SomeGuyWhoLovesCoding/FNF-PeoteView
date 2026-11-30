@@ -313,7 +313,9 @@ class Field {
 
 		if (goBack) {
 			isInGameOver = false;
-			Main.switchState(MAIN_MENU);
+			// Back to the menu this song session was started from
+			// (main menu normally, editor menu for editor-flow picks).
+			Main.switchState(Main.songExitState);
 			return;
 		}
 
