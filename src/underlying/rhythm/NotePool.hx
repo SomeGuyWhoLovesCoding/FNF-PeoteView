@@ -80,34 +80,11 @@ class NotePool {
 	var prevNoteCount:Int = 0;
 	var prevSustainCount:Int = 0;
 
-	// High-water probes and a small reuse cache. A density collapse
-	// trims the store down to the live count + KEEP_GAP; up to
-	// FREE_CACHE removed elements are kept for reuse, the rest are
-	// dropped and collected. This stops the next spam burst from
-	// allocating a whole new element set.
-	var peakNoteStore:Int = 0;
-	var peakSustainStore:Int = 0;
-	var freeNoteStore:Array<Note> = [];
-	var freeSustainStore:Array<Sustain> = [];
-	static var KEEP_GAP:Int = 64;
-	static var FREE_CACHE:Int = 1024;
+	// Virtual-note stack trim only (NOT buffer elements): a density
+	// collapse can leave >100K inactive VirtualNote objects parked in
+	// the free stacks, so their backing storage is trimmed. Elements in
+	// notesBuf/sustainsBuf are never removed — see endFrame().
 	static var GC_TRIM:Int = 2048;
-	// Full-GC cooldown. A dense section can trim thousands of elements on
-	// EVERY frame; a full heap walk on each of those frames is the
-	// "editor throttles when CPU is high" stall. The dropped objects are
-	// still collectable — this only bounds how often the whole heap is
-	// walked.
-	static var lastGcStamp:Float = 0.0;
-
-	static function maybeGc() {
-#if cpp
-		var now = haxe.Timer.stamp();
-		if (now - lastGcStamp < 1.0)
-			return;
-		lastGcStamp = now;
-		cpp.vm.Gc.run(false);
-#end
-	}
 
 	// F1: true between beginFrame() and endFrame(). endFrame() must run
 	// exactly once per beginFrame() EVEN IF a render loop threw midway —
@@ -422,32 +399,17 @@ class NotePool {
 		var slot = noteSlot++;
 		if (slot < noteStore.length)
 			return noteStore[slot];
-		// Grow the store by exactly one. Reuse a trimmed element when the
-		// free cache has one (reset applies the idle clip again), else
-		// create a new element. Park it until this frame's writes.
-		var note:Note;
-		if (freeNoteStore.length > 0) {
-			note = freeNoteStore.pop();
-			// The old skin handle may have been disposed; reset against the
-			// default handle first, then let the render loop set the real one.
-			note.setHandle(NoteSystem.typeToHandle[0]);
-			note.reset();
-			note.x = -9999;
-			note.y = -9999;
-			note.initialAlpha = 0;
-			note.addedAlpha = 0;
-			NoteSystem.notesBuf.addElement(note);
-		} else {
-			note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
-			note.x = -9999;
-			note.y = -9999;
-			note.initialAlpha = 0;
-			note.addedAlpha = 0;
-			NoteSystem.notesBuf.addElement(note);
-		}
+		// Grow the store by exactly one. The element is added to the
+		// buffer ONCE here and is NEVER removed: the store only grows to
+		// the chart's high-water mark of simultaneously visible elements.
+		// Park it until this frame's writes.
+		var note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
+		note.x = -9999;
+		note.y = -9999;
+		note.initialAlpha = 0;
+		note.addedAlpha = 0;
+		NoteSystem.notesBuf.addElement(note);
 		noteStore.push(note);
-		if (noteStore.length > peakNoteStore)
-			peakNoteStore = noteStore.length;
 		return note;
 	}
 
@@ -462,60 +424,28 @@ class NotePool {
 		var slot = sustainSlot++;
 		if (slot < sustainStore.length)
 			return sustainStore[slot];
-		// F21: only position is parked — w is rewritten by the sustain
-		// render loop, h is clip-derived (changeID's cache). Reuse a
-		// trimmed element first; the render loop rewrites every field.
-		var sustain:Sustain;
-		if (freeSustainStore.length > 0) {
-			sustain = freeSustainStore.pop();
-			sustain.resetForReuse();
-			sustain.x = -9999;
-			sustain.y = -9999;
-			sustain.w = 0;
-			NoteSystem.sustainsBuf.addElement(sustain);
-		} else {
-			sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
-			sustain.x = -9999;
-			sustain.y = -9999;
-			NoteSystem.sustainsBuf.addElement(sustain);
-		}
+		// Same add-once contract as acquireNote. F21: only position is
+		// parked — w is rewritten by the sustain render loop, h is
+		// clip-derived (changeID's cache).
+		var sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
+		sustain.x = -9999;
+		sustain.y = -9999;
+		NoteSystem.sustainsBuf.addElement(sustain);
 		sustainStore.push(sustain);
-		if (sustainStore.length > peakSustainStore)
-			peakSustainStore = sustainStore.length;
 		return sustain;
 	}
 
 	/**
-	 * Called at the end of each render frame (F19 semantics, F21 fix,
-	 * F22 trim).
+	 * Called at the end of each render frame (F19 semantics, F21 fix).
 	 *
-	 * Every element BEYOND this frame's order count is PARKED off-screen
-	 * first — then, if the parked tail has grown past a hysteresis gap,
-	 * its TOP elements are removed from the buffer entirely (F22), so
-	 * the buffer's autoShrink can return GPU memory. Ordering guarantee
-	 * that makes this safe: the store's slot order IS the buffer's
-	 * element order (acquire order = addElement order), and receptors
-	 * were added first — so a store element at slot k sits at buffer
-	 * index receptorCount + k, and the parked tail is the PHYSICALLY
-	 * LAST run of the buffer. removeElement on a physically-last
-	 * element is peote's O(1) `_maxElements--` branch: nothing moves,
-	 * nothing is re-uploaded, the receptors-first invariant and the
-	 * draw order of everything that remains are untouched.
-	 *
-	 * TRIM HYSTERESIS (matches peote's autoShrink arithmetic): the
-	 * buffers are `new Buffer(256, 256, autoShrink=true)`, so a buffer
-	 * only shrinks when `_maxElements <= capacity - 384` (growSize*1.5).
-	 * Trimming the tail to exactly the live count would make every
-	 * frame's tiny count swing re-grow/re-shrink the GL buffer
-	 * (changeBufferSize = realloc + full re-upload + VAO rebind). So the
-	 * trim only fires when the parked tail exceeds TRIM_GAP slots
-	 * (= 384, same gap peote needs below the CURRENT capacity before it
-	 * will shrink), and when it fires it trims to `live + TRIM_GAP/2`
-	 * — leaving headroom for the next swing-up — then lets removeElement
-	 * walk peote's own shrink condition. Scrubbing a dense section
-	 * moves the live count by a few hundred either way and never pays a
-	 * realloc; a real density collapse (chart switch via reset(), seek
-	 * to a sparse section, song end) pays at most one realloc series.
+	 * Every element BEYOND this frame's order count is PARKED off-screen.
+	 * Elements are NEVER removed from the buffers: each one is
+	 * addElement-ed exactly once when the store grows, and the store only
+	 * grows to the chart's high-water mark of simultaneously visible
+	 * elements. There is no per-frame removeElement / autoShrink churn —
+	 * a shrink reallocs the GL buffer and re-uploads it, which is the
+	 * buffer stutter this replaces. A song change or a full reset clears
+	 * the buffers once (NotePool.reset / dispose), as before.
 	 *
 	 * F21: parking may ONLY write fields the render loops UNCONDITIONALLY
 	 * rewrite on the next acquire — x/y and the alphas for Notes, x/y/w
@@ -538,9 +468,7 @@ class NotePool {
 	 * parks identically. The frameOpen flag keeps a double endFrame a
 	 * no-op.
 	 */
-	static var TRIM_GAP:Int = 384;
-
-		function endFrame() {
+	function endFrame() {
 		if (!frameOpen)
 			return;
 		frameOpen = false;
@@ -576,7 +504,6 @@ class NotePool {
 			inactiveVirtualSusses = new Stack<VirtualSustain>();
 			for (s in keptSusses)
 				inactiveVirtualSusses.push(s);
-			maybeGc();
 		}
 
 		// Park the unused tail of the note store off-screen. Only the
@@ -595,26 +522,6 @@ class NotePool {
 		}
 		prevNoteCount = noteSlot;
 
-		// F22: trim an oversized parked tail out of the buffer. The tail
-		// is physically last, so removing from the TOP of the store
-		// backwards keeps every removal on peote's O(1) no-swap path.
-		// Keep only KEEP_GAP above the live count (minimal store); up to
-		// FREE_CACHE elements survive for reuse, the rest are collectable.
-		var removed = 0;
-		if (n - noteSlot > TRIM_GAP) {
-			var keep = noteSlot + KEEP_GAP;
-			var k = n - 1;
-			while (k >= keep) {
-				var old = noteStore[k];
-				NoteSystem.notesBuf.removeElement(old);
-				noteStore.pop();
-				if (freeNoteStore.length < FREE_CACHE)
-					freeNoteStore.push(old);
-				removed++;
-				k--;
-			}
-		}
-
 		// Park the unused tail of the sustain store. w IS parked here —
 		// the sustain render loop unconditionally rewrites w every
 		// acquire — but h is a clip-derived field owned by changeID()
@@ -631,27 +538,6 @@ class NotePool {
 			j++;
 		}
 		prevSustainCount = sustainSlot;
-
-		// F22: same trim for sustains.
-		if (m - sustainSlot > TRIM_GAP) {
-			var keepSus = sustainSlot + KEEP_GAP;
-			var k = m - 1;
-			while (k >= keepSus) {
-				var oldSus = sustainStore[k];
-				NoteSystem.sustainsBuf.removeElement(oldSus);
-				sustainStore.pop();
-				if (freeSustainStore.length < FREE_CACHE)
-					freeSustainStore.push(oldSus);
-				removed++;
-				k--;
-			}
-		}
-
-		// A density collapse can drop thousands of elements. Collect the
-		// dropped ones now instead of waiting for the next allocation burst
-		// (at most once per second — see maybeGc).
-		if (removed >= GC_TRIM)
-			maybeGc();
 	}
 
 	/**
@@ -673,8 +559,6 @@ class NotePool {
 	function dispose() {
 		noteStore = null;
 		sustainStore = null;
-		freeNoteStore = null;
-		freeSustainStore = null;
 		inactiveVirtualNotes = null;
 		inactiveVirtualSusses = null;
 		virtualNoteSlots = null;
@@ -773,10 +657,6 @@ class NotePool {
 		// (and addElement-ed once each) as the next frames demand them.
 		noteStore = [];
 		sustainStore = [];
-		freeNoteStore = [];
-		freeSustainStore = [];
-		peakNoteStore = 0;
-		peakSustainStore = 0;
 		noteSlot = 0;
 		sustainSlot = 0;
 		prevNoteCount = 0;

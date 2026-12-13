@@ -42,23 +42,6 @@ class PlayField {
 	/** The editor-mode subsystem; non-null only in playfieldEditorMode. */
 	var editorMode(default, null):PlayFieldEditorMode;
 
-	// Editor frame-time probe (FOPV_EDITOR_PROBE=1). Accumulates the
-	// editor branch's steps and prints one line per second, so the hot
-	// step on a huge chart is named instead of guessed. Off by default.
-	#if cpp
-	static var editorProbe:Bool = Sys.getEnv("FOPV_EDITOR_PROBE") == "1";
-	var epMixer:Float = 0;
-	var epHud:Float = 0;
-	var epSmooth:Float = 0;
-	var epNotes:Float = 0;
-	var epReadout:Float = 0;
-	var epInput:Float = 0;
-	var epPopups:Float = 0;
-	var epFrames:Int = 0;
-	var epSeconds:Float = 0;
-	static inline function epMs(v:Float):String return Std.string(Math.round(v * 100) / 100);
-	#end
-
 	/**
 		The gameplay frontend (stage/actors, countdown, lua). NEVER built
 		in editor mode — `frontend` is null there, and the `field`,
@@ -574,16 +557,13 @@ class PlayField {
 			// songPosition is editor-owned: frozen while silent, driven by
 			// the real audio clock while ENTER playback is on.
 			// ============================================================
-			#if cpp var epT = editorProbe ? haxe.Timer.stamp() : 0.0; #end
 			Mixer.update(this, deltaTime);
 			updateNoteLatency();
 			noteTime = songPosition - noteLatency;
 			Main.conductor.time = noteTime;
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epMixer += epN - epT; epT = epN; } #end
 
 			if (hud != null)
 				hud.update(deltaTime);
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epHud += epN - epT; epT = epN; } #end
 
 			// Smooth scroll: the note window/conductor run on the
 			// SMOOTHED render position (a fast lerp toward songPosition
@@ -591,18 +571,15 @@ class PlayField {
 			// teleporting; exact while playing). songPosition itself
 			// stays the exact seek target for the readout and edit math.
 			var renderPos = editorMode != null ? editorMode.advanceSmoothScroll(deltaTime) : songPosition;
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epSmooth += epN - epT; epT = epN; } #end
 			var pos = renderPos;   // ms (NoteSystem domain)
 			if (noteSystem != null)
 				noteSystem.update(pos);
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epNotes += epN - epT; epT = epN; } #end
 
 			// AFTER hud.update (whose updateScoreText is overwritten) and
 			// AFTER noteSystem.update (so the cull window is this frame's
 			// live value, not last frame's).
 			if (editorMode != null)
 				editorMode.updateReadout();
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epReadout += epN - epT; epT = epN; } #end
 
 			// Autosave: every 10 s, and ONLY when the chart is dirty (the
 			// single boolean check happens before any encode/write work).
@@ -611,28 +588,12 @@ class PlayField {
 
 			if (editorMode != null && editorMode.strumlineInput != null)
 				editorMode.strumlineInput.update(deltaTime);
-			#if cpp if (editorProbe) { var epN = haxe.Timer.stamp(); epInput += epN - epT; epT = epN; } #end
 
 			if (editorMode != null && editorMode.exitPopup != null)
 				editorMode.exitPopup.update(deltaTime);
 
 			if (editorMode != null && editorMode.instructionsPopup != null)
 				editorMode.instructionsPopup.update(deltaTime);
-			#if cpp
-			if (editorProbe) {
-				var epN = haxe.Timer.stamp();
-				epPopups += epN - epT;
-				epFrames++;
-				epSeconds += deltaTime * 0.001;
-				if (epSeconds >= 1.0) {
-					var f = epFrames / epSeconds;
-					Sys.println('[EDITOR] fps=${Std.int(f)} frame=${epMs(1000.0 / f)}ms mixer=${epMs(epMixer * 1000 / epFrames)} hud=${epMs(epHud * 1000 / epFrames)} smooth=${epMs(epSmooth * 1000 / epFrames)} notes=${epMs(epNotes * 1000 / epFrames)} readout=${epMs(epReadout * 1000 / epFrames)} input=${epMs(epInput * 1000 / epFrames)} popups=${epMs(epPopups * 1000 / epFrames)}');
-					epMixer = epHud = epSmooth = epNotes = epReadout = epInput = epPopups = 0;
-					epFrames = 0;
-					epSeconds = 0;
-				}
-			}
-			#end
 			return;
 		}
 

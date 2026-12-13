@@ -79,18 +79,13 @@ class NoteSystem {
 		handle.loadTexture();
 
 		if (notesBuf == null) {
-			// F22: autoShrink on. The buffer grows by 256 when full and
-			// shrinks back by 256 once capacity exceeds usage by
-			// growSize*1.5 = 384 slots — that gap IS the hysteresis that
-			// keeps scrubbing/seeking (which swings the parked tail up
-			// and down by a few hundred) from thrashing the GL buffer,
-			// while a real density collapse (chart switch, editor jump
-			// to a sparse section) returns the memory. The trim itself
-			// happens in NotePool.endFrame via removeElement on the
-			// parked tail, which is physically last in the buffer, so
-			// peote takes its O(1) _maxElements-- branch — no element is
-			// ever moved and the receptors-first order is preserved.
-			notesBuf = new Buffer<Note>(256, 256, true);
+			// Add-only buffer: it grows by 256 when full and NEVER shrinks.
+			// Elements join through NotePool.acquireNote ONCE and stay in
+			// the buffer for the pool's lifetime (the unused tail is parked
+			// off-screen, not removed); a shrink/re-grow would realloc the
+			// GL buffer and re-upload it — the stutter this avoids. A song
+			// change clears the buffer once through NotePool.reset/dispose.
+			notesBuf = new Buffer<Note>(256, 256, false);
 		}
 
 		if (notesProg == null) {
@@ -101,8 +96,8 @@ class NoteSystem {
 		}
 
 		if (sustainsBuf == null) {
-			// F22: same autoShrink policy as the note buffer.
-			sustainsBuf = new Buffer<Sustain>(256, 256, true);
+			// Same add-only policy as the note buffer.
+			sustainsBuf = new Buffer<Sustain>(256, 256, false);
 		}
 
 		if (sustainProg == null) {

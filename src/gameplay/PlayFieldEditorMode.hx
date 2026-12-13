@@ -875,71 +875,7 @@ class PlayFieldEditorMode {
 		is already continuous) and re-syncs on stop. Returns the position
 		the note system should render at this frame.
 	**/
-	#if cpp
-	// Temporary insert/remove probe (FOPV_TEST_EDIT=N): N single-note
-	// add/remove cycles at the frozen playhead, each followed by the exact
-	// onChartEdited chain a mouse click runs. It waits 120 frames so the
-	// visible window is warm first, then prints the per-op cost.
-	static var editProbeLeft:Int = {
-		var raw = Sys.getEnv("FOPV_TEST_EDIT");
-		raw == null ? 0 : Std.parseInt(raw);
-	};
-	var editProbeFrame:Int = 0;
-	var editProbeDone:Bool = false;
-
-	function runEditProbe() {
-		if (editProbeDone)
-			return;
-		if (++editProbeFrame < 120)
-			return;
-		editProbeDone = true;
-		var pos = MetaNote.floatToMetaNotePosition(field.songPosition);
-		var mania = Chart.header.mania;
-		if (mania < 1)
-			mania = 1;
-		var addStore = 0.0, addStoreMax = 0.0, addReset = 0.0, addResetMax = 0.0;
-		var remStore = 0.0, remStoreMax = 0.0, remReset = 0.0, remResetMax = 0.0;
-		for (i in 0...editProbeLeft) {
-			var t0 = haxe.Timer.stamp();
-			var id = edits.editorAdd(pos, 0, i % mania, notetype, 1);
-			var dt = (haxe.Timer.stamp() - t0) * 1000.0;
-			addStore += dt;
-			if (dt > addStoreMax)
-				addStoreMax = dt;
-			t0 = haxe.Timer.stamp();
-			onChartEdited();
-			dt = (haxe.Timer.stamp() - t0) * 1000.0;
-			addReset += dt;
-			if (dt > addResetMax)
-				addResetMax = dt;
-			t0 = haxe.Timer.stamp();
-			if (id >= 0)
-				edits.editorRemove(id);
-			dt = (haxe.Timer.stamp() - t0) * 1000.0;
-			remStore += dt;
-			if (dt > remStoreMax)
-				remStoreMax = dt;
-			t0 = haxe.Timer.stamp();
-			onChartEdited();
-			dt = (haxe.Timer.stamp() - t0) * 1000.0;
-			remReset += dt;
-			if (dt > remResetMax)
-				remResetMax = dt;
-		}
-		var n = editProbeLeft;
-		Sys.println('[EDIT] n=' + n
-			+ ' addStore=' + (addStore / n) + '/' + addStoreMax + 'ms'
-			+ ' addReset=' + (addReset / n) + '/' + addResetMax + 'ms'
-			+ ' remStore=' + (remStore / n) + '/' + remStoreMax + 'ms'
-			+ ' remReset=' + (remReset / n) + '/' + remResetMax + 'ms');
-	}
-	#end
-
 	function advanceSmoothScroll(deltaTime:Float):Float {
-		#if cpp
-		if (editProbeLeft > 0)
-			runEditProbe();
-		#end
 		if (playing) {
 			smoothPosition = field.songPosition;
 			return smoothPosition;
