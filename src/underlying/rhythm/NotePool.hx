@@ -157,6 +157,7 @@ class NotePool {
 		if (obj.ref == null)
 			obj.ref = File.getNote(index);
 		obj.ref.setFields(cmd.position, cmd.duration, cmd.kind);
+		obj.renderPos = cmd.renderPosition;
 		return obj;
 	}
 
@@ -229,7 +230,7 @@ class NotePool {
 			// shifted under us since this binding was made. A null ref is
 			// a half-recycled binding — treated as a mismatch (the strip
 			// recycle is the conservative action either way).
-			if (obj != null && (obj.ref == null || obj.ref != n)) {
+			if (obj != null && (obj.ref == null || !MetaNote.sameNote(obj.ref, n))) {
 				// Structural edit: recycle the whole affected strip. The
 				// spawner knows the window; route through it.
 				if (parent.noteSpawner != null)
@@ -286,7 +287,7 @@ class NotePool {
 			// means the binding is already half-recycled — treat as a
 			// mismatch and strip-recycle.
 			if (obj != null && (obj.ref == null || obj.ref.ref == null
-				|| obj.ref.ref != n)) {
+				|| !MetaNote.sameNote(obj.ref.ref, n))) {
 				if (parent.noteSpawner != null)
 					parent.noteSpawner.recycleWindowForEdit();
 				else

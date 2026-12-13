@@ -126,12 +126,12 @@ class NoteSpawner {
 				&& cmd.position - headPos <= GHOST_WINDOW_SECONDS
 				&& cmd.lane == headLane && cmd.type == headType
 				&& cmd.duration == headDur)
-				cmd.position = headPos;
+				cmd.renderPosition = headPos;
 			headPos = cmd.position;
 			headLane = cmd.lane;
 			headType = cmd.type;
 			headDur = cmd.duration;
-			var diff = (MetaNote.metaNotePositionToSongTime(cmd.position) - pos) * scrollSpeed;
+			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
 			parent.drawNote(pos, cmd, diff, i);
 			++i;
 		}

@@ -383,7 +383,7 @@ class NoteSystem {
 					if (virtualNote == null)
 						continue;
 
-					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualNote.ref.position) - pos) * scrollSpeed);
+					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualNote.renderPos) - pos) * scrollSpeed);
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
 					if (headVirtual != null
@@ -481,7 +481,7 @@ class NoteSystem {
 					if (virtualSustain == null)
 						continue;
 
-					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualSustain.ref.ref.position) - pos) * scrollSpeed);
+					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualSustain.ref.renderPos) - pos) * scrollSpeed);
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
 					// Identical trails: same scroll row, same type and
@@ -731,7 +731,10 @@ class NoteSystem {
 	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64):VirtualNote {
 		var index = cmd.index;
 		var duration:Float = cmd.duration * MetaNote.MS_PER_SECOND;   // ms
-		var position:Float = MetaNote.metaNotePositionToSongTime(cmd.position); // ms
+		var position:Float = MetaNote.metaNotePositionToSongTime(cmd.position); // ms (real)
+		// The passed diff is the RENDER row (ghost overlap can put a note on
+		// its head's row). Judgement keeps the real chart time.
+		var judgeDiff:Float = (position - pos) * _cachedScrollSpeed;
 
 		// The lane is STORED on the note (v2 format) — no more deriving
 		// it from the notetype routing table at every draw.
@@ -874,7 +877,7 @@ class NoteSystem {
 				if (isMissed)
 					noteSpr.initialAlpha = Note.defaultMissAlpha;
 
-				if (!isMissed && diff < _cachedHitbox) {
+				if (!isMissed && judgeDiff < _cachedHitbox) {
 					var noteToHit = receptor.noteToHit;
 					var noteToHitExists = noteToHit != null;
 
@@ -883,14 +886,14 @@ class NoteSystem {
 						receptor.noteToHit_index = noteSpr.globalIndex;
 					} else {
 						var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed; // Match diff's units
-						if (receptor.noteToHit_index != noteSpr.globalIndex && Math.abs(diff) < Math.abs(_pos)) {
+						if (receptor.noteToHit_index != noteSpr.globalIndex && Math.abs(judgeDiff) < Math.abs(_pos)) {
 							receptor.noteToHit = note;
 							receptor.noteToHit_index = _id;
 						}
 					}
 				}
 
-				if (diff < -_cachedHitbox && !isMissed) {
+				if (judgeDiff < -_cachedHitbox && !isMissed) {
 					noteSpr.initialAlpha = Note.defaultMissAlpha;
 					File.setHitFlag(_id, true); // chosen to miss
 					isMissed = true;
@@ -926,7 +929,7 @@ class NoteSystem {
 		}
 		// --- Opponent side ---
 		else {
-			if (!isHit && diff < 0) {
+			if (!isHit && judgeDiff < 0) {
 				// opponent hit: judged as hit (missed=false)
 				File.setHitFlag(_id, false);
 				isHit = true;

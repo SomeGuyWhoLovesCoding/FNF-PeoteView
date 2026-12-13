@@ -48,6 +48,20 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 		this.kind = newKind;
 	}
 
+	/**
+	 * Full immutable-state compare. NotePool uses this to detect a chart
+	 * shift: object identity is NOT usable because note reads build a
+	 * fresh wrapper, so `a != b` was always true and every despawn
+	 * recycled the whole window.
+	 */
+	inline static function sameNote(a:MetaNote, b:MetaNote):Bool {
+		return a.position == b.position
+			&& a.duration == b.duration
+			&& a.index == b.index
+			&& a.type == b.type
+			&& a.lane == b.lane;
+	}
+
 	// Immutable core fields
 	var position(get, never):Float;   // SECONDS (float64, exact)
 	var duration(get, never):Float;   // SECONDS (float64, exact)

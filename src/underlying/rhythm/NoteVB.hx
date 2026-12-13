@@ -215,8 +215,13 @@ class VirtualNote {
 	// the scale of the note (8 bytes)
 	var scale:Float;
 
-	// the refrence to the note (8 bytes)
+	// the refrence to the note (8 bytes) — REAL chart time
 	var ref:MetaNote;
+
+	// render-only ghost-overlap row (8 bytes, seconds). Equal to
+	// ref.position unless a note tighter than 0.1 ms shares its head's
+	// row; judgement still uses ref.position.
+	var renderPos:Float;
 
 	// the global index branching down to the note (8 bytes)
 	// note: this had to be implemented as a result of a flaw that had to be fixed in the new judgement implementation on the way.
