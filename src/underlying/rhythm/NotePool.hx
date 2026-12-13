@@ -166,7 +166,6 @@ class NotePool {
 		}
 
 		obj.initialAlpha = Note.defaultAlpha;
-		obj.addedAlpha = 0;
 		obj.notesInOne = 1;
 		// Stable per-slot MetaNote: allocate only the first time this
 		// pooled object takes a slot, then refill in place. The spawner's
@@ -422,7 +421,6 @@ class NotePool {
 			note.x = -9999;
 			note.y = -9999;
 			note.initialAlpha = 0;
-			note.addedAlpha = 0;
 			NoteSystem.notesBuf.addElement(note);
 		} else {
 			note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
@@ -430,7 +428,6 @@ class NotePool {
 			note.x = -9999;
 			note.y = -9999;
 			note.initialAlpha = 0;
-			note.addedAlpha = 0;
 			NoteSystem.notesBuf.addElement(note);
 		}
 		noteStore.push(note);
@@ -456,6 +453,7 @@ class NotePool {
 		var sustain:Sustain;
 		if (freeSustainStore.length > 0) {
 			sustain = freeSustainStore.pop();
+			sustain.resetForReuse();
 			sustain.x = -9999;
 			sustain.y = -9999;
 			sustain.w = 0;
@@ -543,7 +541,6 @@ class NotePool {
 				note.x = -9999;
 				note.y = -9999;
 				note.initialAlpha = 0;
-				note.addedAlpha = 0;
 			}
 			i++;
 		}

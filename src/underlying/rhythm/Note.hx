@@ -35,8 +35,12 @@ import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 	    vertex shader: `@const @formula("clipWidth * scale")` etc.
 	    (px/py already used exactly this pattern at zero bytes.)
 	ox/oy stay: they vary per receptor (the clip's draw offset).
-	scale, initialAlpha, addedAlpha, x/y, clipX/Y/W/H, texUnit stay:
-	every one is written per element every frame or per skin switch.
+	scale, initialAlpha, x/y, clipX/Y/W/H, texUnit stay: every one is
+	written per element every frame or per skin switch. addedAlpha is
+	GONE: the AO fold writes the combined opacity into initialAlpha and
+	nothing else ever set addedAlpha, so the shader attribute was dead.
+	The "36 bytes" above is the custom-attribute slice; the full
+	notesBuf element is ~245 bytes including peote's base attributes.
 **/
 @:publicFields
 class Note implements Element {
@@ -72,8 +76,6 @@ class Note implements Element {
 			initialAlpha = 1;
 		return value;
 	}
-
-	@varying @custom @set("properties") public var addedAlpha:Float = 0.0;
 
 	@texUnit public var texUnit:Int = 0;
 
@@ -116,8 +118,8 @@ class Note implements Element {
 	// setProperties and from this constructor. The w/h constructor
 	// params are kept so call sites don't change; they seed clipWidth/
 	// clipHeight instead (identical rendering for a fresh element).
-	public function new(x:Int, y:Int, w:Int, h:Int, handle:NoteskinHandle, scale:Float = 1.0, initialAlpha:Float = 1.0, addedAlpha:Float = 0.0) {
-		setProperties(x, y, scale, initialAlpha, addedAlpha);
+	public function new(x:Int, y:Int, w:Int, h:Int, handle:NoteskinHandle, scale:Float = 1.0, initialAlpha:Float = 1.0) {
+		setProperties(x, y, scale, initialAlpha);
 		clipWidth = w;
 		clipHeight = h;
 		setHandle(handle);

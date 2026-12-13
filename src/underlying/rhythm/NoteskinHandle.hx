@@ -517,15 +517,15 @@ class NoteskinHandle {
 
 	function setProgramsNoteShader(program:CustomProgram) {
 		program.injectIntoFragmentShader('
-			vec4 why(int textureID, float initialAlpha, float addedAlpha)
+			vec4 why(int textureID, float initialAlpha)
 			{
 				vec4 tex = getTextureColor(textureID, vTexCoord);
 				if (tex.a == 0.0) return tex;
-				float newA = clamp(tex.a * initialAlpha + addedAlpha, 0.0, 1.0);
+				float newA = clamp(tex.a * initialAlpha, 0.0, 1.0);
 				return vec4(tex.rgb * (newA / tex.a), newA);
 			}
 		');
-		program.setColorFormula('c * why(noteTexV2_ID, initialAlpha, addedAlpha)');
+		program.setColorFormula('c * why(noteTexV2_ID, initialAlpha)');
 	}
 
 	/**

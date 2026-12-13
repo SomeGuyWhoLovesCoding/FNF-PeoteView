@@ -210,9 +210,6 @@ class VirtualNote {
 	// the initial alpha of the note (8 bytes)
 	var initialAlpha:Float;
 
-	// the alpha of same notes within a line, combined (8 bytes)
-	var addedAlpha:Float;
-
 	// the scale of the note (8 bytes)
 	var scale:Float;
 

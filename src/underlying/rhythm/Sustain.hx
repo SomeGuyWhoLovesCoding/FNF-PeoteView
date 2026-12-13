@@ -113,7 +113,6 @@ class Sustain implements Element {
 	public var length:Int;
 	public var diff:Int = 0;
 	public var scrollDirection:Int = 90;
-	public var parent:Note;
 
 	// Per-clip lookup tables, populated externally.
 	// Each entry: [bodyX, bodyY, bodyW, bodyH, tailX, tailY, tailW, tailH].
@@ -155,6 +154,18 @@ class Sustain implements Element {
 		// F23: texSlot dropped (slotless textures) and invTileWidth/
 		// invTileHeight dropped (the shader bakes the literals — the
 		// per-element values were never sampled, see class doc).
+	}
+
+	/**
+		Reset a pooled element before it re-enters sustainsBuf. The old
+		handle may belong to a disposed skin and the clip cache may describe
+		a different lane; clear both so the next changeID does a real lookup.
+	**/
+	inline public function resetForReuse() {
+		setHandle(NoteSystem.typeToHandle[0]);
+		cachedClipHandle = null;
+		cachedClipId = -1;
+		cachedClipMania = -1;
 	}
 
 	/**

@@ -405,11 +405,9 @@ class NoteSystem {
 						var headA = headVirtual.initialAlpha;
 						if (headA < 0) headA = 0; else if (headA > 1) headA = 1;
 						headVirtual.initialAlpha = 1 - (1 - headA) * (1 - foldA);
-						headVirtual.addedAlpha = 0;
 						headVirtual.notesInOne++;
 						if (headNote != null) {
 							headNote.initialAlpha = headVirtual.initialAlpha;
-							headNote.addedAlpha = 0;
 						}
 						// A folded note can still be the receptor's
 						// noteToHit (the earliest un-judged note) — its
@@ -436,7 +434,6 @@ class NoteSystem {
 					note.y = virtualNote.Sy;
 					note.scale = virtualNote.scale;
 					note.initialAlpha = virtualNote.initialAlpha;
-					note.addedAlpha = virtualNote.addedAlpha;
 
 					note.mania_for_clipruntimehelper = mania;
 					note.diff = -virtualNote.diff;
