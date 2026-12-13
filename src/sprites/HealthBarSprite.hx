@@ -72,7 +72,16 @@ class HealthBarSprite implements Element {
 		return alphaColor.aF = value;
 	}
 
+	// Palette guard: the health bar re-applies its actor palette every
+	// frame, and each @color write stages six GPU attributes. The palette
+	// arrays are stable (a fixed literal or the parsed charData colors),
+	// so an identity check is enough to skip the re-upload.
+	var appliedColors:Array<Color> = null;
+
 	function setAllColors(colors:Array<Color>) {
+		if (colors == appliedColors)
+			return;
+		appliedColors = colors;
 		c1 = colors[0];
 		c2 = colors[1];
 		c3 = colors[2];

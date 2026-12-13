@@ -189,4 +189,17 @@ int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t s
 int64_t editorFindNoteAtSlot(int32_t index, int32_t lane, double position);
 int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
 int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
+
+// === Position bound queries (v4.6) ===
+// The editor's visible-window searches (selection bounds, marquee) and
+// every slot query used to binary-search GLOBAL ids. On a cold FVC5
+// chart that decoded one whole segment per probe — hundreds of ms per
+// hover on a 2.36M-note chart. These search through the segment
+// directory first (router keys, no decode), so at most the ONE segment
+// that can hold the answer is decoded.
+//   lowerBoundPos: first note id whose position >= position (seconds)
+//   upperBoundPos: first note id whose position >  position (seconds)
+// Both return getLength() when no note qualifies.
+int64_t lowerBoundPos(double position);
+int64_t upperBoundPos(double position);
 #endif /* CHART_FILE_H */

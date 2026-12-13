@@ -221,3 +221,12 @@ int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double 
 int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
     return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
+
+// === Position bound queries (v4.6) — see chart_file.h ===
+int64_t lowerBoundPos(double position) {
+    return core_lowerBoundPos(position);
+}
+
+int64_t upperBoundPos(double position) {
+    return core_upperBoundPos(position);
+}

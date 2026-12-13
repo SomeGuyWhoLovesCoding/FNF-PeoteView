@@ -157,10 +157,22 @@ HL_PRIM int HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
 
+// === Position bound queries (v4.6) — see chart_file.h ===
+
+HL_PRIM int64_t HL_NAME(lowerBoundPos)(double position) {
+    return core_lowerBoundPos(position);
+}
+
+HL_PRIM int64_t HL_NAME(upperBoundPos)(double position) {
+    return core_upperBoundPos(position);
+}
+
 // ============================================================================
 // Haxe bindings
 // ============================================================================
 DEFINE_PRIM(_VOID, loadChart, _STRING)
+DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
+DEFINE_PRIM(_I64,  upperBoundPos, _F64)
 DEFINE_PRIM(_I64,  getNote_first8, _I64)
 DEFINE_PRIM(_I64,  getNote_last4, _I64)
 DEFINE_PRIM(_I64,  addNote, _I64 _I32 _I32 _I32 _I32)

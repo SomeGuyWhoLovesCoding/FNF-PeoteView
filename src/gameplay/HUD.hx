@@ -338,7 +338,10 @@ class HUD {
 			lastAccRight = parent.accuracy.right;
 			lastScoreText = 'Score: ${parent.score} | Misses: ${parent.misses} | Accuracy: ${parent.accuracy.toString()}';
 		}
-		if (scoreTxt.text != lastScoreText)
+		// The editor replaces this line with its own readout right after
+		// hud.update, so writing the score string here would relayout and
+		// upload the text twice every frame (the readout write wins anyway).
+		if (parent.editorMode == null && scoreTxt.text != lastScoreText)
 			scoreTxt.text = lastScoreText;
 		scoreTxt.scale = Tools.lerp(scoreTxt.scale, 1.0, Math.min(deltaTime * 0.02, 1.0));
 		scoreTxt.x = healthBar.bg.x + ((healthBar.bg.w - scoreTxt.width) * 0.5);

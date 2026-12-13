@@ -1727,6 +1727,30 @@ static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote
 	return dec.consumedAll() && out.size() == d.notes;
 }
 
+// ---- read ONE segment's FIRST note without decoding the segment ----
+// Used at load to give every unit its exact first router key: the
+// directory's startK is written in the encoder's router scale, which can
+// be stale (a save after a load with a different dyadic scale), so it is
+// not safe to compare against chart_keyOfPos without decoding. One init
+// + one state restore + one pull per segment is microseconds.
+static bool fvc5_firstNote(const Fvc5Parsed& P, size_t si, ChartNote& out) {
+	if (si >= P.dir.size()) return false;
+	const auto& d = P.dir[si];
+	const uint8_t* ip = P.images;
+	uint64_t off = 0;
+	for (size_t q = 0; q < si; ++q) off += P.dir[q].bytes;
+	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
+	ip += off;
+	Fvc5Decoder dec;
+	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR))
+		return false;
+	{
+		const uint8_t* sp = P.state.data();
+		if (!dec.restoreState(sp, P.state.data() + P.state.size())) return false;
+	}
+	return dec.pull(out);
+}
+
 // ---- whole-file decode: segments are independent -> decode in parallel ----
 static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
 	Fvc5Parsed P;
@@ -1861,6 +1885,11 @@ public:
 	// a 131K-note segment — the notes stalled and jumped. 512K holds
 	// 3-4 of those segments while still halving the old worst case.
 	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
+	// Editor budget: the editor HOVERS notes constantly, so the segments
+	// around the playhead must stay decoded while the cursor moves. A
+	// segment of a dense chart is up to ~261K notes; 2M notes ~= 48 MB at
+	// 24 B/note and holds the whole visible window of even a spam chart.
+	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -2424,6 +2453,13 @@ private:
 	size_t warmCount = 0;
 	std::vector<size_t> warmLru;
 
+	// Set by the editor entry (ChartFileReader::setEditorMode): hover
+	// queries then keep more decoded segments warm (see the budget above).
+	bool editorBudget = false;
+	size_t warmBudgetNotes() const {
+		return editorBudget ? EDITOR_WARM_NOTE_BUDGET : OPEN_NOTE_BUDGET;
+	}
+
 	void warmTouch(size_t ui) {
 		if (!warmLru.empty() && warmLru.front() == ui) return;
 		for (size_t k = 0; k < warmLru.size(); ++k) {
@@ -2434,7 +2470,7 @@ private:
 			}
 		}
 		warmLru.insert(warmLru.begin(), ui);
-		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > OPEN_NOTE_BUDGET) {
+		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > warmBudgetNotes()) {
 			// Never free the unit the caller is about to read. A single
 			// shard larger than the budget must stay warm — over-budget
 			// is safer than returning an emptied vector.
@@ -2761,6 +2797,82 @@ public:
 	bool empty() const { return totalNotes == 0; }
 	size_t shardCount() const { return units.size(); }
 	size_t openShardCount() const { return openCount; }
+
+	/** The editor keeps more decoded segments warm (hover-heavy reads). */
+	void setEditorBudget(bool on) { editorBudget = on; }
+
+	// ================================================================
+	// POSITION BOUND SEARCHES — segment directed
+	//
+	// A plain binary search over GLOBAL ids probes ~log2(n) notes in
+	// ~log2(n) DIFFERENT shards. On a cold FVC5 chart each probe decodes
+	// its whole segment (8-130 ms on the 2.36M-note chart), so one hover
+	// query cost hundreds of ms. These direct the search through the
+	// unit directory first (router keys, no decode), so at most the ONE
+	// unit that can hold the answer is decoded.
+	// ================================================================
+
+	// Unit that can hold `pos` (by router key). Never decodes a segment.
+	size_t unitForPos(double pos) const {
+		if (units.empty()) return SIZE_MAX;
+		const uint64_t key = chart_keyOfPos(pos);
+		size_t ui = findUnitByPos(key);
+		if (ui >= units.size()) ui = 0;
+		return ui;
+	}
+
+	// First global id whose note position is >= `target` (or size()).
+	int64_t lowerBoundPos(double target) {
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return 0;
+		const uint64_t targetKey = chart_keyOfPos(target);
+		size_t ui = unitForPos(target);
+		if (ui == SIZE_MAX) return 0;
+		for (; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			// Every note in this unit sits at or after its start key:
+			// a target below that is answered by the unit's first note
+			// without decoding anything.
+			if (targetKey < u.startKey) return base;
+			int64_t lo = base, hi = end;
+			while (lo < hi) {
+				const int64_t mid = lo + (hi - lo) / 2;
+				if (getNote_pos(mid) < target) lo = mid + 1;
+				else hi = mid;
+			}
+			if (lo < end) return lo;
+			// The whole unit is below the target (a gap between shards):
+			// the next unit continues the search.
+		}
+		return len;
+	}
+
+	// First global id whose note position is > `target` (or size()).
+	int64_t upperBoundPos(double target) {
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return 0;
+		const uint64_t targetKey = chart_keyOfPos(target);
+		size_t ui = unitForPos(target);
+		if (ui == SIZE_MAX) return 0;
+		for (; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			// If the target sits below this unit's start key, every note
+			// here is above it — the first id is the answer.
+			if (targetKey < u.startKey) return base;
+			int64_t lo = base, hi = end;
+			while (lo < hi) {
+				const int64_t mid = lo + (hi - lo) / 2;
+				if (getNote_pos(mid) <= target) lo = mid + 1;
+				else hi = mid;
+			}
+			if (lo < end) return lo;
+		}
+		return len;
+	}
 
 	// Zeroes the judgement bits of every shard that has them in place
 	// (open trees and closed warmed/judged units alike). The hit flags
@@ -3097,6 +3209,20 @@ public:
 		}
 		fileParsed = std::move(fresh);
 		haveFile = true;
+		// Normalize every unit's start key into the CURRENT router domain:
+		// read each segment's first note (no full decode) and key it with
+		// chart_keyOfPos. The directory's startK is written in the ENCODER's
+		// router scale, which is not necessarily this file's scaleExp (a
+		// save after a load with another scale wrote it off by a power of
+		// two), so using it directly made unitForPos pick the WRONG unit
+		// and the position searches returned garbage.
+		for (size_t ui = 0; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (!u.imageIsFvc5 || !haveFile) continue;
+			ChartNote first;
+			if (fvc5_firstNote(fileParsed, u.segIndex, first))
+				u.startKey = chart_keyOfPos(first.pos);
+		}
 	}
 
 	bool writeTo(const char* path) {
@@ -3219,6 +3345,12 @@ public:
 				}
 			}
 		}
+		// The segment start keys were computed with the PREVIOUS router
+		// scale above; re-key them now that CHART_E/G/R describe the file
+		// being written, so the next load's directory keys match its own
+		// scaleExp exactly.
+		for (Fvc5File::SegIn& s : segs)
+			if (!s.notes.empty()) s.startK = (int64_t)chart_keyOf(s.notes.front());
 		uint32_t noteCount = 0;
 		out = Fvc5File::encode(segs, E, noteCount);
 		return true;
@@ -3938,7 +4070,12 @@ public:
 		}
 	}
 
-	void setEditorMode(bool enabled) { editorMode = enabled; }
+	void setEditorMode(bool enabled) {
+		editorMode = enabled;
+		// The editor hovers notes constantly: keep more decoded segments
+		// warm so a hover query does not re-decode a segment per frame.
+		store.setEditorBudget(enabled);
+	}
 	void setApplyingNotes(bool enabled) { applyingNotes = enabled; }
 
 	ShardedNoteStore* testStore() { return &store; }
@@ -4099,12 +4236,10 @@ public:
 	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
 	    int64_t len, int32_t strumlineCount = 0) {
 		if (len <= 0) return -1;
-		int64_t lo = 0, hi = len;
-		while (lo < hi) {
-			const int64_t mid = lo + (hi - lo) / 2;
-			if (store.getNote_pos(mid) < position) lo = mid + 1;
-			else hi = mid;
-		}
+		// Segment-directed lower bound (see lowerBoundPos): the old global
+		// binary search decoded ~log2(n) cold segments per call.
+		int64_t lo = store.lowerBoundPos(position);
+		if (lo > len) lo = len;
 		for (int64_t i = lo; i < len; ++i) {
 			const double p = store.getNote_pos(i);
 			if (p != position) break;
@@ -4763,12 +4898,9 @@ public:
 		if (len <= 0) return -1;
 		const double loPos = position - tolerance;
 		const double hiPos = position + tolerance;
-		int64_t lo = 0, hi = len;
-		while (lo < hi) {
-			const int64_t mid = lo + (hi - lo) / 2;
-			if (store.getNote_pos(mid) < loPos) lo = mid + 1;
-			else hi = mid;
-		}
+		// Segment-directed lower bound: one segment decode at most, not
+		// one per binary-search probe (the hover stall on dense charts).
+		const int64_t lo = store.lowerBoundPos(loPos);
 		int64_t best = -1;
 		double bestDist = 0.0;
 		for (int64_t i = lo; i < len; ++i) {
@@ -4793,12 +4925,7 @@ public:
 		if (len <= 0) return 0;
 		const double loPos = position - tolerance;
 		const double hiPos = position + tolerance;
-		int64_t lo = 0, hi = len;
-		while (lo < hi) {
-			const int64_t mid = lo + (hi - lo) / 2;
-			if (store.getNote_pos(mid) < loPos) lo = mid + 1;
-			else hi = mid;
-		}
+		const int64_t lo = store.lowerBoundPos(loPos);
 		for (int64_t i = lo; i < len; ++i) {
 			const double p = store.getNote_pos(i);
 			if (p > hiPos) break;
@@ -4810,6 +4937,19 @@ public:
 			rangeBlock[(size_t)rangeBlockLength++] = i;
 		}
 		return rangeBlockLength;
+	}
+
+	// === Position bound queries (segment directed) ===
+	// First id whose note position is >= / > `position` (seconds).
+	// One segment decode at most instead of one per binary-search probe.
+	int64_t lowerBoundPos(double position) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		return store.lowerBoundPos(position);
+	}
+
+	int64_t upperBoundPos(double position) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		return store.upperBoundPos(position);
 	}
 
 	int32_t getAddedRangeCount() const { return addedRangeCount; }
@@ -5144,4 +5284,16 @@ int64_t core_findNoteNear(int32_t index, int32_t lane, double position, double t
 int32_t core_findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 	if (!gReader) return 0;
 	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
+}
+
+// === Position bound queries — see chart_file.h ===
+
+int64_t core_lowerBoundPos(double position) {
+	if (!gReader) return 0;
+	return gReader->lowerBoundPos(position);
+}
+
+int64_t core_upperBoundPos(double position) {
+	if (!gReader) return 0;
+	return gReader->upperBoundPos(position);
 }

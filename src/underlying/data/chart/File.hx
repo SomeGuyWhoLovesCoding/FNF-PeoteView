@@ -226,6 +226,16 @@ extern class File {
 	@:native("editorFindNoteNear") static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
 	/** Every (index, lane) inside the tolerance window, ascending in the persistent range block. */
 	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int;
+
+	// === Position bound queries (v4.6) ===
+	/**
+	 * First global id whose note position is >= `position` (seconds), or
+	 * getLength() when no note qualifies. Segment directed: at most ONE
+	 * segment decodes, instead of one per global binary-search probe.
+	 */
+	@:native("lowerBoundPos") static function lowerBoundPos(position:Float):Int64;
+	/** First global id whose note position is > `position` (seconds), or getLength(). */
+	@:native("upperBoundPos") static function upperBoundPos(position:Float):Int64;
 }
 #elseif hl
 class File {
@@ -472,6 +482,18 @@ class File {
 
 	@:hlNative("chart_file", "editorFindNotesNear")
 	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int {
+		return 0;
+	}
+
+	// === Position bound queries (v4.6) ===
+
+	@:hlNative("chart_file", "lowerBoundPos")
+	public static function lowerBoundPos(position:Float):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "upperBoundPos")
+	public static function upperBoundPos(position:Float):hl.I64 {
 		return 0;
 	}
 }

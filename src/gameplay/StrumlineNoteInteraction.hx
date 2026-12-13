@@ -243,6 +243,17 @@ class StrumlineNoteInteraction {
 	var gridProg:CustomProgram;
 	/** True while the grid elements are bound (alpha went non-zero). */
 	var gridActive:Bool = false;
+	/** Last inputs of a full grid rebuild — an unchanged playhead/speed/
+		alpha means the rows would land on identical pixels, so the rebuild
+		(and its buffer upload) is skipped while the editor sits still. */
+	/** Selection-visual scratch: one feed record for every sampled note. */
+	var selReadCmd:MetaNoteCmd = new MetaNoteCmd();
+	/** FOPV_SEL_DEBUG, read once per process (was a Sys.getEnv per frame). */
+	#if cpp static var SEL_DEBUG:Bool = Sys.getEnv("FOPV_SEL_DEBUG") == "1"; #end
+
+	var gridLastPos:Float = Math.NaN;
+	var gridLastSpeed:Float = 0;
+	var gridLastAlpha:Float = -1;
 	/** Max rows drawn per strumline — covers the spawn window at sane BPMs. */
 	static inline var GRID_MAX_ROWS:Int = 64;
 
@@ -721,18 +732,12 @@ class StrumlineNoteInteraction {
 		if (!haveSpan)
 			return; // no strumline contributed a span
 
-		// Binary search into the global tick envelope, then walk and
-		// filter: right strumline time span + the note's drawn rectangle
-		// TOUCHING the box's rect (AABB intersect — edge contact counts).
+		// Segment-directed lower bound (native, no per-probe decode), then
+		// walk and filter: right strumline time span + the note's drawn
+		// rectangle TOUCHING the box's rect (AABB intersect — edge
+		// contact counts).
 		var len = File.getLength();
-		var loIdx:Int64 = 0, hiIdx:Int64 = len;
-		while (loIdx < hiIdx) {
-			var mid:Int64 = (loIdx + hiIdx) >> 1;
-			if (File.getNote(mid).position < globalLo)
-				loIdx = mid + 1;
-			else
-				hiIdx = mid;
-		}
+		var loIdx:Int64 = File.lowerBoundPos(globalLo);
 
 		var ids:Array<Int64> = [];
 		var i = loIdx;
@@ -858,32 +863,12 @@ class StrumlineNoteInteraction {
 		var winLo = MetaNote.floatToMetaNotePosition(renderPos - 500);
 		var winHi = MetaNote.floatToMetaNotePosition(renderPos + 1500);
 		var len = File.getLength();
-		var loIdx:Int64 = 0, hiIdx:Int64 = len;
-		while (loIdx < hiIdx) {
-			var mid:Int64 = (loIdx + hiIdx) >> 1;
-			// getNotePosition avoids the per-probe MetaNote allocation.
-			if (File.getNotePosition(mid) < winLo)
-				loIdx = mid + 1;
-			else
-				hiIdx = mid;
-		}
-
-		// THE single bounding box of the whole selection: running
-		// extremes over every VISIBLE selected note's drawn rectangle
-		// (the exact X and Y extents the capture test used — the box is
-		// exact: it tightly contains every selected note that is on
-		// screen right now).
-				// First id past the window's high edge (binary search — the old
-		// walk read every note in the window just to find this bound).
-		var hiEndIdx:Int64 = hiIdx;
-		var hiEnd:Int64 = len;
-		while (hiEndIdx < hiEnd) {
-			var mid:Int64 = (hiEndIdx + hiEnd) >> 1;
-			if (File.getNotePosition(mid) <= winHi)
-				hiEndIdx = mid + 1;
-			else
-				hiEnd = mid;
-		}
+		// Segment-directed window bounds — one native search each, no
+		// global binary search (which decoded a segment per probe on a
+		// cold dense chart).
+		var loIdx:Int64 = File.lowerBoundPos(winLo);
+		// First id past the window's high edge.
+		var hiEndIdx:Int64 = File.upperBoundPos(winHi);
 
 		// Walk ONLY the selected ranges, clamped to the visible window.
 		// The old loop read every note in the window and asked
@@ -903,8 +888,10 @@ class StrumlineNoteInteraction {
 		// column within a few notes). Cap the reads so the box stays
 		// cheap whatever the chart size.
 		var samplesLeft = 256;
-		var cmd = new MetaNoteCmd();
-		#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS ranges=' + edits.selected.length + ' loIdx=' + loIdx + ' hiEndIdx=' + hiEndIdx + ' len=' + len); #end
+		// One reusable feed record for the whole walk (a per-frame
+		// allocation otherwise) — the debug flag is read once, not per frame.
+		var cmd = selReadCmd;
+		#if cpp if (SEL_DEBUG) Sys.println('SELVIS ranges=' + edits.selected.length + ' loIdx=' + loIdx + ' hiEndIdx=' + hiEndIdx + ' len=' + len); #end
 		for (r in edits.selected) {
 			var lo = r.lo < loIdx ? loIdx : r.lo;
 			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
@@ -912,7 +899,7 @@ class StrumlineNoteInteraction {
 				continue;
 			var count = Int64.toInt(hi - lo) + 1;
 			var take = count > samplesLeft ? samplesLeft : count;
-			#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS range lo=' + lo + ' hi=' + hi + ' count=' + count + ' take=' + take); #end
+			#if cpp if (SEL_DEBUG) Sys.println('SELVIS range lo=' + lo + ' hi=' + hi + ' count=' + count + ' take=' + take); #end
 			if (take <= 0)
 				break;
 			var step = take > 1 ? Std.int((count - 1) / (take - 1)) : 0;
@@ -946,7 +933,7 @@ class StrumlineNoteInteraction {
 			if (samplesLeft <= 0)
 				break;
 		}
-		#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS done have=' + haveBounds); #end
+		#if cpp if (SEL_DEBUG) Sys.println('SELVIS done have=' + haveBounds); #end
 		if (haveBounds)
 			selectionBounds.setBox(bMinX, bMinY, bMaxX, bMaxY);
 		else
@@ -2001,6 +1988,15 @@ class StrumlineNoteInteraction {
 		var s1 = Math.ceil(conductor.stepAt(renderPos + 1400));
 		if (s1 - s0 > GRID_MAX_ROWS)
 			s1 = s0 + GRID_MAX_ROWS;
+
+		// Idle skip: with the playhead, scroll speed and alpha unchanged
+		// every row lands exactly where it was last frame — 2-3 ms of
+		// rebuild + upload per frame for identical pixels.
+		if (gridActive && renderPos == gridLastPos && scrollSpeed == gridLastSpeed && alpha == gridLastAlpha)
+			return;
+		gridLastPos = renderPos;
+		gridLastSpeed = scrollSpeed;
+		gridLastAlpha = alpha;
 
 		for (si in 0...noteSystem.strumlines.length) {
 			var strumline = noteSystem.strumlines[si];

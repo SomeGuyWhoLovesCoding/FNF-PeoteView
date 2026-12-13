@@ -282,15 +282,13 @@ class HealthBar {
 		var plrIco = parent.flipHealthBar ? iconP2 : iconP1;
 
 		//BOTTLENECK: mid [per-frame changeID re-uploads icon texcoords every frame though ID rarely changes] | FIX: [skip changeID when curID already equals target id]
-		if (health > 0.75)
-			oppIco.changeID(ids[0][1]);
-		else
-			oppIco.changeID(ids[0][0]);
+		var oppId = health > 0.75 ? ids[0][1] : ids[0][0];
+		if (oppIco.curID != oppId)
+			oppIco.changeID(oppId);
 
-		if (health < 0.25)
-			plrIco.changeID(ids[1][1]);
-		else
-			plrIco.changeID(ids[1][0]);
+		var plrId = health < 0.25 ? ids[1][1] : ids[1][0];
+		if (plrIco.curID != plrId)
+			plrIco.changeID(plrId);
 	}
 
 	/**
