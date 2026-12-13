@@ -92,6 +92,22 @@ class NotePool {
 	static var KEEP_GAP:Int = 64;
 	static var FREE_CACHE:Int = 1024;
 	static var GC_TRIM:Int = 2048;
+	// Full-GC cooldown. A dense section can trim thousands of elements on
+	// EVERY frame; a full heap walk on each of those frames is the
+	// "editor throttles when CPU is high" stall. The dropped objects are
+	// still collectable — this only bounds how often the whole heap is
+	// walked.
+	static var lastGcStamp:Float = 0.0;
+
+	static function maybeGc() {
+#if cpp
+		var now = haxe.Timer.stamp();
+		if (now - lastGcStamp < 1.0)
+			return;
+		lastGcStamp = now;
+		cpp.vm.Gc.run(false);
+#end
+	}
 
 	// F1: true between beginFrame() and endFrame(). endFrame() must run
 	// exactly once per beginFrame() EVEN IF a render loop threw midway —
@@ -560,9 +576,7 @@ class NotePool {
 			inactiveVirtualSusses = new Stack<VirtualSustain>();
 			for (s in keptSusses)
 				inactiveVirtualSusses.push(s);
-#if cpp
-			cpp.vm.Gc.run(false);
-#end
+			maybeGc();
 		}
 
 		// Park the unused tail of the note store off-screen. Only the
@@ -634,12 +648,10 @@ class NotePool {
 		}
 
 		// A density collapse can drop thousands of elements. Collect the
-		// dropped ones now instead of waiting for the next allocation burst.
-		if (removed >= GC_TRIM) {
-#if cpp
-			cpp.vm.Gc.run(false);
-#end
-		}
+		// dropped ones now instead of waiting for the next allocation burst
+		// (at most once per second — see maybeGc).
+		if (removed >= GC_TRIM)
+			maybeGc();
 	}
 
 	/**

@@ -91,10 +91,10 @@ class PlayFieldEditorMode {
 	// -------------------------------------------------------------------
 	// Autosave — every 10 s, only when dirtyChart is true
 	// -------------------------------------------------------------------
-	/** Autosave period, ms. */
-	static inline var AUTOSAVE_INTERVAL_MS:Float = 10000.0;
-	/** Real time accumulated since the last autosave check. */
-	var autosaveAccum:Float = 0.0;
+	/** Autosave period, seconds. */
+	static inline var AUTOSAVE_INTERVAL_SECONDS:Float = 10.0;
+	/** haxe.Timer.stamp() of the last autosave check (0 = not started). */
+	var autosaveLastStamp:Float = 0.0;
 
 	/** True while the song transport is running (audible). */
 	var playing:Bool = false;
@@ -817,18 +817,34 @@ class PlayFieldEditorMode {
 	}
 
 	/**
-		Autosave tick (called once per editor frame). Every
-		AUTOSAVE_INTERVAL_MS it checks the ONE dirty boolean and saves only
-		when the chart changed — a clean chart never touches the disk. The
-		save itself is the existing deferred snapshot + background writer.
+		Autosave tick (called once per editor frame). Every 10 REAL seconds
+		it checks the ONE dirty boolean and saves only when the chart
+		changed — a clean chart never touches the disk. Real elapsed time
+		(haxe.Timer.stamp) is used instead of the nominal frame delta, so a
+		lagging frame cannot stretch the interval.
+
+		The save is skipped while the transport is playing or a mouse
+		hold-edit is in flight: the FVC5 encode runs on the game thread, and
+		a 10-second hitch during playback is worse than the wait. The timer
+		stays expired and the save fires on the first idle frame.
 	**/
-	function tickAutosave(deltaTime:Float) {
-		autosaveAccum += deltaTime;
-		if (autosaveAccum < AUTOSAVE_INTERVAL_MS)
+	function tickAutosave() {
+		var now = haxe.Timer.stamp();
+		if (autosaveLastStamp == 0.0) {
+			autosaveLastStamp = now;
 			return;
-		autosaveAccum = 0.0;
-		if (!dirtyChart)
+		}
+		if (now - autosaveLastStamp < AUTOSAVE_INTERVAL_SECONDS)
 			return;
+		if (!dirtyChart) {
+			autosaveLastStamp = now;
+			return;
+		}
+		if (playing)
+			return;
+		if (strumlineInput != null && (strumlineInput.isDown || strumlineInput.holdEditing))
+			return;
+		autosaveLastStamp = now;
 		saveChartToDisk(true);
 	}
 

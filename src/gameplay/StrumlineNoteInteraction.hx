@@ -846,7 +846,8 @@ class StrumlineNoteInteraction {
 		var loIdx:Int64 = 0, hiIdx:Int64 = len;
 		while (loIdx < hiIdx) {
 			var mid:Int64 = (loIdx + hiIdx) >> 1;
-			if (File.getNote(mid).position < winLo)
+			// getNotePosition avoids the per-probe MetaNote allocation.
+			if (File.getNotePosition(mid) < winLo)
 				loIdx = mid + 1;
 			else
 				hiIdx = mid;
@@ -857,14 +858,14 @@ class StrumlineNoteInteraction {
 		// (the exact X and Y extents the capture test used — the box is
 		// exact: it tightly contains every selected note that is on
 		// screen right now).
-		// First id past the window's high edge (binary search — the old
+				// First id past the window's high edge (binary search — the old
 		// walk read every note in the window just to find this bound).
-		var hiIdx:Int64 = loIdx;
+		var hiEndIdx:Int64 = hiIdx;
 		var hiEnd:Int64 = len;
-		while (hiIdx < hiEnd) {
-			var mid:Int64 = (hiIdx + hiEnd) >> 1;
+		while (hiEndIdx < hiEnd) {
+			var mid:Int64 = (hiEndIdx + hiEnd) >> 1;
 			if (File.getNotePosition(mid) <= winHi)
-			hiIdx = mid + 1;
+				hiEndIdx = mid + 1;
 			else
 				hiEnd = mid;
 		}
@@ -875,21 +876,26 @@ class StrumlineNoteInteraction {
 		// partial selection now costs only its own visible notes.
 		var haveBounds = false;
 		var bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0;
+		// ONE reusable flat feed record: File.readCmd fills it in place,
+		// so the walk allocates no MetaNote per note (the old getNote did
+		// — a dense window made tens of thousands of objects per frame
+		// and the GC scanned them all).
+		var cmd = new MetaNoteCmd();
 		for (r in edits.selected) {
 			var lo = r.lo < loIdx ? loIdx : r.lo;
-			var hi = r.hi >= hiIdx ? hiIdx - 1 : r.hi;
+			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
 			if (lo > hi)
 				continue;
 			var i = lo;
 			while (i <= hi) {
-				var n = File.getNote(i);
-				var si = NoteSystem.clampLane(n.lane, strumlines.length);
+				File.readCmd(i, cmd);
+				var si = NoteSystem.clampLane(cmd.lane, strumlines.length);
 				var strumline = strumlines[si];
-				if (strumline != null && n.index >= 0 && n.index < strumline.length && strumline.receptors[n.index] != null) {
-					var note = strumline.receptors[n.index].note;
+				if (strumline != null && cmd.index >= 0 && cmd.index < strumline.length && strumline.receptors[cmd.index] != null) {
+					var note = strumline.receptors[cmd.index].note;
 					var halfW = note.w * strumline.scale * 0.5;
 					var cx = note.x + halfW;
-					var cy = drawnCenterY(note, strumline, si, n.position);
+					var cy = drawnCenterY(note, strumline, si, cmd.position);
 					var halfH = note.h * note.scale * 0.5;
 					if (!haveBounds) {
 						bMinX = cx - halfW;

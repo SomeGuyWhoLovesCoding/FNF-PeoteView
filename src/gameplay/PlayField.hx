@@ -584,7 +584,7 @@ class PlayField {
 			// Autosave: every 10 s, and ONLY when the chart is dirty (the
 			// single boolean check happens before any encode/write work).
 			if (editorMode != null)
-				editorMode.tickAutosave(deltaTime);
+				editorMode.tickAutosave();
 
 			if (editorMode != null && editorMode.strumlineInput != null)
 				editorMode.strumlineInput.update(deltaTime);

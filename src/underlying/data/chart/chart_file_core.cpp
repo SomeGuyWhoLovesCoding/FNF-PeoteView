@@ -1994,10 +1994,6 @@ private:
 		bool typeConst() const { return (constMask & 2u) != 0; }
 		bool laneConst() const { return (constMask & 4u) != 0; }
 		bool durConst() const { return (constMask & 8u) != 0; }
-		bool kindConst() const { return (constMask & 7u) == 7u; }
-		uint32_t constKindLo() const {
-			return ((constType & 0xFFFFFFu) << 8) | (constLane & 0xFFu);
-		}
 
 		size_t leafCount(const Leaf& lf) const { return lf.pos.size(); }
 		double leafPos(const Leaf& lf, size_t i) const { return lf.pos[i]; }
@@ -3330,6 +3326,7 @@ public:
 		instance().enqueue(Job{ std::move(path), std::move(bytes) });
 	}
 	static void drain() { instance().flush(); }
+	static bool lastWriteOk() { return instance().lastWriteSucceeded.load(); }
 	static void shutdown() { instance().stop(); }
 
 private:
@@ -3387,22 +3384,28 @@ private:
 	}
 	static void writeJob(const Job& j) {
 		const std::string tmp = j.path + ".tmp";
+		bool ok = false;
 		{
 			std::ofstream fout(tmp, std::ios::binary | std::ios::trunc);
-			if (!fout) {
-				return;
-			}
-			fout.write(reinterpret_cast<const char*>(j.bytes.data()),
-				(std::streamsize)j.bytes.size());
-			if (!fout.good()) {
-				return;
+			if (fout) {
+				fout.write(reinterpret_cast<const char*>(j.bytes.data()),
+					(std::streamsize)j.bytes.size());
+				ok = fout.good();
+				fout.close();
 			}
 		}
+		if (ok) {
 #ifdef _WIN32
-		std::remove(j.path.c_str());
+			// Atomic replace: the target is never missing between a remove
+			// and a rename (the old code could lose the chart on a crash).
+			ok = MoveFileExA(tmp.c_str(), j.path.c_str(),
+				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+			ok = std::rename(tmp.c_str(), j.path.c_str()) == 0;
 #endif
-		if (std::rename(tmp.c_str(), j.path.c_str()) != 0) {
 		}
+		if (!ok) std::remove(tmp.c_str());
+		instance().lastWriteSucceeded.store(ok);
 	}
 	std::mutex qMutex;
 	std::condition_variable cv;
@@ -3411,6 +3414,7 @@ private:
 	std::thread writer;
 	bool writing = false;
 	bool stopFlag = false;
+	std::atomic<bool> lastWriteSucceeded{ true };
 };
 
 class ChartFileReader {
@@ -4751,21 +4755,41 @@ public:
 			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			if (filename.empty()) return false;
 			if (!store.snapshotTo(bytes)) return false;
+			// The snapshot covers everything up to now. An edit during the
+			// drain sets dirty again and is NOT cleared on success.
 			dirty = false;
 			ChartSaver::queue(filename, std::move(bytes));
 		}
 		ChartSaver::drain();
+		if (!ChartSaver::lastWriteOk()) {
+			// A failed write keeps the chart dirty so the next save (or the
+			// destructor) retries.
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			dirty = true;
+			return false;
+		}
 		return true;
 	}
 
 	bool saveAs(const char* path) {
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		std::vector<uint8_t> bytes;
-		if (!store.snapshotTo(bytes)) return false;
-		filename = path;
-		loadedFromDisk = true;
-		dirty = false;
-		ChartSaver::queue(path, std::move(bytes));
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			if (!store.snapshotTo(bytes)) return false;
+			dirty = false;
+			ChartSaver::queue(path, std::move(bytes));
+		}
+		ChartSaver::drain();
+		if (!ChartSaver::lastWriteOk()) {
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			dirty = true;
+			return false;
+		}
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			filename = path;
+			loadedFromDisk = true;
+		}
 		return true;
 	}
 
