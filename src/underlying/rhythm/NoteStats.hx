@@ -2,6 +2,7 @@ package underlying.rhythm;
 
 import haxe.Timer;
 import sys.FileSystem;
+import underlying.rhythm.NoteVB.VirtualNote;
 
 /**
  * Note-system functionality stats, built as one string in RAM and then
@@ -103,7 +104,7 @@ class NoteStats {
 		if (size < 2)
 			return;
 		var base = headNote.initialAlpha;
-		var colorA = headNote.c != null ? headNote.c.aF : base;
+		var colorA = headNote.c.aF;
 		var added = headNote.addedAlpha;
 		var expected = aoFinal(base, added);
 		var finalA = aoFinal(colorA, added);
