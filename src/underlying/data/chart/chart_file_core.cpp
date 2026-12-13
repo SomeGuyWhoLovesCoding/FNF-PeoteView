@@ -102,6 +102,31 @@ public:
 		if (val) ++ones;
 		count = newCount;
 	}
+	// Insert n zero bits at i, shifting [i, count) up by n. The bulk
+	// editor path (insertPlanned) used to call insert() per note, which
+	// shifted the whole array m times; this shifts it once. The set-bit
+	// census is unchanged: every moved 1 gets one old copy cleared.
+	void insertRun(size_t i, size_t n) {
+		if (n == 0) return;
+		if (i > count) i = count;
+		const size_t newCount = count + n;
+		const size_t newBytes = (newCount + 7) / 8;
+		if (data.size() < newBytes) data.resize(newBytes, 0);
+		if (ones != 0) {
+			for (size_t b = count; b-- > i;) {
+				const bool was = (data[b >> 3] >> (b & 7)) & 1;
+				const size_t d = b + n;
+				const uint8_t mask = (uint8_t)(1u << (d & 7));
+				if (was) data[d >> 3] |= mask;
+				else data[d >> 3] &= (uint8_t)~mask;
+			}
+			// Clear the old copies left at [i, i+n); the destinations
+			// start at i+n, so this never clears a moved bit.
+			for (size_t b = i; b < i + n; ++b)
+				data[b >> 3] &= (uint8_t)~(1u << (b & 7));
+		}
+		count = newCount;
+	}
 	void erase(size_t i) {
 		if (i >= count) return;
 		if (ones == 0) {
@@ -1820,9 +1845,7 @@ private:
 		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
 		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image;
-		std::vector<ChartNote> warmCache;  // flat notes (read path)
-		typedef std::pair<uint64_t, uint64_t> Key; // (position, tieRank)
-		typedef std::pair<Key, ChartNote> Entry;
+		std::vector<ChartNote> warmCache;  // flat decoded notes (CLOSED units only)
 
 		// The leaf capacity rule: a leaf holding more than this splits
 		// into two halves (median cut), recursively up the tree.
@@ -1843,13 +1866,12 @@ private:
 		static constexpr uint64_t HLQT_LEVEL_MASK = 0x7FF;
 
 		struct Leaf {
-			uint64_t base = 0;          // dyadic interval start
-			std::vector<Entry> entries;  // keyed, ascending by Key
+			uint64_t base = 0;              // dyadic interval start
+			std::vector<ChartNote> entries; // ascending by exact position
 		};
 		std::vector<Leaf> leaves;      // sorted by base
 		mutable std::vector<size_t> prefix;   // prefix[i] = entries in leaves[0..i)
 		mutable bool prefixDirty = true;
-		uint64_t tieCounter = 0;
 		size_t liveCount = 0;
 
 		// ---- dyadic helpers ----
@@ -1858,51 +1880,13 @@ private:
 			return (pos >> shift) << shift;
 		}
 
-		// ---- the hash: dyadic base -> leaf slot, open addressing ----
-		mutable std::vector<uint64_t> hKeys;  // base | 1; 0 = empty
-		mutable std::vector<uint32_t> hVals;  // leaf slot index
-		mutable size_t hMask = 0;
-
-		static uint64_t hlqtMix(uint64_t x) {
-			x ^= x >> 33; x *= 0xff51afd7ed558ccdull;
-			x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull;
-			x ^= x >> 33;
-			return x;
-		}
-		void hlqtHashRebuild() const {
-			size_t cap = 16;
-			while (cap < leaves.size() * 2) cap <<= 1;
-			hKeys.assign(cap, 0);
-			hVals.assign(cap, 0);
-			hMask = cap - 1;
-			for (size_t i = 0; i < leaves.size(); ++i) {
-				const uint64_t k = leaves[i].base | 1;  // 0 reserved
-				size_t p = (size_t)(hlqtMix(leaves[i].base) & hMask);
-				while (hKeys[p] != 0) p = (p + 1) & hMask;
-				hKeys[p] = k;
-				hVals[p] = (uint32_t)i;
-			}
-		}
-		// leaf slot covering `pos`: hash each dyadic ancestor base,
-		// finest level first; fall back to binary search over bases.
+		// Leaf slot covering `pos`: the last leaf whose base <= pos.
+		// The leaves are sorted by base, so this binary search is exact.
+		// (The old hash probe walked six ancestors, discarded the hit,
+		// and still ran this search — removing it takes that work out
+		// of every read, insert, erase and split.)
 		size_t hlqtSlotFor(uint64_t pos) const {
 			if (leaves.empty()) return SIZE_MAX;
-			for (uint32_t lv = HLQT_LEVELS; lv-- > 0;) {
-				const uint64_t bq = hlqtBaseOf(pos, lv);
-				size_t p = (size_t)(hlqtMix(bq) & hMask);
-				for (size_t probes = 0; probes <= hMask; ++probes) {
-					const uint64_t k = hKeys[p];
-					if (k == 0) break;
-					if (k == (bq | 1)) {
-						// covering check: a coarser-level hit is valid
-						// only if no finer leaf holds pos. Verify by
-						// the binary search below (kept exact).
-						break;
-					}
-					p = (p + 1) & hMask;
-				}
-			}
-			// exact: binary search the LAST leaf whose base <= pos
 			size_t lo = 0, hi = leaves.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
@@ -1924,10 +1908,6 @@ private:
 			leaves.clear();
 			prefix.clear();
 			prefixDirty = true;
-			hKeys.clear();
-			hVals.clear();
-			hMask = 0;
-			tieCounter = 0;
 			liveCount = 0;
 		}
 
@@ -1952,17 +1932,17 @@ private:
 			if (liveCount == 0) return zero;
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			return leaves[li].entries[off].second;
+			return leaves[li].entries[off];
 		}
 		void setNote(size_t r, const ChartNote& cn) {
 			if (liveCount == 0) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			leaves[li].entries[off].second = cn;
+			leaves[li].entries[off] = cn;
 		}
 
-		// Bulk-load a sorted run (adopt/open path). Ties: monotonic
-		// global counter — the store's contract.
+		// Bulk-load an ascending run (adopt/open path). Equal positions
+		// keep the run's order; the leaf order is the tie.
 		void quadLoadSorted(const ChartNote* data, size_t n) {
 			hlqtInit();
 			if (n == 0) return;
@@ -1973,38 +1953,33 @@ private:
 				lf.base = hlqtBaseOf(chart_keyOf(data[beg]), 0);
 				lf.entries.reserve(take);
 				for (size_t k = 0; k < take; ++k)
-					lf.entries.emplace_back(
-						Key(chart_keyOf(data[beg + k]), ++tieCounter), data[beg + k]);
+					lf.entries.push_back(data[beg + k]);
 				leaves.push_back(std::move(lf));
 				beg += take;
 			}
-			hlqtHashRebuild();
 			hlqtRebuildPrefix();
 		}
 
-		// Contiguous ascending export (encode / save / warm-cache).
+		// Contiguous ascending export (encode / save / close).
 		void quadExport(std::vector<ChartNote>& out) const {
 			out.clear();
 			out.reserve(liveCount);
 			for (const Leaf& lf : leaves)
-				for (const Entry& e : lf.entries) out.push_back(e.second);
+				for (const ChartNote& n : lf.entries) out.push_back(n);
 		}
 
-		// Single insert; ties land AFTER existing equal positions
-		// (monotonic tie rank). Returns the in-order rank.
+		// Single insert; equal positions land AFTER existing equal
+		// positions (upper bound), so insertion order is the tie.
 		size_t quadInsert(const ChartNote& cn) {
 			const uint64_t pos = chart_keyOf(cn);
-			const uint64_t tie = ++tieCounter;
-			const Key key(pos, tie);
 			if (liveCount == 0) {
 				Leaf lf;
 				lf.base = hlqtBaseOf(pos, 0);
-				lf.entries.emplace_back(key, cn);
+				lf.entries.push_back(cn);
 				leaves.push_back(std::move(lf));
 				liveCount = 1;
 				judge.insert(0, false);
 				hit.insert(0, false);
-				hlqtHashRebuild();
 				hlqtRebuildPrefix();
 				return 0;
 			}
@@ -2015,13 +1990,11 @@ private:
 				// below this leaf's range: new leaf in sorted position
 				Leaf nl;
 				nl.base = hlqtBaseOf(pos, 0);
-				nl.entries.emplace_back(key, cn);
+				nl.entries.push_back(cn);
 				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), pos,
 					[](const Leaf& L, uint64_t v) { return L.base < v; });
-				const size_t idx = (size_t)(ins - leaves.begin());
 				leaves.insert(ins, std::move(nl));
 				++liveCount;
-				hlqtHashRebuild();
 				prefixDirty = true;
 				judge.insert(0, false);   // rank 0 insert
 				hit.insert(0, false);
@@ -2030,14 +2003,14 @@ private:
 			size_t lo = 0, hi = lf.entries.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (lf.entries[mid].first < key) lo = mid + 1;
+				if (lf.entries[mid].pos <= cn.pos) lo = mid + 1;
 				else hi = mid;
 			}
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t rank = prefix[li] + lo;
 			judge.insert(rank, false);   // bits shift with the insert
 			hit.insert(rank, false);
-			lf.entries.insert(lf.entries.begin() + (long)lo, Entry(key, cn));
+			lf.entries.insert(lf.entries.begin() + (long)lo, cn);
 			++liveCount;
 			prefixDirty = true;
 			if (lf.entries.size() > HLQT_LEAF_CAP) {
@@ -2046,48 +2019,46 @@ private:
 				const size_t n = lf.entries.size();
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.base = hlqtBaseOf(lf.entries[mid].first.first, 0);
+				rn.base = hlqtBaseOf(chart_keyOf(lf.entries[mid]), 0);
 				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
 				lf.entries.resize(mid);
+				lf.entries.shrink_to_fit();
 				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
 					[](const Leaf& L, uint64_t v) { return L.base < v; });
 				leaves.insert(ins, std::move(rn));
-				hlqtHashRebuild();
 			}
 			return rank;
 		}
 
 		// Bulk run insert at the PLANNED in-order slot.
-		void quadInsertRun(size_t slot, const Entry* es, size_t m) {
+		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
 			if (liveCount == 0) {
 				Leaf lf;
-				lf.base = hlqtBaseOf(es[0].first.first, 0);
-				lf.entries.assign(es, es + m);
-				lf.entries.resize(m);
+				lf.base = hlqtBaseOf(chart_keyOf(cns[0]), 0);
+				lf.entries.assign(cns, cns + m);
 				leaves.push_back(std::move(lf));
 				liveCount = m;
-				hlqtHashRebuild();
 				hlqtRebuildPrefix();
 				return;
 			}
 			size_t li, off;
 			hlqtLocate(slot, li, off);
 			Leaf& lf = leaves[li];
-			lf.entries.insert(lf.entries.begin() + (long)off, es, es + m);
+			lf.entries.insert(lf.entries.begin() + (long)off, cns, cns + m);
 			liveCount += m;
 			prefixDirty = true;
 			if (lf.entries.size() > HLQT_LEAF_CAP) {
 				const size_t n = lf.entries.size();
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.base = hlqtBaseOf(lf.entries[mid].first.first, 0);
+				rn.base = hlqtBaseOf(chart_keyOf(lf.entries[mid]), 0);
 				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
 				lf.entries.resize(mid);
+				lf.entries.shrink_to_fit();
 				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
 					[](const Leaf& L, uint64_t v) { return L.base < v; });
 				leaves.insert(ins, std::move(rn));
-				hlqtHashRebuild();
 			}
 		}
 
@@ -2103,20 +2074,20 @@ private:
 			prefixDirty = true;
 			if (leaves[li].entries.empty() && leaves.size() > 1) {
 				leaves.erase(leaves.begin() + (long)li);
-				hlqtHashRebuild();
 			}
 		}
 
-		// First in-order rank whose key >= `key` (shardLowerBound).
-		size_t quadLowerBound(const Key& key) const {
+		// First in-order rank after every note at or below `pos` — the
+		// planned slot for an equal-position group (shardLowerBound).
+		size_t quadUpperBound(double pos) const {
 			if (liveCount == 0) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
-			const size_t s = hlqtSlotFor(key.first);
+			const size_t s = hlqtSlotFor(chart_keyOfPos(pos));
 			const Leaf& lf = leaves[s];
 			size_t lo = 0, hi = lf.entries.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (lf.entries[mid].first < key) lo = mid + 1;
+				if (lf.entries[mid].pos <= pos) lo = mid + 1;
 				else hi = mid;
 			}
 			return prefix[s] + lo;
@@ -2124,12 +2095,9 @@ private:
 
 		void freeBlock() {
 			for (Leaf& lf : leaves)
-				std::vector<Entry>().swap(lf.entries);
+				std::vector<ChartNote>().swap(lf.entries);
 			std::vector<Leaf>().swap(leaves);
 			std::vector<size_t>().swap(prefix);
-			std::vector<uint64_t>().swap(hKeys);
-			std::vector<uint32_t>().swap(hVals);
-			tieCounter = 0;
 			liveCount = 0;
 			prefixDirty = true;
 			hlqtInit();
@@ -2212,23 +2180,25 @@ private:
 		return n;
 	}
 
+	// Drop a unit's warm-LRU entry when the unit stops being warm (opened
+	// for edit). Without this a later warm eviction would decrement the
+	// warm census for an already-open unit and break the eviction loop.
+	void warmForget(size_t ui) {
+		for (size_t k = 0; k < warmLru.size(); ++k) {
+			if (warmLru[k] == ui) {
+				warmLru.erase(warmLru.begin() + (long)k);
+				return;
+			}
+		}
+	}
+
 	// v4.1: the READ path — materialize the flat cache if needed.
 	// WARM units index directly; the quad tree is never touched here.
 	// Returns nullptr only on a corrupt image (caller falls back).
 	const ChartNote* ensureWarm(size_t ui) {
 		Unit& u = units[ui];
-		if (u.open && u.live() > 0) {
-			// edit state exists: the tree is authoritative — sync the
-			// flat cache from it once, then serve reads flat.
-			if (!u.warm) {
-				u.warmCache.clear();
-				u.quadExport(u.warmCache);
-				u.warm = true;
-				++warmCount;
-			}
-			warmTouch(ui);
-			return u.warmCache.data();
-		}
+		// Open units read the tree directly (see getNoteFields); only
+		// CLOSED units use the flat decode cache.
 		if (u.warm) {
 			warmTouch(ui);
 			return u.warmCache.data();
@@ -2328,28 +2298,18 @@ private:
 			else if (u.imageIsFvc5 && haveFile) {
 				ok = fvc5_decodeSeg(fileParsed, u.segIndex, notes)
 					&& notes.size() == u.noteCount;
-				if (ok) {
-					// keep the flat cache (reads stay O(1) after the edit)
-					u.warmCache = notes;
-					u.warm = true;
-					++warmCount;
-				}
 			}
 			else {
 				ok = !u.image.empty()
 					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
 					&& notes.size() == u.noteCount;
-				if (ok) {
-					u.warmCache = notes;
-					u.warm = true;
-					++warmCount;
-				}
 			}
 			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				std::cerr << "  [ Chart File ] CORRUPT SEGMENT — refusing to decode" << std::endl;
+				if (u.warm) { u.freeWarm(); --warmCount; warmForget(ui); }
 				u.freeBlock();
-				u.image.clear();
+				std::vector<uint8_t>().swap(u.image);
 				u.noteCount = 0;
 				u.open = true;
 				u.dirty = false;
@@ -2363,10 +2323,16 @@ private:
 			}
 			u.open = true;
 			u.dirty = false;
-			// Gameplay may already have judged this shard through the flat
-			// cache. The warm order equals the tree's in-order rank for a
-			// clean unit, so keep those bits when the tree is built for an
-			// edit. A cold shard starts un-judged.
+			// The tree is the only note copy now: drop the flat decode
+			// cache the unit may have had while it was closed. The judge
+			// bits stay — the warm order and the tree order are the same.
+			if (u.warm) { u.freeWarm(); --warmCount; warmForget(ui); }
+			if (!u.imageIsFvc5 && !u.image.empty()) {
+				// CU24 is a raw 24 B/note mirror; the tree replaces it.
+				// Free it and force a re-encode on close.
+				std::vector<uint8_t>().swap(u.image);
+				u.dirty = true;
+			}
 			if (!u.judgeReady || u.judge.size() != u.live()) {
 				u.judge.init(u.live());
 				u.hit.init(u.live());
@@ -2495,14 +2461,14 @@ public:
 	size_t shardCount() const { return units.size(); }
 	size_t openShardCount() const { return openCount; }
 
-	// Zeroes the judgement bits of every OPEN shard in place. The hit
-	// flags stay as they are — a cleared judgement bit already makes a
-	// note fully un-judged (isHit/isMissed both require judged), and every
-	// judge path rewrites both bits together anyway.
+	// Zeroes the judgement bits of every shard that has them in place
+	// (open trees and closed warmed/judged units alike). The hit flags
+	// stay as they are — a cleared judgement bit already makes a note
+	// fully un-judged, and every judge path rewrites both bits together.
 	void clearJudged() {
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
-			if (u.open)
+			if (u.judgeReady)
 				u.judge.zero();
 		}
 	}
@@ -2527,29 +2493,47 @@ public:
 	// the store is not being structurally mutated concurrently.)
 	double getNote_pos(int64_t id) {
 		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		if (u.open) return u.note(slot).pos;
 		const ChartNote* p = ensureWarm(ui);
 		if (!p) return 0.0;
-		return p[(size_t)(id - units[ui].baseId)].pos;
+		return p[slot].pos;
 	}
 	double getNote_dur(int64_t id) {
 		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		if (u.open) return u.note(slot).dur;
 		const ChartNote* p = ensureWarm(ui);
 		if (!p) return 0.0;
-		return p[(size_t)(id - units[ui].baseId)].dur;
+		return p[slot].dur;
 	}
 	uint64_t getNote_kind(int64_t id) {
 		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		if (u.open) return chart_kindOf(u.note(slot));
 		const ChartNote* p = ensureWarm(ui);
 		if (!p) return 0;
-		return chart_kindOf(p[(size_t)(id - units[ui].baseId)]);
+		return chart_kindOf(p[slot]);
 	}
 
 	// v4.1: one route + one warm fetch, all three lanes.
 	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
 		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		if (u.open) {
+			const ChartNote& n = u.note(slot);
+			pos = n.pos;
+			dur = n.dur;
+			kind = chart_kindOf(n);
+			return true;
+		}
 		const ChartNote* p = ensureWarm(ui);
 		if (!p) { pos = 0.0; dur = 0.0; kind = 0; return false; }
-		const ChartNote& n = p[(size_t)(id - units[ui].baseId)];
+		const ChartNote& n = p[slot];
 		pos = n.pos;
 		dur = n.dur;
 		kind = chart_kindOf(n);
@@ -2560,7 +2544,7 @@ public:
 	// structural edits; building it here cost ~5 MB per dense shard.
 	bool getJudge(int64_t id) {
 		const size_t ui = unitById(id);
-		if (!ensureWarm(ui)) return false;
+
 		Unit& u = units[ui];
 		u.ensureBits();
 		return u.judge.get((size_t)(id - u.baseId));
@@ -2568,7 +2552,7 @@ public:
 
 	void setJudge(int64_t id, bool value) {
 		const size_t ui = unitById(id);
-		if (!ensureWarm(ui)) return;
+
 		Unit& u = units[ui];
 		u.ensureBits();
 		u.judge.set((size_t)(id - u.baseId), value);
@@ -2576,7 +2560,7 @@ public:
 
 	void setHit(int64_t id, bool value) {
 		const size_t ui = unitById(id);
-		if (!ensureWarm(ui)) return;
+
 		Unit& u = units[ui];
 		u.ensureBits();
 		u.hit.set((size_t)(id - u.baseId), value);
@@ -2584,7 +2568,7 @@ public:
 
 	bool getHit(int64_t id) {
 		const size_t ui = unitById(id);
-		if (!ensureWarm(ui)) return false;
+
 		Unit& u = units[ui];
 		u.ensureBits();
 		return u.hit.get((size_t)(id - u.baseId));
@@ -2598,14 +2582,13 @@ public:
 	// no shard creation, no LRU traffic (the plan phase calls this).
 	size_t routeOf(double pos) const { return findUnitByPos(chart_keyOfPos(pos)); }
 
-	// The lower-bound slot of a position in a shard's CURRENT live store
-	// (no insert): the r of the exact-index proof, computed before the
-	// group's members are written.
+	// The slot after every note at or below `pos` in a shard's CURRENT
+	// live store (no insert): the r of the exact-index proof, computed
+	// before the group's members are written. An equal-position group
+	// appends after the ties already present.
 	size_t shardLowerBound(size_t ui, double pos) {
 		ensureOpen(ui);
-		Unit& u = units[ui];
-		const Unit::Key probe(chart_keyOfPos(pos), UINT64_MAX);
-		return u.quadLowerBound(probe);
+		return units[ui].quadUpperBound(pos);
 	}
 
 	// Tree-only group write: inserts one equal-position group's members
@@ -2618,18 +2601,12 @@ public:
 	// of a tree insert + two cache memmoves per note.
 	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m) {
 		Unit& u = units[ui];
-		// The run's entries, packed with fresh monotonic tie ranks so
-		// the group keeps its staging order after equal positions.
-		std::vector<Unit::Entry> es;
-		es.reserve(m);
-		for (size_t k = 0; k < m; ++k)
-			es.emplace_back(Unit::Key(chart_keyOf(cns[k]), ++u.tieCounter), cns[k]);
-		for (size_t k = 0; k < m; ++k) {
-			const size_t at = slot + k; // the planned run position
-			u.judge.insert(at, false);
-			u.hit.insert(at, false);
-		}
-		u.quadInsertRun(slot, es.data(), m);
+		// One bit shift for the whole run (the old loop shifted judge/hit
+		// once per note). The notes keep their staging order; equal
+		// positions use the leaf order as the tie.
+		u.judge.insertRun(slot, m);
+		u.hit.insertRun(slot, m);
+		u.quadInsertRun(slot, cns, m);
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}

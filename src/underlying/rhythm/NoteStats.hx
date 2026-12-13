@@ -200,7 +200,11 @@ class NoteStats {
 			warmNotes = Int64.toInt(underlying.data.chart.File.getWarmNoteCount());
 			openNotes = Int64.toInt(underlying.data.chart.File.getOpenNoteCount());
 		} catch (e:Dynamic) {}
+		// Both forms now hold only the 24 B note: the closed flat cache and
+		// the open HLQT leaf. Report them separately and together.
 		var chartWarmMB = warmNotes * 24.0 / 1048576.0;
+		var chartOpenMB = openNotes * 24.0 / 1048576.0;
+		var chartCoreMB = (warmNotes + openNotes) * 24.0 / 1048576.0;
 
 		if (tag != "dispose") {
 			if (activeSlots > peakActiveSlots)
@@ -256,7 +260,7 @@ class NoteStats {
 			+ 'renderNotesNew=${Std.int(newRenderNotes)} renderNotesLive=${pool.prevNoteCount} peakRenderNotes=$peakRenderNotes renderNoteStore=${pool.noteStore.length} noteStorePeak=${pool.peakNoteStore} '
 			+ 'renderSustainsNew=${Std.int(newRenderSustains)} sustainStorePeak=${pool.peakSustainStore} freeNotes=${pool.freeNoteStore.length} freeSustains=${pool.freeSustainStore.length} '
 			+ 'noteBufElems=$noteBufElems noteBufBytes=$noteBufBytes sustainBufElems=$sustainBufElems sustainBufBytes=$sustainBufBytes '
-			+ 'chartWarmNotes=$warmNotes chartOpenNotes=$openNotes chartWarmMB=${fmt(chartWarmMB)}MB '
+			+ 'chartWarmNotes=$warmNotes chartOpenNotes=$openNotes chartWarmMB=${fmt(chartWarmMB)}MB chartOpenMB=${fmt(chartOpenMB)}MB chartCoreMB=${fmt(chartCoreMB)}MB '
 			+ 'gcUsage=${gcUsageMB()}MB gcCurrent=${gcCurrentMB()}MB gcReserved=${gcReservedMB()}MB '
 			+ 'procWS=${fmt(procWS)}MB procPriv=${fmt(procPriv)}MB '
 			+ 'gpuTexMB=${fmt(texVRAM)}MB gpuNoteBufMB=${fmt(noteBufBytes / 1048576.0)}MB gpuSustainBufMB=${fmt(sustainBufBytes / 1048576.0)}MB '
