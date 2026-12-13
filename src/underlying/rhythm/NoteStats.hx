@@ -47,6 +47,8 @@ class NoteStats {
 	static var frameGhosted:Float = 0;
 
 	// --- Temporary AO proof (one sample per category) ---
+	static var aoCalls:Int = 0;
+	static var aoMaxSize:Int = 0;
 	static var aoNormal2:Int = 0;
 	static var aoMissed2:Int = 0;
 	static var aoThree:Int = 0;
@@ -73,6 +75,8 @@ class NoteStats {
 		frameProcessed = 0;
 		frameHeads = 0;
 		frameGhosted = 0;
+		aoCalls = 0;
+		aoMaxSize = 0;
 		aoNormal2 = 0;
 		aoMissed2 = 0;
 		aoThree = 0;
@@ -103,11 +107,16 @@ class NoteStats {
 		var size = Int64.toInt(head.notesInOne);
 		if (size < 2)
 			return;
+		aoCalls++;
+		if (size > aoMaxSize)
+			aoMaxSize = size;
 		var base = headNote.initialAlpha;
 		var colorA = headNote.c.aF;
 		var added = headNote.addedAlpha;
 		var expected = aoFinal(base, added);
 		var finalA = aoFinal(colorA, added);
+		if (aoCalls <= 4)
+			appendLine('[AoProof] group size=$size headBase=${fmt2(base)} colorA=${fmt2(colorA)} added=${fmt2(added)} final=${fmt2(finalA)}');
 
 		if (size == 2 && base >= 0.99) {
 			aoNormal2++;
@@ -219,7 +228,7 @@ class NoteStats {
 #end
 		var texVRAM = 0.0;
 		try {
-			texVRAM = tooling.TextureSystem.VRAMBytes() / 1048576.0;
+			texVRAM = tooling.fun.TextureSystem.VRAMBytes() / 1048576.0;
 		} catch (e:Dynamic) {}
 
 		var audioTracks = 0;
@@ -229,7 +238,7 @@ class NoteStats {
 		try {
 			audioTracks = Mixer.trackCount;
 			audioCh = AudioSampleUnified.surroundEnabled ? 4 : 2;
-			audioPCM = Mixer.length * Mixer.sampleRate * audioCh * 4.0 * audioTracks / 1048576.0;
+			audioPCM = (Mixer.length / 1000.0) * Mixer.sampleRate * audioCh * 4.0 * audioTracks / 1048576.0;
 			if (Mixer.loadedFiles != null) {
 				for (f in Mixer.loadedFiles) {
 					if (FileSystem.exists(f))
@@ -265,7 +274,7 @@ class NoteStats {
 		appendLine(line);
 
 		if (tag == "dispose")
-			appendLine('[AoProof] groups normal2=$aoNormal2 missed2=$aoMissed2 three=$aoThree');
+			appendLine('[AoProof] groups=$aoCalls maxSize=$aoMaxSize normal2=$aoNormal2 missed2=$aoMissed2 three=$aoThree');
 	}
 
 	static function appendLine(line:String) {
