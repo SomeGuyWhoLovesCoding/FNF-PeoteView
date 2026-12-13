@@ -33,6 +33,16 @@ extern class File {
 		final kind = _getNoteFields3(atIndex);
 		return new MetaNote.MetaNoteImpl(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
+	/**
+	 * Refills `out` with the note at `atIndex` in place. The note pool
+	 * reuses one MetaNote per visible slot, so the hot per-frame note
+	 * loop makes no heap allocation (the old getNote path did, for every
+	 * note, every frame — the spam-section GC spike).
+	 */
+	@:runtime inline static function readNoteInto(atIndex:Int64, out:MetaNote):Void {
+		final kind = _getNoteFields3(atIndex);
+		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
+	}
 	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.

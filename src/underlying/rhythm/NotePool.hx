@@ -115,6 +115,36 @@ class NotePool {
 	}
 
 	/**
+	 * Returns the MetaNote already bound to this global slot, or null.
+	 * The render slot owns one persistent MetaNote for its whole stay in
+	 * the window; refilling it avoids a heap allocation per note per frame.
+	 */
+	function cachedNoteAt(index:Int64):MetaNote {
+		var slot = Int64.toInt(index);
+		if (slot < slotBase)
+			return null;
+		var local = slot - slotBase;
+		if (local < 0 || local >= virtualNoteSlots.length)
+			return null;
+		var obj = virtualNoteSlots[local];
+		return obj != null ? obj.ref : null;
+	}
+
+	/**
+	 * Read one note for the behavior pass. Reuses the slot's MetaNote when
+	 * it exists (the common case after the first frame); allocates only
+	 * the first time a note enters the window.
+	 */
+	inline function getReadNote(index:Int64):MetaNote {
+		var ref = cachedNoteAt(index);
+		if (ref != null) {
+			File.readNoteInto(index, ref);
+			return ref;
+		}
+		return File.getNote(index);
+	}
+
+	/**
 	 * Gets or creates a VirtualNote for the given index.
 	 * Reuses inactive notes from the pool if available, otherwise creates a new one.
 	 * @param id The note sprite ID (unused in current implementation).

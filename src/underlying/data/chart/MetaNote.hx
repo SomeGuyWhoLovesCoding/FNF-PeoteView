@@ -37,6 +37,17 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 			| Int64.ofInt(laneVal & 0xFF));
 	}
 
+	/**
+	 * Refills this note in place. The note pool keeps one MetaNote per
+	 * visible chart slot and refills it each frame, so a spam section does
+	 * not allocate one heap MetaNote for every note, every frame.
+	 */
+	inline function setFields(newPos:Float, newDur:Float, newKind:Int64) {
+		this.pos = newPos;
+		this.dur = newDur;
+		this.kind = newKind;
+	}
+
 	// Immutable core fields
 	var position(get, never):Float;   // SECONDS (float64, exact)
 	var duration(get, never):Float;   // SECONDS (float64, exact)

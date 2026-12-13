@@ -103,7 +103,9 @@ class NoteSpawner {
 		while (i < top) {
 			if (parent.strumlines.length == 0)
 				break; // no receptors available; nothing can be drawn
-			var n = File.getNote(i);
+			// Reuse the slot's MetaNote instead of allocating a new heap
+			// object for every visible note every frame.
+			var n = parent.notePool.getReadNote(i);
 			var diff = (MetaNote.metaNotePositionToSongTime(n.position) - pos) * scrollSpeed;
 			parent.drawNote(pos, n, diff, i);
 			++i;
