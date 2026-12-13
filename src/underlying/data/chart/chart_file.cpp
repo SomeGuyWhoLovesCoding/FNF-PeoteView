@@ -23,8 +23,8 @@ double getProcessWorkingSetMB(void) {
 
 double getProcessPrivateMB(void) {
 #ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS pmc;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
+    PROCESS_MEMORY_COUNTERS_EX pmc;
+    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)))
         return (double)pmc.PrivateUsage / (1024.0 * 1024.0);
 #endif
     return -1.0;
