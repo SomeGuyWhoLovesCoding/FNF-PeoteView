@@ -157,3 +157,53 @@ int64_t getAddedRangeLo(int32_t at) {
 int64_t getAddedRangeHi(int32_t at) {
     return core_getAddedRangeHi(at);
 }
+
+// === Native editor clipboard (v4.4) ===
+
+void stageClipboardRange(int64_t lo, int64_t hi) {
+    core_stageClipboardRange(lo, hi);
+}
+
+int32_t clipboardCopy(void) {
+    return core_clipboardCopy();
+}
+
+int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+    int32_t mania, int32_t strumlineCount) {
+    return core_clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
+}
+
+int32_t clipboardCount(void) {
+    return core_clipboardCount();
+}
+
+bool clipboardHas(void) {
+    return core_clipboardHas();
+}
+
+void clipboardClear(void) {
+    core_clipboardClear();
+}
+
+// === Native slot queries (v4.4) ===
+
+// The editorFind* names avoid a C++ name collision: these are global
+// native functions, and the Haxe classes that call them have methods
+// with the same short names (findNoteAt, findNoteNear, findNotesNear,
+// findNoteAtSlot) — an unqualified generated call would bind to the
+// member instead of the native function.
+int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
+    return core_findNoteAt(index, lane, position, strumlineCount);
+}
+
+int64_t editorFindNoteAtSlot(int32_t index, int32_t lane, double position) {
+    return core_findNoteAtSlot(index, lane, position);
+}
+
+int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+    return core_findNoteNear(index, lane, position, tolerance, strumlineCount);
+}
+
+int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+    return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
+}

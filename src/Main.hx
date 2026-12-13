@@ -337,6 +337,8 @@ class Main extends Application {
 		var testSong = Sys.getEnv("FOPV_TEST_SONG");
 		if (testSong != null && testSong != "") {
 			songChosen = testSong;
+			if (Sys.getEnv("FOPV_TEST_EDITOR") != null)
+				PlayField.editorModeNext = true;
 			switchState(GAMEPLAY);
 		}
 

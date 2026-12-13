@@ -4012,6 +4012,38 @@ public:
 		return rangeBlockLength;
 	}
 
+	// Lane of a packed note kind, clamped exactly like NoteSystem.clampLane
+	// (strumlineCount <= 0 means "raw lane, no clamp").
+	static uint32_t effectiveLane(uint64_t kind, int32_t strumlineCount) {
+		uint32_t lane = (uint32_t)(kind & 0xFFu);
+		if (strumlineCount <= 0) return lane;
+		if (strumlineCount <= 1) return 0;
+		if ((int32_t)lane >= strumlineCount) lane = (uint32_t)(strumlineCount - 1);
+		return lane;
+	}
+
+	// Exact (index, lane, position) lookup with the lock already held.
+	// `strumlineCount` <= 0 compares the raw stored lane.
+	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
+	    int64_t len, int32_t strumlineCount = 0) {
+		if (len <= 0) return -1;
+		int64_t lo = 0, hi = len;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (store.getNote_pos(mid) < position) lo = mid + 1;
+			else hi = mid;
+		}
+		for (int64_t i = lo; i < len; ++i) {
+			const double p = store.getNote_pos(i);
+			if (p != position) break;
+			const uint64_t k = store.getNote_kind(i);
+			if ((uint32_t)(k >> 32) != index) continue;
+			if (effectiveLane(k, strumlineCount) != lane) continue;
+			return i;
+		}
+		return -1;
+	}
+
 	// Reads entry `at` of the persistent range block filled by the last
 	// getNotesFromRange call. Out-of-range reads return -1.
 	int64_t getRangeNoteAt(int32_t at) {
@@ -4084,6 +4116,7 @@ public:
 		stagedRanges.clear();
 		stagedMirrorRanges.clear();
 		stagedShiftRanges.clear();
+		stagedClipRanges.clear();
 	}
 
 	// Stages one inclusive [lo..hi] id range for the mirror commit.
@@ -4437,6 +4470,193 @@ public:
 		return (int32_t)shifted;
 	}
 
+	// ================================================================
+	// Native editor clipboard + slot queries (v4.4)
+	// ================================================================
+	// The editor's copy/paste used to live in Haxe: copy() read every
+	// selected note through the FFI and built one EditNoteData object per
+	// note (a select-all on the 2.35M chart allocated 2.35M objects and
+	// the GC scanned them forever). The clipboard now lives here as a
+	// compact native array; copy and paste are ONE FFI crossing each.
+	//
+	// The same block holds the slot queries the editor used to answer by
+	// walking every note in the snap catchment through File.getNote()
+	// (one MetaNote allocation per note per hover frame).
+	struct ClipNote {
+		double position;   // seconds, relative to the earliest copied note
+		double duration;   // seconds
+		uint32_t index, type, lane;
+	};
+	std::vector<ClipNote> clipboard;
+	std::vector<StagedRange> stagedClipRanges;
+
+	// Stages one inclusive [lo..hi] id range for the clipboard copy.
+	void stageClipboardRange(int64_t lo, int64_t hi) {
+		if (lo > hi) return;
+		StagedRange sr;
+		sr.lo = lo;
+		sr.hi = hi;
+		stagedClipRanges.push_back(sr);
+	}
+
+	// Copies every staged range into the native clipboard, positions
+	// rebased to the earliest copied note (the paste anchor). Returns the
+	// number of notes copied. The staged ranges are consumed.
+	int32_t clipboardCopy() {
+		clipboard.clear();
+		if (stagedClipRanges.empty()) return 0;
+		std::sort(stagedClipRanges.begin(), stagedClipRanges.end(),
+		    [](const StagedRange& a, const StagedRange& b) { return a.lo < b.lo; });
+		std::vector<StagedRange> merged;
+		for (const StagedRange& sr : stagedClipRanges) {
+			if (!merged.empty() && sr.lo <= merged.back().hi + 1) {
+				if (sr.hi > merged.back().hi) merged.back().hi = sr.hi;
+			} else {
+				merged.push_back(sr);
+			}
+		}
+		stagedClipRanges.clear();
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		const int64_t len = (int64_t)store.size();
+		double base = 0.0;
+		bool haveBase = false;
+		for (const StagedRange& r : merged) {
+			int64_t lo = r.lo < 0 ? 0 : r.lo;
+			int64_t hi = r.hi >= len ? len - 1 : r.hi;
+			for (int64_t i = lo; i <= hi; ++i) {
+				double p = 0.0, d = 0.0;
+				uint64_t k = 0;
+				if (!store.getNoteFields(i, p, d, k)) continue;
+				if (!haveBase || p < base) { base = p; haveBase = true; }
+				ClipNote cn;
+				cn.position = p;
+				cn.duration = d;
+				cn.index = (uint32_t)(k >> 32);
+				cn.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
+				cn.lane = (uint32_t)(k & 0xFFu);
+				clipboard.push_back(cn);
+			}
+		}
+		if (!haveBase) return 0;
+		for (ClipNote& cn : clipboard) cn.position -= base;
+		return (int32_t)clipboard.size();
+	}
+
+	int32_t clipboardCount() const { return (int32_t)clipboard.size(); }
+	bool clipboardHas() const { return !clipboard.empty(); }
+	void clipboardClear() { clipboard.clear(); }
+
+	// Pastes the native clipboard at `anchorPos` (seconds), wrapping the
+	// copied index/lane offsets around `mania`/`strumlineCount` from the
+	// anchor slot. Occupied slots are skipped exactly like the old Haxe
+	// paste. Returns the number of notes added; the added-range block
+	// holds their final ids.
+	int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+	    int32_t mania, int32_t strumlineCount) {
+		if (clipboard.empty()) return 0;
+		if (mania < 1) mania = 1;
+		if (strumlineCount < 1) strumlineCount = 1;
+		const ClipNote& anchor = clipboard[0];
+		auto wrapMod = [](int64_t v, int64_t m) -> int64_t {
+			const int64_t r = v % m;
+			return r < 0 ? r + m : r;
+		};
+		std::vector<StagedNote> toAdd;
+		toAdd.reserve(clipboard.size());
+		{
+			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+			const int64_t len = (int64_t)store.size();
+			for (const ClipNote& cn : clipboard) {
+				const double abs = anchorPos + cn.position;
+				const uint32_t landIndex = (uint32_t)wrapMod((int64_t)originIndex + ((int64_t)cn.index - (int64_t)anchor.index), mania);
+				const uint32_t landLane = (uint32_t)wrapMod((int64_t)originLane + ((int64_t)cn.lane - (int64_t)anchor.lane), strumlineCount);
+				if (findNoteAtLocked(landIndex, landLane, abs, len) >= 0) continue;
+				StagedNote sn;
+				sn.position = abs;
+				sn.duration = cn.duration;
+				sn.index = landIndex;
+				sn.type = cn.type;
+				sn.lane = landLane;
+				toAdd.push_back(sn);
+			}
+		}
+		if (toAdd.empty()) return 0;
+		stagedNotes = std::move(toAdd);
+		return addNotes();
+	}
+
+	// Exact (index, lane, position) lookup. `strumlineCount` clamps each
+	// stored lane the same way the Haxe side does (stale 6-bit lanes).
+	int64_t findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
+		    (int64_t)store.size(), strumlineCount);
+	}
+
+	// Exact (index, lane, position) lookup with the RAW stored lane — the
+	// paste occupancy test (the landing lane is already wrapped).
+	int64_t findNoteAtSlot(int32_t index, int32_t lane, double position) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
+		    (int64_t)store.size(), 0);
+	}
+
+	// Nearest note of (index, lane) inside [position - tolerance, position + tolerance].
+	int64_t findNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		const int64_t len = (int64_t)store.size();
+		if (len <= 0) return -1;
+		const double loPos = position - tolerance;
+		const double hiPos = position + tolerance;
+		int64_t lo = 0, hi = len;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (store.getNote_pos(mid) < loPos) lo = mid + 1;
+			else hi = mid;
+		}
+		int64_t best = -1;
+		double bestDist = 0.0;
+		for (int64_t i = lo; i < len; ++i) {
+			const double p = store.getNote_pos(i);
+			if (p > hiPos) break;
+			const uint64_t k = store.getNote_kind(i);
+			if ((int32_t)(k >> 32) != index) continue;
+			if ((int32_t)effectiveLane(k, strumlineCount) != lane) continue;
+			const double d = p > position ? p - position : position - p;
+			if (d == 0.0) return i;
+			if (best < 0 || d < bestDist) { best = i; bestDist = d; }
+		}
+		return best;
+	}
+
+	// Every note of (index, lane) inside the tolerance window, ascending —
+	// fills the persistent range block (read back with getRangeNoteAt).
+	int32_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+		rangeBlockLength = 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		const int64_t len = (int64_t)store.size();
+		if (len <= 0) return 0;
+		const double loPos = position - tolerance;
+		const double hiPos = position + tolerance;
+		int64_t lo = 0, hi = len;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (store.getNote_pos(mid) < loPos) lo = mid + 1;
+			else hi = mid;
+		}
+		for (int64_t i = lo; i < len; ++i) {
+			const double p = store.getNote_pos(i);
+			if (p > hiPos) break;
+			const uint64_t k = store.getNote_kind(i);
+			if ((int32_t)(k >> 32) != index) continue;
+			if ((int32_t)effectiveLane(k, strumlineCount) != lane) continue;
+			if ((size_t)rangeBlockLength >= rangeBlock.size())
+				rangeBlock.resize(rangeBlock.size() > 0 ? rangeBlock.size() * 2 : 16);
+			rangeBlock[(size_t)rangeBlockLength++] = i;
+		}
+		return rangeBlockLength;
+	}
+
 	int32_t getAddedRangeCount() const { return addedRangeCount; }
 	int64_t getAddedRangeLo(int32_t at) const {
 		if (at < 0 || at >= addedRangeCount) return -1;
@@ -4677,4 +4897,59 @@ int64_t core_getAddedRangeLo(int32_t at) {
 int64_t core_getAddedRangeHi(int32_t at) {
 	if (!gReader) return -1;
 	return gReader->getAddedRangeHi(at);
+}
+
+// === Native editor clipboard (v4.4) — see chart_file.h ===
+
+void core_stageClipboardRange(int64_t lo, int64_t hi) {
+	if (!gReader) return;
+	gReader->stageClipboardRange(lo, hi);
+}
+
+int32_t core_clipboardCopy() {
+	if (!gReader) return 0;
+	return gReader->clipboardCopy();
+}
+
+int32_t core_clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+    int32_t mania, int32_t strumlineCount) {
+	if (!gReader) return 0;
+	return gReader->clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
+}
+
+int32_t core_clipboardCount() {
+	if (!gReader) return 0;
+	return gReader->clipboardCount();
+}
+
+bool core_clipboardHas() {
+	if (!gReader) return false;
+	return gReader->clipboardHas();
+}
+
+void core_clipboardClear() {
+	if (!gReader) return;
+	gReader->clipboardClear();
+}
+
+// === Native slot queries (v4.4) — see chart_file.h ===
+
+int64_t core_findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
+	if (!gReader) return -1;
+	return gReader->findNoteAt(index, lane, position, strumlineCount);
+}
+
+int64_t core_findNoteAtSlot(int32_t index, int32_t lane, double position) {
+	if (!gReader) return -1;
+	return gReader->findNoteAtSlot(index, lane, position);
+}
+
+int64_t core_findNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+	if (!gReader) return -1;
+	return gReader->findNoteNear(index, lane, position, tolerance, strumlineCount);
+}
+
+int32_t core_findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+	if (!gReader) return 0;
+	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
 }

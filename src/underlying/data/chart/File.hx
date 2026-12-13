@@ -187,6 +187,31 @@ extern class File {
 	@:native("getAddedRangeLo") static function getAddedRangeLo(at:Int):Int64;
 	/** Range `at`'s inclusive upper id (or -1 when out of range). */
 	@:native("getAddedRangeHi") static function getAddedRangeHi(at:Int):Int64;
+
+	// === Native editor clipboard (v4.4) ===
+	// The clipboard lives in the core as a compact array of relative note
+	// fields. copy and paste are ONE FFI crossing each; no per-note Haxe
+	// object is ever built (a select-all copy on the 2.35M chart used to
+	// allocate 2.35M EditNoteData objects).
+	/** Stage one inclusive [lo..hi] global id range to copy. */
+	@:native("stageClipboardRange") static function stageClipboardRange(lo:Int64, hi:Int64):Void;
+	/** Consume the staged ranges into the clipboard (positions rebased to the earliest note). Returns the number copied. */
+	@:native("clipboardCopy") static function clipboardCopy():Int;
+	/** Add the clipboard at anchorPos (seconds), wrapping index/lane from the anchor slot; occupied slots are skipped. Fills the added-range block. */
+	@:native("clipboardPaste") static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int;
+	@:native("clipboardCount") static function clipboardCount():Int;
+	@:native("clipboardHas") static function clipboardHas():Bool;
+	@:native("clipboardClear") static function clipboardClear():Void;
+
+	// === Native slot queries (v4.4) ===
+	/** Exact (index, lane, position); strumlineCount clamps stored lanes like the engine (<= 0 = raw lane). */
+	@:native("editorFindNoteAt") static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):Int64;
+	/** Exact (index, lane, position) with the RAW stored lane (paste occupancy). */
+	@:native("editorFindNoteAtSlot") static function findNoteAtSlot(index:Int, lane:Int, position:Float):Int64;
+	/** Nearest (index, lane) inside position +/- tolerance. */
+	@:native("editorFindNoteNear") static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
+	/** Every (index, lane) inside the tolerance window, ascending in the persistent range block. */
+	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int;
 }
 #elseif hl
 class File {
@@ -369,6 +394,56 @@ class File {
 	@:hlNative("chart_file", "getAddedRangeHi")
 	public static function getAddedRangeHi(at:Int):hl.I64 {
 		return -1;
+	}
+
+	// === Native editor clipboard (v4.4) ===
+
+	@:hlNative("chart_file", "stageClipboardRange")
+	public static function stageClipboardRange(lo:hl.I64, hi:hl.I64):Void {}
+
+	@:hlNative("chart_file", "clipboardCopy")
+	public static function clipboardCopy():Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardPaste")
+	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardCount")
+	public static function clipboardCount():Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardHas")
+	public static function clipboardHas():Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "clipboardClear")
+	public static function clipboardClear():Void {}
+
+	// === Native slot queries (v4.4) ===
+
+	@:hlNative("chart_file", "editorFindNoteAt")
+	public static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNoteAtSlot")
+	public static function findNoteAtSlot(index:Int, lane:Int, position:Float):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNoteNear")
+	public static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNotesNear")
+	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int {
+		return 0;
 	}
 }
 #end

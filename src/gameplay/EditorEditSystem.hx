@@ -66,6 +66,14 @@ class EditNoteData {
 	the Int64 field cannot carry the Int delta). Ids never move, so the
 	recorded ranges stay valid for both replays.
 
+	v4.4 — kind 5 = NATIVE PASTE (only `addedRanges`): the clipboard
+	lives in the chart extern, so a paste records only its replay
+	anchor on `befores` (position = seconds, duration = originIndex,
+	index = originLane, type = mania, lane = strumlineCount) and the
+	added ranges. Undo removes exactly those ranges; redo replays the
+	same clipboard at the same anchor. `afters` stays null — no
+	per-note Haxe array is ever built for a paste.
+
 	v3.5 — `addedRanges`: THE EXACT INDEX RANGE ARRAY of a command's
 	added notes. Every batch add goes through File.addNotes (the bulk
 	extern), which computes the final global indexes of the newly added
@@ -140,12 +148,13 @@ class EditCmd {
 
 	=== Clipboard ===
 
-	CTRL+C captures the selection's fields with positions RELATIVE to
-	the earliest selected note — THE MINIMAL DATA: one EditNoteData
-	(5 ints) per copied note, nothing else, and the clipboard preserves
-	every copied note's fields verbatim (an occupied slot at paste time
-	only SKIPS landing that one note; nothing is dropped from the
-	clipboard itself). CTRL+X = copy + delete-selection (one undo
+	CTRL+C captures the selection into the CHART EXTERN's native
+	clipboard: a compact array of relative note fields, positions
+	RELATIVE to the earliest selected note. No Haxe object is built per
+	copied note, and the clipboard preserves every copied note's fields
+	verbatim (an occupied slot at paste time only SKIPS landing that
+	one note; nothing is dropped from the clipboard itself). CTRL+X =
+	copy + delete-selection (one undo
 	step). CTRL+V (v3.7.1) re-adds the clipboard anchored at the NAVY
 	CURSOR SLOT — the hovered strumline column + the snapped hover time
 	(the same slot the ghost square shows; playhead fallback when the
@@ -218,13 +227,11 @@ class EditorEditSystem {
 	// Clipboard
 	// -------------------------------------------------------------------
 
-	/**
-		The copied notes, positions RELATIVE to the earliest one (subtract
-		at copy time; paste adds the playhead target back). null = nothing
-		copied yet. THE MINIMAL DATA: raw fields only, one object per
-		copied note — every copy/paste is preserved with nothing extra.
-	**/
-	var clipboard:Array<EditNoteData> = null;
+	// The clipboard itself lives in the chart extern (File.clipboard*):
+	// a compact native array of relative note fields. No Haxe object is
+	// built per copied note — a select-all copy on the 2.35M chart used
+	// to allocate 2.35M EditNoteData objects and the GC scanned them
+	// forever. copy/paste are ONE FFI crossing each.
 
 	// -------------------------------------------------------------------
 	// Undo / redo history
@@ -577,25 +584,17 @@ class EditorEditSystem {
 	function copy():Bool {
 		if (selected.length == 0)
 			return false;
-		var len = File.getLength();
-		var datas:Array<EditNoteData> = [];
-		// Range order IS id order (ascending), and the store is
-		// position-sorted — so ids ascending == positions ascending.
-		for (r in selected) {
-			var i = r.lo;
-			while (i <= r.hi) {
-				if (i >= 0 && i < len)
-					datas.push(readNoteData(i));
-				i++;
-			}
-		}
-		if (datas.length == 0)
+		// ONE native copy: stage the selection's id ranges, then let the
+		// chart extern read the fields into its compact clipboard
+		// (positions rebased to the earliest note there).
+		File.clearStaged();
+		for (r in selected)
+			File.stageClipboardRange(r.lo, r.hi);
+		if (File.clipboardCopy() <= 0)
 			return false;
-		sortByPosition(datas, false);
-		var base = datas[0].position;
-		for (d in datas)
-			d.position = d.position - base; // fresh objects — safe to mutate
-		clipboard = datas;
+		// A native paste's redo replays THIS clipboard, so a new copy
+		// invalidates the redo history (the same rule a new edit has).
+		redoStack.resize(0);
 		return true;
 	}
 
@@ -645,7 +644,7 @@ class EditorEditSystem {
 		instead of dropping them.
 	**/
 	function paste():Bool {
-		if (editingActive() || clipboard == null || clipboard.length == 0)
+		if (editingActive() || !File.clipboardHas())
 			return false;
 		var si = parent.strumlineInput;
 		var mania = Chart.header.mania;
@@ -676,49 +675,22 @@ class EditorEditSystem {
 		}
 		var target = MetaNote.floatToMetaNotePosition(targetMs);   // seconds
 
-		// The anchor's own slot fields — the offset base. copy() sorted
-		// ascending by position, so clipboard[0] is the earliest note:
-		// ITS column/strumline are what the cursor slot replaces.
-		var anchor = clipboard[0];
-
-		// Non-negative modulo (Haxe's % keeps the dividend's sign).
-		inline function wrapMod(v:Int, m:Int):Int {
-			var r = v % m;
-			return r < 0 ? r + m : r;
-		}
-
-		// Stage exactly what will land: the anchor ON the cursor slot,
-		// everything else at its offset FROM THE ANCHOR (wrapped). An
-		// occupied slot is skipped — pasting twice in place is a no-op,
-		// not a stack of duplicates.
-		var toAdd:Array<EditNoteData> = [];
-		for (d in clipboard) {
-			var abs = target + d.position;
-			var landIndex = wrapMod(originIndex + (d.index - anchor.index), mania);
-			var landLane = wrapMod(originLane + (d.lane - anchor.lane), strumlineCount);
-			if (findNoteAtSlot(landIndex, landLane, abs) >= 0)
-				continue; // occupied slot — skip, never overwrite
-			toAdd.push(new EditNoteData(abs, d.duration, landIndex, d.type, landLane));
-		}
-		if (toAdd.length == 0)
+		// ONE native paste: the extern computes the wrapped landing
+		// slots, skips occupied ones, commits the bulk add and fills the
+		// added-range block. No per-note Haxe object is built.
+		if (File.clipboardPaste(target, originIndex, originLane, mania, strumlineCount) <= 0)
 			return false;
-
-		// ONE bulk commit; `ranges` = the exact final indexes of the
-		// pasted notes (coalesced inclusive spans, ascending).
-		var ranges = bulkAdd(toAdd);
+		var ranges = readAddedRanges();
 		if (ranges.length == 0)
 			return false;
 
 		remapForInsertSpan(ranges);
-		var afters:Array<EditNoteData> = [];
-		for (r in ranges) {
-			var i = r.lo;
-			while (i <= r.hi) {
-				afters.push(readNoteData(i));
-				i++;
-			}
-		}
-		pushCmd(new EditCmd(0, null, afters, ranges));
+		// Kind 5: a native paste. `befores` carries the replay anchor
+		// (position = seconds, duration = originIndex, index = originLane,
+		// type = mania, lane = strumlineCount); redo replays the SAME
+		// clipboard at that anchor. `afters` stays null — the clipboard
+		// is the record, not a per-note Haxe array.
+		pushCmd(new EditCmd(5, [new EditNoteData(target, originIndex, originLane, mania, strumlineCount)], null, ranges));
 		selectRanges(ranges); // the pasted set is selected — move/copy it again at once
 		Main.current.playScrollSound();
 		parent.onChartEdited();
@@ -727,7 +699,7 @@ class EditorEditSystem {
 
 	/** True when the clipboard holds something (the navy square signal). */
 	function hasClipboard():Bool {
-		return clipboard != null && clipboard.length > 0;
+		return File.clipboardHas();
 	}
 
 	/**
@@ -918,6 +890,11 @@ class EditorEditSystem {
 				var d = cmd.befores[0];
 				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
 					Std.int(-d.duration), -d.index, d.type, d.lane);
+			case 5: // undo a native paste → remove EXACTLY the recorded added ranges
+				var ranges = cmd.addedRanges;
+				cmd.addedRanges = null;
+				if (ranges != null && ranges.length > 0)
+					bulkRemoveRanges(ranges);
 			default: // undo a replace → remove the replacement, restore the original
 				var curId = findNoteByData(cmd.afters[0]);
 				var wasSelected = curId >= 0 && isSelected(curId);
@@ -960,6 +937,14 @@ class EditorEditSystem {
 				var d = cmd.befores[0];
 				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
 					Std.int(d.duration), d.index, d.type, d.lane);
+			case 5: // redo a native paste → replay the clipboard at the recorded anchor
+				var a = cmd.befores[0];
+				if (File.clipboardPaste(a.position, Std.int(a.duration), a.index, a.type, a.lane) > 0) {
+					var ranges = readAddedRanges();
+					cmd.addedRanges = ranges;
+					remapForInsertSpan(ranges);
+					selectRanges(ranges);
+				}
 			default: // redo a replace → remove the original, put the replacement back
 				var oldId = findNoteByData(cmd.befores[0]);
 				var wasSelected = oldId >= 0 && isSelected(oldId);
@@ -1015,6 +1000,11 @@ class EditorEditSystem {
 			File.stageNote(d.position, d.duration, d.index, d.type, d.lane);
 		if (File.addNotes() <= 0)
 			return [];
+		return readAddedRanges();
+	}
+
+	/** Reads the extern's added-range block (the exact final ids of the last bulk add). */
+	function readAddedRanges():Array<SelRange> {
 		var count = File.getAddedRangeCount();
 		var ranges:Array<SelRange> = [];
 		for (k in 0...count) {
@@ -1229,16 +1219,6 @@ class EditorEditSystem {
 		return removed;
 	}
 
-	/** In-place sort by position; pass desc=true for descending. */
-	static function sortByPosition(arr:Array<EditNoteData>, desc:Bool) {
-		arr.sort(function(a:EditNoteData, b:EditNoteData):Int {
-			if (a.position == b.position)
-				return 0;
-			var less = a.position < b.position;
-			return (less != desc) ? -1 : 1;
-		});
-	}
-
 	/**
 		Finds the chart index of the note with EXACTLY these fields (the
 		store is position-sorted, so binary-search the position then match
@@ -1279,27 +1259,9 @@ class EditorEditSystem {
 		not matter — two notes on one slot collide whatever their types.)
 	**/
 	function findNoteAtSlot(index:Int, lane:Int, position:Float):Int64 {
-		var len = File.getLength();
-		if (len <= 0)
-			return -1;
-		var lo:Int64 = 0, hi:Int64 = len;
-		while (lo < hi) {
-			var mid:Int64 = (lo + hi) >> 1;
-			if (File.getNote(mid).position < position)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-		var i = lo;
-		while (i < len) {
-			var n = File.getNote(i);
-			if (n.position != position)
-				break;
-			if (n.index == index && n.lane == lane)
-				return i;
-			i++;
-		}
-		return -1;
+		// Native exact lookup (raw stored lane — the landing lane is
+		// already wrapped): one shared-lock pass, no MetaNote allocation.
+		return File.findNoteAtSlot(index, lane, position);
 	}
 
 	private function removeNoteByData(d:EditNoteData):Bool {

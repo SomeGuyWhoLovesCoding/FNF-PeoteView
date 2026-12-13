@@ -565,31 +565,10 @@ class StrumlineNoteInteraction {
 		hover-occupied and SHIFT-toggle matcher.
 	*/
 	function findNoteAt(lane:Int, strumlineIdx:Int, timeMs:Float):Int64 {
-		var len = File.getLength();
-		if (len <= 0)
-			return -1;
-
-		var target = MetaNote.floatToMetaNotePosition(timeMs);
-
-		var lo:Int64 = 0, hi:Int64 = len;
-		while (lo < hi) {
-			var mid:Int64 = (lo + hi) >> 1;
-			if (File.getNote(mid).position < target)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-
-		var i = lo;
-		while (i < len) {
-			var n = File.getNote(i);
-			if (n.position != target)
-				break;
-			if (n.index == lane && NoteSystem.clampLane(n.lane, parent.noteSystem.strumlines.length) == strumlineIdx)
-				return i;
-			i++;
-		}
-		return -1;
+		// Native exact lookup: one shared-lock pass in the chart extern,
+		// no MetaNote allocation per probed note.
+		return File.findNoteAt(lane, strumlineIdx, MetaNote.floatToMetaNotePosition(timeMs),
+			parent.noteSystem.strumlines.length);
 	}
 
 	/**
@@ -606,50 +585,12 @@ class StrumlineNoteInteraction {
 		looseness is for removal only.
 	**/
 	function findNoteNear(lane:Int, strumlineIdx:Int, timeMs:Float):Int64 {
-		var len = File.getLength();
-		if (len <= 0)
-			return -1;
-
+		// Native nearest-in-catchment lookup: the binary search and the
+		// filtered walk run in the chart extern under one shared lock.
 		var target = MetaNote.floatToMetaNotePosition(timeMs);
 		var tol = MetaNote.floatToMetaNotePosition(parent.editorMode.snapMs * 0.5);
-		var loPos = target - tol;
-		var hiPos = target + tol;
-
-		// Binary search to the first note inside the captured range...
-		var lo:Int64 = 0, hi:Int64 = len;
-		while (lo < hi) {
-			var mid:Int64 = (lo + hi) >> 1;
-			if (File.getNote(mid).position < loPos)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-
-		// ...then walk it, filter out what was not meant to be selected
-		// (other lanes / strumlines / beyond the catchment), and keep the
-		// note closest to the snap (ties go to the earliest).
-		var best:Int64 = -1;
-		var bestDist:Float = 0;
-		var i = lo;
-		while (i < len) {
-			var n = File.getNote(i);
-			if (n.position > hiPos)
-				break;
-			if (n.index == lane && NoteSystem.clampLane(n.lane, parent.noteSystem.strumlines.length) == strumlineIdx) {
-				var d = n.position > target ? n.position - target : target - n.position;
-				// Exact snap hit: nothing can be closer. Return at once so a
-				// dense spam section does not walk its whole snap catchment
-				// on every hover frame (thousands of native reads).
-				if (d == 0)
-					return i;
-				if (best < 0 || d < bestDist) {
-					best = i;
-					bestDist = d;
-				}
-			}
-			i++;
-		}
-		return best;
+		return File.findNoteNear(lane, strumlineIdx, target, tol,
+			parent.noteSystem.strumlines.length);
 	}
 
 	/**
@@ -661,36 +602,15 @@ class StrumlineNoteInteraction {
 		feed edits.removeNotesByIds, so it is ONE undo command.
 	**/
 	function findNotesNear(lane:Int, strumlineIdx:Int, timeMs:Float):Array<Int64> {
-		var len = File.getLength();
-		if (len <= 0)
-			return [];
-
+		// Native catchment walk: the extern fills its persistent range
+		// block, the Haxe side only copies the ids out.
 		var target = MetaNote.floatToMetaNotePosition(timeMs);
 		var tol = MetaNote.floatToMetaNotePosition(parent.editorMode.snapMs * 0.5);
-		var loPos = target - tol;
-		var hiPos = target + tol;
-
-		// Binary search to the first note inside the captured range,
-		// then walk it collecting every lane/strumline match.
-		var lo:Int64 = 0, hi:Int64 = len;
-		while (lo < hi) {
-			var mid:Int64 = (lo + hi) >> 1;
-			if (File.getNote(mid).position < loPos)
-				lo = mid + 1;
-			else
-				hi = mid;
-		}
-
+		var count = File.findNotesNear(lane, strumlineIdx, target, tol,
+			parent.noteSystem.strumlines.length);
 		var ids:Array<Int64> = [];
-		var i = lo;
-		while (i < len) {
-			var n = File.getNote(i);
-			if (n.position > hiPos)
-				break;
-			if (n.index == lane && NoteSystem.clampLane(n.lane, parent.noteSystem.strumlines.length) == strumlineIdx)
-				ids.push(i);
-			i++;
-		}
+		for (k in 0...count)
+			ids.push(File.getRangeNoteAt(k));
 		return ids;
 	}
 
@@ -937,14 +857,32 @@ class StrumlineNoteInteraction {
 		// (the exact X and Y extents the capture test used — the box is
 		// exact: it tightly contains every selected note that is on
 		// screen right now).
+		// First id past the window's high edge (binary search — the old
+		// walk read every note in the window just to find this bound).
+		var hiIdx:Int64 = loIdx;
+		var hiEnd:Int64 = len;
+		while (hiIdx < hiEnd) {
+			var mid:Int64 = (hiIdx + hiEnd) >> 1;
+			if (File.getNotePosition(mid) <= winHi)
+			hiIdx = mid + 1;
+			else
+				hiEnd = mid;
+		}
+
+		// Walk ONLY the selected ranges, clamped to the visible window.
+		// The old loop read every note in the window and asked
+		// isSelected() per note (a binary search over the ranges); a
+		// partial selection now costs only its own visible notes.
 		var haveBounds = false;
 		var bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0;
-		var i = loIdx;
-		while (i < len) {
-			var n = File.getNote(i);
-			if (n.position > winHi)
-				break;
-			if (edits.isSelected(i)) {
+		for (r in edits.selected) {
+			var lo = r.lo < loIdx ? loIdx : r.lo;
+			var hi = r.hi >= hiIdx ? hiIdx - 1 : r.hi;
+			if (lo > hi)
+				continue;
+			var i = lo;
+			while (i <= hi) {
+				var n = File.getNote(i);
 				var si = NoteSystem.clampLane(n.lane, strumlines.length);
 				var strumline = strumlines[si];
 				if (strumline != null && n.index >= 0 && n.index < strumline.length && strumline.receptors[n.index] != null) {
@@ -966,8 +904,8 @@ class StrumlineNoteInteraction {
 						if (cy + halfH > bMaxY) bMaxY = cy + halfH;
 					}
 				}
+				i++;
 			}
-			i++;
 		}
 		if (haveBounds)
 			selectionBounds.setBox(bMinX, bMinY, bMaxX, bMaxY);

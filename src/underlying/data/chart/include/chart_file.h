@@ -135,4 +135,41 @@ void stageMirrorRange(int64_t lo, int64_t hi);
 int32_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
     int32_t mania, int32_t strumlineCount);
 void stageShiftRange(int64_t lo, int64_t hi);
+
+// === Native editor clipboard (v4.4) ===
+// The clipboard lives in the core as a compact array of relative note
+// fields. copy and paste are ONE FFI crossing each; no per-note Haxe
+// object is ever built.
+//   stageClipboardRange: queue one inclusive [lo..hi] id range to copy.
+//   clipboardCopy:       consume the staged ranges into the clipboard,
+//                        positions rebased to the earliest note. Returns
+//                        the number of notes copied.
+//   clipboardPaste:      add the clipboard at anchorPos (seconds), with
+//                        index/lane offsets wrapped from the anchor slot
+//                        around mania/strumlineCount; occupied slots are
+//                        skipped. Returns the number added and fills the
+//                        added-range block (getAddedRange*).
+//   clipboardCount/Has/Clear: inspect or drop the clipboard.
+void stageClipboardRange(int64_t lo, int64_t hi);
+int32_t clipboardCopy(void);
+int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+    int32_t mania, int32_t strumlineCount);
+int32_t clipboardCount(void);
+bool clipboardHas(void);
+void clipboardClear(void);
+
+// === Native slot queries (v4.4) ===
+// The editor used to answer these by walking every note in the snap
+// catchment through File.getNote() (one MetaNote allocation per note per
+// hover frame). These do the walk in the core under one shared lock.
+//   findNoteAt:     exact (index, lane, position); strumlineCount clamps
+//                   stored lanes like the engine (<= 0 = raw lane).
+//   findNoteAtSlot: exact (index, lane, position) with the RAW lane.
+//   findNoteNear:   nearest (index, lane) inside position +/- tolerance.
+//   findNotesNear:  every (index, lane) inside the window, ascending in
+//                   the persistent range block (getRangeNoteAt).
+int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount);
+int64_t editorFindNoteAtSlot(int32_t index, int32_t lane, double position);
+int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
+int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
 #endif /* CHART_FILE_H */

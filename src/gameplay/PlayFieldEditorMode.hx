@@ -781,8 +781,14 @@ class PlayFieldEditorMode {
 	function onChartEdited() {
 		dirtyChart = true;
 
+		// Re-derive the window at the SMOOTHED render position — the exact
+		// position the note system draws at this frame. Using the raw
+		// songPosition (the seek TARGET) while the smooth scroll is still
+		// lerping toward it put a freshly placed note outside the new
+		// window: the note existed in the chart but did not appear until
+		// the lerp caught up (the "insertions do not show up" bug).
 		if (field.noteSystem != null)
-			field.noteSystem.onChartMutated(field.songPosition);   // ms
+			field.noteSystem.onChartMutated(smoothPosition);   // ms
 	}
 
 	// The recorders (editorAdd / editorRemove / replaceNote), the
