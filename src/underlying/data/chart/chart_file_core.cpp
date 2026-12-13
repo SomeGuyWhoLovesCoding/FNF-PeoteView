@@ -1812,6 +1812,11 @@ private:
 		bool open = false;    // quad tree built (structural edits territory)
 		bool dirty = false;
 		bool warm = false;    // flat cache materialized (the read form)
+		// judge/hit are sized for the current live order. Gameplay allocates
+		// them WITHOUT building the quad tree (see ensureBits): a dense spam
+		// segment is ~131K notes, and the 40 B/note tree cost ~5 MB per shard
+		// just to read one judgement bit.
+		bool judgeReady = false;
 		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
 		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image;
@@ -2139,6 +2144,23 @@ private:
 			std::vector<ChartNote>().swap(warmCache);
 			warm = false;
 		}
+
+		// Gameplay judgement state only needs the flat cache and two bit
+		// arrays — not the quad tree. This is what keeps a spam segment from
+		// materializing its 40 B/note tree on every judgement read.
+		void ensureBits() {
+			if (judgeReady) return;
+			const size_t n = warm ? warmCache.size() : size();
+			judge.init(n);
+			hit.init(n);
+			judgeReady = true;
+		}
+
+		void freeBits() {
+			judge = std::move(BitArray());
+			hit = std::move(BitArray());
+			judgeReady = false;
+		}
 	};
 
 
@@ -2177,6 +2199,7 @@ private:
 			Unit& u = units[warmLru.back()];
 			if (u.open) break;   // never evict a shard under live edit state
 			u.freeWarm();
+			u.freeBits();   // cold again = un-judged, same as a closed shard
 			--warmCount;
 			warmLru.pop_back();
 		}
@@ -2332,6 +2355,7 @@ private:
 				u.dirty = false;
 				u.judge.init(0);
 				u.hit.init(0);
+				u.judgeReady = true;
 				++openCount;
 				rebuildTotals();
 				touch(ui);
@@ -2339,8 +2363,15 @@ private:
 			}
 			u.open = true;
 			u.dirty = false;
-			u.judge.init(u.live());
-			u.hit.init(u.live());
+			// Gameplay may already have judged this shard through the flat
+			// cache. The warm order equals the tree's in-order rank for a
+			// clean unit, so keep those bits when the tree is built for an
+			// edit. A cold shard starts un-judged.
+			if (!u.judgeReady || u.judge.size() != u.live()) {
+				u.judge.init(u.live());
+				u.hit.init(u.live());
+				u.judgeReady = true;
+			}
 			++openCount;
 		}
 		touch(ui);
@@ -2370,14 +2401,24 @@ private:
 		// reuses the destination's vector storage and retains capacity.
 		u.judge = std::move(BitArray());
 		u.hit = std::move(BitArray());
+		u.judgeReady = false;
 		u.open = false;
 		u.dirty = false;
 		--openCount;
 	}
 
 	void closeAll() {
-		for (Unit& u : units) closeUnit(u);
+		for (Unit& u : units) {
+			if (u.open) closeUnit(u);
+			else {
+				// Judge-only warm units are not open; drop their flat cache
+				// and bits too so closeAll really closes everything.
+				if (u.warm) { u.freeWarm(); --warmCount; }
+				u.freeBits();
+			}
+		}
 		lru.clear();
+		warmLru.clear();
 	}
 
 	void rebuildTotals() {
@@ -2515,31 +2556,37 @@ public:
 		return true;
 	}
 
+	// Gameplay judgement: flat cache + bits only. The quad tree is for
+	// structural edits; building it here cost ~5 MB per dense shard.
 	bool getJudge(int64_t id) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
+		if (!ensureWarm(ui)) return false;
 		Unit& u = units[ui];
+		u.ensureBits();
 		return u.judge.get((size_t)(id - u.baseId));
 	}
 
 	void setJudge(int64_t id, bool value) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
+		if (!ensureWarm(ui)) return;
 		Unit& u = units[ui];
+		u.ensureBits();
 		u.judge.set((size_t)(id - u.baseId), value);
 	}
 
 	void setHit(int64_t id, bool value) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
+		if (!ensureWarm(ui)) return;
 		Unit& u = units[ui];
+		u.ensureBits();
 		u.hit.set((size_t)(id - u.baseId), value);
 	}
 
 	bool getHit(int64_t id) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
+		if (!ensureWarm(ui)) return false;
 		Unit& u = units[ui];
+		u.ensureBits();
 		return u.hit.get((size_t)(id - u.baseId));
 	}
 
