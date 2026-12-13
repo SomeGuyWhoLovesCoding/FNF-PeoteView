@@ -42,7 +42,7 @@
 			<haxedef name="HXCPP_GC_BIG_BLOCKS" />
 
 			<!-- Libhxcpp uses the best incremental gc of all -->
-			<haxedef name="HXCPP_GC_INCREMENTAL" />
+			<haxedef name="HXCPP_GC_INCREMENTAL" unless="FV_PROFILE" />
 
 			<!-- Compile-time feature functionality dedicated to Funkin' View -->
 			<haxedef name="HXCPP_TRACY" if="FV_PROFILE" />
