@@ -904,6 +904,7 @@ class StrumlineNoteInteraction {
 		// cheap whatever the chart size.
 		var samplesLeft = 256;
 		var cmd = new MetaNoteCmd();
+		#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS ranges=' + edits.selected.length + ' loIdx=' + loIdx + ' hiEndIdx=' + hiEndIdx + ' len=' + len); #end
 		for (r in edits.selected) {
 			var lo = r.lo < loIdx ? loIdx : r.lo;
 			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
@@ -911,6 +912,7 @@ class StrumlineNoteInteraction {
 				continue;
 			var count = Int64.toInt(hi - lo) + 1;
 			var take = count > samplesLeft ? samplesLeft : count;
+			#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS range lo=' + lo + ' hi=' + hi + ' count=' + count + ' take=' + take); #end
 			if (take <= 0)
 				break;
 			var step = take > 1 ? Std.int((count - 1) / (take - 1)) : 0;
@@ -944,6 +946,7 @@ class StrumlineNoteInteraction {
 			if (samplesLeft <= 0)
 				break;
 		}
+		#if cpp if (Sys.getEnv("FOPV_SEL_DEBUG") == "1") Sys.println('SELVIS done have=' + haveBounds); #end
 		if (haveBounds)
 			selectionBounds.setBox(bMinX, bMinY, bMaxX, bMaxY);
 		else
