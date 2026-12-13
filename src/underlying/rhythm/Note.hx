@@ -40,7 +40,8 @@ import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 	GONE: the AO fold writes the combined opacity into initialAlpha and
 	nothing else ever set addedAlpha, so the shader attribute was dead.
 	The "36 bytes" above is the custom-attribute slice; the full
-	notesBuf element is ~245 bytes including peote's base attributes.
+	notesBuf element was 240 bytes before the addedAlpha cut and is
+	216 bytes after (measured on the 2.35M-note spam chart).
 **/
 @:publicFields
 class Note implements Element {
