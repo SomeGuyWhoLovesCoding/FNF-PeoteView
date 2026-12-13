@@ -120,12 +120,17 @@ class NoteSystem {
 	var virtualNoteBuffer(default, null):NoteVB;
 
 	/**
-	 * Per-lane movement LUTs: movementLUTs[strumline][receptor_index].
-	 * In linear mode (no note formula) every receptor of a strumline
-	 * points at the SAME LUT — only the formula mode needs per-receptor
-	 * tables.
+	 * Formula-mode movement LUTs: movementLUTs[strumline][receptor_index].
+	 * Only used when a note formula is active. Linear mode keeps exactly
+	 * one table per strumline in `linearLUTs` — no aliasing, no sharing.
 	 */
 	var movementLUTs(default, null):Array<Array<NoteMovementLUT>>;
+
+	/** Linear-mode movement LUTs: one per strumline. */
+	var linearLUTs(default, null):Array<NoteMovementLUT>;
+
+	/** True while `movementLUTs` (per-receptor formula tables) is active. */
+	var useFormulaLUTs:Bool = false;
 
 	static var typeToHandle:Array<NoteskinHandle> = [];
 
@@ -770,7 +775,7 @@ class NoteSystem {
 			noteSpr.diff = d;
 			noteSpr.globalIndex = _id;
 
-			var lut = movementLUTs[lane][index];
+			var lut = getMovementLUT(lane, index);
 			noteSpr.Sx = rec.x + lut.lookupX(noteSpr.diff);
 			noteSpr.Sy = rec.y + lut.lookupY(noteSpr.diff);
 			noteSpr.scale = lut.hasExtendedLUT ? lut.lookupScale(noteSpr.diff, rec.scale) * rec.scale : rec.scale;
@@ -831,7 +836,7 @@ class NoteSystem {
 		// With 2000 notes this eliminates 4000 trig calls/frame → 4000 L1-cache reads
 		// When interp is baked in (hasExtendedLUT), scale/sustainRot/scrollMul are
 		// applied inline here too — fully replacing the noteMovement.run() call.
-		var lut = movementLUTs[lane][index];
+		var lut = getMovementLUT(lane, index);
 		noteSpr.Sx = noteSprX + lut.lookupX(d);
 		noteSpr.Sy = noteSprY + lut.lookupY(d);
 
@@ -1096,87 +1101,89 @@ class NoteSystem {
 	 * standard linear scroll, eliminating only the trig calls.
 	 */
 	function rebuildMovementLUTs() {
-		if (movementLUTs == null)
-			movementLUTs = [];
-
 		var hasInterp = noteMovement != null && noteMovement.hasInterp;
 		var interp = hasInterp ? noteMovement.interp : null;
 		var scrollSpeed = parent.scrollSpeed;
 
-		for (sl in 0...strumlines.length) {
-			var strumline = strumlines[sl];
-			var mania = strumline.length; // number of receptors/lanes
-
-			// Ensure the inner array exists and is the right size
-			if (sl >= movementLUTs.length)
-				movementLUTs.push([]);
-			var laneArr = movementLUTs[sl];
-			if (laneArr == null) {
-				laneArr = [];
-				movementLUTs[sl] = laneArr;
-			}
-
-			// Linear-scroll LUTs depend only on the strumline's direction, so
-			// every receptor of one strumline shares ONE table. Before this,
-			// each receptor owned an identical 4097-entry copy (~32 KB each).
-			// Formula LUTs still need one per receptor (the formula receives
-			// the receptor index and lane).
-			var sharedLut:NoteMovementLUT = null;
-
-			for (ri in 0...mania) {
-				var receptor = strumline.receptors[ri];
-				var rec = receptor.note;
-
-				if (hasInterp && interp != null) {
-					// Bake the full noteFormula into the LUT. Reuse the slot's
-					// old object only when it is not the shared linear table
-					// (slots 1+ can alias slot 0 after a linear build).
-					var reusable = ri < laneArr.length && laneArr[ri] != null
-						&& (ri == 0 || laneArr[ri] != laneArr[0]);
-					var lut = reusable ? laneArr[ri] : new NoteMovementLUT();
-					lut.buildWithInterp(interp, strumline.scrollDirection, scrollSpeed, rec.x, rec.y, rec.scale, ri, sl);
-					if (ri < laneArr.length)
-						laneArr[ri] = lut;
-					else
-						laneArr.push(lut);
-				} else {
-					// Linear scroll LUT (no formula): build once per strumline.
-					if (sharedLut == null) {
-						sharedLut = (laneArr.length > 0 && laneArr[0] != null) ? laneArr[0] : new NoteMovementLUT();
-						sharedLut.build(strumline.scrollDirection);
-					}
-					if (ri < laneArr.length) {
-						var old = laneArr[ri];
-						laneArr[ri] = sharedLut;
-						// Drop a distinct old LUT (interp → linear switch); a
-						// slot that already aliases the shared table is kept.
-						if (old != null && old != sharedLut)
+		if (hasInterp && interp != null) {
+			// Formula mode: one table per (strumline, receptor). Each slot
+			// owns its table, so plain reuse and disposal are safe.
+			disposeLinearLUTs();
+			if (movementLUTs == null)
+				movementLUTs = [];
+			while (movementLUTs.length > strumlines.length) {
+				var oldArr = movementLUTs.pop();
+				if (oldArr != null)
+					for (old in oldArr)
+						if (old != null)
 							old.dispose();
-					} else {
-						laneArr.push(sharedLut);
-					}
+			}
+			for (sl in 0...strumlines.length) {
+				var strumline = strumlines[sl];
+				var mania = strumline.length;
+				if (sl >= movementLUTs.length)
+					movementLUTs.push([]);
+				var laneArr = movementLUTs[sl];
+				if (laneArr == null) {
+					laneArr = [];
+					movementLUTs[sl] = laneArr;
 				}
-			}
-
-			// Trim excess per-lane LUTs if mania shrank. Never dispose the
-			// shared linear table while the remaining slots still use it.
-			while (laneArr.length > mania) {
-				var old = laneArr.pop();
-				if (old != null && old != sharedLut)
-					old.dispose();
-			}
-		}
-
-		// Trim excess strumline arrays
-		while (movementLUTs.length > strumlines.length) {
-			var oldArr = movementLUTs.pop();
-			if (oldArr != null) {
-				for (old in oldArr) {
+				while (laneArr.length > mania) {
+					var old = laneArr.pop();
 					if (old != null)
 						old.dispose();
 				}
+				for (ri in 0...mania) {
+					if (ri >= laneArr.length)
+						laneArr.push(new NoteMovementLUT());
+					var rec = strumline.receptors[ri].note;
+					laneArr[ri].buildWithInterp(interp, strumline.scrollDirection, scrollSpeed, rec.x, rec.y, rec.scale, ri, sl);
+				}
 			}
+			useFormulaLUTs = true;
+			return;
 		}
+
+		// Linear mode: exactly one table per strumline. The per-receptor
+		// formula tables are not needed and are dropped whole.
+		if (movementLUTs != null) {
+			for (laneArr in movementLUTs)
+				if (laneArr != null)
+					for (lut in laneArr)
+						if (lut != null)
+							lut.dispose();
+			movementLUTs = null;
+		}
+		if (linearLUTs == null)
+			linearLUTs = [];
+		while (linearLUTs.length > strumlines.length) {
+			var old = linearLUTs.pop();
+			if (old != null)
+				old.dispose();
+		}
+		for (sl in 0...strumlines.length) {
+			var lut = (sl < linearLUTs.length && linearLUTs[sl] != null) ? linearLUTs[sl] : new NoteMovementLUT();
+			lut.build(strumlines[sl].scrollDirection);
+			if (sl < linearLUTs.length)
+				linearLUTs[sl] = lut;
+			else
+				linearLUTs.push(lut);
+		}
+		useFormulaLUTs = false;
+	}
+
+	/** Returns the movement table for one receptor. */
+	inline function getMovementLUT(lane:Int, index:Int):NoteMovementLUT {
+		return useFormulaLUTs ? movementLUTs[lane][index] : linearLUTs[lane];
+	}
+
+	function disposeLinearLUTs() {
+		if (linearLUTs == null)
+			return;
+		for (lut in linearLUTs)
+			if (lut != null)
+				lut.dispose();
+		linearLUTs = null;
 	}
 
 	function resetPlayerStrumlines(resetAnims:Bool = true) {
@@ -1234,6 +1241,7 @@ class NoteSystem {
 			}
 			movementLUTs = null;
 		}
+		disposeLinearLUTs();
 
 		if (noteSpawner != null)
 			noteSpawner = null;
