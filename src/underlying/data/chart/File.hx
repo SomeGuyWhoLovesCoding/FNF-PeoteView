@@ -17,28 +17,39 @@ extern class File {
 		_loadChart(str);
 	}
 	@:native("loadChart") static function _loadChart(inFile:ConstCharStar):Void;
-	@:native("getNote_first8") static function getNote_first8(atIndex:Int64):Int64;
-	@:native("getNote_last4") static function getNote_last4(atIndex:Int64):Int64;
+	@:native("getNote_pos") static function getNote_pos(atIndex:Int64):Float;
+	@:native("getNote_dur") static function getNote_dur(atIndex:Int64):Float;
+	@:native("getNote_kind") static function getNote_kind(atIndex:Int64):Int64;
+	// v4.1 fast read: ONE FFI crossing returns all three lanes (one
+	// shared lock + one flat-array fetch on the C++ side) through two
+	// reused module-scratch floats; the kind comes back as the return.
+	@:native("getNoteFields3") static function _getNoteFields3(atIndex:Int64):Int64;
+	@:native("getNoteFieldsPos") static function _getNoteFieldsPos():Float;
+	@:native("getNoteFieldsDur") static function _getNoteFieldsDur():Float;
 	@:runtime inline static function getNote(atIndex:Int64):MetaNote {
-		return new MetaNote.MetaNoteImpl(getNote_first8(atIndex), Int64.toInt(getNote_last4(atIndex)));
+		// ONE FFI crossing: the kind word returns; pos/dur land in the
+		// C++ static slots the two getters fetch. (Single-threaded
+		// caller — the engine reads notes on the game thread.)
+		final kind = _getNoteFields3(atIndex);
+		return new MetaNote.MetaNoteImpl(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
-	@:native("insertNote") static function insertNote(atGlobalPosition:Int64, duration:Int, index:Int, type:Int):Void;
+	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
-	 *   position: 100ns ticks (the unit MetaNote.position uses)
-	 *   duration: 1ms ticks (0 = tap note; 24-bit field, max 16,777,215 ms)
-	 *   index:    column index within the strumline (0..1023, 10-bit field)
+	 *   position: seconds (float64 — the exact double is stored on the note)
+	 *   duration: seconds (float64; 0 = tap note; negatives clamp to 0)
+	 *   index:    column index within the strumline (full 32-bit field)
 	 *   type:     notetype — a pure skin/behavior id (NoteSystem.typeToHandle);
-	 *             it does NOT decide where the note draws
-	 *   lane:     strumline id STORED ON the note (0..63, 6-bit field) —
+	 *             it does NOT decide where the note draws (24-bit field)
+	 *   lane:     strumline id STORED ON the note (full 8-bit field) —
 	 *             the note draws/judges on this strumline; placement
 	 *             passes the hovered strumline, the transpiler the source
 	 *             chart's side
-	 * The C++ side locates the note's 1/4-second shard and its sorted slot
+	 * The C++ side locates the note's 2.5-second shard and its sorted slot
 	 * from the position. Returns the new note's global chart index — pass
 	 * it to removeNote() later.
 	 */
-	@:native("addNote") static function addNote(position:Int64, duration:Int, index:Int, type:Int, lane:Int):Int64;
+	@:native("addNote") static function addNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/** Removes the note with the given global chart index. */
 	@:native("removeNote") static function removeNote(atIndex:Int64):Void;
 	/** Writes the live sharded store back out as a .fvc snapshot. */
@@ -91,7 +102,7 @@ extern class File {
 	 * Stage one note to add (fields exactly as addNote's). The staging
 	 * buffers live on the C++ side — no Haxe-side accumulation.
 	 */
-	@:native("stageNote") static function stageNote(position:Int64, duration:Int, index:Int, type:Int, lane:Int):Void;
+	@:native("stageNote") static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void;
 	/**
 	 * Commits every staged note as ONE bulk insert, ascending by position
 	 * (ties keep staging order). Returns the number added and fills the
@@ -173,23 +184,44 @@ class File {
 	@:hlNative("chart_file", "loadChart")
 	public static function loadChart(inFile:String):Void {}
 
-	@:hlNative("chart_file", "getNote_first8")
-	public static function getNote_first8(atIndex:hl.I64):hl.I64 {
-		return 0;
+	@:hlNative("chart_file", "getNote_pos")
+	public static function getNote_pos(atIndex:hl.I64):Float {
+		return 0.0;
 	}
 
-	@:hlNative("chart_file", "getNote_last4")
-	public static function getNote_last4(atIndex:hl.I64):hl.I64 {
+	@:hlNative("chart_file", "getNote_dur")
+	public static function getNote_dur(atIndex:hl.I64):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "getNote_kind")
+	public static function getNote_kind(atIndex:hl.I64):hl.I64 {
 		return 0;
 	}
 
 	//BOTTLENECK: low per-call heap allocation of MetaNoteImpl in the note-read path; GC churn if called per-frame in note loops | FIX: return the packed Int64 and decode in the caller, or fill a reusable scratch MetaNote via out-param
 	@:runtime inline public static function getNote(atIndex:Int64):MetaNote {
-		return new MetaNote.MetaNoteImpl(getNote_first8(atIndex), Int64.toInt(getNote_last4(atIndex)));
+		final kind = getNoteFields3(atIndex);
+		return new MetaNote.MetaNoteImpl(getNoteFieldsPos(), getNoteFieldsDur(), kind);
+	}
+
+	@:hlNative("chart_file", "getNoteFields3")
+	public static function getNoteFields3(atIndex:hl.I64):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getNoteFieldsPos")
+	public static function getNoteFieldsPos():Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "getNoteFieldsDur")
+	public static function getNoteFieldsDur():Float {
+		return 0.0;
 	}
 
 	@:hlNative("chart_file", "insertNote")
-	public static function insertNote(atGlobalPosition:hl.I64, duration:Int, index:Int, type:Int):Void {}
+	public static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void {}
 
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
@@ -197,7 +229,7 @@ class File {
 	 * Returns the new note's global chart index.
 	 */
 	@:hlNative("chart_file", "addNote")
-	public static function addNote(position:hl.I64, duration:Int, index:Int, type:Int, lane:Int):hl.I64 {
+	public static function addNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {
 		return 0;
 	}
 
@@ -261,7 +293,7 @@ class File {
 	// 100%-correct removal input for undoing a paste). ===
 
 	@:hlNative("chart_file", "stageNote")
-	public static function stageNote(position:hl.I64, duration:Int, index:Int, type:Int, lane:Int):Void {}
+	public static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void {}
 
 	@:hlNative("chart_file", "addNotes")
 	public static function addNotes():Int {

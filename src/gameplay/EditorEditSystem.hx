@@ -25,13 +25,13 @@ class SelRange {
 **/
 @:publicFields
 class EditNoteData {
-	var position:Int64 = 0;
-	var duration:Int = 0;
+	var position:Float = 0;   // seconds (the note's own domain)
+	var duration:Float = 0;   // seconds
 	var index:Int = 0;
 	var type:Int = 0;
 	var lane:Int = 0;
 
-	function new(position:Int64 = 0, duration:Int = 0, index:Int = 0, type:Int = 0, lane:Int = 0) {
+	function new(position:Float = 0, duration:Float = 0, index:Int = 0, type:Int = 0, lane:Int = 0) {
 		this.position = position;
 		this.duration = duration;
 		this.index = index;
@@ -497,7 +497,7 @@ class EditorEditSystem {
 		the new note for the undo record. Returns the new note's global
 		chart index (or -1), exactly like File.addNote.
 	**/
-	function editorAdd(position:Int64, duration:Int, index:Int, type:Int, lane:Int):Int64 {
+	function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64 {
 		var ranges = bulkAdd([new EditNoteData(position, duration, index, type, lane)]);
 		if (ranges.length == 0)
 			return -1;
@@ -547,7 +547,7 @@ class EditorEditSystem {
 		undo entry. A replaced note that was selected stays selected (on
 		its new id). Returns the new note's global chart index (or -1).
 	**/
-	function replaceNote(oldId:Int64, position:Int64, duration:Int, index:Int, type:Int, lane:Int):Int64 {
+	function replaceNote(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64 {
 		if (oldId < 0 || oldId >= File.getLength())
 			return -1;
 		var before = readNoteData(oldId);
@@ -674,7 +674,7 @@ class EditorEditSystem {
 				targetMs = si.snapTime(parent.field.songPosition);
 			}
 		}
-		var target = MetaNote.floatToMetaNotePosition(targetMs);
+		var target = MetaNote.floatToMetaNotePosition(targetMs);   // seconds
 
 		// The anchor's own slot fields — the offset base. copy() sorted
 		// ascending by position, so clipboard[0] is the earliest note:

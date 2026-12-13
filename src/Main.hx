@@ -95,12 +95,11 @@ class Main extends Application {
 				// Sys.println("Insert 1,000,000 notes (function)");
 				var stamp2 = haxe.Timer.stamp();
 				for (i in 0...20) {
-					var pos = Tools.betterInt64FromFloat((0.0 + (200000000.0 * i)));
-					var dur = 100 * 2;
+					var pos:Float = 0.0 + 200.0 * i;   // seconds
+					var dur:Float = 0.2;               // seconds
 					var ind = i % 9;
 					var typ = 1;
-					// trace('adding note ${i+1} (pos,dur,ind,type)',pos,dur,ind,typ);
-					File.insertNote(pos, dur, /* Equal to `note.duration(ms) * 2`. */ ind, typ);
+					File.insertNote(pos, dur, ind, typ);
 				}
 				insertTime += haxe.Timer.stamp() - stamp2;
 				// Sys.println('Done! Took ${(haxe.Timer.stamp() - stamp2) * 1000}ms');

@@ -6,20 +6,32 @@
 #include <cstdint>
 
 void loadChart(const char* inFile);
-int64_t getNote_first8(int64_t atIndex);
-int64_t getNote_last4(int64_t atIndex);
+// v4 note record: 24 bytes = pos:float64 seconds (exact source double) |
+// dur:float64 seconds (exact double, 0 = tap) | idx:32 | type:24 | lane:8.
+// getNote_kind returns the kind word packed as (idx << 32) | (type << 8) | lane.
+double getNote_pos(int64_t atIndex);
+double getNote_dur(int64_t atIndex);
+int64_t getNote_kind(int64_t atIndex);
+// v4.1 fast read: all three lanes through ONE call (one shared lock,
+// one unit route, one flat-array fetch — the warm-cache read path).
+bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind);
+// v4.1 FFI triplet for Haxe: ONE read call (kind returned; pos/dur in
+// static slots fetched by the two getters). Single-threaded callers.
+int64_t getNoteFields3(int64_t index);
+double getNoteFieldsPos(void);
+double getNoteFieldsDur(void);
 int64_t getLength(void);
 void destroyChart();
 // Primary add API: addNote(position, duration, index, type, lane).
-//   position: 100ns ticks (the unit MetaNote.position uses)
-//   duration: 1ms ticks (24-bit field, max 16,777,215 ms)
-//   index:    column index within the strumline (0..1023, 10-bit field)
-//   type:     note type (0..255, still routed through the skin table)
-//   lane:     strumline id stored ON the note (0..63, 6-bit field)
+//   position: seconds (float64; the exact double becomes the note's lane 0)
+//   duration: seconds (float64; 0 = tap; negatives clamp to 0)
+//   index:    column index within the strumline (full 32-bit field)
+//   type:     note type (24-bit field, still routed through the skin table)
+//   lane:     strumline id stored ON the note (full 8-bit field)
 // Returns the new note's global chart index — pass it to removeNote().
-int64_t addNote(int64_t position, int duration, int index, int type, int lane);
+int64_t addNote(double position, double duration, int index, int type, int lane);
 // Legacy alias: the lane is derived from the type (0 → strumline 0, else 1).
-void insertNote(int64_t globalPosition, int duration, int index, int type);
+void insertNote(double globalPosition, double duration, int index, int type);
 // Remove by global chart index (the id addNote returned).
 void removeNote(int64_t id);
 bool saveChart(void);
@@ -82,7 +94,7 @@ int64_t getRangeNoteAt(int32_t at);
 int32_t getAddedRangeCount(void);
 int64_t getAddedRangeLo(int32_t at);
 int64_t getAddedRangeHi(int32_t at);
-void stageNote(int64_t position, int duration, int index, int type, int lane);
+void stageNote(double position, double duration, int index, int type, int lane);
 int32_t addNotes(void);
 void stageRemovalRange(int64_t lo, int64_t hi);
 int32_t removeNotesFromRangeArray(void);

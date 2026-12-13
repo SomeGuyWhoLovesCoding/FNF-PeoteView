@@ -13,19 +13,42 @@ void destroyChart() {
     core_destroyChart();
 }
 
-int64_t getNote_first8(int64_t index) {
-    return core_getNote_first8(index);
+double getNote_pos(int64_t index) {
+    return core_getNote_pos(index);
 }
 
-int64_t getNote_last4(int64_t index) {
-    return (int64_t)core_getNote_last4(index);
+double getNote_dur(int64_t index) {
+    return core_getNote_dur(index);
 }
 
-int64_t addNote(int64_t position, int duration, int index, int type, int lane) {
+int64_t getNote_kind(int64_t index) {
+    return (int64_t)core_getNote_kind(index);
+}
+
+// v4.1: the fast read — all three lanes in ONE call (one lock, one route,
+// one flat fetch). Returns false for out-of-range (fields zeroed).
+bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind) {
+    double p_, d_;
+    uint64_t k_;
+    const bool ok = core_getNoteFields(index, p_, d_, k_);
+    if (pos) *pos = p_;
+    if (dur) *dur = d_;
+    if (kind) *kind = (int64_t)k_;
+    return ok;
+}
+
+// v4.1 FFI triplet for Haxe: one read call + two field getters.
+// (Single-threaded caller: the engine reads notes on the game thread.)
+int64_t getNoteFields3(int64_t index) { return core_getNoteFields3(index); }
+double getNoteFieldsPos(void) { return core_getNoteFieldsPos(); }
+double getNoteFieldsDur(void) { return core_getNoteFieldsDur(); }
+
+// v4: position and duration are SECONDS (float64) — stored bit-exact.
+int64_t addNote(double position, double duration, int index, int type, int lane) {
     return core_addNote(position, duration, index, type, lane);
 }
 
-void insertNote(int64_t globalPosition, int duration, int index, int type) {
+void insertNote(double globalPosition, double duration, int index, int type) {
     core_insertNote(globalPosition, duration, index, type);
 }
 
@@ -81,7 +104,7 @@ int64_t getRangeNoteAt(int32_t at) {
 // === Bulk edit API (v3.5) — stage notes/ranges, then commit once ===
 // See chart_file.h for the contract (the exact-index guarantee of addNotes).
 
-void stageNote(int64_t position, int duration, int index, int type, int lane) {
+void stageNote(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
 }
 

@@ -2,133 +2,113 @@ package underlying.data.chart;
 
 /**
  * This is the source of the single note element at the chart format.
- * It's that small. 12 byte chart format (96 bits):
- *   [0..47]  position (100ns ticks)
- *   [48..71] duration (1ms ticks, 24-bit)
- *   [72..81] index (column within the strumline, 10-bit)
- *   [82..89] type (notetype, 8-bit)
- *   [90..95] lane (strumline id, 6-bit)
+ * It's that small. 24 byte chart format (192 bits — three 64-bit lanes):
+ *   [0..63]   position (float64 seconds, the exact source double)
+ *   [64..127] duration (float64 seconds, the exact source double; 0 = tap)
+ *   [128..159] index (column within the strumline, 32-bit)
+ *   [160..183] type (notetype, 24-bit)
+ *   [184..191] lane (strumline id, 8-bit)
  * The lane is stored ON the note — the chart editor needs a per-note
- * lane property, and the format is the minimum element size that fits
- * these fields while staying 4-byte aligned.
+ * lane property. The three-lane layout is CPU-shaped: one note is one
+ * AVX-256 load, and the codec encodes/decodes whole segments on
+ * 2/4 threads. Positions and durations are the EXACT doubles the
+ * source chart carried (the JSON's ms/1000.0) — preserved bit-exact
+ * through the FVC5 codec end to end.
  * @since Development
  */
 @:publicFields
 abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
-	// Masks and shifts matching the C++ layout
-	// first8: [0..47] position, [48..63] duration's LOW 16 bits
-	static var SHIFT_POSITION = 0; // 48 bits: bits 0-47
-	static var SHIFT_DURATION = 48; // low 16 bits: bits 48-63 (high 8 in last4)
-	static var SHIFT_INDEX = 8; // 10 bits: last4 bits 8-17
-	static var SHIFT_TYPE = 18; // 8 bits:  last4 bits 18-25
-	static var SHIFT_LANE = 26; // 6 bits:  last4 bits 26-31
-	static var SHIFT_DURATION_HIGH = 0; // high 8 bits of duration: last4 bits 0-7
-
-	static var POSITION_MASK:Int64 = Int64.sub(Int64.shl(Int64.ofInt(1), 48), Int64.ofInt(1));
-	static var DURATION_LOW_MASK:Int = 0xFFFF; // 16 bits of first8
-	static var DURATION_HIGH_MASK:Int = 0xFF; // 8 bits of last4
-	static var INDEX_MASK:Int = 0x3FF; // 10 bits
-	static var TYPE_MASK:Int = 0xFF; // 8 bits
-	static var LANE_MASK:Int = 0x3F; // 6 bits
-	static var DURATION_MAX:Int = 0xFFFFFF; // 24-bit field, 16,777,215 ms
+	// Kind word layout: (idx:32 << 32) | (type:24 << 8) | lane:8
+	static var IDX_SHIFT:Int = 32;
+	static var TYPE_SHIFT:Int = 8;
+	static var LANE_MASK:Int64 = Int64.ofInt(0xFF);
+	static var TYPE_MASK:Int64 = Int64.ofInt(0xFFFFFF);
+	static var IDX_MASK:Int64 = Int64.make(0xFFFFFFFF, 0); // high 32 bits
 
 	// Constructor
-	inline function new(position:Int64, duration:Int, index:Int, type:Int, lane:Int = -1) {
-		// Pack into the low 64 bits
-		var high:Int64 = (position & POSITION_MASK)
-			| (Int64.ofInt(duration & DURATION_LOW_MASK) << SHIFT_DURATION);
-
-		// Pack into the high 32 bits. lane defaults to the routing the
-		// type implies (type 0 -> strumline 0 opponent, else 1 player) —
-		// callers that KNOW the lane pass it explicitly.
+	inline function new(position:Float, duration:Float, index:Int, type:Int, lane:Int = -1) {
+		// lane defaults to the routing the type implies (type 0 ->
+		// strumline 0 opponent, else 1 player) — callers that KNOW the
+		// lane pass it explicitly.
 		var laneVal:Int = (lane < 0) ? (type == 0 ? 0 : 1) : lane;
-		var low:Int = (duration >>> 16) & DURATION_HIGH_MASK
-			| ((index & INDEX_MASK) << SHIFT_INDEX)
-			| ((type & TYPE_MASK) << SHIFT_TYPE)
-			| ((laneVal & LANE_MASK) << SHIFT_LANE);
-
-		this = new MetaNoteImpl(high, low);
+		this = new MetaNoteImpl(position, duration,
+			(Int64.ofInt(index) << IDX_SHIFT)
+			| (Int64.ofInt(type & 0xFFFFFF) << TYPE_SHIFT)
+			| Int64.ofInt(laneVal & 0xFF));
 	}
 
 	// Immutable core fields
-	var position(get, never):Int64;
-	var duration(get, never):Int;
+	var position(get, never):Float;   // SECONDS (float64, exact)
+	var duration(get, never):Float;   // SECONDS (float64, exact)
 	var index(get, never):Int;
 	var type(get, never):Int;
 	var lane(get, never):Int;
 
 	// Getters
-	inline function get_position():Int64 {
-		return (this.high & POSITION_MASK);
+	inline function get_position():Float {
+		return this.pos;
 	}
 
-	inline function get_duration():Int {
-		return (Std.int((this.high >> SHIFT_DURATION).low) & DURATION_LOW_MASK)
-			| ((this.low & DURATION_HIGH_MASK) << 16);
+	inline function get_duration():Float {
+		return this.dur;
 	}
 
 	inline function get_index():Int {
-		return (this.low >> SHIFT_INDEX) & INDEX_MASK;
+		return Int64.toInt((this.kind >> IDX_SHIFT) & IDX_MASK);
 	}
 
 	inline function get_type():Int {
-		return (this.low >> SHIFT_TYPE) & TYPE_MASK;
+		return Int64.toInt((this.kind >> TYPE_SHIFT) & TYPE_MASK);
 	}
 
 	inline function get_lane():Int {
-		return (this.low >> SHIFT_LANE) & LANE_MASK;
+		return Int64.toInt(this.kind & LANE_MASK);
 	}
 
-	// Time conversion - IMPORTANT: position is in 100 nanosecond ticks
-	// 1 second = 100,000,000 ticks
-	// 1 millisecond = 100,000 ticks
-	// duration unit is 1ms, stored as ms integer in metanote position
-	static var TICKS_PER_SECOND:Int64 = Tools.betterInt64FromFloat(100000000);
-	static var TICKS_PER_MS:Int64 = 100000;
-	static var TICKS_PER_MS_FLOAT:Float = 100000.0;
+	// Time conversion — units are SECONDS on the wire now.
+	// The four legacy-named helpers keep their call sites valid:
+	//   floatToMetaNotePosition(f): song-position Float (ms) -> note position (seconds)
+	//   metaNotePositionToSongTime(pos): note position (seconds) -> song-position Float (ms)
+	//   intToMetaNoteDuration(i): sustain ms -> note duration (seconds)
+	//   floatDurationToInt(f): note duration (seconds) -> sustain ms
+	static var MS_PER_SECOND:Float = 1000.0;
 
-	// Convert song time (ms) to position ticks
-	inline static function floatToMetaNotePosition(f:Float):Int64 {
-		return Tools.betterInt64FromFloat(f * TICKS_PER_MS_FLOAT);
+	// Convert song time (ms) to note position (seconds) — exact division
+	inline static function floatToMetaNotePosition(f:Float):Float {
+		return f / MS_PER_SECOND;
 	}
 
-	// Convert position ticks to song time (ms)
-	inline static function metaNotePositionToSongTime(pos:Int64):Float {
-		var isNegative = pos < 0;
-		var absPos = isNegative ? -pos : pos;
-
-		//BOTTLENECK: mid Int64 division + modulo per note-time conversion; heavy when called per note per frame | FIX: single Float divide (ticks are 48-bit, no usable precision lost) or fixed-point with precomputed reciprocal
-		var scaled:Int64 = absPos / TICKS_PER_MS;
-		var remainder:Int64 = absPos % TICKS_PER_MS;
-
-		var result = Tools.int64ToFloat(scaled) + Tools.int64ToFloat(remainder) / TICKS_PER_MS_FLOAT;
-
-		return isNegative ? -result : result;
+	// Convert note position (seconds) to song time (ms)
+	inline static function metaNotePositionToSongTime(pos:Float):Float {
+		return pos * MS_PER_SECOND;
 	}
 
-	// duration field is in 1ms units — convert to/from ticks accordingly
-	inline static function intToMetaNoteDuration(i:Int):Int64 {
-		return Int64.ofInt(i) * TICKS_PER_MS;
+	// duration is seconds now — convert to/from ms accordingly
+	inline static function intToMetaNoteDuration(i:Float):Float {
+		return i / MS_PER_SECOND;
 	}
 
-	inline static function floatDurationToInt(i:Float):Int {
-		return Std.int(i / TICKS_PER_MS_FLOAT);
+	inline static function floatDurationToInt(i:Float):Float {
+		return i * MS_PER_SECOND;
 	}
 }
 
 /**
  * The underlying struct implementation of the MetaNote class, to be specific.
+ * The three 64-bit lanes of the 24-byte record: pos | dur | kind.
  */
 #if cpp
 @:unreflective
 #end
 @:struct
 class MetaNoteImpl {
-	public var high:Int64;
-	public var low:#if cpp cpp.UInt32 #elseif hl hl.UI32 #else Int #end;
+	public var pos:Float;   // seconds — exact source double
+	public var dur:Float;   // seconds — exact double (0 = tap)
+	public var kind:Int64;  // (idx:32 << 32) | (type:24 << 8) | lane:8
 
-	public inline function new(high, low) {
-		this.high = high;
-		this.low = low;
+	public inline function new(pos, dur, kind) {
+		this.pos = pos;
+		this.dur = dur;
+		this.kind = kind;
 	}
 }

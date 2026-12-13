@@ -14,19 +14,38 @@ HL_PRIM void HL_NAME(loadChart)(vstring* inFile) {
     core_loadChart(path);
 }
 
-HL_PRIM int64_t HL_NAME(getNote_first8)(int64_t atIndex) {
-    return core_getNote_first8(atIndex);
+// v4: 24-byte notes — position/duration are seconds (float64, exact).
+HL_PRIM double HL_NAME(getNote_pos)(int64_t atIndex) {
+    return core_getNote_pos(atIndex);
 }
 
-HL_PRIM int64_t HL_NAME(getNote_last4)(int64_t atIndex) {
-    return (int64_t)core_getNote_last4(atIndex);
+HL_PRIM double HL_NAME(getNote_dur)(int64_t atIndex) {
+    return core_getNote_dur(atIndex);
 }
 
-HL_PRIM int64_t HL_NAME(addNote)(int64_t position, int duration, int index, int type, int lane) {
+HL_PRIM int64_t HL_NAME(getNote_kind)(int64_t atIndex) {
+    return (int64_t)core_getNote_kind(atIndex);
+}
+
+// v4.1: the fast read — pos/dur/kind through ONE FFI crossing. kind is
+// the return value; pos/dur land in static slots the two getters below
+// fetch (single-threaded caller: the engine reads notes on the game
+// thread; HL has no cheap out-params).
+HL_PRIM int64_t HL_NAME(getNoteFields3)(int64_t atIndex) {
+    return core_getNoteFields3(atIndex);
+}
+HL_PRIM double HL_NAME(getNoteFieldsPos)(_NO_ARG) {
+    return core_getNoteFieldsPos();
+}
+HL_PRIM double HL_NAME(getNoteFieldsDur)(_NO_ARG) {
+    return core_getNoteFieldsDur();
+}
+
+HL_PRIM int64_t HL_NAME(addNote)(double position, double duration, int index, int type, int lane) {
     return core_addNote(position, duration, index, type, lane);
 }
 
-HL_PRIM void HL_NAME(insertNote)(int64_t globalPosition, int duration, int index, int type) {
+HL_PRIM void HL_NAME(insertNote)(double globalPosition, double duration, int index, int type) {
     core_insertNote(globalPosition, duration, index, type);
 }
 
@@ -85,7 +104,7 @@ HL_PRIM int64_t HL_NAME(getRangeNoteAt)(int at) {
 
 // === Bulk edit API (v3.5) — stage notes/ranges, then commit once ===
 
-HL_PRIM void HL_NAME(stageNote)(int64_t position, int duration, int index, int type, int lane) {
+HL_PRIM void HL_NAME(stageNote)(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
 }
 

@@ -181,13 +181,13 @@ class NoteSystem {
 
 		setScrollSpeed(Chart.header.speed);
 
-		update(MetaNote.floatToMetaNotePosition(parent.songPosition));
+		update(parent.songPosition);
 	}
 
 	var movingBackward(default, null):Bool = false;
 	private var _stableLastPos:Int64;
 
-	function update(pos:Int64) {
+	function update(pos:Float) {
 		movingBackward = pos < _stableLastPos;
 		_stableLastPos = pos;
 
@@ -197,14 +197,14 @@ class NoteSystem {
 			noteSpawner.update(pos);
 	}
 
-	function onSongPositionJump(pos:Int64, pushToOffset:Float = 0) {
+	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
 		_stableLastPos = pos;
 		resetStrumlines();
 
 		if (noteSpawner != null) {
 			// false: resetStrumlines() above already ran this edit's reset —
 			// the spawner must not repeat it (LUT rebuild + GPU flush x2).
-			noteSpawner.resetNotes(MetaNote.metaNotePositionToSongTime(pos), pushToOffset, false);
+			noteSpawner.resetNotes(pos, pushToOffset, false);
 		}
 	}
 
@@ -230,7 +230,7 @@ class NoteSystem {
 	 * (PlayFieldEditorMode.seekTo, frozen branch): notes slide in and
 	 * out of the window with no teardown at all.
 	 */
-	function onChartMutated(pos:Int64) {
+	function onChartMutated(pos:Float) {
 		_stableLastPos = pos;
 
 		// The edit may have ERASED notes the render buffer still holds
@@ -242,7 +242,7 @@ class NoteSystem {
 		virtualNoteBuffer.clear();
 
 		if (noteSpawner != null)
-			noteSpawner.resetNotes(MetaNote.metaNotePositionToSongTime(pos), 0, false, true);
+			noteSpawner.resetNotes(pos, 0, false, true);
 	}
 
 	private function refreshRendering(noteTime:Float) {
@@ -268,7 +268,7 @@ class NoteSystem {
 		}
 	}
 
-	function renderNotes(pos:Int64) {
+	function renderNotes(pos:Float) {
 		// Editor mode always uses its own songPosition (startedCountdown is
 		// false there); the latency split below is the vanilla gameplay path.
 		var t = parent.playfieldEditorMode ? parent.songPosition : (parent.startedCountdown ? parent.noteTime : parent.songPosition);
@@ -333,7 +333,7 @@ class NoteSystem {
 	// judges, hits, misses and counts on its own timing, so combo
 	// counting stays 100% accurate.
 	// ==================================================================
-	function renderVirtualNotes(pos:Int64) {
+	function renderVirtualNotes(pos:Float) {
 		var downScroll = parent.downScroll;
 		var scrollSpeed = _cachedScrollSpeed;
 		var virtualNotes = virtualNoteBuffer.notes;
@@ -371,7 +371,7 @@ class NoteSystem {
 					if (virtualNote == null)
 						continue;
 
-					var row = Math.floor(MetaNote.metaNotePositionToSongTime(virtualNote.ref.position - pos) * scrollSpeed);
+					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualNote.ref.position) - pos) * scrollSpeed);
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
 					if (headVirtual != null
@@ -435,7 +435,7 @@ class NoteSystem {
 		}
 	}
 
-	function renderVirtualSustains(pos:Int64) {
+	function renderVirtualSustains(pos:Float) {
 		var downScroll = parent.downScroll;
 		var scrollSpeed = _cachedScrollSpeed;
 		var virtualSustains = virtualNoteBuffer.sustains;
@@ -467,7 +467,7 @@ class NoteSystem {
 					if (virtualSustain == null)
 						continue;
 
-					var row = Math.floor(MetaNote.metaNotePositionToSongTime(virtualSustain.ref.ref.position - pos) * scrollSpeed);
+					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualSustain.ref.ref.position) - pos) * scrollSpeed);
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
 					// Identical trails: same scroll row, same type and
@@ -555,7 +555,8 @@ class NoteSystem {
 		var nextNote = File.getNote(nextId);
 
 		// Time gap (ms) between the start of this note and the start of the next.
-		var timeGapMs = MetaNote.metaNotePositionToSongTime(nextNote.position - currentNote.position);
+		var timeGapMs = MetaNote.metaNotePositionToSongTime(nextNote.position)
+			- MetaNote.metaNotePositionToSongTime(currentNote.position);
 
 		// For sustain notes, the receptor is held for `sustainDuration` ms first,
 		// so the time available for the *post-hold* threshold is reduced.
@@ -598,7 +599,8 @@ class NoteSystem {
 
 		while (nextSameLaneId < len) {
 			var n = File.getNote(nextSameLaneId);
-			var gapMs = MetaNote.metaNotePositionToSongTime(n.position - currentNote.position);
+			var gapMs = MetaNote.metaNotePositionToSongTime(n.position)
+				- MetaNote.metaNotePositionToSongTime(currentNote.position);
 
 			// Stop scanning if we've passed the window where the cap could matter
 			if (gapMs >= maxScanGapMs) {
@@ -641,24 +643,20 @@ class NoteSystem {
 
 		var laneCount = strumlines.length;
 		var hitbox = _cachedHitbox;
-		// pos is already latency-corrected noteTime as Int64 from PlayField.update()
-		var posWithLatency = MetaNote.floatToMetaNotePosition(parent.songPosition);
-		// Precompute the hit window in tick units once, so the expansion needs
-		// only cheap Int64 compares - no per-note Int64/float conversions.
-		// (diff == (position - playhead) / TICKS_PER_MS, so
-		// |diff| <= hitbox <=> late <= position <= early.)
-		var halfTicks = MetaNote.floatToMetaNotePosition(hitbox);
-		var late = Int64.sub(posWithLatency, halfTicks);
-		var early = Int64.add(posWithLatency, halfTicks);
+		// pos is the latency-corrected noteTime (ms) from PlayField.update()
+		var posWithLatency = parent.songPosition;
+		// The hit window in ms — plain Float bounds around the playhead.
+		var late = posWithLatency - hitbox;
+		var early = posWithLatency + hitbox;
 
-		// Binary search the first index whose note position is >= `target`.
-		// Notes are position-sorted, so this is a safe monotonic search.
-		inline function lowerBoundPos(lo:Int64, hi:Int64, target:Int64):Int64 {
+		// Binary search the first index whose note position is >= `target`
+		// (ms domain — notes convert once at the probe).
+		inline function lowerBoundPos(lo:Int64, hi:Int64, target:Float):Int64 {
 			var l = lo;
 			var h = hi;
 			while (l < h) {
 				var mid:Int64 = Int64.add(l, Int64.div(Int64.sub(h, l), 2));
-				if (File.getNote(mid).position < target)
+				if (MetaNote.metaNotePositionToSongTime(File.getNote(mid).position) < target)
 					l = Int64.add(mid, 1);
 				else
 					h = mid;
@@ -680,7 +678,9 @@ class NoteSystem {
 			var n = File.getNote(i);
 			// Window guard: a loop only breaks on its near side, so check the
 			// far side here (at most the anchor note can be far-future).
-			if (n.position < late || n.position > early)
+			// (ms domain — one converter per probe.)
+			var nPosMs = MetaNote.metaNotePositionToSongTime(n.position);
+			if (nPosMs < late || nPosMs > early)
 				return;
 			if (n.index == index && clampLane(n.lane, laneCount) == lane && !File.getJudgement(i)) {
 				// Among hittable notes keep the earliest (smallest position) so a
@@ -696,7 +696,7 @@ class NoteSystem {
 		// Backward: notes at or just before the playhead (already somewhat late).
 		var i = bi;
 		while (i >= spawner.bottom) {
-			if (File.getNote(i).position < late)
+			if (MetaNote.metaNotePositionToSongTime(File.getNote(i).position) < late)
 				break;
 			consider(i);
 			i = Int64.sub(i, 1);
@@ -705,7 +705,7 @@ class NoteSystem {
 		// Forward: upcoming notes within the hit window.
 		i = Int64.add(p, 1);
 		while (i < spawner.top) {
-			if (File.getNote(i).position > early)
+			if (MetaNote.metaNotePositionToSongTime(File.getNote(i).position) > early)
 				break;
 			consider(i);
 			i = Int64.add(i, 1);
@@ -714,10 +714,10 @@ class NoteSystem {
 		return bestId;
 	}
 
-	function drawNote(pos:Int64, note:MetaNote, diff:Float, _id:Int64):VirtualNote {
+	function drawNote(pos:Float, note:MetaNote, diff:Float, _id:Int64):VirtualNote {
 		var index = note.index;
-		var duration = note.duration;
-		var position = note.position;
+		var duration:Float = note.duration * MetaNote.MS_PER_SECOND;   // ms
+		var position:Float = MetaNote.metaNotePositionToSongTime(note.position); // ms
 
 		// The lane is STORED on the note (v2 format) — no more deriving
 		// it from the notetype routing table at every draw.
@@ -792,10 +792,9 @@ class NoteSystem {
 		}
 
 		// Deferred: leftover is only needed for sustain notes.
-		// Avoids MetaNote.metaNotePositionToSongTime() per-note for the majority case.
 		var leftover:Int = 0;
 		if (sustainExists)
-			leftover = Std.int(MetaNote.metaNotePositionToSongTime(pos - position));
+			leftover = Std.int(pos - position);   // ms - ms
 
 		// Judgement-gated state reads — the flat per-note bit, which lives
 		// in the note's OWN shard: an in-RAM array allocated freshly zeroed
@@ -867,7 +866,7 @@ class NoteSystem {
 						receptor.noteToHit = note;
 						receptor.noteToHit_index = noteSpr.globalIndex;
 					} else {
-						var _pos = MetaNote.metaNotePositionToSongTime(noteToHit.position - pos) * _cachedScrollSpeed; // Match diff's units
+						var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed; // Match diff's units
 						if (receptor.noteToHit_index != noteSpr.globalIndex && Math.abs(diff) < Math.abs(_pos)) {
 							receptor.noteToHit = note;
 							receptor.noteToHit_index = _id;
@@ -988,7 +987,7 @@ class NoteSystem {
 			// animation to the press animation the moment such a tiny sustain
 			// finishes (the key is usually still held), which reads as a
 			// ghost press. Only real sustains get an ending at all.
-			var sustainCompleted = duration > 80 && pos > position + (MetaNote.floatToMetaNotePosition(sustainLength - SUSTAIN_TAIL_END));
+			var sustainCompleted = duration > 80 && pos > position + sustainLength - SUSTAIN_TAIL_END;
 
 			if (isResolved && !sustainCompleted && judged && playable)
 				sustainSpr.alpha = Sustain.defaultMissAlpha;
@@ -1048,8 +1047,8 @@ class NoteSystem {
 	var _cachedHitbox:Float = 160;
 
 	function setScrollSpeed(value:Float) {
-		noteSpawner.spawnDist = MetaNote.floatToMetaNotePosition(1600 / value);
-		noteSpawner.despawnDist = MetaNote.floatToMetaNotePosition(360 / Math.min(Math.max(value, 0.0001), 1.0));
+		noteSpawner.spawnDist = 1600 / value;
+		noteSpawner.despawnDist = 360 / Math.min(Math.max(value, 0.0001), 1.0);
 		_cachedScrollSpeed = value;
 		rebuildMovementLUTs();
 		return value;

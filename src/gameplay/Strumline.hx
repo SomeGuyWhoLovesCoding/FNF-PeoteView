@@ -231,17 +231,18 @@ class Strumline {
 			File.setHitFlag(noteIndex, false);
 			File.setJudgement(noteIndex, true);
 
-			rec.sustainToHold_duration = noteToHit.duration;
+			var durMs = noteToHit.duration * MetaNote.MS_PER_SECOND;
+			rec.sustainToHold_duration = durMs;
 			rec.sustainResolved = false;
 
-			if (noteToHit.duration > 20) {
+			if (durMs > 20) {
 				rec.sustainResolved = false;
 				rec.sustainToHold = noteToHit;
 				rec.sustainToHold_index = noteIndex;
 			}
 
-			var posWithLatency = MetaNote.floatToMetaNotePosition(pf.startedCountdown ? pf.noteTime : pf.songPosition);
-			var _timing = MetaNote.metaNotePositionToSongTime(noteToHit.position - posWithLatency);
+			var posWithLatency = pf.startedCountdown ? pf.noteTime : pf.songPosition;   // ms
+			var _timing = MetaNote.metaNotePositionToSongTime(noteToHit.position) - posWithLatency;
 			var timing = (_timing / parent._cachedHitbox) * 0.9;
 
 			if (@:privateAccess pf.onNoteHit.__listeners.length != 0)
@@ -254,7 +255,7 @@ class Strumline {
 			// completion pass (see NoteSystem's duration gate), so finish it
 			// right here: after the note-hit callbacks, fire the sustain-finish
 			// callbacks and resolve the hold state immediately.
-			if (noteToHit.duration != 0 && noteToHit.duration <= 80) {
+			if (durMs != 0 && durMs <= 80) {
 				rec.sustainResolved = true;
 				rec.sustainToHold = null;
 				rec.sustainToHold_index = 0;

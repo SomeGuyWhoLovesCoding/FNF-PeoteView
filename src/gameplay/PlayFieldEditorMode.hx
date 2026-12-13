@@ -592,7 +592,7 @@ class PlayFieldEditorMode {
 			// note's stored lane; the pen type rides along as-is (the
 			// lane no longer depends on the type's routing). editorAdd
 			// records the undo entry.
-			var id = edits.editorAdd(MetaNote.floatToMetaNotePosition(timeMs), 0, lane, notetype, 1);
+			var id = edits.editorAdd(MetaNote.floatToMetaNotePosition(timeMs), 0, lane, notetype, 1);   // seconds-domain edit stage
 			if (id >= 0) {
 				Main.current.playScrollSound();
 				onChartEdited();
@@ -669,10 +669,8 @@ class PlayFieldEditorMode {
 			// The spawner window was built against the moving position; a
 			// stop is a position change for rendering purposes — rebuild
 			// it so the frozen frame shows the correct note set.
-			if (field.noteSystem != null) {
-				var pos = MetaNote.floatToMetaNotePosition(field.songPosition);
-				field.noteSystem.onSongPositionJump(pos);
-			}
+			if (field.noteSystem != null)
+				field.noteSystem.onSongPositionJump(field.songPosition);   // ms
 		} else {
 			// Align the mixer's PCM position with the editor's (frozen)
 			// position BEFORE the transport spins up. The countdown path
@@ -745,7 +743,7 @@ class PlayFieldEditorMode {
 			Mixer.setTime(Math.max(value, 0.0), field);
 			field.songPosition = value;
 			if (field.noteSystem != null) {
-				var pos = MetaNote.floatToMetaNotePosition(value);
+				var pos = value;   // ms
 				field.noteSystem.onSongPositionJump(pos);
 			}
 			return;
@@ -783,10 +781,8 @@ class PlayFieldEditorMode {
 	function onChartEdited() {
 		dirtyChart = true;
 
-		if (field.noteSystem != null) {
-			var pos = MetaNote.floatToMetaNotePosition(field.songPosition);
-			field.noteSystem.onChartMutated(pos);
-		}
+		if (field.noteSystem != null)
+			field.noteSystem.onChartMutated(field.songPosition);   // ms
 	}
 
 	// The recorders (editorAdd / editorRemove / replaceNote), the

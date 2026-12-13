@@ -26,8 +26,10 @@ class NoteSpawner {
 	var _lastbottom:Int64;
 	var _lasttop:Int64;
 
-	var spawnDist:Int64 = MetaNote.floatToMetaNotePosition(1300);
-	var despawnDist:Int64 = MetaNote.floatToMetaNotePosition(300);
+	// ms domain (songPosition's unit): the note-reading paths convert
+	// the note's seconds-position through metaNotePositionToSongTime.
+	var spawnDist:Float = 1300;
+	var despawnDist:Float = 300;
 
 	var curTopNote(default, null):MetaNote;
 	var curBottomNote(default, null):MetaNote;
@@ -50,7 +52,7 @@ class NoteSpawner {
 	// derived, before the edges take effect (v3.8.7).
 	var notePoolNeedsEdgeRecycle:Bool = false;
 
-	function update(pos:Int64) {
+	function update(pos:Float) {
 		_lastbottom = bottom;
 		_lasttop = top;
 
@@ -82,7 +84,7 @@ class NoteSpawner {
 		processNotes(pos);
 	}
 
-	function processNotes(pos:Int64) {
+	function processNotes(pos:Float) {
 		// pos is already latency-corrected noteTime as Int64 from PlayField
 		// No conductor.offset adjustment needed
 
@@ -102,20 +104,20 @@ class NoteSpawner {
 			if (parent.strumlines.length == 0)
 				break; // no receptors available; nothing can be drawn
 			var n = File.getNote(i);
-			var diff = (MetaNote.metaNotePositionToSongTime(n.position - pos)) * scrollSpeed;
+			var diff = (MetaNote.metaNotePositionToSongTime(n.position) - pos) * scrollSpeed;
 			parent.drawNote(pos, n, diff, i);
 			++i;
 		}
 
 	}
 
-	function cullTop(pos:Int64) {
+	function cullTop(pos:Float) {
 		var len = File.getLength();
 
 		// === FORWARD: Include notes now within spawn range ===
 		while (top < len) {
 			var n = File.getNote(top);
-			if (n.position - pos >= spawnDist)
+			if (MetaNote.metaNotePositionToSongTime(n.position) - pos >= spawnDist)
 				break;
 			++top;
 		}
@@ -132,7 +134,7 @@ class NoteSpawner {
 		// never move backward).
 		while (top > 0) {
 			var n = File.getNote(top - 1);
-			if (n.position - pos < spawnDist)
+			if (MetaNote.metaNotePositionToSongTime(n.position) - pos < spawnDist)
 				break;
 			--top;
 		}
@@ -141,13 +143,13 @@ class NoteSpawner {
 			curTopNote = File.getNote(top);
 	}
 
-	function cullBottom(pos:Int64) {
+	function cullBottom(pos:Float) {
 		var len = File.getLength();
 
 		// === FORWARD: Exclude notes that have despawned ===
 		while (bottom < len) {
 			var n = File.getNote(bottom);
-			var despawnCheck = pos - MetaNote.intToMetaNoteDuration(n.duration) - n.position;
+			var despawnCheck = pos - n.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(n.position);
 			if (despawnCheck <= despawnDist)
 				break;
 			var notePool = parent.notePool;
@@ -167,7 +169,7 @@ class NoteSpawner {
 		// backward either).
 		while (bottom > 0) {
 			var n = File.getNote(bottom - 1);
-			var despawnCheck = pos - MetaNote.intToMetaNoteDuration(n.duration) - n.position;
+			var despawnCheck = pos - n.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(n.position);
 			if (despawnCheck > despawnDist)
 				break;
 			--bottom;
@@ -241,7 +243,7 @@ class NoteSpawner {
 		if (len <= 0)
 			return;
 
-		var songPos = MetaNote.floatToMetaNotePosition(songPosition);
+		var songPos = songPosition;   // ms
 		// Window mirrors the cull semantics exactly:
 		//   bottom = first note NOT yet despawned (pos - duration - notePos
 		//            <= despawnDist  <=>  notePos >= songPos - despawnDist)
@@ -250,14 +252,14 @@ class NoteSpawner {
 		// The old `songPos - spawnDist` top bound was an INVERTED offset
 		// that made top <= bottom on every reset, leaving the window
 		// empty until the next update's cull loops healed it.
-		var minPos:Int64 = songPos - despawnDist;
-		var maxPos:Int64 = songPos + spawnDist;
+		var minPos:Float = songPos - despawnDist;
+		var maxPos:Float = songPos + spawnDist;
 
-		function lowerBound(target:Int64):Int64 {
+		function lowerBound(target:Float):Int64 {
 			var lo:Int64 = 0, hi:Int64 = len;
 			while (lo < hi) {
 				var mid = (lo + hi) >> 1;
-				if (File.getNote(mid).position < target)
+				if (MetaNote.metaNotePositionToSongTime(File.getNote(mid).position) < target)
 				lo = mid + 1;
 				else
 				hi = mid;
@@ -265,11 +267,11 @@ class NoteSpawner {
 			return lo;
 		}
 
-		function upperBound(target:Int64):Int64 {
+		function upperBound(target:Float):Int64 {
 			var lo:Int64 = 0, hi:Int64 = len;
 			while (lo < hi) {
 				var mid = (lo + hi) >> 1;
-				if (File.getNote(mid).position <= target)
+				if (MetaNote.metaNotePositionToSongTime(File.getNote(mid).position) <= target)
 				lo = mid + 1;
 				else
 				hi = mid;
@@ -298,7 +300,7 @@ class NoteSpawner {
 			parent.notePool.recycleWindowRange(lo, hi);
 		}
 
-		minBottom = lowerBound(songPos + MetaNote.floatToMetaNotePosition(pushToOffset));
+		minBottom = lowerBound(songPos + pushToOffset);
 
 		bottom = newBottom;
 		top = newTop;

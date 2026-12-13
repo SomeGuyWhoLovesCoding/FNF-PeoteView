@@ -182,7 +182,7 @@ class PlayField {
 		downScroll = value;
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = MetaNote.floatToMetaNotePosition(t);
+			var pos = t;   // ms (NoteSystem domain)
 			noteSystem.resetStrumlines(false);
 			noteSystem.update(pos);
 			noteSystem.renderNotes(pos);
@@ -217,7 +217,7 @@ class PlayField {
 	function set_botplay(value:Bool) {
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = MetaNote.floatToMetaNotePosition(t);
+			var pos = t;   // ms (NoteSystem domain)
 			noteSystem.resetPlayerStrumlines();
 			noteSystem.update(pos);
 		}
@@ -290,7 +290,7 @@ class PlayField {
 			Mixer.setTime(Math.max(value, 0.0), this);
 			songPosition = value;
 			if (noteSystem != null) {
-				var pos = MetaNote.floatToMetaNotePosition(value);
+				var pos = value;   // ms (NoteSystem domain)
 				noteSystem.onSongPositionJump(pos, pushToOffset);
 			}
 			return;
@@ -327,7 +327,7 @@ class PlayField {
 			hud.hideRatingPopup();
 
 		if (noteSystem != null) {
-			var pos = MetaNote.floatToMetaNotePosition(value);
+			var pos = value;   // ms (NoteSystem domain)
 			noteSystem.onSongPositionJump(pos, pushToOffset);
 		}
 
@@ -571,7 +571,7 @@ class PlayField {
 			// teleporting; exact while playing). songPosition itself
 			// stays the exact seek target for the readout and edit math.
 			var renderPos = editorMode != null ? editorMode.advanceSmoothScroll(deltaTime) : songPosition;
-			var pos = MetaNote.floatToMetaNotePosition(renderPos);
+			var pos = renderPos;   // ms (NoteSystem domain)
 			if (noteSystem != null)
 				noteSystem.update(pos);
 
@@ -632,7 +632,7 @@ class PlayField {
 
 			Main.conductor.time = t;
 
-			var pos = MetaNote.floatToMetaNotePosition(t);
+			var pos = t;   // ms (NoteSystem domain)
 
 			if (noteSystem != null) {
 				noteSystem.update(pos);
@@ -693,7 +693,7 @@ class PlayField {
 				// the window to — otherwise renderNotes' own cull pass
 				// fights the lerp and the notes jitter.
 				var renderPos = editorMode != null ? editorMode.smoothPosition : songPosition;
-				noteSystem.renderNotes(MetaNote.floatToMetaNotePosition(renderPos));
+				noteSystem.renderNotes(renderPos);   // ms
 			}
 			if (hud != null) {
 				hud.render();
@@ -712,7 +712,7 @@ class PlayField {
 		var noteSystem = noteSystem;
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = MetaNote.floatToMetaNotePosition(t);
+			var pos = t;   // ms (NoteSystem domain)
 			noteSystem.renderNotes(pos);
 		}
 
@@ -755,7 +755,7 @@ class PlayField {
 		if (songStarted)
 			Mixer.stopMusic();
 		if (noteSystem != null) {
-			var pos = MetaNote.floatToMetaNotePosition(songPosition);
+			var pos = songPosition;   // ms (NoteSystem domain)
 			noteSystem.resetStrumlines();
 		}
 		if (!playfieldEditorMode && inputSystem != null)
@@ -831,7 +831,8 @@ class PlayField {
 		// One note, one judgement: the ambient-occlusion overlap folding is
 		// render-only, so every note fires this on its own timing and the
 		// combo counts each of them — no notesInOne multiplicity anymore.
-		if (luaCallStop('hitNote', notePos, note.index, note.duration, note.type, timing, note.lane)) {
+		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
 			return;
 		}
 
@@ -919,13 +920,13 @@ class PlayField {
 	}
 
 	function postHitNote(notePos:Float, note:MetaNote, timing:Float) {
-		luaCall('hitNotePost', notePos, note.index, note.duration, note.type, timing, note.lane);
-		luaCall('postHitNote', notePos, note.index, note.duration, note.type, timing, note.lane); // alternative syntax
+		luaCall('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
+		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane); // alternative syntax
 	}
 
 	function missNote(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		if (luaCallStop('missNote', notePos, note.index, note.duration, note.type, note.lane)) {
+		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
 			return;
 		}
 
@@ -952,13 +953,13 @@ class PlayField {
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);
 
-		luaCall('missNotePost', notePos, note.index, note.duration, note.type, note.lane);
-		luaCall('postMissNote', notePos, note.index, note.duration, note.type, note.lane); // alternative syntax
+		luaCall('missNotePost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCall('postMissNote', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
 	}
 
 	function completeSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		luaCall('completeSustain', notePos, note.index, note.duration, note.type, note.lane);
+		luaCall('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		// Stored lane — same rule as hitNote (the type is a free skin id).
 		var lane = noteSystem != null ? NoteSystem.clampLane(note.lane, noteSystem.strumlines.length) : note.lane;

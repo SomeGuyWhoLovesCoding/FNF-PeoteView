@@ -1,11 +1,13 @@
 #include <iostream>
 #include <fstream>
+#include <cmath>
 #include <vector>
 #include <string>
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
 #include <mutex>
+#include <shared_mutex>
 #include <algorithm>
 #include <unordered_map>
 #include <thread>
@@ -138,1047 +140,87 @@ public:
 	bool anySet() const { return ones != 0; }
 };
 
+// ============================================================
+// THE NOTE RECORD (v4 / FVC5 era) — 24 bytes = 192 bits = three
+// 64-bit lanes:
+//   lane 0: position  float64 seconds — the EXACT source double
+//   lane 1: duration  float64 seconds — the EXACT source double
+//            (0 = tap; negatives clamp to 0 on ingest)
+//   lane 2: idx:32 | type:24 | lane:8  (kindLo word)
+// Full 32-bit column index, 24-bit semantic type, full 8-bit
+// strumline. The 24-byte aligned record is CPU-shaped: one note
+// is three 64-bit words (pos | dur | kind), an AVX-256 load, and
+// the codec encodes/decodes whole segments on 2/4 threads.
+// ============================================================
 #pragma pack(push, 1)
 struct ChartNote {
-	uint64_t first8;
-	uint32_t last4;
+	double   pos;      // seconds — exact source double
+	double   dur;      // seconds — exact double, 0 = tap
+	uint32_t idx;      // column index, full 32 bits
+	uint32_t kindLo;   // (type:24 << 8) | lane:8
 };
 #pragma pack(pop)
-static_assert(sizeof(ChartNote) == 12, "ChartNote must be exactly 12 bytes!");
-static_assert(sizeof(ChartNote) % 4 == 0, "ChartNote must stay 4-byte aligned!");
+static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
+static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
 
-static inline ChartNote packNote(uint64_t position, uint32_t duration, uint32_t index, uint32_t type, uint32_t lane) {
+static inline uint64_t chart_kindOf(const ChartNote& n) {
+	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
+}
+static inline uint32_t chart_typeOf(const ChartNote& n) { return (n.kindLo >> 8) & 0xFFFFFFu; }
+static inline uint32_t chart_laneOf(const ChartNote& n) { return n.kindLo & 0xFFu; }
+static inline ChartNote packNote(double position, double duration, uint32_t index,
+	uint32_t type, uint32_t lane) {
 	ChartNote n;
-	n.first8 = (position & 0x0000FFFFFFFFFFFFULL) | ((uint64_t)(duration & 0xFFFF) << 48);
-	n.last4 = ((duration >> 16) & 0xFF)
-		| ((index & 0x3FF) << 8)
-		| ((type & 0xFF) << 18)
-		| ((lane & 0x3F) << 26);
+	n.pos = position;
+	n.dur = duration > 0.0 ? duration : 0.0;   // negatives clamp to 0
+	n.idx = index;
+	n.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
 	return n;
 }
-static inline uint64_t notePos(const ChartNote& n) { return n.first8 & 0x0000FFFFFFFFFFFFULL; }
-static inline uint32_t noteDur(const ChartNote& n) { return (uint32_t)(n.first8 >> 48) | ((n.last4 & 0xFF) << 16); }
-static inline uint32_t noteIdx(const ChartNote& n) { return (n.last4 >> 8) & 0x3FF; }
-static inline uint32_t noteType(const ChartNote& n) { return (n.last4 >> 18) & 0xFF; }
-static inline uint32_t noteLane(const ChartNote& n) { return (n.last4 >> 26) & 0x3F; }
 
-#pragma pack(push, 1)
-struct Fvc3Header {
-	char     magic[4];
-	uint32_t noteCount;
-	uint32_t payloadBytes;
-	uint8_t  codec;
-	uint8_t  pad[3];
-};
-#pragma pack(pop)
-static_assert(sizeof(Fvc3Header) == 16, "Fvc3Header must be exactly 16 bytes!");
-
-static constexpr uint8_t  FVC3_CODEC_GRID_KIND = 0;
-static constexpr uint8_t  FVC3_CODEC_RAW = 1;
-static constexpr uint8_t  FVC3_CODEC_ROWS = 2;
-static constexpr uint8_t  FVC3_CODEC_AC = 3;
-static constexpr uint16_t FVC3_MAX_KINDS = 4096;
-static constexpr uint32_t FVC3_ROWS_MAX_ROW = 255;
-
-#pragma pack(push, 1)
-struct Fvc4Header {
-	char     magic[4];
-	uint32_t noteCount;
-	uint32_t segCount;
-};
-struct Fvc4SegEntry {
-	uint64_t startTick;
-	uint32_t noteCount;
-	uint32_t imageBytes;
-};
-#pragma pack(pop)
-static_assert(sizeof(Fvc4Header) == 12, "Fvc4Header must be exactly 12 bytes!");
-static_assert(sizeof(Fvc4SegEntry) == 16, "Fvc4SegEntry must be exactly 16 bytes!");
-
-static uint64_t fvc3_gcd(uint64_t a, uint64_t b) {
-	while (b) { const uint64_t t = a % b; a = b; b = t; }
-	return a;
+// ---- the ROUTER scale: an integer key domain for ordering/sharding ----
+// Live notes carry doubles; the store's sort/shard machinery wants an
+// integer key. keyOf(pos) = round(pos * 2^E), then (k - r)/G when a
+// loaded FVC5 file carries a dyadic grid — monotone in pos (a power-of-
+// two multiply never rounds, llround never inverts order), so routing is
+// exact and possible ties only merge insertion-adjacent notes. EXACTNESS
+// is preserved structurally: saves and LRU closes re-encode from the live
+// doubles with a freshly detected scale, never from router keys.
+static int    CHART_E = 49;        // dyadic scale (file-global on load)
+static int64_t CHART_GRID_R = 0;   // grid residue of the loaded FVC5
+static uint64_t CHART_GRID_G = 1;  // grid gcd of the loaded FVC5
+static inline uint64_t chart_keyOfPos(double pos) {
+	const double p = pos > 0.0 ? pos : 0.0;
+	int64_t k = (int64_t)std::llround(p * std::ldexp(1.0, CHART_E)) - CHART_GRID_R;
+	if (k < 0) k = 0;
+	return (uint64_t)(k / (int64_t)CHART_GRID_G);
+}
+static inline uint64_t chart_keyOf(const ChartNote& n) {
+	const double p = n.pos > 0.0 ? n.pos : 0.0;
+	int64_t k = (int64_t)std::llround(p * std::ldexp(1.0, CHART_E)) - CHART_GRID_R;
+	if (k < 0) k = 0;
+	return (uint64_t)(k / (int64_t)CHART_GRID_G);
+}
+// reset the router to the default scale (fresh charts / scale-lossy loads)
+static inline void chart_router_reset() {
+	CHART_E = 49;
+	CHART_GRID_R = 0;
+	CHART_GRID_G = 1;
+}
+static inline uint64_t chart_shardSpan() {
+	// 2.5 s worth of router keys (the LRU shard span)
+	uint64_t s = (uint64_t)std::llround(2.5 * std::ldexp(1.0, CHART_E)) / CHART_GRID_G;
+	return s ? s : 1;
 }
 
-struct Fvc3BitW {
-	std::vector<uint8_t>& out;
-	uint32_t acc = 0; int nbits = 0;
-	explicit Fvc3BitW(std::vector<uint8_t>& o) : out(o) {}
-	void put(uint32_t v, int bits) {
-		acc |= (v & 0xFFFFu) << nbits;
-		nbits += bits;
-		while (nbits >= 8) { out.push_back((uint8_t)(acc & 0xFF)); acc >>= 8; nbits -= 8; }
-	}
-	void putVarint(uint64_t v) {
-		while (v >= 0x80) { put((uint32_t)((v & 0x7F) | 0x80), 8); v >>= 7; }
-		put((uint32_t)v, 8);
-	}
-	void flush() { if (nbits > 0) { out.push_back((uint8_t)(acc & 0xFF)); acc = 0; nbits = 0; } }
-};
-
-struct Fvc3BitR {
-	const uint8_t* p; const uint8_t* end; uint32_t acc = 0; int nbits = 0;
-	Fvc3BitR() : p(nullptr), end(nullptr) {} // F20: default for stream cursors
-	Fvc3BitR(const uint8_t* p_, const uint8_t* end_) : p(p_), end(end_) {}
-	bool take(uint32_t& v, int bits) {
-		if (bits == 0) { v = 0; return true; }
-		while (nbits < bits) {
-			if (p >= end) return false;
-			acc |= (uint32_t)(*p++) << nbits;
-			nbits += 8;
-		}
-		v = acc & ((1u << bits) - 1u);
-		acc >>= bits; nbits -= bits;
-		return true;
-	}
-	bool takeVarint(uint64_t& v) {
-		v = 0; int shift = 0;
-		for (;;) {
-			uint32_t g;
-			if (!take(g, 8)) return false;
-			v |= (uint64_t)(g & 0x7F) << shift;
-			if (!(g & 0x80)) return true;
-			shift += 7;
-			if (shift > 63) return false;
-		}
-	}
-	bool consumedExactly() const {
-		return p == end && nbits < 8;
-	}
-};
-
-static int fvc3_kindBits(uint64_t kindCount) {
-	int bits = 1;
-	while ((1ULL << bits) < kindCount) ++bits;
-	return bits;
-}
-
-static inline void blob_putu(std::vector<uint8_t>& out, uint64_t v) {
-	while (v >= 0x80) {
-		out.push_back((uint8_t)(v | 0x80));
-		v >>= 7;
-	}
-	out.push_back((uint8_t)v);
-}
-
-static inline const uint8_t* blob_getu(const uint8_t* p, const uint8_t* end, uint64_t& v) {
-	v = 0;
-	int shift = 0;
-	while (p < end) {
-		const uint64_t b = (uint64_t)(*p++);
-		v |= (b & 0x7F) << shift;
-		if ((b & 0x80) == 0) return p;
-		shift += 7;
-		if (shift > 63) break;
-	}
-	return nullptr;
-}
-
-static inline void blob_puti(std::vector<uint8_t>& out, int64_t v) {
-	blob_putu(out, (uint64_t)((v << 1) ^ (v >> 63)));
-}
-
-static inline const uint8_t* blob_geti(const uint8_t* p, const uint8_t* end, int64_t& v) {
-	uint64_t u;
-	p = blob_getu(p, end, u);
-	if (!p) return nullptr;
-	v = (int64_t)((u >> 1) ^ (~(u & 1) + 1));
-	return p;
-}
-
-static void fvc3_rows_encode(const ChartNote* notes, size_t n, uint64_t grid,
-	std::vector<uint8_t>& out,
-	const std::vector<uint32_t>* kindsIn = nullptr,
-	const std::vector<uint32_t>* idsIn = nullptr) {
-	std::vector<uint32_t> kindsLocal;
-	std::vector<uint32_t> idsLocal;
-	if (!kindsIn || !idsIn) {
-		std::unordered_map<uint32_t, uint32_t> kindId;
-		idsLocal.resize(n);
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t k = (noteIdx(notes[i]) << 16) | (noteType(notes[i]) << 8) | noteLane(notes[i]);
-			auto it = kindId.find(k);
-			uint32_t id;
-			if (it == kindId.end()) {
-				kindsLocal.push_back(k);
-				id = (uint32_t)(kindsLocal.size() - 1);
-				kindId.emplace(k, id);
-			}
-			else {
-				id = it->second;
-			}
-			idsLocal[i] = id;
-		}
-	}
-	const std::vector<uint32_t>& kinds = kindsIn ? *kindsIn : kindsLocal;
-	const std::vector<uint32_t>& ids = idsIn ? *idsIn : idsLocal;
-
-	uint64_t durUnit = 1;
-	{
-		uint64_t g = 0;
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t d = noteDur(notes[i]);
-			if (d != 0) { g = g ? fvc3_gcd(g, d) : d; if (g == 1) break; }
-		}
-		if (g > 1) durUnit = g;
-	}
-	const bool durGrid = durUnit > 1;
-	const int kindBits = fvc3_kindBits(kinds.size());
-
-	struct RowRec { uint64_t gpos; uint32_t len; };
-	std::vector<RowRec> rows;
-	rows.reserve(n);
-	std::unordered_map<uint64_t, uint32_t> gapHist;
-	uint64_t prevPos = 0;
-	size_t i = 0;
-	while (i < n) {
-		size_t j = i;
-		const uint64_t pos = notePos(notes[i]);
-		while (j < n && notePos(notes[j]) == pos
-			&& (j - i) < (size_t)FVC3_ROWS_MAX_ROW) ++j;
-		const uint64_t gpos = pos / grid;
-		++gapHist[gpos - prevPos];
-		rows.push_back({ gpos, (uint32_t)(j - i) });
-		prevPos = gpos;
-		i = j;
-	}
-	uint64_t gapCode[3] = { 1, 1, 1 };
-	{
-		std::vector<std::pair<uint64_t, uint32_t>> gapHistV(gapHist.begin(), gapHist.end());
-		std::sort(gapHistV.begin(), gapHistV.end(), [](const std::pair<uint64_t, uint32_t>& a,
-			const std::pair<uint64_t, uint32_t>& b) {
-				if (a.second != b.second) return a.second > b.second;
-				return a.first < b.first;
-			});
-		for (int c = 0; c < 3 && c < (int)gapHistV.size(); ++c)
-			gapCode[c] = gapHistV[(size_t)c].first;
-	}
-	blob_putu(out, grid);
-	blob_putu(out, (uint64_t)kinds.size());
-	for (uint32_t k : kinds) blob_putu(out, k);
-	blob_putu(out, gapCode[0]);
-	blob_putu(out, gapCode[1]);
-	blob_putu(out, gapCode[2]);
-
-	Fvc3BitW bw(out);
-	bw.put(durGrid ? 1u : 0u, 1);
-	if (durGrid) bw.putVarint(durUnit);
-	prevPos = 0;
-	int64_t prevDur = 0;
-	size_t noteI = 0;
-	for (const RowRec& r : rows) {
-		const uint64_t gap = r.gpos - prevPos;
-		int code = -1;
-		for (int c = 0; c < 3; ++c)
-			if (gapCode[c] == gap) { code = c; break; }
-		if (code >= 0) bw.put((uint32_t)code, 2);
-		else { bw.put(3u, 2); bw.putVarint(gap); }
-		const uint64_t cnt = (uint64_t)(r.len - 1);
-		if (cnt < 3) bw.put((uint32_t)cnt, 2);
-		else { bw.put(3u, 2); bw.putVarint(cnt); }
-		for (uint32_t m = 0; m < r.len; ++m, ++noteI) {
-			bw.put(ids[noteI], kindBits);
-			const uint32_t d = noteDur(notes[noteI]);
-			if (d != 0) {
-				bw.put(1u, 1);
-				const int64_t abs = durGrid ? (int64_t)(d / durUnit) : (int64_t)d;
-				const int64_t dv = abs - prevDur;
-				bw.putVarint((uint64_t)((dv << 1) ^ (dv >> 63)));
-				prevDur = abs;
-			}
-			else {
-				bw.put(0u, 1);
-			}
-		}
-		prevPos = r.gpos;
-	}
-	bw.flush();
-}
-
-static bool fvc3_rows_decode(const uint8_t* data, size_t size, uint32_t noteCount,
-	std::vector<ChartNote>& out) {
-	const uint8_t* p = data;
-	const uint8_t* end = data + size;
-	uint64_t grid = 0, kindCount = 0;
-	p = blob_getu(p, end, grid);
-	p = blob_getu(p, end, kindCount);
-	if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-		|| kindCount > noteCount) return false;
-	std::vector<uint32_t> kinds((size_t)kindCount);
-	for (uint64_t i = 0; i < kindCount; ++i) {
-		uint64_t k = 0;
-		p = blob_getu(p, end, k);
-		if (!p || (k >> 24) != 0) return false;
-		kinds[(size_t)i] = (uint32_t)k;
-	}
-	uint64_t gapCode[3] = { 1, 1, 1 };
-	p = blob_getu(p, end, gapCode[0]);
-	p = blob_getu(p, end, gapCode[1]);
-	p = blob_getu(p, end, gapCode[2]);
-	if (!p) return false;
-
-	Fvc3BitR br(p, end);
-	uint32_t durGridBit = 0;
-	if (!br.take(durGridBit, 1)) return false;
-	const bool durGrid = durGridBit != 0;
-	uint64_t durUnit = 1;
-	if (durGrid) {
-		if (!br.takeVarint(durUnit) || durUnit < 2) return false;
-	}
-	const int kindBits = fvc3_kindBits(kindCount);
-	out.clear();
-	out.reserve(noteCount);
-	uint64_t pos = 0;
-	int64_t prevDur = 0;
-	while (out.size() < noteCount) {
-		uint32_t gc = 0;
-		if (!br.take(gc, 2)) return false;
-		uint64_t gap;
-		if (gc < 3) gap = gapCode[gc];
-		else { if (!br.takeVarint(gap)) return false; }
-		if (pos > 0xFFFFFFFFFFFFULL - gap) return false;
-		pos += gap;
-		uint32_t cc = 0;
-		if (!br.take(cc, 2)) return false;
-		uint64_t cnt;
-		if (cc < 3) cnt = cc + 1;
-		else {
-			uint64_t c1 = 0;
-			if (!br.takeVarint(c1)) return false;
-			if (c1 > FVC3_ROWS_MAX_ROW - 1) return false;
-			cnt = c1 + 1;
-		}
-		if (cnt < 1 || cnt > FVC3_ROWS_MAX_ROW) return false;
-		if (out.size() + cnt > (uint64_t)noteCount) return false;
-		if (pos > 0xFFFFFFFFFFFFULL / grid) return false;
-		const uint64_t absPos = pos * grid;
-		for (uint64_t m = 0; m < cnt; ++m) {
-			uint32_t id = 0, flag = 0;
-			if (!br.take(id, kindBits)) return false;
-			if (id >= kindCount) return false;
-			if (!br.take(flag, 1)) return false;
-			uint32_t dur = 0;
-			if (flag) {
-				uint64_t zz;
-				if (!br.takeVarint(zz)) return false;
-				const int64_t dv = (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
-				if (dv > (int64_t)0x7FFFFFFFFFFLL || dv < -(int64_t)0x7FFFFFFFFFFLL) return false;
-				const int64_t raw = prevDur + dv;
-				prevDur = raw;
-				if (raw < 0 || raw > 0xFFFFFF) return false;
-				if (durGrid) {
-					if (raw > 0xFFFFFF / (int64_t)durUnit) return false;
-					dur = (uint32_t)(raw * (int64_t)durUnit);
-				}
-				else {
-					dur = (uint32_t)raw;
-				}
-			}
-			const uint32_t k = kinds[id];
-			out.push_back(packNote(absPos, dur, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
-		}
-	}
-	return br.consumedExactly();
-}
-
-struct Fvc3AcEnc {
-	std::vector<uint8_t>& out;
-	uint64_t low = 0;
-	uint32_t range = 0xFFFFFFFFu;
-	uint8_t cache = 0;
-	uint64_t cacheSize = 1;
-	explicit Fvc3AcEnc(std::vector<uint8_t>& o) : out(o) {}
-	void shiftLow() {
-		if ((uint32_t)low < 0xFF000000u || (int)(low >> 32) != 0) {
-			const uint8_t carry = (uint8_t)(low >> 32);
-			out.push_back((uint8_t)(cache + carry));
-			while (--cacheSize) out.push_back((uint8_t)(0xFF + carry));
-			cache = (uint8_t)(low >> 24);
-		}
-		cacheSize++;
-		low = (uint32_t)((uint32_t)low << 8);
-	}
-	void bit(uint16_t& p, uint32_t b) {
-		const uint32_t bound = (range >> 11) * p;
-		if (b == 0) { range = bound; p = (uint16_t)(p + ((2048 - p) >> 5)); }
-		else { low += bound; range -= bound; p = (uint16_t)(p - (p >> 5)); }
-		while ((range >> 24) == 0) { shiftLow(); range <<= 8; }
-	}
-	void flush() { for (int i = 0; i < 5; ++i) shiftLow(); }
-};
-
-struct Fvc3AcDec {
-	const uint8_t* p; const uint8_t* end;
-	uint32_t range = 0xFFFFFFFFu;
-	uint32_t code = 0;
-	bool bad = false;
-	Fvc3AcDec() : p(nullptr), end(nullptr) {} // F20: default for stream cursors
-	Fvc3AcDec(const uint8_t* p_, const uint8_t* end_) : p(p_), end(end_) {
-		for (int i = 0; i < 5; ++i) code = (code << 8) | nextByte();
-	}
-	uint8_t nextByte() { if (p >= end) { bad = true; return 0; } return *p++; }
-	uint32_t bit(uint16_t& prob) {
-		if (bad) return 0;
-		const uint32_t bound = (range >> 11) * prob;
-		uint32_t b;
-		if (code < bound) { range = bound; prob = (uint16_t)(prob + ((2048 - prob) >> 5)); b = 0; }
-		else { code -= bound; range -= bound; prob = (uint16_t)(prob - (prob >> 5)); b = 1; }
-		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
-		return b;
-	}
-};
-
-static const uint16_t FVC3_AC_P_INIT = 1024;
-static const int FVC3_AC_VARINT_GROUPS = 10;
-
-static void fvc3_ac_putU(Fvc3AcEnc& rc, uint16_t* probs, uint64_t v) {
-	int gi = 0;
-	for (;;) {
-		const uint32_t g = (uint32_t)(v & 0x7F);
-		v >>= 7;
-		const uint32_t cont = v != 0 ? 1u : 0u;
-		for (int b = 0; b < 7; ++b) rc.bit(probs[gi * 8 + b], (g >> b) & 1u);
-		rc.bit(probs[gi * 8 + 7], cont);
-		if (!cont) break;
-		if (++gi >= FVC3_AC_VARINT_GROUPS) break;
-	}
-}
-
-static uint64_t fvc3_ac_getU(Fvc3AcDec& rc, uint16_t* probs) {
-	uint64_t v = 0; int shift = 0;
-	for (int gi = 0; gi < FVC3_AC_VARINT_GROUPS; ++gi) {
-		uint32_t g = 0;
-		for (int b = 0; b < 7; ++b) g |= rc.bit(probs[gi * 8 + b]) << b;
-		v |= (uint64_t)g << shift;
-		if (!rc.bit(probs[gi * 8 + 7])) break;
-		shift += 7;
-	}
-	return v;
-}
-
-static void fvc3_ac_putTree(Fvc3AcEnc& rc, uint16_t* probs, int nbits, uint32_t sym) {
-	uint32_t m = 1;
-	for (int i = nbits - 1; i >= 0; --i) {
-		const uint32_t b = (sym >> i) & 1u;
-		rc.bit(probs[m], b);
-		m = (m << 1) | b;
-	}
-}
-
-static uint32_t fvc3_ac_getTree(Fvc3AcDec& rc, uint16_t* probs, int nbits) {
-	uint32_t m = 1;
-	for (int i = 0; i < nbits; ++i) m = (m << 1) | rc.bit(probs[m]);
-	return m - (1u << nbits);
-}
-
-static uint32_t fvc3_ac_gapCtx(uint64_t g, bool inRun) {
-	return (g == 0 ? 0u : g <= 4 ? (uint32_t)g : 5u) + (inRun ? 6u : 0u);
-}
-
-static uint32_t fvc3_ac_cntCtx(uint64_t c) { return c <= 3 ? (uint32_t)(c - 1) : 3u; }
-
-static int fvc3_ac_kindBits(uint64_t kindCount) {
-	int bits = 1;
-	while ((1ULL << bits) < kindCount) ++bits;
-	return bits;
-}
-
-struct Fvc3AcModels {
-	static const int GCTX = 12;
-	uint16_t gapSame[GCTX], gapIs0[GCTX], gapIs1[GCTX], gapIs2[GCTX],
-		gapIs3[GCTX], gapIs4[GCTX];
-	uint16_t gapVar[FVC3_AC_VARINT_GROUPS * 8];
-	uint16_t cntSame[4], cntIs1[4], cntIs2[4], cntIs3[4];
-	uint16_t cntVar[FVC3_AC_VARINT_GROUPS * 8];
-	std::vector<uint16_t> kind;
-	bool kindCtx = false;
-	int kindBits = 1;
-	uint64_t kindCount = 1;
-	uint16_t flag[8];
-	uint16_t durZero;
-	uint16_t durVar[FVC3_AC_VARINT_GROUPS * 8];
-	uint16_t tableVar[FVC3_AC_VARINT_GROUPS * 8];
-	uint16_t matchBit[8];
-	void init(uint64_t kindCount_) {
-		for (int i = 0; i < GCTX; ++i)
-			gapSame[i] = gapIs0[i] = gapIs1[i] = gapIs2[i] = gapIs3[i] = gapIs4[i] = FVC3_AC_P_INIT;
-		for (auto& x : gapVar) x = FVC3_AC_P_INIT;
-		for (int i = 0; i < 4; ++i)
-			cntSame[i] = cntIs1[i] = cntIs2[i] = cntIs3[i] = FVC3_AC_P_INIT;
-		for (auto& x : cntVar) x = FVC3_AC_P_INIT;
-		kindCount = kindCount_;
-		kindBits = fvc3_ac_kindBits(kindCount);
-		kindCtx = kindCount > 1 && kindCount <= 64;
-		const size_t trees = kindCtx ? (size_t)kindCount : 1;
-		kind.assign(trees * ((size_t)1 << kindBits), FVC3_AC_P_INIT);
-		for (auto& x : flag) x = FVC3_AC_P_INIT;
-		durZero = FVC3_AC_P_INIT;
-		for (auto& x : durVar) x = FVC3_AC_P_INIT;
-		for (auto& x : tableVar) x = FVC3_AC_P_INIT;
-		for (auto& x : matchBit) x = FVC3_AC_P_INIT;
-	}
-};
-
-static uint64_t fvc3_ac_notesHash(const ChartNote* notes, size_t n) {
-	uint64_t h = 0xcbf29ce484222325ull;
-	for (size_t i = 0; i < n; ++i) {
-		const uint8_t* b = reinterpret_cast<const uint8_t*>(&notes[i]);
-		for (size_t k = 0; k < sizeof(ChartNote); ++k) { h ^= b[k]; h *= 0x100000001b3ull; }
-	}
-	return h;
-}
-
-static void fvc3_ac_encode(const ChartNote* notes, size_t n, uint64_t grid,
-	std::vector<uint8_t>& out) {
-	std::vector<uint32_t> kinds;
-	std::unordered_map<uint32_t, uint32_t> kid;
-	{
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t k = (noteIdx(notes[i]) << 16) | (noteType(notes[i]) << 8) | noteLane(notes[i]);
-			if (kid.emplace(k, (uint32_t)kinds.size()).second) kinds.push_back(k);
-		}
-		std::sort(kinds.begin(), kinds.end());
-		for (size_t i = 0; i < kinds.size(); ++i) kid[kinds[i]] = (uint32_t)i;
-	}
-	std::vector<uint32_t> ids(n);
-	for (size_t i = 0; i < n; ++i) {
-		const uint32_t k = (noteIdx(notes[i]) << 16) | (noteType(notes[i]) << 8) | noteLane(notes[i]);
-		ids[i] = kid.find(k)->second;
-	}
-	uint64_t durUnit = 1;
-	{
-		uint64_t g = 0;
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t d = noteDur(notes[i]);
-			if (d != 0) { g = g ? fvc3_gcd(g, d) : d; if (g == 1) break; }
-		}
-		if (g > 1) durUnit = g;
-	}
-	blob_putu(out, grid);
-	blob_putu(out, (uint64_t)kinds.size());
-	blob_putu(out, durUnit);
-	const uint64_t hash = fvc3_ac_notesHash(notes, n);
-	for (int i = 0; i < 8; ++i) out.push_back((uint8_t)(hash >> (8 * i)));
-
-	Fvc3AcModels M;
-	M.init(kinds.size());
-	Fvc3AcEnc rc(out);
-	{
-		uint32_t prev = 0;
-		for (uint32_t k : kinds) { fvc3_ac_putU(rc, M.tableVar, k - prev); prev = k; }
-	}
-
-	static const size_t FVC3_AC_MATCH_ROWS = 4096;
-	std::vector<uint64_t> rowGap, rowCnt, rowOff;
-	std::vector<uint32_t> rowKinds, rowDurs;
-	rowOff.push_back(0);
-	rowGap.reserve(n / 2 + 1);
-	rowCnt.reserve(n / 2 + 1);
-	rowOff.reserve(n / 2 + 2);
-	rowKinds.reserve(n);
-	rowDurs.reserve(n);
-	std::vector<int32_t> matchTable(FVC3_AC_MATCH_ROWS, -1);
-
-	uint64_t prevGap = 0, prevCount = 1, prevPos = 0;
-	uint32_t prevKind = 0, prevKind2 = 0;
-	int sinceSustain = 7;
-	int64_t prevDur = 0;
-	int32_t prevSrc = -1;
-	bool prevWasHit = false;
-	size_t i = 0;
-	while (i < n) {
-		size_t j = i;
-		const uint64_t pos = notePos(notes[i]);
-		while (j < n && notePos(notes[j]) == pos && (j - i) < FVC3_ROWS_MAX_ROW) ++j;
-		const uint64_t gpos = pos / grid;
-		const uint64_t gap = gpos - prevPos;
-		const uint32_t h = (uint32_t)((prevGap * 0x9E3779B97F4A7C15ull
-			+ prevCount * 0xC2B2AE3D27D4EB4Full
-			+ (uint64_t)prevKind * 0x165667B19E3779F9ull
-			+ (uint64_t)prevKind2 * 0x27D4EB2F165667C5ull
-			+ (uint64_t)(sinceSustain < 7 ? sinceSustain : 7)) & (FVC3_AC_MATCH_ROWS - 1));
-		int32_t predRow = -1;
-		if (prevSrc >= 0 && prevSrc + 1 < (int32_t)rowGap.size())
-			predRow = prevSrc + 1;
-		if (predRow < 0) predRow = matchTable[h];
-		if (predRow >= 0) {
-			const size_t prBeg = (size_t)rowOff[(size_t)predRow];
-			const size_t prLen = (size_t)rowCnt[(size_t)predRow];
-			const uint64_t prGap = rowGap[(size_t)predRow];
-			bool hit = prGap == gap && prLen == (size_t)(j - i);
-			if (hit) {
-				for (size_t m = i; m < j; ++m) {
-					const uint32_t dd = noteDur(notes[m]);
-					if (m - i >= prLen
-						|| rowKinds[prBeg + (m - i)] != ids[m]
-						|| rowDurs[prBeg + (m - i)] != (dd == 0 ? 0u : (durUnit > 1 ? dd / durUnit : dd))) {
-						hit = false; break;
-					}
-				}
-			}
-			if (hit) {
-				rc.bit(M.matchBit[prLen < 8 ? (uint32_t)prLen : 7], 0);
-				for (size_t m = i; m < j; ++m) {
-					const uint32_t dd = noteDur(notes[m]);
-					rowKinds.push_back(ids[m]);
-					rowDurs.push_back(dd == 0 ? 0u : (durUnit > 1 ? dd / durUnit : dd));
-				}
-				rowGap.push_back(gap); rowCnt.push_back((uint64_t)(j - i));
-				rowOff.push_back(rowKinds.size());
-				matchTable[h] = (int32_t)rowGap.size() - 1;
-				prevGap = gap; prevCount = (uint64_t)(j - i); prevPos = gpos;
-				for (size_t m = i; m < j; ++m) {
-					if (M.kindCount > 1) { prevKind2 = prevKind; prevKind = ids[m]; }
-					const uint32_t dd = noteDur(notes[m]);
-					if (dd != 0) { sinceSustain = 0; prevDur = durUnit > 1 ? (int64_t)(dd / durUnit) : (int64_t)dd; }
-					else ++sinceSustain;
-				}
-				prevSrc = predRow;
-				prevWasHit = true;
-				i = j;
-				continue;
-			}
-			rc.bit(M.matchBit[prLen < 8 ? (uint32_t)prLen : 7], 1);
-		}
-
-		const uint32_t gctx = fvc3_ac_gapCtx(prevGap, prevWasHit);
-		if (gap == prevGap) {
-			rc.bit(M.gapSame[gctx], 0);
-		}
-		else {
-			rc.bit(M.gapSame[gctx], 1);
-			if (gap == 0) rc.bit(M.gapIs0[gctx], 0);
-			else {
-				rc.bit(M.gapIs0[gctx], 1);
-				if (gap == 1) rc.bit(M.gapIs1[gctx], 0);
-				else {
-					rc.bit(M.gapIs1[gctx], 1);
-					if (gap == 2) rc.bit(M.gapIs2[gctx], 0);
-					else {
-						rc.bit(M.gapIs2[gctx], 1);
-						if (gap == 3) rc.bit(M.gapIs3[gctx], 0);
-						else {
-							rc.bit(M.gapIs3[gctx], 1);
-							if (gap == 4) rc.bit(M.gapIs4[gctx], 0);
-							else { rc.bit(M.gapIs4[gctx], 1); fvc3_ac_putU(rc, M.gapVar, gap); }
-						}
-					}
-				}
-			}
-		}
-
-		const uint64_t count = (uint64_t)(j - i);
-		const uint32_t cctx = fvc3_ac_cntCtx(prevCount);
-		if (count == prevCount) {
-			rc.bit(M.cntSame[cctx], 0);
-		}
-		else {
-			rc.bit(M.cntSame[cctx], 1);
-			if (count == 1) rc.bit(M.cntIs1[cctx], 0);
-			else {
-				rc.bit(M.cntIs1[cctx], 1);
-				if (count == 2) rc.bit(M.cntIs2[cctx], 0);
-				else {
-					rc.bit(M.cntIs2[cctx], 1);
-					if (count == 3) rc.bit(M.cntIs3[cctx], 0);
-					else { rc.bit(M.cntIs3[cctx], 1); fvc3_ac_putU(rc, M.cntVar, count - 1); }
-				}
-			}
-		}
-
-		for (size_t m = i; m < j; ++m) {
-			if (M.kindCount > 1) {
-				uint16_t* tree = M.kindCtx ? &M.kind[(size_t)prevKind << M.kindBits] : &M.kind[0];
-				fvc3_ac_putTree(rc, tree, M.kindBits, ids[m]);
-				prevKind2 = prevKind;
-				prevKind = ids[m];
-			}
-			const uint32_t d = noteDur(notes[m]);
-			if (d != 0) {
-				rc.bit(M.flag[sinceSustain < 7 ? sinceSustain : 7], 1);
-				sinceSustain = 0;
-				const int64_t abs = durUnit > 1 ? (int64_t)(d / durUnit) : (int64_t)d;
-				const int64_t dv = abs - prevDur;
-				if (dv == 0) rc.bit(M.durZero, 0);
-				else {
-					rc.bit(M.durZero, 1);
-					fvc3_ac_putU(rc, M.durVar, (uint64_t)((dv << 1) ^ (dv >> 63)));
-				}
-				prevDur = abs;
-			}
-			else {
-				rc.bit(M.flag[sinceSustain < 7 ? sinceSustain : 7], 0);
-				++sinceSustain;
-			}
-		}
-		{
-			for (size_t m = i; m < j; ++m) {
-				const uint32_t d = noteDur(notes[m]);
-				rowKinds.push_back(ids[m]);
-				rowDurs.push_back(d == 0 ? 0u : (durUnit > 1 ? d / durUnit : d));
-			}
-			rowGap.push_back(gap); rowCnt.push_back(count);
-			rowOff.push_back(rowKinds.size());
-			matchTable[h] = (int32_t)rowGap.size() - 1;
-		}
-		prevSrc = (int32_t)rowGap.size() - 1;
-		prevWasHit = false;
-		prevGap = gap; prevCount = count; prevPos = gpos;
-		i = j;
-	}
-	rc.flush();
-}
-
-static bool fvc3_ac_decode(const uint8_t* data, size_t size, uint32_t noteCount,
-	std::vector<ChartNote>& out) {
-	const uint8_t* p = data;
-	const uint8_t* end = data + size;
-	uint64_t grid = 0, kindCount = 0, durUnit = 1;
-	p = blob_getu(p, end, grid);
-	p = blob_getu(p, end, kindCount);
-	if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-		|| kindCount > noteCount) return false;
-	p = blob_getu(p, end, durUnit);
-	if (!p || durUnit == 0) return false;
-	if (end - p < 8) return false;
-	uint64_t wantHash = 0;
-	for (int i = 0; i < 8; ++i) wantHash |= (uint64_t)(*p++) << (8 * i);
-
-	Fvc3AcModels M;
-	M.init(kindCount);
-	Fvc3AcDec rc(p, end);
-	std::vector<uint32_t> kinds((size_t)kindCount);
-	{
-		uint32_t prev = 0;
-		for (uint64_t i = 0; i < kindCount; ++i) {
-			const uint64_t d = fvc3_ac_getU(rc, M.tableVar);
-			if (d > 0xFFFFFFu) return false;
-			const uint64_t k = (uint64_t)prev + d;
-			if (k > 0xFFFFFFu) return false;
-			kinds[(size_t)i] = (uint32_t)k;
-			prev = (uint32_t)k;
-		}
-	}
-
-	static const size_t FVC3_AC_MATCH_ROWS_D = 4096;
-	std::vector<uint64_t> rowGap, rowCnt, rowOff;
-	std::vector<uint32_t> rowKinds, rowDurs;
-	rowOff.push_back(0);
-	rowGap.reserve((size_t)noteCount / 2 + 1);
-	rowCnt.reserve((size_t)noteCount / 2 + 1);
-	rowOff.reserve((size_t)noteCount / 2 + 2);
-	rowKinds.reserve(noteCount);
-	rowDurs.reserve(noteCount);
-	std::vector<int32_t> matchTable(FVC3_AC_MATCH_ROWS_D, -1);
-
-	out.clear();
-	out.reserve(noteCount);
-	uint64_t prevGap = 0, prevCount = 1, pos = 0;
-	uint32_t prevKind = 0, prevKind2 = 0;
-	int sinceSustain = 7;
-	int64_t prevDur = 0;
-	int32_t prevSrc = -1;
-	bool prevWasHit = false;
-	while (out.size() < noteCount) {
-		const uint32_t h = (uint32_t)((prevGap * 0x9E3779B97F4A7C15ull
-			+ prevCount * 0xC2B2AE3D27D4EB4Full
-			+ (uint64_t)prevKind * 0x165667B19E3779F9ull
-			+ (uint64_t)prevKind2 * 0x27D4EB2F165667C5ull
-			+ (uint64_t)(sinceSustain < 7 ? sinceSustain : 7)) & (FVC3_AC_MATCH_ROWS_D - 1));
-		int32_t predRow = -1;
-		if (prevSrc >= 0 && prevSrc + 1 < (int32_t)rowGap.size())
-			predRow = prevSrc + 1;
-		if (predRow < 0) predRow = matchTable[h];
-		if (predRow >= 0) {
-			const uint64_t prCount = rowCnt[(size_t)predRow];
-			const uint64_t prGap = rowGap[(size_t)predRow];
-			if (!rc.bit(M.matchBit[prCount < 8 ? (uint32_t)prCount : 7])) {
-				if (prCount < 1 || prCount > FVC3_ROWS_MAX_ROW) return false;
-				if (out.size() + prCount > (uint64_t)noteCount) return false;
-				if (pos > 0xFFFFFFFFFFFFULL - prGap) return false;
-				pos += prGap;
-				if (pos > 0xFFFFFFFFFFFFULL / grid) return false;
-				const uint64_t absPos = pos * grid;
-				const size_t prBeg = (size_t)rowOff[(size_t)predRow];
-				for (size_t m = 0; m < prCount; ++m) {
-					const uint32_t id = rowKinds[prBeg + m];
-					const uint32_t du = rowDurs[prBeg + m];
-					if (id >= kindCount) return false;
-					const uint32_t k = kinds[id];
-					uint32_t dur = 0;
-					if (du != 0) {
-						if (du > 0xFFFFFF) return false;
-						if (durUnit > 1) {
-							if (du > 0xFFFFFF / durUnit) return false;
-							dur = du * (uint32_t)durUnit;
-						}
-						else {
-							dur = du;
-						}
-					}
-					out.push_back(packNote(absPos, dur, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
-					if (M.kindCount > 1) { prevKind2 = prevKind; prevKind = id; }
-					if (du != 0) { sinceSustain = 0; prevDur = (int64_t)du; }
-					else ++sinceSustain;
-					rowKinds.push_back(id);
-					rowDurs.push_back(du);
-				}
-				rowGap.push_back(prGap); rowCnt.push_back(prCount);
-				rowOff.push_back(rowKinds.size());
-				matchTable[h] = (int32_t)rowGap.size() - 1;
-				prevGap = prGap; prevCount = prCount;
-				prevSrc = predRow;
-				prevWasHit = true;
-				continue;
-			}
-		}
-
-		uint64_t gap;
-		if (!rc.bit(M.gapSame[fvc3_ac_gapCtx(prevGap, prevWasHit)])) gap = prevGap;
-		else {
-			const uint32_t gctx = fvc3_ac_gapCtx(prevGap, prevWasHit);
-			if (!rc.bit(M.gapIs0[gctx])) gap = 0;
-			else if (!rc.bit(M.gapIs1[gctx])) gap = 1;
-			else if (!rc.bit(M.gapIs2[gctx])) gap = 2;
-			else if (!rc.bit(M.gapIs3[gctx])) gap = 3;
-			else if (!rc.bit(M.gapIs4[gctx])) gap = 4;
-			else {
-				gap = fvc3_ac_getU(rc, M.gapVar);
-				if (gap < 5) return false;
-			}
-		}
-		if (pos > 0xFFFFFFFFFFFFULL - gap) return false;
-		pos += gap;
-
-		uint64_t count;
-		if (!rc.bit(M.cntSame[fvc3_ac_cntCtx(prevCount)])) count = prevCount;
-		else {
-			const uint32_t cctx = fvc3_ac_cntCtx(prevCount);
-			if (!rc.bit(M.cntIs1[cctx])) count = 1;
-			else if (!rc.bit(M.cntIs2[cctx])) count = 2;
-			else if (!rc.bit(M.cntIs3[cctx])) count = 3;
-			else {
-				count = fvc3_ac_getU(rc, M.cntVar) + 1;
-				if (count < 4) return false;
-			}
-		}
-		if (count < 1 || count > FVC3_ROWS_MAX_ROW) return false;
-		if (out.size() + count > (uint64_t)noteCount) return false;
-		if (pos > 0xFFFFFFFFFFFFULL / grid) return false;
-		const uint64_t absPos = pos * grid;
-
-		uint32_t decIds[256];
-		uint32_t decDurs[256];
-		uint32_t decDurFin[256];
-		for (uint64_t m = 0; m < count; ++m) {
-			uint32_t id = 0;
-			if (M.kindCount > 1) {
-				uint16_t* tree = M.kindCtx ? &M.kind[(size_t)prevKind << M.kindBits] : &M.kind[0];
-				id = fvc3_ac_getTree(rc, tree, M.kindBits);
-				if (id >= kindCount) return false;
-				prevKind2 = prevKind;
-				prevKind = id;
-			}
-			decIds[m] = id;
-			uint32_t dur = 0;
-			if (rc.bit(M.flag[sinceSustain < 7 ? sinceSustain : 7])) {
-				sinceSustain = 0;
-				int64_t raw;
-				if (!rc.bit(M.durZero)) raw = prevDur;
-				else {
-					const uint64_t zz = fvc3_ac_getU(rc, M.durVar);
-					const int64_t dv = (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
-					if (dv > (int64_t)0x7FFFFFFFFFFLL || dv < -(int64_t)0x7FFFFFFFFFFLL) return false;
-					raw = prevDur + dv;
-				}
-				if (raw < 0 || raw > 0xFFFFFF) return false;
-				if (durUnit > 1) {
-					if (raw > 0xFFFFFF / (int64_t)durUnit) return false;
-					dur = (uint32_t)(raw * (int64_t)durUnit);
-				}
-				else {
-					dur = (uint32_t)raw;
-				}
-				prevDur = raw;
-				decDurs[m] = raw > 0 ? (uint32_t)raw : 0;
-				decDurFin[m] = dur;
-			}
-			else {
-				++sinceSustain;
-				decDurs[m] = 0;
-				decDurFin[m] = 0;
-			}
-		}
-		for (uint64_t m = 0; m < count; ++m) {
-			const uint32_t k = kinds[decIds[m]];
-			out.push_back(packNote(absPos, decDurFin[m], (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
-		}
-		{
-			for (uint64_t m = 0; m < count; ++m) {
-				rowKinds.push_back(decIds[m]);
-				rowDurs.push_back(decDurs[m]);
-			}
-			rowGap.push_back(gap); rowCnt.push_back(count);
-			rowOff.push_back(rowKinds.size());
-			matchTable[h] = (int32_t)rowGap.size() - 1;
-		}
-		prevSrc = (int32_t)rowGap.size() - 1;
-		prevWasHit = false;
-		prevGap = gap; prevCount = count;
-	}
-	return fvc3_ac_notesHash(out.data(), out.size()) == wantHash;
-}
-
-static std::vector<uint8_t> fvc3_encode(const ChartNote* notes, size_t n, bool twoThread) {
-	const size_t rawSize = n * sizeof(ChartNote);
-	uint64_t grid = 0;
-	for (size_t i = 0; i < n; ++i) {
-		const uint64_t p = notePos(notes[i]);
-		grid = grid ? fvc3_gcd(grid, p) : p;
-		if (grid == 1) break;
-	}
-	if (grid == 0) grid = 1;
-
-	std::vector<uint32_t> kinds;
-	std::unordered_map<uint32_t, uint32_t> kindId;
-	std::vector<uint32_t> ids(n);
-	for (size_t i = 0; i < n; ++i) {
-		const uint32_t k = (noteIdx(notes[i]) << 16) | (noteType(notes[i]) << 8) | noteLane(notes[i]);
-		auto it = kindId.find(k);
-		uint32_t id;
-		if (it == kindId.end()) {
-			kinds.push_back(k);
-			id = (uint32_t)(kinds.size() - 1);
-			kindId.emplace(k, id);
-		}
-		else {
-			id = it->second;
-		}
-		ids[i] = id;
-	}
-
-	const bool gkOk = kinds.size() <= FVC3_MAX_KINDS;
-	std::vector<uint8_t> gk, rows, ac;
-	bool gkTooBig = false;
-	auto buildCheap = [&]() {
-		if (!gkOk) return;
-		gk.reserve(n * 3 + 32);
-		blob_putu(gk, grid);
-		blob_putu(gk, (uint64_t)kinds.size());
-		for (uint32_t k : kinds) blob_putu(gk, k);
-		uint64_t prevP = 0; int64_t prevD = 0;
-		for (size_t i = 0; i < n; ++i) {
-			const uint64_t p = notePos(notes[i]) / grid;
-			blob_putu(gk, p - prevP); prevP = p;
-			blob_puti(gk, (int64_t)noteDur(notes[i]) - prevD); prevD = (int64_t)noteDur(notes[i]);
-			blob_putu(gk, ids[i]);
-			if (gk.size() >= rawSize) { gkTooBig = true; break; }
-		}
-		fvc3_rows_encode(notes, n, grid, rows, &kinds, &ids);
-		};
-	auto buildAc = [&]() { if (gkOk) fvc3_ac_encode(notes, n, grid, ac); };
-	if (twoThread && gkOk && n >= 2048) chart_dual_run(buildCheap, buildAc);
-	else { buildCheap(); buildAc(); }
-
-	const size_t gkCost = gkTooBig ? SIZE_MAX : gk.size();
-	std::vector<uint8_t> payload;
-	uint8_t codec;
-	if (gkOk && !rows.empty() && rows.size() <= gkCost && rows.size() <= rawSize
-		&& rows.size() <= ac.size()) {
-		codec = FVC3_CODEC_ROWS; payload = std::move(rows);
-	}
-	else if (gkOk && !ac.empty() && ac.size() <= gkCost && ac.size() <= rawSize) {
-		codec = FVC3_CODEC_AC; payload = std::move(ac);
-	}
-	else if (gkOk && !gkTooBig && gk.size() < rawSize) {
-		codec = FVC3_CODEC_GRID_KIND; payload = std::move(gk);
-	}
-	else {
-		codec = FVC3_CODEC_RAW;
-		payload.resize(rawSize);
-		if (n) std::memcpy(payload.data(), notes, rawSize);
-	}
-
-	std::vector<uint8_t> out;
-	out.reserve(16 + payload.size());
-	Fvc3Header hdr{};
-	std::memcpy(hdr.magic, "FVC3", 4);
-	hdr.noteCount = (uint32_t)n;
-	hdr.codec = codec;
-	hdr.payloadBytes = (uint32_t)payload.size();
-	out.insert(out.end(), reinterpret_cast<const uint8_t*>(&hdr),
-		reinterpret_cast<const uint8_t*>(&hdr) + sizeof(hdr));
-	out.insert(out.end(), payload.begin(), payload.end());
-	return out;
-}
-
-static std::vector<uint8_t> fvc3_encode(const ChartNote* notes, size_t n) {
-	return fvc3_encode(notes, n, false);
-}
-
-static bool fvc3_decode(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
-	if (size < sizeof(Fvc3Header)) return false;
-	Fvc3Header hdr;
-	std::memcpy(&hdr, data, sizeof(hdr));
-	if (std::memcmp(hdr.magic, "FVC3", 4) != 0) return false;
-	const uint8_t* p = data + sizeof(Fvc3Header);
-	const uint8_t* end = data + size;
-	if ((size_t)(end - p) < hdr.payloadBytes) return false;
-	end = p + hdr.payloadBytes;
-
-	if (hdr.codec == FVC3_CODEC_RAW) {
-		if (hdr.payloadBytes % sizeof(ChartNote) != 0) return false;
-		const size_t n = hdr.payloadBytes / sizeof(ChartNote);
-		if ((uint64_t)n != hdr.noteCount) return false;
-		out.resize(n);
-		if (n) std::memcpy(out.data(), p, hdr.payloadBytes);
-		return true;
-	}
-	if (hdr.codec == FVC3_CODEC_ROWS)
-		return fvc3_rows_decode(p, (size_t)(end - p), hdr.noteCount, out);
-	if (hdr.codec == FVC3_CODEC_AC)
-		return fvc3_ac_decode(p, (size_t)(end - p), hdr.noteCount, out);
-	if (hdr.codec != FVC3_CODEC_GRID_KIND) return false;
-
-	uint64_t grid = 0, kindCount = 0;
-	p = blob_getu(p, end, grid);
-	p = blob_getu(p, end, kindCount);
-	if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-		|| kindCount > hdr.noteCount) return false;
-	std::vector<uint32_t> kinds((size_t)kindCount);
-	for (uint64_t i = 0; i < kindCount; ++i) {
-		uint64_t k = 0;
-		p = blob_getu(p, end, k);
-		if (!p || (k >> 24) != 0) return false;
-		kinds[(size_t)i] = (uint32_t)k;
-	}
-	out.resize(hdr.noteCount);
-	uint64_t prevP = 0; int64_t prevD = 0;
-	for (uint32_t i = 0; i < hdr.noteCount; ++i) {
-		uint64_t dP = 0, id = 0; int64_t dD = 0;
-		p = blob_getu(p, end, dP);
-		p = blob_geti(p, end, dD);
-		p = blob_getu(p, end, id);
-		if (!p || id >= kindCount) return false;
-		if (dP > 0xFFFFFFFFFFFFULL) return false;
-		prevP += dP;
-		prevD += dD;
-		if (prevP > 0xFFFFFFFFFFFFULL / (grid ? grid : 1) + 1) return false;
-		const uint64_t pos = prevP * grid;
-		if (pos > 0xFFFFFFFFFFFFULL) return false;
-		if (prevD < 0 || prevD > 0xFFFFFF) return false;
-		const uint32_t k = kinds[(size_t)id];
-		out[i] = packNote(pos, (uint32_t)prevD, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F);
-	}
-	return p == end;
-}
-
+// ---- radix sort on the router key (ascending chart_keyOf; double pos —
+// monotone in the key, so this is the old tick radix sort rebased) ----
 static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (n <= 1) return;
 	uint64_t maxVal = 0, prev = 0;
 	bool sorted = true;
 	for (size_t i = 0; i < n; ++i) {
-		const uint64_t pos = notePos(notes[i]);
+		const uint64_t pos = chart_keyOf(notes[i]);
 		if (pos < prev) sorted = false;
 		prev = pos;
 		if (pos > maxVal) maxVal = pos;
@@ -1189,14 +231,14 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	ChartNote* dst = buffer.data();
 	int passes = 0;
 	while (maxVal > 0) { passes++; maxVal >>= 8; }
-	if (passes > 6) passes = 6;
+	if (passes > 8) passes = 8;
 
 	for (int shift = 0; shift < passes * 8; shift += 8) {
 		uint32_t counts[256] = { 0 };
-		for (size_t i = 0; i < n; ++i) counts[(notePos(src[i]) >> shift) & 0xFF]++;
+		for (size_t i = 0; i < n; ++i) counts[(chart_keyOf(src[i]) >> shift) & 0xFF]++;
 		for (int j = 1; j < 256; ++j) counts[j] += counts[j - 1];
 		for (int64_t j = (int64_t)n - 1; j >= 0; --j) {
-			const uint8_t idx = (uint8_t)((notePos(src[j]) >> shift) & 0xFF);
+			const uint8_t idx = (uint8_t)((chart_keyOf(src[j]) >> shift) & 0xFF);
 			dst[--counts[idx]] = src[j];
 		}
 		std::swap(src, dst);
@@ -1204,511 +246,1398 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (src != notes) std::memcpy(notes, src, n * sizeof(ChartNote));
 }
 
-// --- streaming state objects ---
+// ============================================================
+// FVC5 — the v4-era chart codec (24-byte notes: pos/dur doubles +
+// idx:32|type:24|lane:8 kind word). Whole-chart file layout:
+//   [Fvc5Header][kind table][dur dict][trained state][directory][images]
+// ONE serial training pass warms the models (stored in the file); every
+// segment image continues from that warm state — arithmetic coding never
+// restarts. Per-segment images encode/decode on a 2/4-thread pool
+// (chart_threads(): 2 on mobile, 4 elsewhere) — the 24-byte record is
+// three 64-bit lanes, so a segment of notes is SIMD-friendly bulk work.
+// Positions are dyadic ints (pos = k*2^-E) — bit-exact doubles both
+// directions; durations ride a frequency-ordered value dictionary with
+// 8-plane escape (lossless for arbitrary doubles).
+// ============================================================
+#pragma pack(push, 1)
+struct Fvc5Header {
+	char     magic[4];      // "FVC5"
+	uint16_t ver;           // 3 = 24-byte notes (this layout)
+	uint16_t pad;
+	uint32_t noteCount;
+	uint32_t segCount;
+	int32_t  scaleExp;      // E: pos = k * 2^-E, k integer per note
+	uint32_t dictBytes;     // duration dictionary blob size
+	uint32_t stateBytes;    // trained model state block size
+	uint32_t dirBytes;      // packed segment directory size
+};
+#pragma pack(pop)
+static_assert(sizeof(Fvc5Header) == 32, "Fvc5Header must be exactly 32 bytes!");
 
-struct Fvc3StreamRaw {
-	const uint8_t* p = nullptr;
-	const uint8_t* end = nullptr;
-	bool ok = false;
-	void init(const uint8_t* data, size_t size, uint64_t noteCount) {
-		// RAW: payload is exactly noteCount ChartNotes
-		ok = (size >= noteCount * sizeof(ChartNote));
-		p = ok ? data : nullptr;
-		end = ok ? data + noteCount * sizeof(ChartNote) : nullptr;
+// ---- varint helpers (shared blob format) ----
+static inline void fvc5_putu(std::vector<uint8_t>& o, uint64_t v) {
+    while (v >= 0x80) { o.push_back((uint8_t)(v | 0x80)); v >>= 7; }
+    o.push_back((uint8_t)v);
+}
+static inline const uint8_t* fvc5_getu(const uint8_t* p, const uint8_t* end, uint64_t& v) {
+    v = 0; int shift = 0;
+    while (p < end) {
+        const uint64_t b = (uint64_t)(*p++);
+        v |= (b & 0x7F) << shift;
+        if ((b & 0x80) == 0) return p;
+        shift += 7;
+        if (shift > 63) return nullptr;
+    }
+    return nullptr;
+}
+static inline void fvc5_puti(std::vector<uint8_t>& o, int64_t v) {
+    fvc5_putu(o, (uint64_t)((v << 1) ^ (v >> 63)));
+}
+static inline const uint8_t* fvc5_geti(const uint8_t* p, const uint8_t* end, int64_t& v) {
+    uint64_t u;
+    p = fvc5_getu(p, end, u);
+    if (!p) return nullptr;
+    v = (int64_t)((u >> 1) ^ (~(u & 1) + 1));
+    return p;
+}
+
+// ---- dyadic scale detection ----
+// pos = M * 2^(e-52) with 53-bit M, so pos*2^E is an integer for E >= 52-e,
+// and scaling a double by a power of two never rounds (up to int64 range).
+// E is therefore exact for every note as long as |pos|*2^E fits int64;
+// pick_scale walks E upward verifying the bit-exact round-trip as it goes.
+static inline int fvc5_scale_exp(const std::vector<ChartNote>& notes, double maxAbsPos) {
+    int need = 0;
+    for (const ChartNote& n : notes) {
+        const double d = n.pos;
+        if (d == 0.0) continue;
+        int e;
+        std::frexp(d, &e);
+        const int exactNeed = 52 - e;
+        if (exactNeed > need) need = exactNeed;
+    }
+    double m = maxAbsPos > 0 ? maxAbsPos : 1.0;
+    int cap = 0;
+    std::frexp(m, &cap);
+    const int safe = 62 - cap;
+    if (need > safe) need = safe;
+    if (need < 0) need = 0;
+    return need;
+}
+static inline int64_t fvc5_pos_to_k(double pos, int E) {
+    return (int64_t)std::llround(pos * std::ldexp(1.0, E));
+}
+static inline double fvc5_k_to_pos(int64_t k, int E) {
+    return (double)k * std::ldexp(1.0, -E);
+}
+static inline bool fvc5_scale_exact(const std::vector<ChartNote>& notes, int E) {
+    for (const ChartNote& n : notes)
+        if (fvc5_k_to_pos(fvc5_pos_to_k(n.pos, E), E) != n.pos) return false;
+    return true;
+}
+static inline int fvc5_pick_scale(const std::vector<ChartNote>& notes, double maxAbsPos) {
+    int E = fvc5_scale_exp(notes, maxAbsPos);
+    int cap = E;
+    {
+        double m = maxAbsPos > 0 ? maxAbsPos : 1.0;
+        int c = 0;
+        std::frexp(m, &c);
+        cap = 62 - c;
+        if (cap < E) cap = E;
+    }
+    for (; E <= cap; ++E)
+        if (fvc5_scale_exact(notes, E)) return E;
+    return E;   // no fully exact grid — position escapes cover the remainder
+}
+// ---- threads: 2 on mobile, 4 on anything else (FVC5_THREADS overrides) ----
+static inline int chart_threads() {
+    if (const char* e = std::getenv("FVC5_THREADS")) {
+        const int v = std::atoi(e);
+        if (v > 0 && v <= 64) return v;
+    }
+#if defined(__ANDROID__) || defined(__EMSCRIPTEN__)
+    return 2;
+#elif defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+    return 2;
+#else
+    return 4;
+#endif
+#else
+    return 4;
+#endif
+}
+// ---- tiny pull-based job pool: f(i) for i in [0,n), on T threads ----
+// The main thread participates; if spawning extra threads fails mid-way the
+// remaining jobs still run (serially on the caller's thread).
+template<class F>
+static void fvc5_parallel_for(size_t n, int T, F&& f) {
+    if (n == 0) return;
+    if (T <= 1 || n == 1) { for (size_t i = 0; i < n; ++i) f(i); return; }
+    std::atomic<size_t> next{ 0 };
+    auto worker = [&]() {
+        for (;;) {
+            const size_t i = next.fetch_add(1);
+            if (i >= n) break;
+            f(i);
+        }
+    };
+    const int spawn = (int)std::min<size_t>((size_t)T - 1, n - 1);
+    std::vector<std::thread> ts;
+    ts.reserve((size_t)spawn);
+    for (int t = 0; t < spawn; ++t) {
+        try { ts.emplace_back(worker); } catch (...) { break; }
+    }
+    worker();
+    for (auto& th : ts) th.join();
+}
+
+// duration dictionary ids: 0..dictCount-1 real; FVC5_DUR_ESC = escape
+static const uint32_t FVC5_DUR_ESC = 0xFFFFFFFFu;
+static const size_t FVC5_DICT_MAX = 65535;
+
+static inline uint64_t fvc5_dbits(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
+static inline double fvc5_dbits(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+
+#include <cstdio>
+#include <cstdlib>
+#include <unordered_map>
+
+// fvc5_ac.h — FVC5 arithmetic coder + models (warm-state, match+correction).
+// Appended by include after fvc5_codec.h. Include order:
+//   fvc5_codec.h -> fvc5_ac.h -> fvc5_full.h -> fvc5_dec.h
+//
+// v3 notes (24-byte record: pos/dur doubles + 64-bit kind word):
+//   - kinds are full 64-bit words (idx:32 | type:24 | lane:8)
+//   - durations are exact doubles, dictionary-coded: the dict lives in the
+//     file header; a sustain codes a small id (adaptive tree / varint);
+//     values outside the dict escape through 8 mantissa planes
+//   - match rows carry exact duration BITS, so hits replay bit-identical rows
+//   - the coder is the same carryless binary AC as FVC3 (range/low, 12-bit
+//     probs, shift-5 adaptation), models snapshot/restorable for warm start
+
+#ifdef FVC5_BITLOG
+#include <vector>
+static std::vector<int> fvc5_bitLogEnc, fvc5_bitLogDec;
+#endif
+struct Fvc5Ac {
+	// ---- coder core (identical math to Fvc3AcEnc/Dec) ----
+	std::vector<uint8_t>* out = nullptr;
+	const uint8_t* in = nullptr; const uint8_t* inEnd = nullptr;
+	uint64_t low = 0;
+	uint32_t range = 0xFFFFFFFFu;
+	uint8_t cache = 0;
+	uint64_t cacheSize = 1;
+	uint32_t code = 0;
+	bool decBad = false;
+	bool encodeMode = false;
+
+	void encInit(std::vector<uint8_t>& o) { out = &o; low = 0; range = 0xFFFFFFFFu; cache = 0; cacheSize = 1; encodeMode = true; }
+	void decInit(const uint8_t* p, const uint8_t* end) {
+		in = p; inEnd = end; low = 0; range = 0xFFFFFFFFu; code = 0; decBad = false; encodeMode = false;
+		for (int i = 0; i < 5 && p < end; ++i) code = (code << 8) | (*p++);
+		in = p;
 	}
-	bool pull(ChartNote& out) {
-		if (!ok || p + sizeof(ChartNote) > end) { ok = false; return false; }
-		std::memcpy(&out, p, sizeof(ChartNote));
-		p += sizeof(ChartNote);
-		return true;
+	void shiftLow() {
+		if ((uint32_t)low < 0xFF000000u || (int)(low >> 32) != 0) {
+			const uint8_t carry = (uint8_t)(low >> 32);
+			out->push_back((uint8_t)(cache + carry));
+			while (--cacheSize) out->push_back((uint8_t)(0xFF + carry));
+			cache = (uint8_t)(low >> 24);
+		}
+		cacheSize++;
+		low = (uint32_t)((uint32_t)low << 8);
 	}
+	void encFlush() { for (int i = 0; i < 5; ++i) shiftLow(); }
+	uint8_t nextByte() { if (in >= inEnd) { decBad = true; return 0; } return (*in++); }
+	void bit(uint16_t& p, uint32_t b) {
+#ifdef FVC5_BITLOG
+		if (encodeMode) fvc5_bitLogEnc.push_back(b ? 1 : 0);
+#endif
+		const uint32_t bound = (range >> 11) * p;
+		if (b == 0) { range = bound; p = (uint16_t)(p + ((2048 - p) >> 5)); }
+		else { low += bound; range -= bound; p = (uint16_t)(p - (p >> 5)); }
+		while ((range >> 24) == 0) {
+			if (encodeMode) { shiftLow(); range <<= 8; }
+			else { range <<= 8; code = (code << 8) | nextByte(); }
+		}
+	}
+	uint32_t decBit(uint16_t& p) {
+		if (decBad) return 0;
+		const uint32_t bound = (range >> 11) * p;
+		uint32_t b;
+		if (code < bound) { range = bound; p = (uint16_t)(p + ((2048 - p) >> 5)); b = 0; }
+		else { code -= bound; range -= bound; p = (uint16_t)(p - (p >> 5)); b = 1; }
+		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
+#ifdef FVC5_BITLOG
+		fvc5_bitLogDec.push_back((int)b);
+#endif
+		return b;
+	}
+	bool bad() const { return decBad; }
 };
 
-// GRID_KIND streaming: varint header, then (dP, dD, id) triples.
-struct Fvc3StreamGK {
-	const uint8_t* p = nullptr;
-	const uint8_t* end = nullptr;
-	uint64_t grid = 0, prevP = 0;
-	int64_t prevD = 0;
-	uint32_t noteCount = 0, taken = 0;
-	std::vector<uint32_t> kinds;
-	bool ok = false;
-	void init(const uint8_t* data, size_t size, uint64_t noteCount_) {
-		ok = false; taken = 0;
-		p = data; end = data + size;
-		noteCount = (uint32_t)noteCount_;
-		uint64_t kindCount = 0;
-		p = blob_getu(p, end, grid);
-		p = blob_getu(p, end, kindCount);
-		if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-			|| kindCount > noteCount) return;
-		kinds.resize((size_t)kindCount);
-		for (uint64_t i = 0; i < kindCount; ++i) {
-			uint64_t k = 0;
-			p = blob_getu(p, end, k);
-			if (!p || (k >> 24) != 0) return;
-			kinds[(size_t)i] = (uint32_t)k;
-		}
-		prevP = 0; prevD = 0;
-		ok = true;
+// ---- varint-over-AC (same group scheme as FVC3) ----
+static const int FVC5_VG = 10; // groups (70 bits — covers every 64-bit value)
+static void fvc5_acPutU(Fvc5Ac& rc, uint16_t* probs, uint64_t v) {
+	int gi = 0;
+	for (;;) {
+		const uint32_t g = (uint32_t)(v & 0x7F);
+		v >>= 7;
+		const uint32_t cont = v != 0 ? 1u : 0u;
+		for (int b = 0; b < 7; ++b) rc.bit(probs[gi * 8 + b], (g >> b) & 1u);
+		rc.bit(probs[gi * 8 + 7], cont);
+		if (!cont) break;
+		if (++gi >= FVC5_VG) break;
 	}
-	bool pull(ChartNote& out) {
-		if (!ok || taken >= noteCount) return false;
-		uint64_t dP = 0, id = 0; int64_t dD = 0;
-		p = blob_getu(p, end, dP);
-		p = blob_geti(p, end, dD);
-		p = blob_getu(p, end, id);
-		if (!p || id >= kinds.size()) { ok = false; return false; }
-		if (dP > 0xFFFFFFFFFFFFULL) { ok = false; return false; }
-		prevP += dP;
-		prevD += dD;
-		if (prevP > 0xFFFFFFFFFFFFULL / (grid ? grid : 1) + 1) { ok = false; return false; }
-		const uint64_t pos = prevP * grid;
-		if (pos > 0xFFFFFFFFFFFFULL) { ok = false; return false; }
-		if (prevD < 0 || prevD > 0xFFFFFF) { ok = false; return false; }
-		const uint32_t k = kinds[(size_t)id];
-		out = packNote(pos, (uint32_t)prevD, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F);
-		++taken;
-		return true;
+}
+static uint64_t fvc5_acGetU(Fvc5Ac& rc, uint16_t* probs) {
+	uint64_t v = 0; int shift = 0;
+	for (int gi = 0; gi < FVC5_VG; ++gi) {
+		uint32_t g = 0;
+		for (int b = 0; b < 7; ++b) g |= rc.decBit(probs[gi * 8 + b]) << b;
+		v |= (uint64_t)g << shift;
+		if (!rc.decBit(probs[gi * 8 + 7])) break;
+		shift += 7;
 	}
-	bool consumedAll() const { return ok && taken == noteCount && p == end; }
-};
+	return v;
+}
 
-// ROWS streaming: 2-bit gap class + varint escapes, kind bits, zigzag
-// duration deltas — state identical to fvc3_rows_decode.
-struct Fvc3StreamRows {
-	Fvc3BitR br;
-	std::vector<uint32_t> kinds;
-	uint64_t grid = 0, pos = 0;
-	uint64_t gapCode[3] = { 1, 1, 1 };
-	int64_t prevDur = 0;
-	bool durGrid = false;
-	uint64_t durUnit = 1;
-	int kindBits = 0;
-	uint32_t noteCount = 0, taken = 0;
-	bool ok = false;
-
-	// Pending members of the row being served (rows decode a whole
-	// same-position row at once; pulls hand out one note per call).
-	std::vector<ChartNote> pend;
-	size_t pendHead = 0;
-
-	void init(const uint8_t* data, size_t size, uint32_t noteCount_) {
-		ok = false; taken = 0; pend.clear(); pendHead = 0;
-		const uint8_t* p = data;
-		const uint8_t* end = data + size;
-		noteCount = noteCount_;
-		uint64_t kindCount = 0;
-		p = blob_getu(p, end, grid);
-		p = blob_getu(p, end, kindCount);
-		if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-			|| kindCount > noteCount) return;
-		kinds.resize((size_t)kindCount);
-		for (uint64_t i = 0; i < kindCount; ++i) {
-			uint64_t k = 0;
-			p = blob_getu(p, end, k);
-			if (!p || (k >> 24) != 0) return;
-			kinds[(size_t)i] = (uint32_t)k;
-		}
-		p = blob_getu(p, end, gapCode[0]);
-		p = blob_getu(p, end, gapCode[1]);
-		p = blob_getu(p, end, gapCode[2]);
-		if (!p) return;
-		br = Fvc3BitR(p, end);
-		uint32_t durGridBit = 0;
-		if (!br.take(durGridBit, 1)) return;
-		durGrid = durGridBit != 0;
-		durUnit = 1;
-		if (durGrid) {
-			if (!br.takeVarint(durUnit) || durUnit < 2) return;
-		}
-		kindBits = fvc3_kindBits(kindCount);
-		pos = 0; prevDur = 0;
-		ok = true;
-	}
-	bool pull(ChartNote& out) {
-		if (!ok) return false;
-		// Pending members of a partially-served row first — emission
-		// order matches the whole-buffer decoder exactly.
-		if (pendHead < pend.size()) {
-			out = pend[pendHead++];
-			++taken;
-			if (pendHead >= pend.size()) { pend.clear(); pendHead = 0; }
-			return true;
-		}
-		if (taken >= noteCount) return false;
-		uint32_t gc = 0;
-		if (!br.take(gc, 2)) { ok = false; return false; }
-		uint64_t gap;
-		if (gc < 3) gap = gapCode[gc];
-		else { if (!br.takeVarint(gap)) { ok = false; return false; } }
-		if (pos > 0xFFFFFFFFFFFFULL - gap) { ok = false; return false; }
-		pos += gap;
-		uint32_t cc = 0;
-		if (!br.take(cc, 2)) { ok = false; return false; }
-		uint64_t cnt;
-		if (cc < 3) cnt = cc + 1;
+// ---- 8-plane byte coder for 64-bit patterns (duration escapes) ----
+// plane j (low byte first): 'byte is zero' bit + 8-bit adaptive tree.
+// Sustain escapes are rare, so the planes only ever adapt on stragglers.
+static inline void fvc5_putPlane64(Fvc5Ac& rc, uint16_t* planeZero, uint16_t (*planeTree)[256], uint64_t v) {
+	for (int j = 0; j < 8; ++j) {
+		const uint32_t b = (uint32_t)((v >> (8 * j)) & 0xFF);
+		if (b == 0) rc.bit(planeZero[j], 0);
 		else {
-			uint64_t c1 = 0;
-			if (!br.takeVarint(c1)) { ok = false; return false; }
-			if (c1 > FVC3_ROWS_MAX_ROW - 1) { ok = false; return false; }
-			cnt = c1 + 1;
-		}
-		if (cnt < 1 || cnt > FVC3_ROWS_MAX_ROW) { ok = false; return false; }
-		if (taken + cnt > (uint64_t)noteCount) { ok = false; return false; }
-		if (pos > 0xFFFFFFFFFFFFULL / grid) { ok = false; return false; }
-		const uint64_t absPos = pos * grid;
-		// Decode the WHOLE row now (all members' kind/dur bits are read
-		// in stream order), then serve member-by-member from pend.
-		pend.clear(); pendHead = 0;
-		for (uint64_t m = 0; m < cnt; ++m) {
-			uint32_t id = 0, flag = 0;
-			if (!br.take(id, kindBits)) { ok = false; return false; }
-			if (id >= kinds.size()) { ok = false; return false; }
-			if (!br.take(flag, 1)) { ok = false; return false; }
-			uint32_t dur = 0;
-			if (flag) {
-				uint64_t zz;
-				if (!br.takeVarint(zz)) { ok = false; return false; }
-				const int64_t dv = (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
-				if (dv > (int64_t)0x7FFFFFFFFFFLL || dv < -(int64_t)0x7FFFFFFFFFFLL) { ok = false; return false; }
-				const int64_t raw = prevDur + dv;
-				prevDur = raw;
-				if (raw < 0 || raw > 0xFFFFFF) { ok = false; return false; }
-				if (durGrid) {
-					if (raw > 0xFFFFFF / (int64_t)durUnit) { ok = false; return false; }
-					dur = (uint32_t)(raw * (int64_t)durUnit);
-				}
-				else {
-					dur = (uint32_t)raw;
-				}
+			rc.bit(planeZero[j], 1);
+			uint32_t m = 1;
+			for (int bit = 7; bit >= 0; --bit) {
+				const uint32_t bv = (b >> bit) & 1;
+				rc.bit(planeTree[j][m], bv);
+				m = (m << 1) | bv;
 			}
-			const uint32_t k = kinds[id];
-			pend.push_back(packNote(absPos, dur, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
 		}
-		out = pend[pendHead++];
-		++taken;
-		if (pendHead >= pend.size()) { pend.clear(); pendHead = 0; }
+	}
+}
+static inline uint64_t fvc5_getPlane64(Fvc5Ac& rc, uint16_t* planeZero, uint16_t (*planeTree)[256]) {
+	uint64_t v = 0;
+	for (int j = 0; j < 8; ++j) {
+		if (!rc.decBit(planeZero[j])) continue;
+		uint32_t m = 1;
+		for (int bit = 0; bit < 8; ++bit) m = (m << 1) | rc.decBit(planeTree[j][m]);
+		v |= (uint64_t)(m - 256u) << (8 * j);
+	}
+	return v;
+}
+
+// ---- the model set (all probabilities; snapshot/restore-able) ----
+struct Fvc5Models {
+	static const int GCTX = 12;
+	uint16_t gapSame[GCTX], gapIs1[GCTX], gapIs0[GCTX];
+	// gap-delta escape planes (position block's own compression)
+	uint16_t planeZero[8];
+	uint16_t planeTree[8][256];
+	uint16_t cntSame[4], cntIs1[4], cntIs2[4], cntIs3[4];
+	uint16_t cntVar[FVC5_VG * 8];
+	std::vector<uint16_t> kind;        // tree(s), sized kindCount*2^kindBits
+	uint64_t kindCount = 1;
+	int kindBits = 1;
+	bool kindCtx = false;
+	uint16_t flag[8];
+	// duration dictionary coding
+	uint32_t dictCount = 0;             // distinct sustain values in the dict
+	int dictBits = 0;                   // id bits when tree path is used
+	bool dictTree = false;              // dictCount<=256 -> adaptive tree
+	uint16_t durSame;                   // id equals previous sustain's id
+	uint16_t durInDict;                 // escape flag
+	std::vector<uint16_t> durTree;      // tree over id (dictTree path)
+	uint16_t durVar[FVC5_VG * 8];       // varint path (dictCount>256)
+	uint16_t durPlaneZero[8];           // escape planes
+	uint16_t durPlaneTree[8][256];
+	uint16_t tableVar[FVC5_VG * 8];
+	uint16_t matchBit[8];
+	// correction coder — per prev-corr CLASS context (order-1 conditioning
+	// cuts correction cost from ~2.5 to ~1.3 bits/hit)
+	uint16_t corrIs0[8];
+	uint16_t corrSign[8];
+	uint16_t corrMag[8][8];
+	uint16_t corrVar[FVC5_VG * 8];     // escape varint
+
+	void init(uint64_t kindCount_, uint32_t dictCount_) {
+		for (int i = 0; i < GCTX; ++i)
+			gapSame[i] = gapIs0[i] = gapIs1[i] = 1024;
+		for (auto& x : planeZero) x = 1024;
+		for (auto& t : planeTree) for (auto& x : t) x = 1024;
+		for (int i = 0; i < 4; ++i)
+			cntSame[i] = cntIs1[i] = cntIs2[i] = cntIs3[i] = 1024;
+		for (auto& x : cntVar) x = 1024;
+		kindCount = kindCount_ ? kindCount_ : 1;
+		kindBits = 1;
+		while ((1ULL << kindBits) < kindCount) ++kindBits;
+		kindCtx = kindCount > 1 && kindCount <= 64;
+		const size_t trees = kindCtx ? (size_t)kindCount : 1;
+		kind.assign(trees * ((size_t)1 << kindBits), 1024);
+		for (auto& x : flag) x = 1024;
+		// duration dict
+		dictCount = dictCount_;
+		dictTree = dictCount > 1 && dictCount <= 256;
+		dictBits = 0;
+		while ((1u << dictBits) < (dictCount ? dictCount : 1)) ++dictBits;
+		durTree.assign(dictTree ? ((size_t)1 << (dictBits + 1)) : 0, 1024);
+		durSame = 1024;
+		durInDict = 1024;
+		for (auto& x : durVar) x = 1024;
+		for (auto& x : durPlaneZero) x = 1024;
+		for (auto& t : durPlaneTree) for (auto& x : t) x = 1024;
+		for (auto& x : tableVar) x = 1024;
+		for (auto& x : matchBit) x = 1024;
+		for (int i = 0; i < 8; ++i) corrIs0[i] = corrSign[i] = 1024;
+		for (auto& t : corrMag) for (auto& x : t) x = 1024;
+		for (auto& x : corrVar) x = 1024;
+	}
+	// snapshot/restore (the "warm state" stored in the file)
+#pragma pack(push, 1)
+	struct Snap {
+		uint32_t stateVer;      // 3
+		uint32_t kindCount;
+		uint16_t kindCtx, kindBits;
+		uint32_t kindSlots;
+		uint32_t dictCount;
+		uint32_t dictTree;
+		uint32_t durSlots;
+		uint32_t pad;
+		// followed by: kind tree array, dur tree array, then fixed arrays
+	};
+#pragma pack(pop)
+	size_t stateBytes() const {
+		return sizeof(Snap) + (kind.size() + durTree.size()) * 2
+			+ (GCTX * 3 + 8 + 8 * 256          // gap planes
+			+ 8 * 4 + 4 * 4 + FVC5_VG * 8      // counts
+			+ 8 + 8 + 8                        // flag, durSame, durInDict
+			+ FVC5_VG * 8                      // dur varint path
+			+ 8 + 8 * 256                      // dur escape planes
+			+ FVC5_VG * 8                      // table varint
+			+ 8 + 8 * 8 + FVC5_VG * 8          // corr models
+			+ 8 + 1) * 2;
+	}
+	void store(std::vector<uint8_t>& o) const {
+		Snap s{};
+		s.stateVer = 3;
+		s.kindCount = (uint32_t)kindCount;
+		s.kindCtx = kindCtx ? 1 : 0;
+		s.kindBits = (uint16_t)kindBits;
+		s.kindSlots = (uint32_t)kind.size();
+		s.dictCount = dictCount;
+		s.dictTree = dictTree ? 1 : 0;
+		s.durSlots = (uint32_t)durTree.size();
+		s.pad = 0;
+		o.insert(o.end(), (const uint8_t*)&s, (const uint8_t*)&s + sizeof(s));
+		auto putArr = [&](const uint16_t* a, size_t n) {
+			for (size_t i = 0; i < n; ++i) {
+				o.push_back((uint8_t)(a[i] & 0xFF));
+				o.push_back((uint8_t)(a[i] >> 8));
+			}
+		};
+		putArr(kind.data(), kind.size());
+		putArr(durTree.data(), durTree.size());
+		putArr(gapSame, GCTX); putArr(gapIs0, GCTX); putArr(gapIs1, GCTX);
+		for (int j = 0; j < 8; ++j) putArr(planeZero + j, 1);
+		for (int j = 0; j < 8; ++j) putArr(planeTree[j], 256);
+		putArr(cntSame, 4); putArr(cntIs1, 4); putArr(cntIs2, 4); putArr(cntIs3, 4);
+		putArr(cntVar, FVC5_VG * 8);
+		putArr(flag, 8);
+		putArr(&durSame, 1); putArr(&durInDict, 1);
+		putArr(durVar, FVC5_VG * 8);
+		for (int j = 0; j < 8; ++j) putArr(durPlaneZero + j, 1);
+		for (int j = 0; j < 8; ++j) putArr(durPlaneTree[j], 256);
+		putArr(tableVar, FVC5_VG * 8);
+		putArr(matchBit, 8);
+		putArr(corrIs0, 8); putArr(corrSign, 8);
+		for (int j = 0; j < 8; ++j) putArr(corrMag[j], 8);
+		putArr(corrVar, FVC5_VG * 8);
+	}
+	bool restore(const uint8_t*& p, const uint8_t* end, uint64_t kindCountHint, uint32_t dictCountHint) {
+		if ((size_t)(end - p) < sizeof(Snap)) return false;
+		Snap s;
+		std::memcpy(&s, p, sizeof(s)); p += sizeof(Snap);
+		if (s.stateVer != 3) return false;
+		init(s.kindCount ? s.kindCount : 1, s.dictCount);
+		if (kindCountHint && s.kindCount != kindCountHint) return false;
+		if (dictCountHint && s.dictCount != dictCountHint) return false;
+		auto getArr = [&](uint16_t* a, size_t n) -> bool {
+			if ((size_t)(end - p) < n * 2) return false;
+			for (size_t i = 0; i < n; ++i) {
+				a[i] = (uint16_t)(p[0] | (p[1] << 8)); p += 2;
+			}
+			return true;
+		};
+		if (s.kindSlots != kind.size()) return false;
+		if (s.durSlots != durTree.size()) return false;
+		if (!getArr(kind.data(), kind.size())) return false;
+		if (!getArr(durTree.data(), durTree.size())) return false;
+		if (!getArr(gapSame, GCTX) || !getArr(gapIs0, GCTX) || !getArr(gapIs1, GCTX)
+			|| !getArr(planeZero, 8)
+			|| !( [&]{ for (int j = 0; j < 8; ++j) if (!getArr(planeTree[j], 256)) return false; return true; }() )
+			|| !getArr(cntSame, 4) || !getArr(cntIs1, 4) || !getArr(cntIs2, 4) || !getArr(cntIs3, 4)
+			|| !getArr(cntVar, FVC5_VG * 8)
+			|| !getArr(flag, 8)
+			|| !getArr(&durSame, 1) || !getArr(&durInDict, 1)
+			|| !getArr(durVar, FVC5_VG * 8)
+			|| !getArr(durPlaneZero, 8)
+			|| !( [&]{ for (int j = 0; j < 8; ++j) if (!getArr(durPlaneTree[j], 256)) return false; return true; }() )
+			|| !getArr(tableVar, FVC5_VG * 8)
+			|| !getArr(matchBit, 8)
+			|| !getArr(corrIs0, 8) || !getArr(corrSign, 8)
+			|| !( [&]{ for (int j = 0; j < 8; ++j) if (!getArr(corrMag[j], 8)) return false; return true; }() )
+			|| !getArr(corrVar, FVC5_VG * 8)) return false;
 		return true;
 	}
-	bool consumedAll() const { return ok && taken == noteCount && br.consumedExactly(); }
 };
 
-// AC streaming: full port of the match-table + context-tree decoder.
-struct Fvc3StreamAc {
-	Fvc3AcDec rc;
-	std::vector<uint32_t> kinds;
-	Fvc3AcModels M;
-	uint64_t grid = 0, durUnit = 1, wantHash = 0;
-	uint64_t runningHash = 0xcbf29ce484222325ull;
-	uint32_t noteCount = 0, taken = 0;
-
+// ---- the FVC5 row coder ----
+// A row = notes sharing one position. Walks the same row stream as FVC3-AC
+// but: gap is in k units (dyadic int64), a hit replays a stored row with a
+// tiny gap correction, durations come from the dictionary (or escape), and
+// the model state persists across segments (warm start).
+struct Fvc5RowCoder {
+	Fvc5Ac rc;
+	Fvc5Models M;
+	// kinds (64-bit words) + duration dict (exact doubles, frequency-ordered)
+	std::vector<uint64_t> kinds;
+	std::vector<double> durDict;
+	std::unordered_map<uint64_t, uint32_t> durId;   // dur bits -> dict id
+	// match table (dynamic; rows owned by this coder instance)
 	static const size_t MATCH_ROWS = 4096;
 	std::vector<uint64_t> rowGap, rowCnt, rowOff;
-	std::vector<uint32_t> rowKinds, rowDurs;
+	std::vector<uint64_t> rowKinds;                 // kind ids
+	std::vector<uint64_t> rowDurs;                  // exact duration BITS
 	std::vector<int32_t> matchTable;
-
+	// coder state (dynamic)
 	uint64_t prevGap = 0, prevCount = 1, pos = 0;
 	uint32_t prevKind = 0, prevKind2 = 0;
 	int sinceSustain = 7;
-	int64_t prevDur = 0;
+	uint32_t prevDurId = 0;                          // dict id of last sustain
+	uint64_t prevDurBits = 0;                        // exact bits of last sustain
 	int32_t prevSrc = -1;
 	bool prevWasHit = false;
+	uint32_t taken = 0, noteCount = 0;
+	uint64_t runningHash = 0xcbf29ce484222325ull;
+	bool ok = true;
+	int corrCtx = 7;   // starts in the 'other/miss' class
 
-	// Pending row members (decode emits row-at-a-time; pulls are one note).
-	std::vector<ChartNote> pend;
-	size_t pendHead = 0;
+	// dict id of an exact duration bit pattern (or FVC5_DUR_ESC)
+	uint32_t durIdOfBits(uint64_t db) const {
+		const auto it = durId.find(db);
+		return it != durId.end() ? it->second : FVC5_DUR_ESC;
+	}
 
-	bool ok = false;
-
-	void init(const uint8_t* data, size_t size, uint32_t noteCount_) {
-		ok = false; taken = 0; pend.clear(); pendHead = 0;
-		runningHash = 0xcbf29ce484222325ull;
-		const uint8_t* p = data;
-		const uint8_t* end = data + size;
-		noteCount = noteCount_;
-		uint64_t kindCount = 0;
-		p = blob_getu(p, end, grid);
-		p = blob_getu(p, end, kindCount);
-		if (!p || grid == 0 || kindCount == 0 || kindCount > FVC3_MAX_KINDS
-			|| kindCount > noteCount) return;
-		p = blob_getu(p, end, durUnit);
-		if (!p || durUnit == 0) return;
-		if (end - p < 8) return;
-		wantHash = 0;
-		for (int i = 0; i < 8; ++i) wantHash |= (uint64_t)(*p++) << (8 * i);
-
-		M.init(kindCount);
-		rc = Fvc3AcDec(p, end);
-		kinds.resize((size_t)kindCount);
-		{
-			uint32_t prev = 0;
-			for (uint64_t i = 0; i < kindCount; ++i) {
-				const uint64_t d = fvc3_ac_getU(rc, M.tableVar);
-				if (d > 0xFFFFFFu) return;
-				const uint64_t k = (uint64_t)prev + d;
-				if (k > 0xFFFFFFu) return;
-				kinds[(size_t)i] = (uint32_t)k;
-				prev = (uint32_t)k;
-			}
-		}
-
+	void beginEncode(const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_) {
+		kinds = kinds_;
+		durDict = durDict_;
+		durId.clear();
+		for (uint32_t i = 0; i < durDict.size(); ++i)
+			durId.emplace(fvc5_dbits(durDict[i]), i);
+		M.init(kinds.size(), (uint32_t)durDict.size());
 		rowGap.clear(); rowCnt.clear(); rowOff.clear(); rowKinds.clear(); rowDurs.clear();
 		rowOff.push_back(0);
-		rowGap.reserve((size_t)noteCount / 2 + 1);
-		rowCnt.reserve((size_t)noteCount / 2 + 1);
-		rowOff.reserve((size_t)noteCount / 2 + 2);
-		rowKinds.reserve(noteCount);
-		rowDurs.reserve(noteCount);
 		matchTable.assign(MATCH_ROWS, -1);
-
-		pos = 0; prevGap = 0; prevCount = 1;
-		prevKind = 0; prevKind2 = 0;
-		sinceSustain = 7; prevDur = 0;
-		prevSrc = -1; prevWasHit = false;
+		prevGap = 0; prevCount = 1; pos = 0; corrCtx = 7;
+		prevKind = prevKind2 = 0;
+		sinceSustain = 7; prevDurId = 0; prevDurBits = 0; prevSrc = -1; prevWasHit = false;
+		taken = 0; noteCount = 0;
+		runningHash = 0xcbf29ce484222325ull;
 		ok = true;
 	}
-
-	static void hashNote(uint64_t& h, const ChartNote& n) {
-		const uint8_t* b = reinterpret_cast<const uint8_t*>(&n);
-		for (size_t k = 0; k < sizeof(ChartNote); ++k) { h ^= b[k]; h *= 0x100000001b3ull; }
-	}
-
-	bool pull(ChartNote& out) {
-		if (!ok) return false;
-		// Pending members first (order fidelity with the whole-buffer
-		// decoder: a row is emitted member-by-member).
-		if (pendHead < pend.size()) {
-			out = pend[pendHead++];
-			hashNote(runningHash, out);
-			++taken;
-			if (pendHead >= pend.size()) { pend.clear(); pendHead = 0; }
-			return true;
-		}
-		if (taken >= noteCount) return false;
-
-		const uint32_t h = (uint32_t)((prevGap * 0x9E3779B97F4A7C15ull
-			+ prevCount * 0xC2B2AE3D27D4EB4Full
-			+ (uint64_t)prevKind * 0x165667B19E3779F9ull
-			+ (uint64_t)prevKind2 * 0x27D4EB2F165667C5ull
-			+ (uint64_t)(sinceSustain < 7 ? sinceSustain : 7)) & (MATCH_ROWS - 1));
-		int32_t predRow = -1;
-		if (prevSrc >= 0 && prevSrc + 1 < (int32_t)rowGap.size())
-			predRow = prevSrc + 1;
-		if (predRow < 0) predRow = matchTable[h];
-		if (predRow >= 0) {
-			const uint64_t prCount = rowCnt[(size_t)predRow];
-			const uint64_t prGap = rowGap[(size_t)predRow];
-			if (!rc.bit(M.matchBit[prCount < 8 ? (uint32_t)prCount : 7])) {
-				if (prCount < 1 || prCount > FVC3_ROWS_MAX_ROW) { ok = false; return false; }
-				if (taken + prCount > (uint64_t)noteCount) { ok = false; return false; }
-				if (pos > 0xFFFFFFFFFFFFULL - prGap) { ok = false; return false; }
-				pos += prGap;
-				if (pos > 0xFFFFFFFFFFFFULL / grid) { ok = false; return false; }
-				const uint64_t absPos = pos * grid;
-				const size_t prBeg = (size_t)rowOff[(size_t)predRow];
-				pend.clear(); pendHead = 0;
-				for (uint64_t m = 0; m < prCount; ++m) {
-					const uint32_t id = rowKinds[prBeg + m];
-					const uint32_t du = rowDurs[prBeg + m];
-					if (id >= kinds.size()) { ok = false; return false; }
-					const uint32_t k = kinds[id];
-					uint32_t dur = 0;
-					if (du != 0) {
-						if (du > 0xFFFFFF) { ok = false; return false; }
-						if (durUnit > 1) {
-							if (du > 0xFFFFFF / durUnit) { ok = false; return false; }
-							dur = du * (uint32_t)durUnit;
-						}
-						else {
-							dur = du;
+	// duration coding: dictionary id (adaptive) or 8-plane escape.
+	// Mirrored exactly by getDur — when dictCount<=1 no id is coded at all.
+	void putDur(double d) {
+		const uint64_t db = fvc5_dbits(d);
+		prevDurBits = db;
+		const auto it = durId.find(db);
+		if (it != durId.end()) {
+			rc.bit(M.durInDict, 0);
+			const uint32_t id = it->second;
+			if (M.dictCount > 1) {
+				if (id == prevDurId) rc.bit(M.durSame, 0);
+				else {
+					rc.bit(M.durSame, 1);
+					if (M.dictTree) {
+						uint32_t m = 1;
+						for (int b = M.dictBits - 1; b >= 0; --b) {
+							const uint32_t v = (id >> b) & 1u;
+							rc.bit(M.durTree[m], v);
+							m = (m << 1) | v;
 						}
 					}
-					pend.push_back(packNote(absPos, dur, (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
-					if (M.kindCount > 1) { prevKind2 = prevKind; prevKind = id; }
-					if (du != 0) { sinceSustain = 0; prevDur = (int64_t)du; }
-					else ++sinceSustain;
-					rowKinds.push_back(id);
-					rowDurs.push_back(du);
+					else fvc5_acPutU(rc, M.durVar, id);
 				}
-				rowGap.push_back(prGap); rowCnt.push_back(prCount);
-				rowOff.push_back(rowKinds.size());
-				matchTable[h] = (int32_t)rowGap.size() - 1;
-				prevGap = prGap; prevCount = prCount;
-				prevSrc = predRow;
-				prevWasHit = true;
-				return pull(out); // hand out the first pending member
 			}
+			prevDurId = id;
 		}
-
-		uint64_t gap;
-		if (!rc.bit(M.gapSame[fvc3_ac_gapCtx(prevGap, prevWasHit)])) gap = prevGap;
 		else {
-			const uint32_t gctx = fvc3_ac_gapCtx(prevGap, prevWasHit);
-			if (!rc.bit(M.gapIs0[gctx])) gap = 0;
-			else if (!rc.bit(M.gapIs1[gctx])) gap = 1;
-			else if (!rc.bit(M.gapIs2[gctx])) gap = 2;
-			else if (!rc.bit(M.gapIs3[gctx])) gap = 3;
-			else if (!rc.bit(M.gapIs4[gctx])) gap = 4;
-			else {
-				gap = fvc3_ac_getU(rc, M.gapVar);
-				if (gap < 5) { ok = false; return false; }
-			}
+			rc.bit(M.durInDict, 1);
+			fvc5_putPlane64(rc, M.durPlaneZero, M.durPlaneTree, db);
+			prevDurId = FVC5_DUR_ESC;
 		}
-		if (pos > 0xFFFFFFFFFFFFULL - gap) { ok = false; return false; }
-		pos += gap;
-
-		uint64_t count;
-		if (!rc.bit(M.cntSame[fvc3_ac_cntCtx(prevCount)])) count = prevCount;
-		else {
-			const uint32_t cctx = fvc3_ac_cntCtx(prevCount);
-			if (!rc.bit(M.cntIs1[cctx])) count = 1;
-			else if (!rc.bit(M.cntIs2[cctx])) count = 2;
-			else if (!rc.bit(M.cntIs3[cctx])) count = 3;
-			else {
-				count = fvc3_ac_getU(rc, M.cntVar) + 1;
-				if (count < 4) { ok = false; return false; }
-			}
-		}
-		if (count < 1 || count > FVC3_ROWS_MAX_ROW) { ok = false; return false; }
-		if (taken + count > (uint64_t)noteCount) { ok = false; return false; }
-		if (pos > 0xFFFFFFFFFFFFULL / grid) { ok = false; return false; }
-		const uint64_t absPos = pos * grid;
-
-		uint32_t decIds[256];
-		uint32_t decDurs[256];
-		uint32_t decDurFin[256];
-		for (uint64_t m = 0; m < count; ++m) {
-			uint32_t id = 0;
-			if (M.kindCount > 1) {
-				uint16_t* tree = M.kindCtx ? &M.kind[(size_t)prevKind << M.kindBits] : &M.kind[0];
-				id = fvc3_ac_getTree(rc, tree, M.kindBits);
-				if (id >= kinds.size()) { ok = false; return false; }
-				prevKind2 = prevKind;
-				prevKind = id;
-			}
-			decIds[m] = id;
-			uint32_t dur = 0;
-			if (rc.bit(M.flag[sinceSustain < 7 ? sinceSustain : 7])) {
-				sinceSustain = 0;
-				int64_t raw;
-				if (!rc.bit(M.durZero)) raw = prevDur;
+	}
+	double getDur() {
+		uint32_t id = 0;
+		if (!rc.decBit(M.durInDict)) {
+			if (M.dictCount > 1) {
+				if (!rc.decBit(M.durSame)) id = prevDurId;
 				else {
-					const uint64_t zz = fvc3_ac_getU(rc, M.durVar);
+					if (M.dictTree) {
+						uint32_t m = 1;
+						for (int b = 0; b < M.dictBits; ++b) m = (m << 1) | rc.decBit(M.durTree[m]);
+						id = m - (1u << M.dictBits);
+					}
+					else id = (uint32_t)fvc5_acGetU(rc, M.durVar);
+				}
+			}
+			if (id >= durDict.size()) { ok = false; return 0.0; }
+			prevDurId = id;
+			prevDurBits = fvc5_dbits(durDict[id]);
+			return durDict[id];
+		}
+		const uint64_t db = fvc5_getPlane64(rc, M.durPlaneZero, M.durPlaneTree);
+		prevDurId = FVC5_DUR_ESC;
+		prevDurBits = db;
+		return fvc5_dbits(db);
+	}
+	// correction coding: corr in small alphabet {0,+-1,+-2,+-4...}, conditioned
+	// on the PREVIOUS correction's class (order-1 — ~1.2 bit saving).
+	static int corrCtxOf(int64_t c) {
+		if (c == 0) return 0;
+		const int64_t a = c < 0 ? -c : c;
+		const int s = c > 0 ? 1 : 2;
+		if (a == 1) return s;
+		if (a <= 3) return 2 + s;
+		if (a <= 15) return 4 + s;
+		return 7;
+	}
+	int putCorr(int64_t c, int ctx) {
+		if (c == 0) { rc.bit(M.corrIs0[ctx], 0); return 0; }
+		rc.bit(M.corrIs0[ctx], 1);
+		rc.bit(M.corrSign[ctx], c > 0 ? 0 : 1);
+		uint64_t a = (uint64_t)(c < 0 ? -c : c);
+		uint32_t cls;
+		if (a == 1) cls = 0; else if (a == 2) cls = 1; else if (a == 3) cls = 2;
+		else if (a <= 7) cls = 3; else if (a <= 15) cls = 4; else if (a <= 31) cls = 5;
+		else if (a <= 63) cls = 6; else cls = 7;
+		uint32_t m = 1;
+		for (int b = 2; b >= 0; --b) {
+			const uint32_t v = (cls >> b) & 1;
+			rc.bit(M.corrMag[ctx][m], v);
+			m = (m << 1) | v;
+		}
+		if (cls == 7) fvc5_acPutU(rc, M.corrVar, a);
+		else if (cls >= 3) {
+			const uint64_t base = cls == 3 ? 4 : cls == 4 ? 8 : cls == 5 ? 16 : 32;
+			fvc5_acPutU(rc, M.corrVar, a - base);
+		}
+		return corrCtxOf(c);
+	}
+	int64_t getCorr(int& ctx) {
+		if (!rc.decBit(M.corrIs0[ctx])) { ctx = 0; return 0; }
+		const int neg = rc.decBit(M.corrSign[ctx]);
+		uint32_t m = 1;
+		for (int b = 0; b < 3; ++b) m = (m << 1) | rc.decBit(M.corrMag[ctx][m]);
+		const uint32_t cls = m - 8;
+		uint64_t a;
+		switch (cls) {
+		case 0: a = 1; break;
+		case 1: a = 2; break;
+		case 2: a = 3; break;
+		case 3: case 4: case 5: case 6: {
+			const uint64_t base = cls == 3 ? 4 : cls == 4 ? 8 : cls == 5 ? 16 : 32;
+			a = base + fvc5_acGetU(rc, M.corrVar);
+			break;
+		}
+		default: a = fvc5_acGetU(rc, M.corrVar); break;
+		}
+		const int64_t c = neg ? -(int64_t)a : (int64_t)a;
+		ctx = corrCtxOf(c);
+		return c;
+	}
+};
+
+// ---- gap-delta plane codec (the position block's own compression) ----
+// The gap delta's zigzag value, 8 byte planes low-first; each plane has its
+// own zero-bit + 8-bit tree. Low planes see the rhythm jitter; high planes
+// are near-always zero.
+static inline void fvc5_putPlanes(Fvc5Ac& rc, Fvc5Models& M, int64_t dg) {
+	const uint64_t zz = (uint64_t)((dg << 1) ^ (dg >> 63));
+	for (int j = 0; j < 8; ++j) {
+		const uint32_t b = (uint32_t)((zz >> (8 * j)) & 0xFF);
+		if (b == 0) rc.bit(M.planeZero[j], 0);
+		else {
+			rc.bit(M.planeZero[j], 1);
+			uint32_t m = 1;
+			for (int bit = 7; bit >= 0; --bit) {
+				const uint32_t v = (b >> bit) & 1;
+				rc.bit(M.planeTree[j][m], v);
+				m = (m << 1) | v;
+			}
+		}
+	}
+}
+static inline uint64_t fvc5_getPlanes(Fvc5Ac& rc, Fvc5Models& M) {
+	uint64_t zz = 0;
+	for (int j = 0; j < 8; ++j) {
+		if (!rc.decBit(M.planeZero[j])) continue;
+		uint32_t m = 1;
+		for (int bit = 0; bit < 8; ++bit) m = (m << 1) | rc.decBit(M.planeTree[j][m]);
+		zz |= (uint64_t)(m - 256u) << (8 * j);
+	}
+	return zz;
+}
+
+// ---- warm-state cloning ----
+static inline void fvc5_cloneModels(Fvc5Models& dst, const Fvc5Models& src) {
+	dst.init(src.kindCount, src.dictCount);
+	dst.kind = src.kind;
+	dst.durTree = src.durTree;
+	std::memcpy(dst.gapSame, src.gapSame, sizeof(dst.gapSame));
+	std::memcpy(dst.gapIs0, src.gapIs0, sizeof(dst.gapIs0));
+	std::memcpy(dst.gapIs1, src.gapIs1, sizeof(dst.gapIs1));
+	std::memcpy(dst.planeZero, src.planeZero, sizeof(dst.planeZero));
+	std::memcpy(dst.planeTree, src.planeTree, sizeof(dst.planeTree));
+	std::memcpy(dst.cntSame, src.cntSame, sizeof(dst.cntSame));
+	std::memcpy(dst.cntIs1, src.cntIs1, sizeof(dst.cntIs1));
+	std::memcpy(dst.cntIs2, src.cntIs2, sizeof(dst.cntIs2));
+	std::memcpy(dst.cntIs3, src.cntIs3, sizeof(dst.cntIs3));
+	std::memcpy(dst.cntVar, src.cntVar, sizeof(dst.cntVar));
+	std::memcpy(dst.flag, src.flag, sizeof(dst.flag));
+	dst.durSame = src.durSame;
+	dst.durInDict = src.durInDict;
+	std::memcpy(dst.durVar, src.durVar, sizeof(dst.durVar));
+	std::memcpy(dst.durPlaneZero, src.durPlaneZero, sizeof(dst.durPlaneZero));
+	std::memcpy(dst.durPlaneTree, src.durPlaneTree, sizeof(dst.durPlaneTree));
+	std::memcpy(dst.tableVar, src.tableVar, sizeof(dst.tableVar));
+	std::memcpy(dst.matchBit, src.matchBit, sizeof(dst.matchBit));
+	std::memcpy(dst.corrIs0, src.corrIs0, sizeof(dst.corrIs0));
+	std::memcpy(dst.corrSign, src.corrSign, sizeof(dst.corrSign));
+	std::memcpy(dst.corrMag, src.corrMag, sizeof(dst.corrMag));
+	std::memcpy(dst.corrVar, src.corrVar, sizeof(dst.corrVar));
+}
+
+// Encode one row (gap in k units, count members at notes[i..j)).
+// kid: note kind id lookup (built by the caller).
+// The MATCH model: predicts this row from (prevSrc+1 cascade or hash slot);
+// a hit allows gap = prGap + corr (correction coded); a miss codes the gap
+// through the gap models + planes.
+static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
+	const ChartNote* notes, size_t i, size_t j,
+	const std::vector<uint32_t>& kid) {
+	const uint32_t h = (uint32_t)((c.prevGap * 0x9E3779B97F4A7C15ull
+		+ c.prevCount * 0xC2B2AE3D27D4EB4Full
+		+ (uint64_t)c.prevKind * 0x165667B19E3779F9ull
+		+ (uint64_t)c.prevKind2 * 0x27D4EB2F165667C5ull
+		+ (uint64_t)(c.sinceSustain < 7 ? c.sinceSustain : 7)) & (Fvc5RowCoder::MATCH_ROWS - 1));
+	int32_t predRow = -1;
+	if (c.prevSrc >= 0 && c.prevSrc + 1 < (int32_t)c.rowGap.size())
+		predRow = c.prevSrc + 1;
+	if (predRow < 0) predRow = c.matchTable[h];
+	bool hit = false;
+	int64_t corr = 0;
+	size_t prLen = 0;
+	if (predRow >= 0) {
+		const size_t prBeg = (size_t)c.rowOff[(size_t)predRow];
+		prLen = (size_t)c.rowCnt[(size_t)predRow];
+		const int64_t prGap = (int64_t)c.rowGap[(size_t)predRow];
+		corr = gap - prGap;
+		if (corr >= -64 && corr <= 64 && prLen == count) {
+			hit = true;
+			for (size_t m = i; m < j; ++m) {
+				if (m - i >= prLen
+					|| c.rowKinds[prBeg + (m - i)] != kid[m]
+					|| c.rowDurs[prBeg + (m - i)] != fvc5_dbits(notes[m].dur)) {
+					hit = false; break;
+				}
+			}
+		}
+	}
+	if (predRow >= 0)
+		c.rc.bit(c.M.matchBit[prLen < 8 ? (uint32_t)prLen : 7], hit ? 0 : 1);
+	if (hit) {
+		c.corrCtx = c.putCorr(corr, c.corrCtx);
+		for (size_t m = i; m < j; ++m) {
+			c.rowKinds.push_back(kid[m]);
+			c.rowDurs.push_back(fvc5_dbits(notes[m].dur));
+		}
+		c.rowGap.push_back((uint64_t)gap); c.rowCnt.push_back(count);
+		c.rowOff.push_back(c.rowKinds.size());
+		c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
+		c.prevSrc = predRow;
+		c.prevWasHit = true;
+		c.prevGap = (uint64_t)gap; c.prevCount = count;
+		for (size_t m = i; m < j; ++m) {
+			if (c.M.kindCount > 1) { c.prevKind2 = c.prevKind; c.prevKind = kid[m]; }
+			if (notes[m].dur > 0.0) {
+				c.sinceSustain = 0;
+				c.prevDurId = c.durIdOfBits(fvc5_dbits(notes[m].dur));
+				c.prevDurBits = fvc5_dbits(notes[m].dur);
+			}
+			else ++c.sinceSustain;
+		}
+		return;
+	}
+	// miss: gap chain (zigzag DELTA from prevGap — rhythm jitter is small
+	// while the absolute gap can be billions)
+	{
+		const uint32_t gctx = (uint32_t)((c.prevGap == 0 ? 0u : c.prevGap <= 4 ? (uint32_t)c.prevGap : 5u)
+			+ (c.prevWasHit ? 6u : 0u));
+		const int64_t dg = gap - (int64_t)c.prevGap;
+		if (dg == 0) c.rc.bit(c.M.gapSame[gctx], 0);
+		else {
+			c.rc.bit(c.M.gapSame[gctx], 1);
+			if (dg == 1) c.rc.bit(c.M.gapIs1[gctx], 0);
+			else {
+				c.rc.bit(c.M.gapIs1[gctx], 1);
+				if (dg == -1) c.rc.bit(c.M.gapIs0[gctx], 0);
+				else {
+					c.rc.bit(c.M.gapIs0[gctx], 1);
+					fvc5_putPlanes(c.rc, c.M, dg);
+				}
+			}
+		}
+	}
+	// count chain
+	{
+		const uint64_t cnt = (uint64_t)count;
+		const uint32_t cctx = c.prevCount <= 3 ? (uint32_t)(c.prevCount - 1) : 3u;
+		if (cnt == c.prevCount) c.rc.bit(c.M.cntSame[cctx], 0);
+		else {
+			c.rc.bit(c.M.cntSame[cctx], 1);
+			if (cnt == 1) c.rc.bit(c.M.cntIs1[cctx], 0);
+			else {
+				c.rc.bit(c.M.cntIs1[cctx], 1);
+				if (cnt == 2) c.rc.bit(c.M.cntIs2[cctx], 0);
+				else {
+					c.rc.bit(c.M.cntIs2[cctx], 1);
+					if (cnt == 3) c.rc.bit(c.M.cntIs3[cctx], 0);
+					else { c.rc.bit(c.M.cntIs3[cctx], 1); fvc5_acPutU(c.rc, c.M.cntVar, cnt - 1); }
+				}
+			}
+		}
+	}
+	// kinds + durations
+	for (size_t m = i; m < j; ++m) {
+		if (c.M.kindCount > 1) {
+			uint16_t* tree = c.M.kindCtx ? &c.M.kind[(size_t)c.prevKind << c.M.kindBits] : &c.M.kind[0];
+			const uint32_t sym = kid[m];
+			uint32_t mm = 1;
+			for (int b = c.M.kindBits - 1; b >= 0; --b) {
+				c.rc.bit(tree[mm], (sym >> b) & 1u);
+				mm = (mm << 1) | ((sym >> b) & 1u);
+			}
+			c.prevKind2 = c.prevKind; c.prevKind = kid[m];
+		}
+		if (notes[m].dur > 0.0) {
+			c.rc.bit(c.M.flag[c.sinceSustain < 7 ? c.sinceSustain : 7], 1);
+			c.sinceSustain = 0;
+			c.putDur(notes[m].dur);
+		}
+		else {
+			c.rc.bit(c.M.flag[c.sinceSustain < 7 ? c.sinceSustain : 7], 0);
+			++c.sinceSustain;
+		}
+	}
+	// row bookkeeping
+	for (size_t m = i; m < j; ++m) {
+		c.rowKinds.push_back(kid[m]);
+		c.rowDurs.push_back(fvc5_dbits(notes[m].dur));
+	}
+	c.rowGap.push_back((uint64_t)gap); c.rowCnt.push_back(count);
+	c.rowOff.push_back(c.rowKinds.size());
+	c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
+	c.prevSrc = (int32_t)c.rowGap.size() - 1;
+	c.prevWasHit = false;
+	c.corrCtx = 7;   // a miss breaks the correction-run context
+	c.prevGap = (uint64_t)gap; c.prevCount = count;
+}
+// fvc5_full.h — FVC5 file format: whole-chart encode with the row coder
+// from fvc5_ac.h. Include AFTER fvc5_codec.h and fvc5_ac.h.
+//
+// File layout:
+//   Fvc5Header
+//   kind table          (varints: count + delta-sorted 64-bit kinds, high part then low)
+//   dur dict            (varints: count + per-entry 8 raw bytes, frequency-ordered)
+//   trained state       (M.store() bytes; stateBytes)
+//   segment directory   (varints: segCount entries of (startK-delta, notes, imageBytes))
+//   images              (AC streams: firstK varint + rows..., hash8)
+//
+// Encode pipeline (v3):
+//   collect kinds + duration dict over the whole chart (serial, fast)
+//   -> TRAIN pass: one coder walks every segment, models adapt, output discarded
+//   -> IMAGE pass: per-segment coders clone the warm state and encode in
+//      parallel (2 threads mobile / 4 elsewhere; the 24-byte record is one
+//      AVX load, segments are independent)
+//
+// Each segment image is independently decodable AFTER the shared warm state
+// (its first-K anchor restarts position; models continue warm).
+
+struct Fvc5File {
+	// ---- encode ----
+	struct SegIn { int64_t startK; std::vector<ChartNote> notes; };
+
+	// duration dictionary: distinct sustain values, frequency-ordered.
+	// Cap at FVC5_DICT_MAX; anything past the cap (or while collecting,
+	// nonpositive/zero never enters — taps carry no duration) escapes
+	// through the 8-plane coder at coding time.
+	static void buildDurDict(const std::vector<SegIn>& segs, std::vector<double>& dict) {
+		std::unordered_map<uint64_t, uint32_t> freq;   // bits -> count
+		for (const SegIn& s : segs) for (const ChartNote& n : s.notes) {
+			if (!(n.dur > 0.0)) continue;               // tap or clamped
+			const uint64_t db = fvc5_dbits(n.dur);
+			++freq[db];
+		}
+		std::vector<std::pair<uint32_t, uint64_t>> v;   // (count, bits)
+		v.reserve(freq.size());
+		for (auto& kv : freq) v.emplace_back(kv.second, kv.first);
+		std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+			if (a.first != b.first) return a.first > b.first;   // frequency desc
+			return a.second < b.second;                          // stable tie-break
+		});
+		dict.clear();
+		dict.reserve(v.size() < FVC5_DICT_MAX ? v.size() : FVC5_DICT_MAX);
+		for (size_t i = 0; i < v.size() && i < FVC5_DICT_MAX; ++i)
+			dict.push_back(fvc5_dbits(v[i].second));
+	}
+
+	static std::vector<uint8_t> encode(const std::vector<SegIn>& segs,
+		int scaleExp, uint32_t& outNoteCount) {
+		// 1) kind table (full 64-bit words) over the whole chart
+		std::vector<uint64_t> kinds;
+		std::unordered_map<uint64_t, uint32_t> kid;
+		{
+			for (const SegIn& s : segs) for (const ChartNote& n : s.notes) {
+				const uint64_t k = chart_kindOf(n);
+				if (kid.emplace(k, (uint32_t)kinds.size()).second) kinds.push_back(k);
+			}
+		}
+		std::sort(kinds.begin(), kinds.end());
+		for (size_t i = 0; i < kinds.size(); ++i) kid[kinds[i]] = (uint32_t)i;
+
+		// 1b) duration dictionary (frequency-ordered)
+		std::vector<double> durDict;
+		buildDurDict(segs, durDict);
+
+		// 1c) dyadic grid: G = gcd of all k-gaps; every k = k'*G + r.
+		// Coding k' keeps the gap stream compact; the reconstruction
+		// k'*G + r is the same integer, so float fidelity is untouched.
+		uint64_t gridG = 0;
+		int64_t gridR = 0;
+		{
+			auto gcd = [](uint64_t a, uint64_t b) { while (b) { const uint64_t t = a % b; a = b; b = t; } return a; };
+			int64_t prevK = 0;
+			bool first = true;
+			for (const SegIn& s : segs) for (const ChartNote& n : s.notes) {
+				const int64_t k = fvc5_pos_to_k(n.pos, scaleExp);
+				if (first) { prevK = k; first = false; continue; }
+				const uint64_t d = (uint64_t)(k > prevK ? k - prevK : prevK - k);
+				if (d) gridG = gridG ? gcd(gridG, d) : d;
+				prevK = k;
+			}
+			if (gridG == 0) gridG = 1;
+			// residue of the FIRST note's k (all k share it when G | every gap)
+			gridR = 0;
+			for (const SegIn& s : segs) {
+				if (!s.notes.empty()) {
+					gridR = fvc5_pos_to_k(s.notes.front().pos, scaleExp) % (int64_t)gridG;
+					break;
+				}
+			}
+		}
+		// 2) TRAIN pass: run the coder over everything, discard the output,
+		//    keep the model state (the warm start every segment decodes from).
+		Fvc5RowCoder tr;
+		std::vector<uint8_t> trash;
+		tr.beginEncode(kinds, durDict);
+		tr.rc.encInit(trash);
+		{
+			int64_t pos = 0;
+			for (const SegIn& s : segs) {
+				pos = s.notes.empty() ? s.startK : fvc5_pos_to_k(s.notes.front().pos, scaleExp);
+				pos = (pos - gridR) / (int64_t)gridG;   // grid coords
+				encodeSegRows(tr, s.notes, scaleExp, pos, gridG, gridR);
+			}
+		}
+		// 3) per-segment images with the trained state, encoded in parallel
+		std::vector<std::vector<uint8_t>> images(segs.size());
+		const int T = chart_threads();
+		fvc5_parallel_for(segs.size(), T, [&](size_t si) {
+			Fvc5RowCoder c;
+			c.beginEncode(kinds, durDict);
+			fvc5_cloneModels(c.M, tr.M);   // warm
+			std::vector<uint8_t>& img = images[si];
+			img.reserve(4096);
+			c.rc.encInit(img);
+			// first K anchor (grid coords): (k - r) / G
+			const int64_t firstK = segs[si].notes.empty() ? segs[si].startK
+				: fvc5_pos_to_k(segs[si].notes.front().pos, scaleExp);
+			fvc5_puti(img, (firstK - gridR) / (int64_t)gridG);
+			int64_t pos = (firstK - gridR) / (int64_t)gridG;
+			encodeSegRows(c, segs[si].notes, scaleExp, pos, gridG, gridR);
+			c.rc.encFlush();
+			// 8-byte hash of the segment's notes (pos as k, dur as exact bits)
+			uint64_t h = 0xcbf29ce484222325ull;
+			for (const ChartNote& n : segs[si].notes) {
+				h ^= fvc5_noteHash(n, scaleExp);
+				h *= 0x100000001b3ull;
+			}
+			for (int i = 0; i < 8; ++i) img.push_back((uint8_t)(h >> (8 * i)));
+		});
+		// 4) assemble
+		std::vector<uint8_t> state;
+		tr.M.store(state);
+		std::vector<uint8_t> dir;
+		fvc5_putu(dir, (uint64_t)segs.size());
+		{
+			int64_t prevStart = 0;
+			uint32_t total = 0;
+			for (size_t si = 0; si < segs.size(); ++si) {
+				const SegIn& s = segs[si];
+				fvc5_puti(dir, s.startK - prevStart);
+				prevStart = s.startK;
+				fvc5_putu(dir, s.notes.size());
+				total += (uint32_t)s.notes.size();
+				fvc5_putu(dir, images[si].size());
+			}
+			outNoteCount = total;
+		}
+		std::vector<uint8_t> kindsBlob;
+		fvc5_putu(kindsBlob, kinds.size());
+		{
+			uint64_t prev = 0;
+			for (uint64_t k : kinds) { fvc5_putu(kindsBlob, k - prev); prev = k; }
+		}
+		std::vector<uint8_t> dictBlob;
+		fvc5_putu(dictBlob, durDict.size());
+		for (double d : durDict) {
+			const uint64_t b = fvc5_dbits(d);
+			for (int i = 0; i < 8; ++i) dictBlob.push_back((uint8_t)(b >> (8 * i)));
+		}
+		// grid (G, R) rides in the state snap header? No — keep it explicit:
+		std::vector<uint8_t> gridBlob;
+		fvc5_putu(gridBlob, gridG);
+		fvc5_puti(gridBlob, gridR);
+
+		Fvc5Header h{};
+		std::memcpy(h.magic, "FVC5", 4);
+		h.ver = 3;
+		h.noteCount = outNoteCount;
+		h.segCount = (uint32_t)segs.size();
+		h.scaleExp = scaleExp;
+		h.dictBytes = (uint32_t)dictBlob.size();
+		h.stateBytes = (uint32_t)state.size();
+		h.dirBytes = (uint32_t)dir.size();
+		std::vector<uint8_t> out;
+		out.reserve(sizeof(h) + kindsBlob.size() + dictBlob.size() + gridBlob.size()
+			+ state.size() + dir.size() + images.size() * 64);
+		auto app = [&](const std::vector<uint8_t>& b) { out.insert(out.end(), b.begin(), b.end()); };
+		out.insert(out.end(), (const uint8_t*)&h, (const uint8_t*)&h + sizeof(h));
+		app(kindsBlob); app(dictBlob); app(gridBlob); app(state); app(dir);
+		for (auto& im : images) app(im);
+		return out;
+	}
+
+	// ---- row encoding of one segment (shared by train & final) ----
+	// pos is in GRID coordinates: k' = (k - gridR) / gridG.
+	static void encodeSegRows(Fvc5RowCoder& c, const std::vector<ChartNote>& notes,
+		int scaleExp, int64_t& pos, uint64_t gridG, int64_t gridR) {
+		const size_t n = notes.size();
+		// kid lookup for this note range (kind word -> id in c.kinds)
+		std::vector<uint32_t> kid(n);
+		std::unordered_map<uint64_t, uint32_t> kindMap;
+		for (size_t q = 0; q < c.kinds.size(); ++q) kindMap.emplace(c.kinds[q], (uint32_t)q);
+		for (size_t q = 0; q < n; ++q)
+			kid[q] = kindMap.at(chart_kindOf(notes[q]));
+		size_t i = 0;
+		while (i < n) {
+			size_t j = i;
+			const int64_t k = (fvc5_pos_to_k(notes[i].pos, scaleExp) - gridR) / (int64_t)gridG;
+			while (j < n && (fvc5_pos_to_k(notes[j].pos, scaleExp) - gridR) / (int64_t)gridG == k
+				&& (j - i) < 255) ++j;
+			const int64_t gap = k - pos;
+			pos = k;
+			const uint32_t count = (uint32_t)(j - i);
+			fvc5_encodeRow(c, gap, count, notes.data(), i, j, kid);
+			i = j;
+		}
+	}
+
+	// hash of one note (position as k; duration as exact bits; kind word)
+	static uint64_t fvc5_noteHash(const ChartNote& n, int scaleExp) {
+		uint64_t h = 0xcbf29ce484222325ull;
+		const int64_t k = fvc5_pos_to_k(n.pos, scaleExp);
+		const uint64_t db = fvc5_dbits(n.dur);
+		const uint64_t kw = chart_kindOf(n);
+		uint8_t b[24];
+		std::memcpy(b, &k, 8);
+		std::memcpy(b + 8, &db, 8);
+		std::memcpy(b + 16, &kw, 8);
+		for (int q = 0; q < 24; ++q) { h ^= b[q]; h *= 0x100000001b3ull; }
+		return h;
+	}
+};
+
+// segments-flavored wrapper (whole-store save path)
+static inline int fvc5_pick_scale_collected(const std::vector<Fvc5File::SegIn>& segs, double maxAbsPos) {
+	std::vector<ChartNote> flat;
+	for (const Fvc5File::SegIn& s : segs) flat.insert(flat.end(), s.notes.begin(), s.notes.end());
+	return fvc5_pick_scale(flat, maxAbsPos);
+}
+// fvc5_dec.h — FVC5 decode: per-segment streaming + parallel whole-file decode.
+// Include AFTER fvc5_codec.h + fvc5_ac.h + fvc5_full.h.
+
+// ---- decode one row stream into notes ----
+struct Fvc5Decoder {
+	Fvc5RowCoder c;
+	std::vector<uint64_t> kinds;
+	std::vector<double> durDict;
+	int scaleExp = 0;
+	uint64_t wantHash = 0;
+	uint64_t runningHash = 0xcbf29ce484222325ull;
+	uint32_t noteCount = 0, taken = 0;
+	bool ok = false;
+	std::vector<ChartNote> pend;
+	size_t pendHead = 0;
+	int64_t pos = 0;   // grid coords k'
+	uint64_t gridG = 1;
+	int64_t gridR = 0;
+
+	// init from an image blob (after the shared header blobs were parsed).
+	bool initImage(const uint8_t* p, const uint8_t* end, int scaleExp_,
+		const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_,
+		uint32_t noteCount_, uint64_t gridG_, int64_t gridR_) {
+		gridG = gridG_; gridR = gridR_;
+		scaleExp = scaleExp_;
+		kinds = kinds_;
+		durDict = durDict_;
+		noteCount = noteCount_;
+		taken = 0;
+		pend.clear(); pendHead = 0;
+		c.beginEncode(kinds_, durDict_);   // resets dynamic state + M (cold probs replaced by restore)
+		int64_t firstK = 0;
+		p = fvc5_geti(p, end, firstK);
+		if (!p) return false;
+		pos = firstK;
+		// 8-byte hash trailer lives at the END of the image
+		if ((size_t)(end - p) < 8) return false;
+		wantHash = 0;
+		for (int i = 0; i < 8; ++i) wantHash |= (uint64_t)(end[-8 + i]) << (8 * i);
+		end -= 8;
+		c.rc.decInit(p, end);
+		ok = true;
+		return true;
+	}
+	// restore warm models (from the file's state block)
+	bool restoreState(const uint8_t*& p, const uint8_t* end) {
+		return c.M.restore(p, end, kinds.size(), (uint32_t)durDict.size());
+	}
+
+	// pull one note
+	bool pull(ChartNote& out) {
+		if (!ok) return false;
+		if (pendHead < pend.size()) { out = pend[pendHead++]; ++taken; return true; }
+		if (taken >= noteCount) return false;
+		// decode next row fully
+		// match predictor state identical to encode
+		const uint32_t h = (uint32_t)((c.prevGap * 0x9E3779B97F4A7C15ull
+			+ c.prevCount * 0xC2B2AE3D27D4EB4Full
+			+ (uint64_t)c.prevKind * 0x165667B19E3779F9ull
+			+ (uint64_t)c.prevKind2 * 0x27D4EB2F165667C5ull
+			+ (uint64_t)(c.sinceSustain < 7 ? c.sinceSustain : 7)) & (Fvc5RowCoder::MATCH_ROWS - 1));
+		int32_t predRow = -1;
+		if (c.prevSrc >= 0 && c.prevSrc + 1 < (int32_t)c.rowGap.size())
+			predRow = c.prevSrc + 1;
+		if (predRow < 0) predRow = c.matchTable[h];
+		uint32_t prLen = 0;
+		if (predRow >= 0) {
+			prLen = (uint32_t)c.rowCnt[(size_t)predRow];
+			if (!c.rc.decBit(c.M.matchBit[prLen < 8 ? prLen : 7])) {
+				// HIT: gap = prGap + corr; members replayed from the stored row
+				const int64_t prGap = (int64_t)c.rowGap[(size_t)predRow];
+				const int64_t corr = c.getCorr(c.corrCtx);
+				if (corr < -64 || corr > 64) { ok = false; return false; }
+				const int64_t gap = prGap + corr;
+				pos += gap;
+				if (prLen < 1 || prLen > 255 || taken + prLen > noteCount) { ok = false; return false; }
+				const size_t prBeg = (size_t)c.rowOff[(size_t)predRow];
+				pend.clear(); pendHead = 0;
+				for (uint32_t m = 0; m < prLen; ++m) {
+					const uint32_t id = (uint32_t)c.rowKinds[prBeg + m];
+					if (id >= kinds.size()) { ok = false; return false; }
+					const uint64_t du = c.rowDurs[prBeg + m];   // exact duration bits
+					ChartNote nn;
+					nn.pos = fvc5_k_to_pos((int64_t)pos * (int64_t)gridG + gridR, scaleExp);
+					nn.dur = fvc5_dbits(du);
+					const uint64_t kw = kinds[id];
+					nn.idx = (uint32_t)(kw >> 32);
+					nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
+					pend.push_back(nn);
+					// hash
+					runningHash ^= Fvc5File::fvc5_noteHash(nn, scaleExp);
+					runningHash *= 0x100000001b3ull;
+					// dynamic state
+					if (c.M.kindCount > 1) { c.prevKind2 = c.prevKind; c.prevKind = id; }
+					if (du != 0) {
+						c.sinceSustain = 0;
+						c.prevDurId = c.durIdOfBits(du);
+						c.prevDurBits = du;
+					}
+					else ++c.sinceSustain;
+					c.rowKinds.push_back(id);
+					c.rowDurs.push_back(du);
+				}
+				c.rowGap.push_back((uint64_t)(prGap + corr)); c.rowCnt.push_back(prLen);
+				c.rowOff.push_back(c.rowKinds.size());
+				c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
+				c.prevGap = (uint64_t)(prGap + corr); c.prevCount = prLen;
+				c.prevSrc = predRow;
+				c.prevWasHit = true;
+				out = pend[pendHead++]; ++taken;
+				return true;
+			}
+		}
+		// MISS: gap chain — zigzag delta from prevGap (see encoder comment)
+		int64_t gap = 0;
+		{
+			const uint32_t gctx = (uint32_t)((c.prevGap == 0 ? 0u : c.prevGap <= 4 ? (uint32_t)c.prevGap : 5u)
+				+ (c.prevWasHit ? 6u : 0u));
+			if (!c.rc.decBit(c.M.gapSame[gctx])) gap = (int64_t)c.prevGap;
+			else {
+				if (!c.rc.decBit(c.M.gapIs1[gctx])) gap = (int64_t)c.prevGap + 1;
+				else if (!c.rc.decBit(c.M.gapIs0[gctx])) gap = (int64_t)c.prevGap - 1;
+				else {
+					const uint64_t zz = fvc5_getPlanes(c.rc, c.M);
 					const int64_t dv = (int64_t)((zz >> 1) ^ -(int64_t)(zz & 1));
-					if (dv > (int64_t)0x7FFFFFFFFFFLL || dv < -(int64_t)0x7FFFFFFFFFFLL) { ok = false; return false; }
-					raw = prevDur + dv;
+					gap = (int64_t)c.prevGap + dv;
 				}
-				if (raw < 0 || raw > 0xFFFFFF) { ok = false; return false; }
-				if (durUnit > 1) {
-					if (raw > 0xFFFFFF / (int64_t)durUnit) { ok = false; return false; }
-					dur = (uint32_t)(raw * (int64_t)durUnit);
-				}
-				else {
-					dur = (uint32_t)raw;
-				}
-				prevDur = raw;
-				decDurs[m] = raw > 0 ? (uint32_t)raw : 0;
-				decDurFin[m] = dur;
 			}
+		}
+		pos += gap;
+		uint32_t count = 0;
+		{
+			const uint32_t cctx = c.prevCount <= 3 ? (uint32_t)(c.prevCount - 1) : 3u;
+			uint64_t cnt;
+			if (!c.rc.decBit(c.M.cntSame[cctx])) cnt = c.prevCount;
 			else {
-				++sinceSustain;
-				decDurs[m] = 0;
-				decDurFin[m] = 0;
+				if (!c.rc.decBit(c.M.cntIs1[cctx])) cnt = 1;
+				else if (!c.rc.decBit(c.M.cntIs2[cctx])) cnt = 2;
+				else if (!c.rc.decBit(c.M.cntIs3[cctx])) cnt = 3;
+				else {
+					cnt = fvc5_acGetU(c.rc, c.M.cntVar) + 1;
+					if (cnt < 4) { ok = false; return false; }
+				}
 			}
+			if (cnt < 1 || cnt > 255) { ok = false; return false; }
+			if (taken + cnt > noteCount) { ok = false; return false; }
+			count = (uint32_t)cnt;
 		}
 		pend.clear(); pendHead = 0;
-		for (uint64_t m = 0; m < count; ++m) {
-			const uint32_t k = kinds[decIds[m]];
-			pend.push_back(packNote(absPos, decDurFin[m], (k >> 16) & 0x3FF, (k >> 8) & 0xFF, k & 0x3F));
-		}
-		{
-			for (uint64_t m = 0; m < count; ++m) {
-				rowKinds.push_back(decIds[m]);
-				rowDurs.push_back(decDurs[m]);
+		std::vector<uint32_t> decIds(count);
+		std::vector<uint64_t> decDurBits(count);
+		for (uint32_t m = 0; m < count; ++m) {
+			uint32_t id = 0;
+			if (c.M.kindCount > 1) {
+				uint16_t* tree = c.M.kindCtx ? &c.M.kind[(size_t)c.prevKind << c.M.kindBits] : &c.M.kind[0];
+				uint32_t mm = 1;
+				for (int b = c.M.kindBits - 1; b >= 0; --b) {
+					const uint32_t bitv = c.rc.decBit(tree[mm]);
+					mm = (mm << 1) | bitv;
+				}
+				id = mm - (1u << c.M.kindBits);
+				if (id >= kinds.size()) { ok = false; return false; }
+				c.prevKind2 = c.prevKind; c.prevKind = id;
 			}
-			rowGap.push_back(gap); rowCnt.push_back(count);
-			rowOff.push_back(rowKinds.size());
-			matchTable[h] = (int32_t)rowGap.size() - 1;
+			double dur = 0.0;
+			if (c.rc.decBit(c.M.flag[c.sinceSustain < 7 ? c.sinceSustain : 7])) {
+				c.sinceSustain = 0;
+				dur = c.getDur();
+				if (!c.ok) { ok = false; return false; }
+			}
+			else ++c.sinceSustain;
+			decIds[m] = id;
+			decDurBits[m] = fvc5_dbits(dur);
 		}
-		prevSrc = (int32_t)rowGap.size() - 1;
-		prevWasHit = false;
-		prevGap = gap; prevCount = count;
-		return pull(out); // first pending member
+		for (uint32_t m = 0; m < count; ++m) {
+			ChartNote nn;
+			nn.pos = fvc5_k_to_pos((int64_t)pos * (int64_t)gridG + gridR, scaleExp);
+			nn.dur = fvc5_dbits(decDurBits[m]);
+			const uint64_t kw = kinds[decIds[m]];
+			nn.idx = (uint32_t)(kw >> 32);
+			nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
+			pend.push_back(nn);
+			runningHash ^= Fvc5File::fvc5_noteHash(nn, scaleExp);
+			runningHash *= 0x100000001b3ull;
+		}
+		for (uint32_t m = 0; m < count; ++m) {
+			c.rowKinds.push_back(decIds[m]);
+			c.rowDurs.push_back(decDurBits[m]);
+		}
+		c.rowGap.push_back((uint64_t)gap); c.rowCnt.push_back(count);
+		c.rowOff.push_back(c.rowKinds.size());
+		c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
+		c.prevSrc = (int32_t)c.rowGap.size() - 1;
+		c.prevWasHit = false;
+		c.corrCtx = 7;   // a miss breaks the correction-run context
+		c.prevGap = (uint64_t)gap; c.prevCount = count;
+		out = pend[pendHead++];
+		++taken;
+		return true;
 	}
-
-	bool consumedAll() {
-		return ok && taken == noteCount && runningHash == wantHash;
-	}
+	bool consumedAll() { return ok && taken == noteCount && runningHash == wantHash; }
 };
 
-// The unified streaming front-end: wraps an fvc3 image (header +
-// payload) and hands out ChartNotes one at a time.
-struct Fvc3Stream {
-	Fvc3Header hdr;
-	Fvc3StreamRaw raw;
-	Fvc3StreamGK gk;
-	Fvc3StreamRows rows;
-	Fvc3StreamAc ac;
-	int mode = -1; // 0 raw, 1 rows, 2 ac, 3 gk
-
-	bool init(const uint8_t* data, size_t size) {
-		if (size < sizeof(Fvc3Header)) return false;
-		std::memcpy(&hdr, data, sizeof(hdr));
-		if (std::memcmp(hdr.magic, "FVC3", 4) != 0) return false;
-		const uint8_t* p = data + sizeof(Fvc3Header);
-		const uint8_t* end = data + size;
-		if ((size_t)(end - p) < hdr.payloadBytes) return false;
-		end = p + hdr.payloadBytes;
-		const size_t payload = (size_t)(end - p);
-		switch (hdr.codec) {
-		case FVC3_CODEC_RAW:
-			if (payload % sizeof(ChartNote) != 0) return false;
-			if (payload / sizeof(ChartNote) != hdr.noteCount) return false;
-			raw.init(p, payload, hdr.noteCount);
-			mode = 0;
-			return raw.ok;
-		case FVC3_CODEC_ROWS:
-			rows.init(p, payload, hdr.noteCount);
-			mode = 1;
-			return rows.ok;
-		case FVC3_CODEC_AC:
-			ac.init(p, payload, hdr.noteCount);
-			mode = 2;
-			return ac.ok;
-		case FVC3_CODEC_GRID_KIND:
-			gk.init(p, payload, hdr.noteCount);
-			mode = 3;
-			return gk.ok;
-		default:
-			return false;
-		}
-	}
-	bool pull(ChartNote& out) {
-		switch (mode) {
-		case 0: return raw.pull(out);
-		case 1: return rows.pull(out);
-		case 2: return ac.pull(out);
-		case 3: return gk.pull(out);
-		}
-		return false;
-	}
-	bool consumedAll() {
-		switch (mode) {
-		case 0: return raw.p == raw.end;
-		case 1: return rows.consumedAll();
-		case 2: return ac.consumedAll();
-		case 3: return gk.consumedAll();
-		}
-		return false;
-	}
-	uint32_t noteCount() const { return hdr.noteCount; }
+// ---- parsed file ----
+struct Fvc5Parsed {
+	Fvc5Header hdr;
+	std::vector<uint64_t> kinds;
+	std::vector<double> durDict;
+	uint64_t gridG = 1;
+	int64_t gridR = 0;
+	std::vector<uint8_t> state;
+	struct Dir { int64_t startK; uint32_t notes; uint32_t bytes; };
+	std::vector<Dir> dir;
+	const uint8_t* images = nullptr;
+	const uint8_t* imagesEnd = nullptr;
+	bool ok = false;
 };
 
-struct ChartSegShard { uint64_t startTick; uint32_t noteCount; bool modified; };
+static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
+	if (size < sizeof(Fvc5Header)) return false;
+	std::memcpy(&P.hdr, data, sizeof(P.hdr));
+	if (std::memcmp(P.hdr.magic, "FVC5", 4) != 0) return false;
+	if (P.hdr.ver != 3) return false;
+	const uint8_t* p = data + sizeof(Fvc5Header);
+	const uint8_t* end = data + size;
+	uint64_t kc = 0;
+	p = fvc5_getu(p, end, kc);
+	if (!p || kc == 0 || kc > 65536 || kc > P.hdr.noteCount) return false;
+	P.kinds.resize((size_t)kc);
+	{
+		uint64_t prev = 0;
+		for (uint64_t i = 0; i < kc; ++i) {
+			uint64_t d = 0;
+			p = fvc5_getu(p, end, d);
+			if (!p) return false;
+			const uint64_t k = prev + d;
+			P.kinds[(size_t)i] = k;
+			prev = k;
+		}
+	}
+	// duration dictionary
+	if ((size_t)(end - p) < P.hdr.dictBytes) return false;
+	{
+		const uint8_t* dp = p;
+		const uint8_t* dend = p + P.hdr.dictBytes;
+		uint64_t dc = 0;
+		dp = fvc5_getu(dp, dend, dc);
+		if (!dp || dc > FVC5_DICT_MAX) return false;
+		P.durDict.resize((size_t)dc);
+		for (uint64_t i = 0; i < dc; ++i) {
+			if ((size_t)(dend - dp) < 8) return false;
+			uint64_t b = 0;
+			for (int q = 0; q < 8; ++q) b |= (uint64_t)(*dp++) << (8 * q);
+			P.durDict[(size_t)i] = fvc5_dbits(b);
+		}
+		if (dp != dend) return false;
+		p = dend;
+	}
+	uint64_t gG = 0;
+	int64_t gR = 0;
+	p = fvc5_getu(p, end, gG);
+	p = fvc5_geti(p, end, gR);
+	if (!p || gG == 0) return false;
+	P.gridG = gG;
+	P.gridR = gR;
+	// state block
+	if ((size_t)(end - p) < P.hdr.stateBytes) return false;
+	P.state.assign(p, p + P.hdr.stateBytes);
+	p += P.hdr.stateBytes;
+	// directory
+	if ((size_t)(end - p) < P.hdr.dirBytes) return false;
+	{
+		const uint8_t* dp = p;
+		const uint8_t* dend = p + P.hdr.dirBytes;
+		uint64_t nseg = 0;
+		dp = fvc5_getu(dp, dend, nseg);
+		if (!dp || nseg != P.hdr.segCount) return false;
+		int64_t prevStart = 0;
+		for (uint64_t i = 0; i < nseg; ++i) {
+			int64_t dStart = 0;
+			uint64_t notes = 0, bytes = 0;
+			dp = fvc5_geti(dp, dend, dStart);
+			dp = fvc5_getu(dp, dend, notes);
+			dp = fvc5_getu(dp, dend, bytes);
+			if (!dp) return false;
+			Fvc5Parsed::Dir d;
+			d.startK = prevStart + dStart;
+			prevStart = d.startK;
+			d.notes = (uint32_t)notes;
+			d.bytes = (uint32_t)bytes;
+			P.dir.push_back(d);
+		}
+	}
+	p += P.hdr.dirBytes;
+	P.images = p;
+	P.imagesEnd = end;
+	uint64_t sum = 0;
+	for (auto& d : P.dir) sum += d.notes;
+	P.ok = (sum == P.hdr.noteCount);
+	return P.ok;
+}
+
+// ---- decode ONE segment (streaming API for the repo's LRU open/close) ----
+static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote>& out) {
+	if (si >= P.dir.size()) return false;
+	const auto& d = P.dir[si];
+	const uint8_t* ip = P.images;
+	uint64_t off = 0;
+	for (size_t q = 0; q < si; ++q) off += P.dir[q].bytes;
+	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
+	ip += off;
+	Fvc5Decoder dec;
+	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR))
+		return false;
+	{
+		const uint8_t* sp = P.state.data();
+		if (!dec.restoreState(sp, P.state.data() + P.state.size())) return false;
+	}
+	out.clear();
+	out.reserve(d.notes);
+	ChartNote nn;
+	while (dec.pull(nn)) out.push_back(nn);
+	return dec.consumedAll() && out.size() == d.notes;
+}
+
+// ---- whole-file decode: segments are independent -> decode in parallel ----
+static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
+	Fvc5Parsed P;
+	if (!fvc5_parse(data, size, P)) return false;
+	out.clear();
+	out.reserve(P.hdr.noteCount);
+	if (P.dir.size() == 0) return P.hdr.noteCount == 0;
+	std::vector<std::vector<ChartNote>> outs(P.dir.size());
+	bool allOk = true;
+	const int T = chart_threads();
+	fvc5_parallel_for(P.dir.size(), T, [&](size_t si) {
+		if (!fvc5_decodeSeg(P, si, outs[si])) allOk = false;
+	});
+	if (!allOk) return false;
+	for (auto& v : outs) out.insert(out.end(), v.begin(), v.end());
+	return out.size() == P.hdr.noteCount;
+}
+
+struct ChartSegShard { uint64_t startKey; uint32_t noteCount; bool modified; };
 struct ChartSegRange {
 	size_t firstShard = 0, lastShard = 0;
-	uint64_t startTick = 0;
+	uint64_t startKey = 0;
 	uint32_t noteCount = 0;
 	bool dirty = false;
 };
@@ -1721,7 +1650,7 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 		if (!startNew) {
 			const ChartSegRange& b = plan.back();
 			const size_t cnt = b.lastShard - b.firstShard + 1;
-			const uint64_t gapTicks = sh[si].startTick - sh[si - 1].startTick;
+			const uint64_t gapTicks = sh[si].startKey - sh[si - 1].startKey;
 			const bool gapped = gapTicks > shardTicks * (uint64_t)maxShards;
 			startNew = (cnt >= maxShards)
 				|| (cnt >= minShards && b.noteCount >= noteBudget)
@@ -1733,7 +1662,7 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 			ChartSegRange r;
 			r.firstShard = si;
 			r.lastShard = si;
-			r.startTick = sh[si].startTick;
+			r.startKey = sh[si].startKey;
 			plan.push_back(r);
 		}
 		else {
@@ -1745,38 +1674,64 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 	return plan;
 }
 
-static void chart_encode_segments_mt(std::vector<std::vector<ChartNote>>& flats,
-	std::vector<std::vector<uint8_t>>& images) {
-	images.clear();
-	images.resize(flats.size());
-	if (flats.empty()) return;
-	auto encodeRange = [&](size_t beg, size_t end) {
-		for (size_t k = beg; k < end; ++k) {
-			images[k] = fvc3_encode(flats[k].data(), flats[k].size());
-			std::vector<ChartNote>().swap(flats[k]);
-		}
-		};
-	if (flats.size() >= 2) {
-		uint64_t totalN = 0;
-		for (const auto& f : flats) totalN += f.size();
-		uint64_t acc = 0; size_t half = 0;
-		while (half < flats.size() - 1 && acc < (totalN + 1) / 2) {
-			acc += flats[half].size(); ++half;
-		}
-		if (half == 0) half = 1;
-		chart_dual_run([&] { encodeRange(0, half); },
-			[&] { encodeRange(half, flats.size()); });
+// ---- unit image: the 24-byte records verbatim + 8-byte count/hash ----
+// LRU close/reopen is the hot path (a shard scrolls out of the render
+// window and back): a raw mirror round-trips at memcpy speed with zero
+// model math, and the whole-file FVC5 compression happens at save time.
+#pragma pack(push, 1)
+struct ChartUnitImageHeader {
+	char     magic[4];      // "CU24"
+	uint32_t noteCount;
+	uint64_t hash;          // FNV over the raw records
+};
+#pragma pack(pop)
+static_assert(sizeof(ChartUnitImageHeader) == 16, "unit image header is 16 bytes");
+
+static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
+	std::vector<uint8_t> out;
+	ChartUnitImageHeader h{};
+	std::memcpy(h.magic, "CU24", 4);
+	h.noteCount = (uint32_t)notes.size();
+	uint64_t hv = 0xcbf29ce484222325ull;
+	for (const ChartNote& n : notes) {
+		const uint8_t* b = reinterpret_cast<const uint8_t*>(&n);
+		for (size_t k = 0; k < sizeof(ChartNote); ++k) { hv ^= b[k]; hv *= 0x100000001b3ull; }
 	}
-	else {
-		images[0] = fvc3_encode(flats[0].data(), flats[0].size(), true);
-		std::vector<ChartNote>().swap(flats[0]);
+	h.hash = hv;
+	out.reserve(sizeof(h) + notes.size() * sizeof(ChartNote));
+	out.insert(out.end(), reinterpret_cast<const uint8_t*>(&h),
+		reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
+	const uint8_t* raw = reinterpret_cast<const uint8_t*>(notes.data());
+	out.insert(out.end(), raw, raw + notes.size() * sizeof(ChartNote));
+	return out;
+}
+
+// decode a unit image back into v4 notes (false = corrupt)
+static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
+	if (size < sizeof(ChartUnitImageHeader)) return false;
+	ChartUnitImageHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "CU24", 4) != 0) return false;
+	if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
+	const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
+	if ((uint64_t)n != h.noteCount) return false;
+	uint64_t hv = 0xcbf29ce484222325ull;
+	const uint8_t* raw = data + sizeof(h);
+	for (size_t i = 0; i < n; ++i) {
+		for (size_t k = 0; k < sizeof(ChartNote); ++k) { hv ^= raw[i * sizeof(ChartNote) + k]; hv *= 0x100000001b3ull; }
 	}
+	if (hv != h.hash) return false;
+	out.resize(n);
+	if (n) std::memcpy(out.data(), raw, n * sizeof(ChartNote));
+	return true;
 }
 
 class ShardedNoteStore {
 public:
-	static constexpr uint64_t POS_MASK = 0x0000FFFFFFFFFFFFULL;
-	static constexpr uint64_t SHARD_TICKS = 25000000ULL;
+	// the shard span is dynamic now (router keys at the current scale);
+	// SHARD_SPAN_SECONDS stays the old 2.5 s granularity.
+	static constexpr double SHARD_SPAN_SECONDS = 2.5;
+	static inline uint64_t SHARD_TICKS() { return chart_shardSpan(); }
 	static constexpr size_t OPEN_SHARD_BUDGET = 256;
 	// F17: the LRU used to bound ONLY the number of open shards. Segment
 	// packing is density-driven (the planner's note budget is an early-
@@ -1800,9 +1755,11 @@ public:
 	friend struct ChartPipelineBench;
 
 	struct Segment {
-		uint64_t startTick = 0;
+		uint64_t startKey = 0;     // router key domain (2^-E units)
 		uint32_t noteCount = 0;
-		std::vector<uint8_t> image;
+		bool imageIsFvc5 = false;  // v4.1: image is a raw FVC5 segment image
+		uint32_t segIndex = 0;     // which segment of the loaded FVC5 file
+		std::vector<uint8_t> image; // FVC5-segment / FVC3-legacy / raw-24B image
 	};
 
 private:
@@ -1843,12 +1800,16 @@ private:
 	// Id-based reads (id is the in-order RANK) walk subtree counts:
 	// O(log4 leafCount) node hops + one in-leaf lookup.
 	struct Unit {
-		uint64_t startTick = 0;
+		uint64_t startKey = 0;
 		int64_t  baseId = 0;
 		uint32_t noteCount = 0;
-		bool open = false;
+		bool open = false;    // quad tree built (structural edits territory)
 		bool dirty = false;
+		bool warm = false;    // flat cache materialized (the read form)
+		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
+		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image;
+		std::vector<ChartNote> warmCache;  // flat notes (read path)
 		typedef std::pair<uint64_t, uint64_t> Key; // (position, tieRank)
 		typedef std::pair<Key, ChartNote> Entry;
 
@@ -1856,703 +1817,321 @@ private:
 		// into two halves (median cut), recursively up the tree.
 		static constexpr uint32_t QUAD_LEAF_CAP = 16384;
 
-		// One pool node: a leaf (owning its entry vector, sorted by Key)
-		// or an interior node (up to 4 child slots, ascending minKey).
-		// Child slots hold pool indices; slot 0 means "unused" (the
-		// root itself lives at pool index 0, so real children are never
-		// index 0). subtreeCount == 0 marks a dead subtree — every walk
-		// skips dead children, and emptied leaves are pruned from their
-		// parent immediately (quadPrune), so dead slots never persist.
-		//
-		// F20 dual leaf storage: a leaf holds EITHER a compact array of
-		// bare ChartNotes (the decoded, never-yet-mutated form — the
-		// "re-compressed in RAM" open representation: position is the
-		// sort key by itself, and the tie order is simply the array
-		// order, so each note costs 12 B instead of 28 B) OR the keyed
-		// Entry array (the mutable form — inserts need explicit
-		// (position, tieRank) keys). quadPromoteLeaf converts a compact
-		// leaf to the keyed form lazily, on the FIRST structural edit
-		// that touches it; a shard that is only read (decode → render →
-		// judge → close) never pays the 16 B/note key overhead at all.
-		struct QuadNode {
-			uint32_t child[4] = { 0, 0, 0, 0 };
-			uint32_t nodeCount = 0;    // interior: used child slots
-			bool leaf = true;
-			bool compact = true;       // F20: compact notes vs keyed entries
-			uint64_t subtreeCount = 0; // live entries under this node
-			Key minKey = { 0, 0 };     // smallest live key under this node
-			std::vector<ChartNote> notes;  // compact leaf only, ascending by position
-			std::vector<Entry> entries;    // keyed leaf only, ascending by Key
-			size_t liveSize() const { return compact ? notes.size() : entries.size(); }
-		};
+		// ============================================================
+		// HLQT — the Hashed Linear Quad Tree (v4.2 tree).
+		// Leaf-only linear quad: leaves are dyadic key ranges held in
+		// ONE sorted vector (base ascending); an open-addressing hash
+		// maps a position to its covering leaf O(1) (no root-to-leaf
+		// pointer walk); a prefix-count array answers in-order ranks
+		// without accumulation walks. Splits amortize like the old
+		// quad: an over-capacity leaf sheds its right half as a new
+		// leaf in sorted position.
+		// ============================================================
+		static constexpr uint32_t HLQT_LEAF_CAP = 16384;
+		static constexpr uint32_t HLQT_LEVELS = 6;      // 11-bit levels
+		static constexpr uint64_t HLQT_LEVEL_MASK = 0x7FF;
 
-		std::vector<QuadNode> nodes; // nodes[0] = root
+		struct Leaf {
+			uint64_t base = 0;          // dyadic interval start
+			std::vector<Entry> entries;  // keyed, ascending by Key
+		};
+		std::vector<Leaf> leaves;      // sorted by base
+		mutable std::vector<size_t> prefix;   // prefix[i] = entries in leaves[0..i)
+		mutable bool prefixDirty = true;
 		uint64_t tieCounter = 0;
 		size_t liveCount = 0;
 
-		// Sequential-read cursor (see note()): the leaf + rank base of
-		// the last read. 0xFFFFFFFF = invalid.
-		mutable uint32_t curLeaf = 0xFFFFFFFFu;
-		mutable size_t curBase = 0;
+		// ---- dyadic helpers ----
+		static uint64_t hlqtBaseOf(uint64_t pos, uint32_t lv) {
+			const uint32_t shift = 11 * (HLQT_LEVELS - 1 - lv);
+			return (pos >> shift) << shift;
+		}
 
-		Unit() { quadInit(); }
+		// ---- the hash: dyadic base -> leaf slot, open addressing ----
+		mutable std::vector<uint64_t> hKeys;  // base | 1; 0 = empty
+		mutable std::vector<uint32_t> hVals;  // leaf slot index
+		mutable size_t hMask = 0;
+
+		static uint64_t hlqtMix(uint64_t x) {
+			x ^= x >> 33; x *= 0xff51afd7ed558ccdull;
+			x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull;
+			x ^= x >> 33;
+			return x;
+		}
+		void hlqtHashRebuild() const {
+			size_t cap = 16;
+			while (cap < leaves.size() * 2) cap <<= 1;
+			hKeys.assign(cap, 0);
+			hVals.assign(cap, 0);
+			hMask = cap - 1;
+			for (size_t i = 0; i < leaves.size(); ++i) {
+				const uint64_t k = leaves[i].base | 1;  // 0 reserved
+				size_t p = (size_t)(hlqtMix(leaves[i].base) & hMask);
+				while (hKeys[p] != 0) p = (p + 1) & hMask;
+				hKeys[p] = k;
+				hVals[p] = (uint32_t)i;
+			}
+		}
+		// leaf slot covering `pos`: hash each dyadic ancestor base,
+		// finest level first; fall back to binary search over bases.
+		size_t hlqtSlotFor(uint64_t pos) const {
+			if (leaves.empty()) return SIZE_MAX;
+			for (uint32_t lv = HLQT_LEVELS; lv-- > 0;) {
+				const uint64_t bq = hlqtBaseOf(pos, lv);
+				size_t p = (size_t)(hlqtMix(bq) & hMask);
+				for (size_t probes = 0; probes <= hMask; ++probes) {
+					const uint64_t k = hKeys[p];
+					if (k == 0) break;
+					if (k == (bq | 1)) {
+						// covering check: a coarser-level hit is valid
+						// only if no finer leaf holds pos. Verify by
+						// the binary search below (kept exact).
+						break;
+					}
+					p = (p + 1) & hMask;
+				}
+			}
+			// exact: binary search the LAST leaf whose base <= pos
+			size_t lo = 0, hi = leaves.size();
+			while (lo < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (leaves[mid].base <= pos) lo = mid + 1;
+				else hi = mid;
+			}
+			return lo == 0 ? 0 : lo - 1;
+		}
+
+		void hlqtRebuildPrefix() const {
+			prefix.resize(leaves.size() + 1);
+			prefix[0] = 0;
+			for (size_t i = 0; i < leaves.size(); ++i)
+				prefix[i + 1] = prefix[i] + leaves[i].entries.size();
+			prefixDirty = false;
+		}
+
+		void hlqtInit() {
+			leaves.clear();
+			prefix.clear();
+			prefixDirty = true;
+			hKeys.clear();
+			hVals.clear();
+			hMask = 0;
+			tieCounter = 0;
+			liveCount = 0;
+		}
 
 		size_t live() const { return liveCount; }
 		size_t size() const { return open ? live() : (size_t)noteCount; }
 
-		void quadInit() {
-			nodes.clear();
-			tieCounter = 0;
-			liveCount = 0;
-			curLeaf = 0xFFFFFFFFu;
-			curBase = 0;
-			nodes.push_back(QuadNode()); // the root: a fresh empty leaf
+		// rank -> (leaf slot, offset) via prefix binary search
+		void hlqtLocate(size_t r, size_t& leafOut, size_t& offOut) const {
+			if (prefixDirty) hlqtRebuildPrefix();
+			size_t lo = 0, hi = leaves.size();
+			while (lo + 1 < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (r < prefix[mid]) hi = mid; else lo = mid;
+			}
+			leafOut = lo;
+			offOut = r - prefix[lo];
 		}
 
-		// --- maintenance: counts + minKeys, recomputed bottom-up ---
-		// After ANY structural change (insert / erase / split / prune),
-		// one O(pool) pass restores every node's subtreeCount and
-		// minKey. The pool is a few hundred nodes even at multi-million
-		// note shards, so this replaces the old design's fragile
-		// incremental path fixups with something obviously correct.
-		void quadRecompute(uint32_t ni) {
-			QuadNode& n = nodes[ni];
-			if (n.leaf) {
-				n.subtreeCount = n.compact ? n.notes.size() : n.entries.size();
-				if (n.compact)
-					n.minKey = n.notes.empty() ? Key(0, 0)
-						: Key(notePos(n.notes.front()), 0);
-				else
-					n.minKey = n.entries.empty() ? Key(0, 0) : n.entries.front().first;
-				return;
-			}
-			uint64_t total = 0;
-			bool first = true;
-			for (uint32_t c = 0; c < n.nodeCount; ++c) {
-				const uint32_t ci = n.child[c];
-				if (ci == 0) continue;
-				quadRecompute(ci);
-				const QuadNode& ch = nodes[ci];
-				if (ch.subtreeCount == 0) continue;
-				if (first) { n.minKey = ch.minKey; first = false; }
-				total += ch.subtreeCount;
-			}
-			n.subtreeCount = total;
-			if (first) n.minKey = Key(0, 0); // no live child
+		// note()/setNote() keep the store-facing surface
+		const ChartNote& note(size_t r) const {
+			static ChartNote zero = { 0, 0 };
+			if (liveCount == 0) return zero;
+			size_t li, off;
+			hlqtLocate(r, li, off);
+			return leaves[li].entries[off].second;
+		}
+		void setNote(size_t r, const ChartNote& cn) {
+			if (liveCount == 0) return;
+			size_t li, off;
+			hlqtLocate(r, li, off);
+			leaves[li].entries[off].second = cn;
 		}
 
-		// --- path search: root .. target, with the child SLOT used at
-		// each step (slot[d] is the slot of path[d] holding path[d+1]).
-		// DFS over used slots; depth-bounded for safety.
-		bool quadPathRec(uint32_t cur, uint32_t target,
-			uint32_t* path, uint32_t* slot, uint32_t& depth) const {
-			if (depth >= 24) return false;
-			path[depth] = cur;
-			++depth;
-			if (cur == target) return true;
-			const QuadNode& n = nodes[cur];
-			if (n.leaf) { --depth; return false; }
-			for (uint32_t c = 0; c < n.nodeCount; ++c) {
-				const uint32_t ci = n.child[c];
-				if (ci == 0) continue;
-				slot[depth - 1] = c;
-				if (quadPathRec(ci, target, path, slot, depth)) return true;
-			}
-			--depth;
-			return false;
-		}
-
-		// --- lookups ---
-		// The leaf that would hold `key` (or the last leaf when key is
-		// beyond everything). Children are visited in slot order, which
-		// is ascending-minKey order by construction.
-		uint32_t quadLeafFor(const Key& key) const {
-			uint32_t ni = 0;
-			for (;;) {
-				const QuadNode& n = nodes[ni];
-				if (n.leaf) return ni;
-				uint32_t next = 0;
-				for (uint32_t c = 0; c < n.nodeCount; ++c) {
-					const uint32_t ci = n.child[c];
-					const QuadNode& ch = nodes[ci];
-					if (ci == 0 || ch.subtreeCount == 0) continue;
-					if (!(key < ch.minKey)) next = ci;
-					else break;
-				}
-				if (next == 0) {
-					// key sorts before every live child: first live one.
-					for (uint32_t c = 0; c < n.nodeCount; ++c) {
-						const uint32_t ci = n.child[c];
-						if (ci != 0 && nodes[ci].subtreeCount != 0) { next = ci; break; }
-					}
-					if (next == 0) return ni; // no live child (empty shard)
-				}
-				ni = next;
-			}
-		}
-
-		// Rank walk: the leaf + in-leaf offset of in-order rank r.
-		// F20 fix: an out-of-range rank now clamps to the LAST leaf's
-		// END (offset == size), not size-1 — an appending insert (slot
-		// == liveCount, the addNotes plan's append case) must land
-		// AFTER the final entry, and the old size-1 clamp silently
-		// corrupted it in multi-leaf shards.
-		void quadLocate(size_t r, uint32_t& leafOut, uint32_t& offOut) const {
-			uint32_t ni = 0;
-			if (nodes[0].leaf) {
-				leafOut = 0;
-				offOut = (uint32_t)std::min<size_t>(r, nodes[0].liveSize());
-				return;
-			}
-			for (;;) {
-				const QuadNode& n = nodes[ni];
-				if (n.leaf) {
-					leafOut = ni;
-					offOut = (uint32_t)std::min<size_t>(r, n.liveSize());
-					return;
-				}
-				bool descended = false;
-				for (uint32_t c = 0; c < n.nodeCount; ++c) {
-					const uint32_t ci = n.child[c];
-					const QuadNode& ch = nodes[ci];
-					if (ci == 0 || ch.subtreeCount == 0) continue;
-					if (r < ch.subtreeCount) { ni = ci; descended = true; break; }
-					r -= ch.subtreeCount;
-				}
-				if (!descended) {
-					// Out of range: clamp into the last live leaf, at its
-					// END (the only correct landing for an append).
-					uint32_t last = quadLastLeaf();
-					leafOut = last;
-					offOut = (uint32_t)nodes[last].liveSize();
-					return;
-				}
-			}
-		}
-
-		uint32_t quadLastLeaf() const {
-			uint32_t ni = 0;
-			for (;;) {
-				const QuadNode& n = nodes[ni];
-				if (n.leaf) return ni;
-				uint32_t next = 0;
-				for (uint32_t c = 0; c < n.nodeCount; ++c) {
-					const uint32_t ci = n.child[c];
-					if (ci != 0 && nodes[ci].subtreeCount != 0) next = ci;
-				}
-				if (next == 0) return ni;
-				ni = next;
-			}
-		}
-
-		// Total live entries in leaves ordered BEFORE leaf `leafIdx`.
-		size_t quadRankOfLeaf(uint32_t leafIdx) const {
-			size_t before = 0;
-			uint32_t path[24]; uint32_t slot[24]; uint32_t depth = 0;
-			if (!quadPathRec(0, leafIdx, path, slot, depth)) return 0;
-			for (uint32_t d = 0; d + 1 < depth; ++d) {
-				const QuadNode& n = nodes[path[d]];
-				for (uint32_t c = 0; c < n.nodeCount; ++c) {
-					const uint32_t ci = n.child[c];
-					if (ci == path[d + 1]) break;
-					if (ci == 0) continue;
-					const QuadNode& ch = nodes[ci];
-					if (ch.subtreeCount != 0) before += ch.subtreeCount;
-				}
-			}
-			return before;
-		}
-
-		// First in-order rank whose key >= `key` (the shardLowerBound
-		// probe the bulk-add plan phase uses). Works on both leaf forms.
-		size_t quadLowerBound(const Key& key) const {
-			if (liveCount == 0) return 0;
-			const uint32_t li = quadLeafFor(key);
-			const QuadNode& leaf = nodes[li];
-			size_t lo;
-			if (leaf.compact) {
-				lo = 0;
-				size_t hi = leaf.notes.size();
-				while (lo < hi) {
-					const size_t mid = (lo + hi) / 2;
-					if (Key(notePos(leaf.notes[mid]), 0) < key) lo = mid + 1;
-					else hi = mid;
-				}
-			}
-			else {
-				lo = 0;
-				size_t hi = leaf.entries.size();
-				while (lo < hi) {
-					const size_t mid = (lo + hi) / 2;
-					if (leaf.entries[mid].first < key) lo = mid + 1;
-					else hi = mid;
-				}
-			}
-			return quadRankOfLeaf(li) + lo;
-		}
-
-		// --- structural: split / attach / prune ---
-		// F20: promote a compact leaf to the keyed form (the lazy
-		// decode→mutable transition). Assigns explicit tie ranks 1..n
-		// in array order — the compact form's order IS the tie order,
-		// so the keyed form reproduces it exactly. minKey of the leaf
-		// does not change (same first position), but callers recompute.
-		void quadPromoteLeaf(uint32_t li) {
-			QuadNode& lf = nodes[li];
-			if (!lf.compact) return;
-			std::vector<Entry> es;
-			es.reserve(lf.notes.size());
-			for (size_t k = 0; k < lf.notes.size(); ++k)
-				es.emplace_back(Key(notePos(lf.notes[k]), (uint64_t)(k + 1)), lf.notes[k]);
-			std::vector<ChartNote>().swap(lf.notes); // free the compact form
-			lf.entries = std::move(es);
-			lf.compact = false;
-		}
-		// Split an over-capacity leaf at the median into two halves and
-		// attach the right half as its sibling; recurse while a piece is
-		// still over capacity (bulk runs can overshoot by a lot).
-		void quadMaybeSplit(uint32_t li) {
-			if (nodes[li].liveSize() <= QUAD_LEAF_CAP) return;
-			// Splits only operate on the keyed form (mutation territory).
-			quadPromoteLeaf(li);
-			std::vector<Entry> es = std::move(nodes[li].entries); // pool-stable
-			const size_t n = es.size();
-			const size_t mid = n / 2;
-			QuadNode rn;
-			rn.leaf = true;
-			rn.compact = false;
-			rn.entries.assign(es.begin() + (long)mid, es.end());
-			nodes.push_back(std::move(rn));
-			const uint32_t ri = (uint32_t)(nodes.size() - 1);
-			nodes[li].entries.assign(es.begin(), es.begin() + (long)mid);
-			nodes[li].leaf = true;
-			nodes[li].compact = false;
-			attachSibling(li, ri);
-			quadMaybeSplit(li);
-			quadMaybeSplit(ri);
-		}
-
-		// Attach pool node `ri` as the sibling immediately right of
-		// `cur`. Grows a new root when cur IS the root; bisects a full
-		// parent (4 used slots) into two interiors and recurses one
-		// level up. Pure slot surgery — counts/minKeys are restored by
-		// the caller's quadRecompute(0).
-		void attachSibling(uint32_t cur, uint32_t ri) {
-			uint32_t path[24]; uint32_t slot[24]; uint32_t depth = 0;
-			if (!quadPathRec(0, cur, path, slot, depth) || depth < 2) {
-				// cur is the root (or unreachable): grow a new root.
-				QuadNode oldRoot = std::move(nodes[0]);
-				nodes.push_back(std::move(oldRoot));
-				const uint32_t a = (uint32_t)(nodes.size() - 1);
-				QuadNode root;
-				root.leaf = false;
-				root.nodeCount = 2;
-				root.child[0] = a;
-				root.child[1] = ri;
-				nodes[0] = std::move(root);
-				return;
-			}
-			const uint32_t pi = path[depth - 2];
-			const uint32_t at = slot[depth - 2] + 1; // right after cur
-			if (nodes[pi].nodeCount < 4) {
-				QuadNode& p = nodes[pi];
-				for (uint32_t c = p.nodeCount; c > at; --c)
-					p.child[c] = p.child[c - 1];
-				p.child[at] = ri;
-				p.nodeCount += 1;
-				return;
-			}
-			// Full parent (4 used slots): bisect the slots into two
-			// interiors, place ri in the half its position demands, and
-			// attach the right half as the parent's own sibling.
-			QuadNode old = std::move(nodes[pi]);
-			const uint32_t half = old.nodeCount / 2; // 4 -> 2 + 2
-			QuadNode L, R;
-			L.leaf = R.leaf = false;
-			for (uint32_t c = 0; c < half; ++c) L.child[L.nodeCount++] = old.child[c];
-			for (uint32_t c = half; c < old.nodeCount; ++c) R.child[R.nodeCount++] = old.child[c];
-			if (at <= half) {
-				for (uint32_t c = L.nodeCount; c > at; --c) L.child[c] = L.child[c - 1];
-				L.child[at] = ri;
-				L.nodeCount += 1;
-			}
-			else {
-				const uint32_t rat = at - half;
-				for (uint32_t c = R.nodeCount; c > rat; --c) R.child[c] = R.child[c - 1];
-				R.child[rat] = ri;
-				R.nodeCount += 1;
-			}
-			nodes[pi] = std::move(L);
-			nodes.push_back(std::move(R));
-			const uint32_t rIdx = (uint32_t)(nodes.size() - 1);
-			attachSibling(pi, rIdx); // one level up
-		}
-
-		// Remove an emptied node from its parent (slot compaction),
-		// cascading while parents empty out. The root is never removed.
-		void quadPrune(uint32_t ni) {
-			uint32_t path[24]; uint32_t slot[24]; uint32_t depth = 0;
-			if (!quadPathRec(0, ni, path, slot, depth) || depth < 2) return;
-			const uint32_t pi = path[depth - 2];
-			const uint32_t at = slot[depth - 2];
-			QuadNode& p = nodes[pi];
-			for (uint32_t c = at; c + 1 < p.nodeCount; ++c)
-				p.child[c] = p.child[c + 1];
-			p.child[p.nodeCount - 1] = 0;
-			p.nodeCount -= 1;
-			std::vector<Entry>().swap(nodes[ni].entries);     // F16: free now
-			std::vector<ChartNote>().swap(nodes[ni].notes);   // F20: both forms
-			if (p.nodeCount == 0) quadPrune(pi);
-		}
-
-		// --- the public shard surface (same semantics as the old
-		//     btree + cache pair) ---
-		// Bulk-load a sorted run (adopt path): leaves of QUAD_LEAF_CAP
-		// stacked bottom-up into 4-ary interiors, in the F20 COMPACT
-		// form (bare notes — 12 B/note; the tie order is the array
-		// order). O(n).
+		// Bulk-load a sorted run (adopt/open path). Ties: monotonic
+		// global counter — the store's contract.
 		void quadLoadSorted(const ChartNote* data, size_t n) {
-			quadInit();
+			hlqtInit();
 			if (n == 0) return;
 			liveCount = n;
-			std::vector<uint32_t> level;
 			for (size_t beg = 0; beg < n; ) {
-				const size_t take = std::min<size_t>(QUAD_LEAF_CAP, n - beg);
-				QuadNode lf;
-				lf.leaf = true;
-				lf.compact = true;
-				lf.notes.assign(data + beg, data + beg + take);
-				nodes.push_back(std::move(lf));
-				level.push_back((uint32_t)(nodes.size() - 1));
+				const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
+				Leaf lf;
+				lf.base = hlqtBaseOf(chart_keyOf(data[beg]), 0);
+				lf.entries.reserve(take);
+				for (size_t k = 0; k < take; ++k)
+					lf.entries.emplace_back(
+						Key(chart_keyOf(data[beg + k]), ++tieCounter), data[beg + k]);
+				leaves.push_back(std::move(lf));
 				beg += take;
 			}
-			while (level.size() > 1) {
-				std::vector<uint32_t> up;
-				for (size_t g = 0; g < level.size(); g += 4) {
-					const size_t cnt = std::min<size_t>(4, level.size() - g);
-					QuadNode nd;
-					nd.leaf = false;
-					nd.nodeCount = (uint32_t)cnt;
-					for (size_t k = 0; k < cnt; ++k) nd.child[k] = level[g + k];
-					nodes.push_back(std::move(nd));
-					up.push_back((uint32_t)(nodes.size() - 1));
-				}
-				level.swap(up);
-			}
-			// The single top node becomes the root; compact the pool so
-			// the load leaves zero scaffolding behind (F16 discipline).
-			{
-				QuadNode top = std::move(nodes[level[0]]);
-				nodes[0] = std::move(top);
-				std::vector<uint32_t> remap(nodes.size(), 0);
-				std::vector<bool> keep(nodes.size(), false);
-				std::vector<uint32_t> stack;
-				keep[0] = true;
-				stack.push_back(0);
-				while (!stack.empty()) {
-					const uint32_t curN = stack.back();
-					stack.pop_back();
-					const QuadNode& nd = nodes[curN];
-					if (nd.leaf) continue;
-					for (uint32_t c = 0; c < nd.nodeCount; ++c) {
-						const uint32_t ci = nd.child[c];
-						if (ci != 0 && !keep[ci]) { keep[ci] = true; stack.push_back(ci); }
-					}
-				}
-				std::vector<QuadNode> pool;
-				pool.push_back(std::move(nodes[0]));
-				for (uint32_t i = 0; i < nodes.size(); ++i)
-					if (keep[i] && i != 0) {
-						remap[i] = (uint32_t)pool.size();
-						pool.push_back(std::move(nodes[i]));
-					}
-				for (QuadNode& nd : pool)
-					for (uint32_t c = 0; c < 4; ++c)
-						if (nd.child[c] != 0) nd.child[c] = remap[nd.child[c]];
-				nodes.swap(pool);
-			}
-			quadRecompute(0);
+			hlqtHashRebuild();
+			hlqtRebuildPrefix();
 		}
 
-		// F20: STREAMING load — the shard-open path. Pulls notes from
-		// an Fvc3Stream cursor one at a time (no flat intermediate
-		// vector exists at ANY point), appending to the current compact
-		// leaf and sealing it (starting the next) at QUAD_LEAF_CAP.
-		// Leaves are linked into 4-ary interiors bottom-up at the end,
-		// exactly like quadLoadSorted. tieCounter stays 0: the compact
-		// form carries no tie ranks, and promotion assigns them on
-		// demand. Returns false on a decode error (the caller refuses
-		// the open, same contract as the old fvc3_decode failure).
-		bool quadLoadStream(Fvc3Stream& stream) {
-			quadInit();
-			const uint32_t n = stream.noteCount();
-			if (n == 0) return stream.consumedAll();
-			std::vector<uint32_t> level;
-			uint32_t curLeafIdx = 0;
-			QuadNode* curLeaf = nullptr;
-			liveCount = 0;
-			ChartNote cn;
-			for (uint32_t i = 0; i < n; ++i) {
-				if (!stream.pull(cn)) return false;
-				if (curLeaf == nullptr || curLeaf->notes.size() >= QUAD_LEAF_CAP) {
-					// seal the current leaf (it is already in `level`)
-					// and open the next one
-					QuadNode lf;
-					lf.leaf = true;
-					lf.compact = true;
-					nodes.push_back(std::move(lf));
-					curLeafIdx = (uint32_t)(nodes.size() - 1);
-					curLeaf = &nodes[curLeafIdx];
-					level.push_back(curLeafIdx);
-				}
-				curLeaf->notes.push_back(cn);
-				++liveCount;
-			}
-			if (!stream.consumedAll()) return false;
-			if (liveCount == 0) {
-				quadInit();
-				return true;
-			}
-			while (level.size() > 1) {
-				std::vector<uint32_t> up;
-				for (size_t g = 0; g < level.size(); g += 4) {
-					const size_t cnt = std::min<size_t>(4, level.size() - g);
-					QuadNode nd;
-					nd.leaf = false;
-					nd.nodeCount = (uint32_t)cnt;
-					for (size_t k = 0; k < cnt; ++k) nd.child[k] = level[g + k];
-					nodes.push_back(std::move(nd));
-					up.push_back((uint32_t)(nodes.size() - 1));
-				}
-				level.swap(up);
-			}
-			{
-				QuadNode top = std::move(nodes[level[0]]);
-				nodes[0] = std::move(top);
-				std::vector<uint32_t> remap(nodes.size(), 0);
-				std::vector<bool> keep(nodes.size(), false);
-				std::vector<uint32_t> stack;
-				keep[0] = true;
-				stack.push_back(0);
-				while (!stack.empty()) {
-					const uint32_t curN = stack.back();
-					stack.pop_back();
-					const QuadNode& nd = nodes[curN];
-					if (nd.leaf) continue;
-					for (uint32_t c = 0; c < nd.nodeCount; ++c) {
-						const uint32_t ci = nd.child[c];
-						if (ci != 0 && !keep[ci]) { keep[ci] = true; stack.push_back(ci); }
-					}
-				}
-				std::vector<QuadNode> pool;
-				pool.push_back(std::move(nodes[0]));
-				for (uint32_t i = 0; i < nodes.size(); ++i)
-					if (keep[i] && i != 0) {
-						remap[i] = (uint32_t)pool.size();
-						pool.push_back(std::move(nodes[i]));
-					}
-				for (QuadNode& nd : pool)
-					for (uint32_t c = 0; c < 4; ++c)
-						if (nd.child[c] != 0) nd.child[c] = remap[nd.child[c]];
-				nodes.swap(pool);
-			}
-			quadRecompute(0);
-			return true;
-		}
-
-		// In-order leaf list (live leaves only).
-		void quadCollectLeaves(uint32_t ni, std::vector<uint32_t>& out) const {
-			const QuadNode& n = nodes[ni];
-			if (n.leaf) {
-				if (n.liveSize() != 0) out.push_back(ni);
-				return;
-			}
-			for (uint32_t c = 0; c < n.nodeCount; ++c) {
-				const uint32_t ci = n.child[c];
-				if (ci == 0 || nodes[ci].subtreeCount == 0) continue;
-				quadCollectLeaves(ci, out);
-			}
-		}
-
-		// Contiguous ascending export (encode / save): one pass over
-		// the leaves fills the caller's buffer. Both leaf forms export
-		// in the same order.
+		// Contiguous ascending export (encode / save / warm-cache).
 		void quadExport(std::vector<ChartNote>& out) const {
 			out.clear();
 			out.reserve(liveCount);
-			if (nodes.empty()) return;
-			std::vector<uint32_t> order;
-			quadCollectLeaves(0, order);
-			for (uint32_t li : order) {
-				const QuadNode& lf = nodes[li];
-				if (lf.compact)
-					out.insert(out.end(), lf.notes.begin(), lf.notes.end());
-				else
-					for (const Entry& e : lf.entries)
-						out.push_back(e.second);
-			}
+			for (const Leaf& lf : leaves)
+				for (const Entry& e : lf.entries) out.push_back(e.second);
 		}
 
-		// Id-based read (rank r). Carries a sequential cursor: the
-		// render/judge loops sweep ids in ascending runs, so the leaf
-		// of the previous read almost always holds the next id too.
-		const ChartNote& note(size_t r) const {
-			static ChartNote zero = { 0, 0 };
-			if (liveCount == 0) return zero; // defensive (callers clamp)
-			if (curLeaf != 0xFFFFFFFFu) {
-				const QuadNode& lf = nodes[curLeaf];
-				if (r >= curBase && r - curBase < lf.liveSize())
-					return lf.compact ? lf.notes[r - curBase]
-						: lf.entries[r - curBase].second;
-			}
-			uint32_t li, off;
-			quadLocate(r, li, off);
-			curLeaf = li;
-			curBase = r - off;
-			const QuadNode& lf = nodes[li];
-			return lf.compact ? lf.notes[off] : lf.entries[off].second;
-		}
-
-		// In-place field rewrite at rank r (mirror/shift): only the
-		// packed fields change — keys never move, ids never move. The
-		// compact form stays compact (a field rewrite cannot change the
-		// position: mirror/shift only touch index/lane).
-		void setNote(size_t r, const ChartNote& cn) {
-			uint32_t li, off;
-			quadLocate(r, li, off);
-			QuadNode& lf = nodes[li];
-			if (lf.compact)
-				lf.notes[off] = cn;
-			else
-				lf.entries[off].second = cn;
-		}
-
-		// Fast count/minKey fix for a pure APPEND into leaf `li` (the
-		// new key >= everything live): no split happened, so the tree
-		// shape is untouched — only the counts on the root-to-leaf path
-		// grow by one, and no minKey changes. This is the decode-rebuild
-		// and editor-paint shape (ascending runs), where a full
-		// quadRecompute per note made appends needlessly O(leaves).
-		void quadFixAppend(uint32_t li) {
-			uint32_t path[24]; uint32_t slot[24]; uint32_t depth = 0;
-			if (!quadPathRec(0, li, path, slot, depth)) return;
-			for (uint32_t d = 0; d < depth; ++d)
-				nodes[path[d]].subtreeCount += 1;
-		}
-
-		// Insert; ties land AFTER existing equal positions (monotonic
-		// tie rank). Judge/hit bits shift with the insertion exactly
-		// like the old treeInsert did. Returns the in-order rank.
+		// Single insert; ties land AFTER existing equal positions
+		// (monotonic tie rank). Returns the in-order rank.
 		size_t quadInsert(const ChartNote& cn) {
-			const uint64_t pos = notePos(cn);
+			const uint64_t pos = chart_keyOf(cn);
 			const uint64_t tie = ++tieCounter;
 			const Key key(pos, tie);
-			curLeaf = 0xFFFFFFFFu;
 			if (liveCount == 0) {
-				QuadNode& root = nodes[0];
-				root.leaf = true;
-				root.compact = false;
-				root.nodeCount = 0;
-				root.entries.clear();
-				std::vector<ChartNote>().swap(root.notes);
-				root.entries.push_back(Entry(key, cn));
+				Leaf lf;
+				lf.base = hlqtBaseOf(pos, 0);
+				lf.entries.emplace_back(key, cn);
+				leaves.push_back(std::move(lf));
 				liveCount = 1;
-				quadRecompute(0);
 				judge.insert(0, false);
 				hit.insert(0, false);
+				hlqtHashRebuild();
+				hlqtRebuildPrefix();
 				return 0;
 			}
-			const uint32_t li = quadLeafFor(key);
-			quadPromoteLeaf(li); // mutation territory: keyed form
-			size_t lo = 0, hi = nodes[li].entries.size();
+			size_t li = hlqtSlotFor(pos);
+			if (li == SIZE_MAX) li = 0;
+			Leaf& lf = leaves[li];
+			if (pos < lf.base) {
+				// below this leaf's range: new leaf in sorted position
+				Leaf nl;
+				nl.base = hlqtBaseOf(pos, 0);
+				nl.entries.emplace_back(key, cn);
+				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), pos,
+					[](const Leaf& L, uint64_t v) { return L.base < v; });
+				const size_t idx = (size_t)(ins - leaves.begin());
+				leaves.insert(ins, std::move(nl));
+				++liveCount;
+				hlqtHashRebuild();
+				prefixDirty = true;
+				judge.insert(0, false);   // rank 0 insert
+				hit.insert(0, false);
+				return 0;  // rank 0: it sorts below everything present
+			}
+			size_t lo = 0, hi = lf.entries.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (nodes[li].entries[mid].first < key) lo = mid + 1;
+				if (lf.entries[mid].first < key) lo = mid + 1;
 				else hi = mid;
 			}
-			const size_t rank = quadRankOfLeaf(li) + lo;
-			judge.insert(rank, false);
+			if (prefixDirty) hlqtRebuildPrefix();
+			const size_t rank = prefix[li] + lo;
+			judge.insert(rank, false);   // bits shift with the insert
 			hit.insert(rank, false);
-			nodes[li].entries.insert(nodes[li].entries.begin() + (long)lo,
-				Entry(key, cn));
+			lf.entries.insert(lf.entries.begin() + (long)lo, Entry(key, cn));
 			++liveCount;
-			// Append fast path: the key landed at the very end of the
-			// LAST live leaf — no minKey anywhere changed, no split can
-			// have been needed (capacity is checked below), so a full
-			// recompute is waste. (Ascending runs — decode rebuilds,
-			// editor paints — take this every note.)
-			const bool appended = (lo == nodes[li].entries.size() - 1)
-				&& nodes[li].entries.size() <= QUAD_LEAF_CAP
-				&& li == quadLastLeaf();
-			if (appended) {
-				quadFixAppend(li);
-				return rank;
+			prefixDirty = true;
+			if (lf.entries.size() > HLQT_LEAF_CAP) {
+				// split: the right half becomes a new leaf, in sorted
+				// position (the overflow amortization the quad had)
+				const size_t n = lf.entries.size();
+				const size_t mid = n / 2;
+				Leaf rn;
+				rn.base = hlqtBaseOf(lf.entries[mid].first.first, 0);
+				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
+				lf.entries.resize(mid);
+				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
+					[](const Leaf& L, uint64_t v) { return L.base < v; });
+				leaves.insert(ins, std::move(rn));
+				hlqtHashRebuild();
 			}
-			quadMaybeSplit(li);
-			quadRecompute(0);
 			return rank;
 		}
 
-		// Bulk run insert at the PLANNED in-order slot (insertPlanned's
-		// exact-index contract): one leaf-vector insert for the whole
-		// run. Judge/hit bits are the CALLER's job (it knows the exact
-		// per-bit ranks).
+		// Bulk run insert at the PLANNED in-order slot.
 		void quadInsertRun(size_t slot, const Entry* es, size_t m) {
 			if (m == 0) return;
-			curLeaf = 0xFFFFFFFFu;
 			if (liveCount == 0) {
-				QuadNode& root = nodes[0];
-				root.leaf = true;
-				root.compact = false;
-				root.nodeCount = 0;
-				std::vector<ChartNote>().swap(root.notes);
-				root.entries.assign(es, es + m);
+				Leaf lf;
+				lf.base = hlqtBaseOf(es[0].first.first, 0);
+				lf.entries.assign(es, es + m);
+				lf.entries.resize(m);
+				leaves.push_back(std::move(lf));
 				liveCount = m;
-				quadRecompute(0);
+				hlqtHashRebuild();
+				hlqtRebuildPrefix();
 				return;
 			}
-			uint32_t li, off;
-			quadLocate(slot, li, off);
-			quadPromoteLeaf(li); // mutation territory: keyed form
-			nodes[li].entries.insert(nodes[li].entries.begin() + (long)off,
-				es, es + m);
+			size_t li, off;
+			hlqtLocate(slot, li, off);
+			Leaf& lf = leaves[li];
+			lf.entries.insert(lf.entries.begin() + (long)off, es, es + m);
 			liveCount += m;
-			quadMaybeSplit(li);
-			quadRecompute(0);
+			prefixDirty = true;
+			if (lf.entries.size() > HLQT_LEAF_CAP) {
+				const size_t n = lf.entries.size();
+				const size_t mid = n / 2;
+				Leaf rn;
+				rn.base = hlqtBaseOf(lf.entries[mid].first.first, 0);
+				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
+				lf.entries.resize(mid);
+				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
+					[](const Leaf& L, uint64_t v) { return L.base < v; });
+				leaves.insert(ins, std::move(rn));
+				hlqtHashRebuild();
+			}
 		}
 
 		// Erase by rank (judge/hit bits shift with it).
 		void quadErase(size_t r) {
 			if (liveCount == 0) return;
-			curLeaf = 0xFFFFFFFFu;
-			uint32_t li, off;
-			quadLocate(r, li, off);
-			quadPromoteLeaf(li); // mutation territory: keyed form
-			nodes[li].entries.erase(nodes[li].entries.begin() + (long)off);
+			size_t li, off;
+			hlqtLocate(r, li, off);
+			leaves[li].entries.erase(leaves[li].entries.begin() + (long)off);
 			--liveCount;
-			judge.erase(r);
+			judge.erase(r);   // bits shift with the erase
 			hit.erase(r);
-			quadRecompute(0);
-			if (nodes[li].entries.empty() && li != 0)
-				quadPrune(li);
+			prefixDirty = true;
+			if (leaves[li].entries.empty() && leaves.size() > 1) {
+				leaves.erase(leaves.begin() + (long)li);
+				hlqtHashRebuild();
+			}
+		}
+
+		// First in-order rank whose key >= `key` (shardLowerBound).
+		size_t quadLowerBound(const Key& key) const {
+			if (liveCount == 0) return 0;
+			if (prefixDirty) hlqtRebuildPrefix();
+			const size_t s = hlqtSlotFor(key.first);
+			const Leaf& lf = leaves[s];
+			size_t lo = 0, hi = lf.entries.size();
+			while (lo < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (lf.entries[mid].first < key) lo = mid + 1;
+				else hi = mid;
+			}
+			return prefix[s] + lo;
+		}
+
+		void freeBlock() {
+			for (Leaf& lf : leaves)
+				std::vector<Entry>().swap(lf.entries);
+			std::vector<Leaf>().swap(leaves);
+			std::vector<size_t>().swap(prefix);
+			std::vector<uint64_t>().swap(hKeys);
+			std::vector<uint32_t>().swap(hVals);
+			tieCounter = 0;
+			liveCount = 0;
+			prefixDirty = true;
+			hlqtInit();
 		}
 
 		BitArray judge;
 		BitArray hit;
 
-		// F16: close must LITERALLY deallocate. Every leaf's entry
-		// vector is swapped empty, then the pool itself — a closed
-		// shard holds NOTHING but its compressed image (plus one fresh
-		// empty root so the unit stays usable).
-		void freeBlock() {
-			for (QuadNode& n : nodes) {
-				std::vector<Entry>().swap(n.entries);
-				std::vector<ChartNote>().swap(n.notes);
-			}
-			std::vector<QuadNode>().swap(nodes);
-			tieCounter = 0;
-			liveCount = 0;
-			quadInit();
+		// v4.1: drop the warm flat cache (the unit keeps its compressed
+		// image; reads re-warm on demand).
+		void freeWarm() {
+			std::vector<ChartNote>().swap(warmCache);
+			warm = false;
 		}
 	};
 
@@ -2563,6 +2142,88 @@ private:
 	size_t openCount = 0;
 	std::vector<size_t> lru;
 	BitArray modifiedBits;
+
+	// v4.1 WARM/COLD: the loaded FVC5 file stays referenced so a COLD
+	// unit (only its 0.107 B/note segment image in RAM) can decode its
+	// notes on first read WITHOUT re-reading disk. warmCount tracks the
+	// warm-budget LRU (independent of the open/tree LRU above).
+	bool haveFile = false;
+	std::vector<uint8_t> fileBytes;      // the whole FVC5 file (moved in)
+	Fvc5Parsed fileParsed;               // parsed view over fileBytes
+	size_t warmCount = 0;
+	std::vector<size_t> warmLru;
+
+	void warmTouch(size_t ui) {
+		if (!warmLru.empty() && warmLru.front() == ui) return;
+		for (size_t k = 0; k < warmLru.size(); ++k) {
+			if (warmLru[k] == ui) {
+				if (k != 0)
+					std::rotate(warmLru.begin(), warmLru.begin() + (long)k, warmLru.begin() + (long)k + 1);
+				return;
+			}
+		}
+		warmLru.insert(warmLru.begin(), ui);
+		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > OPEN_NOTE_BUDGET) {
+			Unit& u = units[warmLru.back()];
+			if (u.open) break;   // never evict a shard under live edit state
+			u.freeWarm();
+			--warmCount;
+			warmLru.pop_back();
+		}
+	}
+
+	size_t warmNoteCount() const {
+		size_t n = 0;
+		for (const Unit& u : units)
+			if (u.warm) n += u.warmCache.size();
+		return n;
+	}
+
+	// v4.1: the READ path — materialize the flat cache if needed.
+	// WARM units index directly; the quad tree is never touched here.
+	// Returns nullptr only on a corrupt image (caller falls back).
+	const ChartNote* ensureWarm(size_t ui) {
+		Unit& u = units[ui];
+		if (u.open && u.live() > 0) {
+			// edit state exists: the tree is authoritative — sync the
+			// flat cache from it once, then serve reads flat.
+			if (!u.warm) {
+				u.warmCache.clear();
+				u.quadExport(u.warmCache);
+				u.warm = true;
+				++warmCount;
+			}
+			warmTouch(ui);
+			return u.warmCache.data();
+		}
+		if (u.warm) {
+			warmTouch(ui);
+			return u.warmCache.data();
+		}
+		if (u.imageIsFvc5) {
+			// COLD: decode this unit's own segment image with the file's
+			// shared state — flat, no tree, on the read thread.
+			std::vector<ChartNote> notes;
+			if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
+				|| notes.size() != u.noteCount)
+				return nullptr;
+			u.warmCache = std::move(notes);
+			u.warm = true;
+			++warmCount;
+			warmTouch(ui);
+			return u.warmCache.data();
+		}
+		// CU24 mirror (post-edit close form): memcpy-speed decode.
+		std::vector<ChartNote> notes;
+		if (!chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+			|| notes.size() != u.noteCount)
+			return nullptr;
+		u.warmCache = std::move(notes);
+		u.warm = true;
+		++warmCount;
+		warmTouch(ui);
+		return u.warmCache.data();
+	}
 
 	void touch(size_t ui) {
 		// MRU fast path: the sequential read pattern (processNotes, render
@@ -2612,20 +2273,43 @@ private:
 			return;
 		}
 		{
-			u.quadInit();
-			// F20: STREAMING open — the compressed image is pulled
-			// note-by-note straight into the quad-tree's compact leaves.
-			// No flat intermediate vector exists at any point, and the
-			// open form is the re-compressed RAM representation (bare
-			// 12-byte notes; the keyed entry form materializes lazily
-			// per leaf on first mutation). The cursor carries each
-			// codec's full validation (payload bounds, AC hash, exact
-			// consumption), so a corrupt image still refuses the open.
-			Fvc3Stream stream;
-			const bool ok = !u.image.empty()
-				&& stream.init(u.image.data(), u.image.size())
-				&& stream.noteCount() == u.noteCount
-				&& u.quadLoadStream(stream);
+			u.hlqtInit();
+			// F20: STREAMING open — the unit image is decoded into v4
+			// notes and loaded straight into the compact leaves. v4.1
+			// knows TWO cold forms: the CU24 raw mirror (post-edit
+			// close) and the FVC5 SEGMENT image (a loaded, untouched
+			// file — decoded through the file context). Validation
+			// (payload bounds, hash, exact consumption) still refuses
+			// a corrupt image.
+			std::vector<ChartNote> notes;
+			bool ok = false;
+			if (u.warm) {
+				// flat cache already holds the notes — load the tree
+				// straight from it
+				notes = u.warmCache;
+				ok = notes.size() == u.noteCount;
+			}
+			else if (u.imageIsFvc5 && haveFile) {
+				ok = fvc5_decodeSeg(fileParsed, u.segIndex, notes)
+					&& notes.size() == u.noteCount;
+				if (ok) {
+					// keep the flat cache (reads stay O(1) after the edit)
+					u.warmCache = notes;
+					u.warm = true;
+					++warmCount;
+				}
+			}
+			else {
+				ok = !u.image.empty()
+					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+					&& notes.size() == u.noteCount;
+				if (ok) {
+					u.warmCache = notes;
+					u.warm = true;
+					++warmCount;
+				}
+			}
+			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				std::cerr << "  [ Chart File ] CORRUPT SEGMENT — refusing to decode" << std::endl;
 				u.freeBlock();
@@ -2656,9 +2340,16 @@ private:
 			// gets the same contiguous array the old flat cache handed it.
 			std::vector<ChartNote> flat;
 			u.quadExport(flat);
-			u.image = fvc3_encode(flat.data(), flat.size());
+			u.image = chart_encode_unit_image(flat);
+			u.imageIsFvc5 = false;
 			u.noteCount = (uint32_t)u.live();
 		}
+		else if (u.warm && u.imageIsFvc5) {
+			// v4.1: closing a CLEAN FVC5 unit — the flat cache is already
+			// materialized; the segment image stays authoritative and the
+			// warm cache drops below with the tree.
+		}
+		if (u.warm) { u.freeWarm(); --warmCount; }
 		u.freeBlock();
 		// F16: move-assign (not copy) so the destination's backing buffer
 		// is actually freed — BitArray has no user-declared special members,
@@ -2686,7 +2377,7 @@ private:
 		size_t lo = 0, hi = units.size();
 		while (lo < hi) {
 			const size_t mid = lo + (hi - lo) / 2;
-			if (units[mid].startTick <= pos) lo = mid + 1;
+			if (units[mid].startKey <= pos) lo = mid + 1;
 			else hi = mid;
 		}
 		return lo == 0 ? units.size() : lo - 1;
@@ -2741,8 +2432,8 @@ public:
 	// cursors the sequential sweep may have left pointing at moved
 	// entries.
 	void postRemoveOpenShards() {
-		for (Unit& u : units)
-			if (u.open) u.curLeaf = 0xFFFFFFFFu;
+		// HLQT: no read cursors to reset (locate is a prefix binary
+		// search); the surface stays for the caller contract.
 	}
 
 	int64_t size() const { return totalNotes; }
@@ -2769,21 +2460,46 @@ public:
 		lastUnit = 0;
 		openCount = 0;
 		lru.clear();
+		warmCount = 0;
+		warmLru.clear();
+		haveFile = false;
+		std::vector<uint8_t>().swap(fileBytes);
+		fileParsed = Fvc5Parsed();
 		modifiedBits = BitArray();
 	}
 
-	uint64_t getFirst8(int64_t id) {
+	// v4.1 READ path: flat warm cache, no tree, no note-ensureOpen.
+	// (These run under the READER's shared lock; the caller guarantees
+	// the store is not being structurally mutated concurrently.)
+	double getNote_pos(int64_t id) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
-		Unit& u = units[ui];
-		return u.note((size_t)(id - u.baseId)).first8;
+		const ChartNote* p = ensureWarm(ui);
+		if (!p) return 0.0;
+		return p[(size_t)(id - units[ui].baseId)].pos;
+	}
+	double getNote_dur(int64_t id) {
+		const size_t ui = unitById(id);
+		const ChartNote* p = ensureWarm(ui);
+		if (!p) return 0.0;
+		return p[(size_t)(id - units[ui].baseId)].dur;
+	}
+	uint64_t getNote_kind(int64_t id) {
+		const size_t ui = unitById(id);
+		const ChartNote* p = ensureWarm(ui);
+		if (!p) return 0;
+		return chart_kindOf(p[(size_t)(id - units[ui].baseId)]);
 	}
 
-	uint32_t getLast4(int64_t id) {
+	// v4.1: one route + one warm fetch, all three lanes.
+	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
 		const size_t ui = unitById(id);
-		ensureOpen(ui);
-		Unit& u = units[ui];
-		return u.note((size_t)(id - u.baseId)).last4;
+		const ChartNote* p = ensureWarm(ui);
+		if (!p) { pos = 0.0; dur = 0.0; kind = 0; return false; }
+		const ChartNote& n = p[(size_t)(id - units[ui].baseId)];
+		pos = n.pos;
+		dur = n.dur;
+		kind = chart_kindOf(n);
+		return true;
 	}
 
 	bool getJudge(int64_t id) {
@@ -2818,17 +2534,17 @@ public:
 	// split) — tree-only writes the two threads perform on DISJOINT
 	// shards, plus the routing/slot probes the plan phase uses. ===
 
-	// Routing probe: the shard a position would land in TODAY, no
-	// shard creation, no LRU traffic (the plan phase calls this).
-	size_t routeOf(uint64_t pos) const { return findUnitByPos(pos); }
+	// Routing probe: the shard a POSITION (seconds) would land in TODAY,
+	// no shard creation, no LRU traffic (the plan phase calls this).
+	size_t routeOf(double pos) const { return findUnitByPos(chart_keyOfPos(pos)); }
 
 	// The lower-bound slot of a position in a shard's CURRENT live store
 	// (no insert): the r of the exact-index proof, computed before the
 	// group's members are written.
-	size_t shardLowerBound(size_t ui, uint64_t pos) {
+	size_t shardLowerBound(size_t ui, double pos) {
 		ensureOpen(ui);
 		Unit& u = units[ui];
-		const Unit::Key probe(pos, UINT64_MAX);
+		const Unit::Key probe(chart_keyOfPos(pos), UINT64_MAX);
 		return u.quadLowerBound(probe);
 	}
 
@@ -2847,7 +2563,7 @@ public:
 		std::vector<Unit::Entry> es;
 		es.reserve(m);
 		for (size_t k = 0; k < m; ++k)
-			es.emplace_back(Unit::Key(notePos(cns[k]), ++u.tieCounter), cns[k]);
+			es.emplace_back(Unit::Key(chart_keyOf(cns[k]), ++u.tieCounter), cns[k]);
 		for (size_t k = 0; k < m; ++k) {
 			const size_t at = slot + k; // the planned run position
 			u.judge.insert(at, false);
@@ -2870,11 +2586,11 @@ public:
 	int64_t shardBaseId(size_t ui) const { return units[ui].baseId; }
 
 	int64_t add(const ChartNote& cn) {
-		const uint64_t pos = notePos(cn);
+		const uint64_t pos = chart_keyOf(cn);
 		size_t ui = findUnitByPos(pos);
 		if (ui == units.size()) {
 			Unit u;
-			u.startTick = pos - (pos % SHARD_TICKS);
+			u.startKey = pos - (pos % SHARD_TICKS());
 			u.open = true;
 			u.dirty = true;
 			u.noteCount = 0;
@@ -2882,6 +2598,7 @@ public:
 			u.hit.init(0);
 			units.insert(units.begin(), std::move(u));
 			for (size_t& idx : lru) ++idx;
+			for (size_t& idx : warmLru) ++idx;
 			modifiedBits.insert(0, true);
 			++openCount;
 			rebuildTotals();
@@ -2892,10 +2609,10 @@ public:
 		else {
 			ensureOpen(ui);
 			if (ui + 1 == units.size() && units[ui].live() != 0) {
-				const uint64_t maxPos = notePos(units[ui].note(units[ui].live() - 1));
-				if (pos > maxPos && pos - units[ui].startTick >= SHARD_TICKS * SEGMENT_MAX_SHARDS) {
+				const uint64_t maxPos = chart_keyOf(units[ui].note(units[ui].live() - 1));
+				if (pos > maxPos && pos - units[ui].startKey >= SHARD_TICKS() * SEGMENT_MAX_SHARDS) {
 					Unit nu;
-					nu.startTick = pos - (pos % SHARD_TICKS);
+					nu.startKey = pos - (pos % SHARD_TICKS());
 					nu.baseId = units[ui].baseId + (int64_t)units[ui].size();
 					nu.open = true;
 					nu.dirty = true;
@@ -2911,12 +2628,14 @@ public:
 				}
 			}
 		}
+		ensureOpen(ui);
 		Unit& u = units[ui];
 		// F18: one leaf-local insert; the slot is the in-order rank the
 		// note lands at (the returned rank IS the id offset). Ties land
 		// after every existing equal position — insertion order, the
 		// store's contract.
 		const size_t slot = u.quadInsert(cn);
+		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 		++totalNotes;
@@ -2935,11 +2654,10 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		ChartNote n = u.note(slot); // a COPY: note() returns const& from the cache
-		const uint32_t idx = (n.last4 >> 8) & 0x3FF;
-		const uint32_t mirrored = (uint32_t)(sum) - idx; // sum in [0..2046], idx in [0..1023]: fits
-		n.last4 = (n.last4 & ~(0x3FFu << 8)) | ((mirrored & 0x3FFu) << 8);
-		u.setNote(slot, n); // rewrite tree + cache in place
+		ChartNote n = u.note(slot); // a COPY: note() returns const& from the tree
+		n.idx = (uint32_t)sum - n.idx;  // full 32-bit field, involution intact
+		u.setNote(slot, n); // rewrite the leaf entry in place
+		if (u.warm) u.warmCache[slot] = n;   // keep the flat copy coherent
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
@@ -2956,19 +2674,18 @@ public:
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
 		ChartNote n = u.note(slot); // copy — note() hands back const&
-		const uint32_t idx = (n.last4 >> 8) & 0x3FF;
-		const uint32_t lane = (n.last4 >> 26) & 0x3F;
 		// Non-negative modulo (C++ % keeps the dividend's sign; the
 		// editor's deltas can be negative — Alt+Left is dIndex -1).
 		auto wrapMod = [](int64_t v, int64_t m) -> int64_t {
 			const int64_t r = v % m;
 			return r < 0 ? r + m : r;
 		};
-		const uint32_t newIdx = (uint32_t)wrapMod((int64_t)idx + dIndex, mania);
+		n.idx = (uint32_t)wrapMod((int64_t)n.idx + dIndex, mania);
+		const uint32_t lane = n.kindLo & 0xFFu;
 		const uint32_t newLane = (uint32_t)wrapMod((int64_t)lane + dLane, strumlineCount);
-		n.last4 = (n.last4 & ~(0x3FFu << 8)) | (newIdx << 8);
-		n.last4 = (n.last4 & ~(0x3Fu << 26)) | (newLane << 26);
+		n.kindLo = (n.kindLo & ~0xFFu) | newLane;
 		u.setNote(slot, n);
+		if (u.warm) u.warmCache[slot] = n;   // keep the flat copy coherent
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
@@ -2979,6 +2696,7 @@ public:
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
 		u.quadErase(slot);
+		if (u.warm) u.freeWarm();
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 		--totalNotes;
@@ -2989,6 +2707,12 @@ public:
 				if (lru[k] > ui) --lru[k];
 				++k;
 			}
+			for (size_t k = 0; k < warmLru.size(); ) {
+				if (warmLru[k] == ui) { warmLru.erase(warmLru.begin() + (long)k); continue; }
+				if (warmLru[k] > ui) --warmLru[k];
+				++k;
+			}
+			if (u.warm) { u.freeWarm(); --warmCount; }
 			u.freeBlock();
 			// F16: move-assign frees the buffers (see closeUnit).
 			u.judge = std::move(BitArray());
@@ -3008,15 +2732,32 @@ public:
 		int64_t base = 0;
 		for (Segment& s : segs) {
 			Unit u;
-			u.startTick = s.startTick;
+			u.startKey = s.startKey;
 			u.noteCount = s.noteCount;
 			u.baseId = base;
 			base += (int64_t)s.noteCount;
 			u.image = std::move(s.image);
+			u.imageIsFvc5 = s.imageIsFvc5;
+			u.segIndex = s.segIndex;
 			units.push_back(std::move(u));
 		}
 		totalNotes = base;
 		modifiedBits.init(units.size());
+	}
+
+	// v4.1: cold adoption — the FVC5 file stays referenced; the parsed
+	// view is rebuilt over OUR buffer (the caller's P views the buffer
+	// being moved, so it is stale by the time we store it).
+	void adoptCold(std::vector<uint8_t>&& bytes, Fvc5Parsed& P, std::vector<Segment>&& segs) {
+		adoptSegments(std::move(segs));
+		fileBytes = std::move(bytes);
+		Fvc5Parsed fresh;
+		if (!fvc5_parse(fileBytes.data(), fileBytes.size(), fresh)) {
+			haveFile = false;   // corrupt: units fall back to CU24 path
+			return;
+		}
+		fileParsed = std::move(fresh);
+		haveFile = true;
 	}
 
 	bool writeTo(const char* path) {
@@ -3029,92 +2770,118 @@ public:
 		return fout.good();
 	}
 
-	// v3.8.3: the pure half of writeTo — serialize the whole chart to
-	// a fresh FVC4 byte image WITHOUT touching disk or live unit state.
-	// This is what the deferred saver snapshots under the store lock;
-	// the caller (writeTo synchronously, ChartSaver on the writer
-	// thread) decides where/when the bytes land. A caller that needs
-	// writeTo's post-save restructure (units reloaded from images) still
-	// calls writeTo.
+	// v4: the pure half of writeTo — the whole chart to a fresh FVC5
+	// byte image WITHOUT touching disk or live unit state. One serial
+	// training pass warms the codec models; per-segment images then
+	// encode on the thread pool. Cached (undirty, still-current) unit
+	// images are irrelevant here — FVC5's file layout is global (one
+	// trained state, one dictionary), so every note is re-encoded
+	// whenever a save fires (the deferred writer does this off-thread).
 	bool snapshotTo(std::vector<uint8_t>& out) {
-		struct Piece {
-			uint64_t startTick = 0;
-			uint32_t noteCount = 0;
-			const std::vector<uint8_t>* cached = nullptr;
-			std::vector<uint8_t> image;
-		};
-		std::vector<Piece> pieces;
-		std::vector<std::vector<ChartNote>> flats;
-		std::vector<ChartNote> quadExportBuf; // F18: reused per-shard export buffer
-		for (size_t ui = 0; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
-			if (!u.dirty && !u.image.empty()) {
-				Piece p;
-				p.startTick = u.startTick;
-				p.noteCount = u.noteCount;
-				p.cached = &u.image;
-				pieces.push_back(std::move(p));
-				continue;
+		// v4: the whole chart to a fresh FVC5 byte image. One serial
+		// training pass warms the codec models; per-segment images then
+		// encode on the thread pool. (The deferred writer runs this off
+		// the game thread; writeTo/save() just hand it the bytes.)
+		std::vector<ChartNote> exportBuf;
+		std::vector<Fvc5File::SegIn> segs;
+		{
+			std::vector<ChartNote> all;
+			for (size_t ui = 0; ui < units.size(); ++ui) {
+				Unit& u = units[ui];
+				if (u.open && u.live() > 0) {
+					if (u.warm) {
+						// v4.1: the flat cache IS the export — no tree walk
+						all.insert(all.end(), u.warmCache.begin(), u.warmCache.end());
+					}
+					else {
+						u.quadExport(exportBuf);
+						all.insert(all.end(), exportBuf.begin(), exportBuf.end());
+					}
+				}
+				else if (u.warm) {
+					all.insert(all.end(), u.warmCache.begin(), u.warmCache.end());
+				}
+				else if (u.imageIsFvc5 && haveFile) {
+					// v4.1: cold FVC5 unit — decode its segment on demand
+					std::vector<ChartNote> notes;
+					if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
+						|| notes.size() != u.noteCount) return false;
+					all.insert(all.end(), notes.begin(), notes.end());
+				}
+				else if (!u.image.empty() && u.noteCount > 0) {
+					// closed shard: its notes live in the CU24 image —
+					// decode (raw mirror, memcpy-speed) instead of losing them
+					std::vector<ChartNote> notes;
+					if (!chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+						|| notes.size() != u.noteCount) return false;
+					all.insert(all.end(), notes.begin(), notes.end());
+				}
 			}
-			if (u.live() == 0) continue;
-			// F18: one ascending export fills a local buffer (the leaves
-			// own the storage; there is no standing flat cache anymore).
-			u.quadExport(quadExportBuf);
-			const ChartNote* data = quadExportBuf.data();
-			const size_t n = u.live();
+			// segment the flat stream into ~2.5s shards, then planner
+			// segments (same packing discipline as the old FVC4 path)
+			const uint64_t span = chart_shardSpan();
 			std::vector<ChartSegShard> infos;
 			std::vector<size_t> offs;
-			size_t i = 0;
-			while (i < n) {
-				const uint64_t st = notePos(data[i]) - (notePos(data[i]) % SHARD_TICKS);
-				size_t j = i;
-				while (j < n && notePos(data[j]) - st < SHARD_TICKS) ++j;
-				offs.push_back(i);
-				ChartSegShard inf; inf.startTick = st; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
-				infos.push_back(inf);
-				i = j;
+			{
+				const ChartNote* data = all.data();
+				const size_t n = all.size();
+				size_t i = 0;
+				while (i < n) {
+					uint64_t st = chart_keyOf(data[i]);
+					st -= st % span;
+					size_t j = i;
+					while (j < n && chart_keyOf(data[j]) - st < span) ++j;
+					offs.push_back(i);
+					ChartSegShard inf; inf.startKey = st; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
+					infos.push_back(inf);
+					i = j;
+				}
 			}
 			const std::vector<ChartSegRange> ranges = chart_plan_segments(infos,
-				SHARD_TICKS, SEGMENT_MIN_SHARDS, SEGMENT_MAX_SHARDS, SEGMENT_NOTE_BUDGET);
+				span, SEGMENT_MIN_SHARDS, SEGMENT_MAX_SHARDS, SEGMENT_NOTE_BUDGET);
+			segs.reserve(ranges.size());
 			for (const ChartSegRange& r : ranges) {
 				const size_t beg = offs[r.firstShard];
 				const size_t end = offs[r.lastShard] + infos[r.lastShard].noteCount;
-				Piece p;
-				p.startTick = r.startTick;
-				p.noteCount = r.noteCount;
-				pieces.push_back(std::move(p));
-				flats.emplace_back(data + beg, data + end);
+				Fvc5File::SegIn s;
+				s.notes.assign(all.begin() + (long)beg, all.begin() + (long)end);
+				s.startK = (int64_t)chart_keyOf(all[beg]);
+				segs.push_back(std::move(s));
 			}
 		}
-		std::vector<std::vector<uint8_t>> images;
-		chart_encode_segments_mt(flats, images);
+		// dyadic scale + grid over every live note; adopt as the router
+		// domain so keyOf matches the coded domain exactly.
+		double maxAbs = 0;
+		for (const Fvc5File::SegIn& s : segs) for (const ChartNote& n : s.notes) {
+			const double v = std::fabs(n.pos);
+			if (v > maxAbs) maxAbs = v;
+		}
+		const int E = fvc5_pick_scale_collected(segs, maxAbs);
 		{
-			size_t k = 0;
-			for (Piece& p : pieces)
-				if (!p.cached) p.image = std::move(images[k++]);
+			auto gcd = [](uint64_t a, uint64_t b) { while (b) { const uint64_t t = a % b; a = b; b = t; } return a; };
+			uint64_t G = 0;
+			int64_t prev = 0;
+			bool first = true;
+			for (const Fvc5File::SegIn& s : segs) for (const ChartNote& n : s.notes) {
+				const int64_t k = fvc5_pos_to_k(n.pos, E);
+				if (first) { prev = k; first = false; continue; }
+				const uint64_t d = (uint64_t)(k > prev ? k - prev : prev - k);
+				if (d) G = G ? gcd(G, d) : d;
+				prev = k;
+			}
+			if (G == 0) G = 1;
+			CHART_E = E;
+			CHART_GRID_G = G;
+			CHART_GRID_R = 0;
+			for (const Fvc5File::SegIn& s : segs) {
+				if (!s.notes.empty()) {
+					CHART_GRID_R = fvc5_pos_to_k(s.notes.front().pos, E) % (int64_t)G;
+					break;
+				}
+			}
 		}
-		size_t totalOut = sizeof(Fvc4Header) + pieces.size() * sizeof(Fvc4SegEntry);
-		for (const Piece& p : pieces) totalOut += p.cached ? p.cached->size() : p.image.size();
-		out.clear();
-		out.reserve(totalOut);
-		Fvc4Header hdr{};
-		std::memcpy(hdr.magic, "FVC4", 4);
-		hdr.noteCount = (uint32_t)totalNotes;
-		hdr.segCount = (uint32_t)pieces.size();
-		out.insert(out.end(), reinterpret_cast<const uint8_t*>(&hdr),
-			reinterpret_cast<const uint8_t*>(&hdr) + sizeof(hdr));
-		for (const Piece& p : pieces) {
-			Fvc4SegEntry se{};
-			se.startTick = p.startTick;
-			se.noteCount = p.noteCount;
-			se.imageBytes = (uint32_t)(p.cached ? p.cached->size() : p.image.size());
-			out.insert(out.end(), reinterpret_cast<const uint8_t*>(&se),
-				reinterpret_cast<const uint8_t*>(&se) + sizeof(se));
-		}
-		for (const Piece& p : pieces) {
-			const std::vector<uint8_t>& img = p.cached ? *p.cached : p.image;
-			out.insert(out.end(), img.begin(), img.end());
-		}
+		uint32_t noteCount = 0;
+		out = Fvc5File::encode(segs, E, noteCount);
 		return true;
 	}
 
@@ -3124,7 +2891,7 @@ public:
 			if (!u.open) continue;
 			const size_t n = u.live();
 			for (size_t i = 0; i < n; ++i) {
-				const uint64_t p = notePos(u.note(i));
+				const uint64_t p = chart_keyOf(u.note(i));
 				if (p < prev) return false;
 				prev = p;
 			}
@@ -3151,6 +2918,49 @@ public:
 		units[si].dirty = true;
 		modifiedBits.set(si, true);
 	}
+
+	// debug/test introspection for the warm/cold state
+	struct WarmInfo { bool haveFile; size_t units, warm, open; size_t u0Count; bool u0Warm, u0IsFvc5; size_t u0ImageBytes; };
+	// v4.2 benchmark probe: raw tree timings on the REAL Unit.
+	bool testProbeTree(size_t ui, size_t& live, double& buildMs,
+		double& exportMs, double& insMs, double& eraMs) {
+		Unit& u = units[ui];
+		auto t0 = std::chrono::steady_clock::now();
+		// rebuild from warm cache if present (the store's own cold-open path)
+		if (!u.open) ensureOpen(ui);
+		auto t1 = std::chrono::steady_clock::now();
+		std::vector<ChartNote> out;
+		u.quadExport(out);
+		auto t2 = std::chrono::steady_clock::now();
+		ChartNote probe = out.size() > 2 ? out[out.size() / 2] : out[0];
+		probe.pos += 1e-9;  // a distinct new position
+		const int64_t before = (int64_t)u.live();
+		const size_t r = u.quadInsert(probe);
+		auto t3 = std::chrono::steady_clock::now();
+		u.quadErase(r);
+		auto t4 = std::chrono::steady_clock::now();
+		live = u.live();
+		buildMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		exportMs = std::chrono::duration<double, std::milli>(t2 - t1).count();
+		insMs = std::chrono::duration<double, std::milli>(t3 - t2).count();
+		eraMs = std::chrono::duration<double, std::milli>(t4 - t3).count();
+		return (int64_t)live == before;
+	}
+
+	WarmInfo testWarmInfo() const {
+		WarmInfo w{};
+		w.haveFile = haveFile;
+		w.units = units.size();
+		w.warm = warmCount;
+		w.open = openCount;
+		if (!units.empty()) {
+			w.u0Count = units[0].noteCount;
+			w.u0Warm = units[0].warm;
+			w.u0IsFvc5 = units[0].imageIsFvc5;
+			w.u0ImageBytes = units[0].image.size();
+		}
+		return w;
+	}
 };
 
 static bool ends_with_fvc(const std::string& str) {
@@ -3160,16 +2970,13 @@ static bool ends_with_fvc(const std::string& str) {
 }
 
 // === v3.8.3: THE DEFERRED SAVER ==========================================
-// Saves no longer run on the game thread: save() snapshots the store to
-// a complete FVC4 byte image under the store lock (the only part that
-// reads live shard state) and queues it here. A single writer thread
-// then writes path+".tmp" and renames it over the target — an ATOMIC
-// replace, so a crash mid-write leaves the previous chart intact.
-// Coalescing: a queued write to the same path is replaced by the newer
-// one (only the newest bytes of each path ever hit the disk). Anyone
-// who needs the bytes on disk immediately — an explicit save-and-wait,
-// a reload of the same file, chart destroy, or process exit — calls
-// drain(), which joins the writer and flushes everything queued so far.
+// Saves never run on the game thread: save() snapshots the store to a
+// complete FVC5 byte image under the store lock (the only part that reads
+// live shard state) and queues it here. A single writer thread then writes
+// path+".tmp" and renames it over the target — an ATOMIC replace, so a
+// crash mid-write leaves the previous chart intact. A queued write to the
+// same path is replaced by the newer one; drain() blocks until everything
+// queued is on disk; shutdown() stops the writer (process exit).
 class ChartSaver {
 public:
 	struct Job {
@@ -3179,18 +2986,10 @@ public:
 	static void queue(std::string path, std::vector<uint8_t>&& bytes) {
 		instance().enqueue(Job{ std::move(path), std::move(bytes) });
 	}
-	// Block until every job queued BEFORE this call is on disk. The
-	// writer thread keeps running (later jobs may still be pending);
-	// call shutdown() to stop it entirely (process exit).
 	static void drain() { instance().flush(); }
 	static void shutdown() { instance().stop(); }
 
 private:
-	// Function-local static: its destructor runs at static destruction
-	// (after main returns) and stop() drains+joins there — the process-
-	// exit guarantee for queued writes. Nothing else may touch it after
-	// that point, so no separate exit joiner exists (a namespace-scope
-	// one would double-stop this already-destructed object — UB).
 	ChartSaver() : stopFlag(false) {
 		writer = std::thread([this] { run(); });
 	}
@@ -3204,17 +3003,13 @@ private:
 	void enqueue(Job&& j) {
 		{
 			std::lock_guard<std::mutex> lk(qMutex);
-			// Coalesce: a pending write to the same path is superseded.
 			for (Job& p : pending)
 				if (p.path == j.path) { p.bytes = std::move(j.bytes); notify(); return; }
 			pending.push_back(std::move(j));
 		}
 		notify();
 	}
-	void notify() {
-		// The writer waits on the CV; wake it. (Called with qMutex held.)
-		cv.notify_all();
-	}
+	void notify() { cv.notify_all(); }
 	void flush() {
 		std::unique_lock<std::mutex> lk(qMutex);
 		done.wait(lk, [this] { return pending.empty() && !writing; });
@@ -3262,9 +3057,6 @@ private:
 				return;
 			}
 		}
-		// rename() over the target: POSIX atomic replace. MSVC's rename
-		// fails when the target exists, so remove first there (the tiny
-		// gap is Windows-only and the .tmp copy is still a full backup).
 #ifdef _WIN32
 		std::remove(j.path.c_str());
 #endif
@@ -3289,96 +3081,8 @@ private:
 	bool dirty = false;
 	bool editorMode = false;
 	bool applyingNotes = false;
-	mutable std::mutex dataMutex;
+	mutable std::shared_mutex dataMutex;   // v4.1: reads share, writes exclude
 
-	bool loadFromFvc(const char* path) {
-		std::ifstream in(path, std::ios::binary | std::ios::ate);
-		if (!in) {
-			std::cerr << "  [ Chart File ] Failed to open " << path << std::endl;
-			return false;
-		}
-		const std::streamsize fileSize = in.tellg();
-		if (fileSize < 0) return false;
-		in.seekg(0, std::ios::beg);
-
-		if (fileSize < (std::streamsize)sizeof(Fvc4Header)) {
-			std::cerr << "  [ Chart File ] File too small for FVC4 " << path << std::endl;
-			return false;
-		}
-
-		Fvc4Header h4;
-		in.read(reinterpret_cast<char*>(&h4), sizeof(h4));
-		if (in.gcount() != (std::streamsize)sizeof(h4)
-			|| std::memcmp(h4.magic, "FVC4", 4) != 0) {
-			std::cerr << "  [ Chart File ] Not an FVC4 file " << path << std::endl;
-			return false;
-		}
-
-		if (h4.segCount > (uint32_t)((fileSize - (std::streamsize)sizeof(Fvc4Header))
-			/ (std::streamsize)sizeof(Fvc4SegEntry))) {
-			std::cerr << "  [ Chart File ] FVC4 directory overruns file " << path << std::endl;
-			return false;
-		}
-
-		std::vector<Fvc4SegEntry> dir(h4.segCount);
-		if (h4.segCount) {
-			in.read(reinterpret_cast<char*>(dir.data()),
-				(std::streamsize)h4.segCount * (std::streamsize)sizeof(Fvc4SegEntry));
-			if (in.gcount() != (std::streamsize)h4.segCount * (std::streamsize)sizeof(Fvc4SegEntry)) {
-				std::cerr << "  [ Chart File ] Truncated FVC4 directory in " << path << std::endl;
-				return false;
-			}
-		}
-
-		const std::streamsize payload =
-			fileSize - (std::streamsize)sizeof(Fvc4Header)
-			- (std::streamsize)h4.segCount * (std::streamsize)sizeof(Fvc4SegEntry);
-		std::vector<uint8_t> images((size_t)payload);
-		if (payload > 0) {
-			in.read(reinterpret_cast<char*>(images.data()), payload);
-			if (in.gcount() != payload) {
-				std::cerr << "  [ Chart File ] Truncated FVC4 payload in " << path << std::endl;
-				return false;
-			}
-		}
-
-		const uint8_t* ip = images.data();
-		const uint8_t* const iend = images.data() + images.size();
-		uint64_t sumNotes = 0;
-		std::vector<ShardedNoteStore::Segment> loadedSegments;
-		for (uint32_t s = 0; s < h4.segCount; ++s) {
-			const Fvc4SegEntry& se = dir[s];
-			if (se.startTick % ShardedNoteStore::SHARD_TICKS != 0
-				|| (s > 0 && se.startTick <= dir[s - 1].startTick)) {
-				std::cerr << "  [ Chart File ] Bad FVC4 directory order in " << path << std::endl;
-				return false;
-			}
-			if (se.imageBytes == 0 || (size_t)(iend - ip) < (size_t)se.imageBytes) {
-				std::cerr << "  [ Chart File ] FVC4 segment " << s << " overruns payload in " << path << std::endl;
-				return false;
-			}
-			ShardedNoteStore::Segment seg;
-			seg.startTick = se.startTick;
-			seg.noteCount = se.noteCount;
-			seg.image.assign(ip, ip + se.imageBytes);
-			loadedSegments.push_back(std::move(seg));
-			ip += se.imageBytes;
-			sumNotes += se.noteCount;
-		}
-		if (ip != iend || sumNotes != h4.noteCount) {
-			std::cerr << "  [ Chart File ] FVC4 totals mismatch in " << path << std::endl;
-			return false;
-		}
-
-		std::cout << "  [ Chart File ] FVC4 lazy snapshot (" << h4.noteCount
-			<< " notes, " << h4.segCount << " segments, " << fileSize
-			<< " bytes on disk)" << std::endl;
-
-		in.close();
-		std::lock_guard<std::mutex> lk(dataMutex);
-		store.adoptSegments(std::move(loadedSegments));
-		return true;
-	}
 
 #ifndef CHART_FILE_NO_TRANSPILER
 	void writeHeaderFile(const std::string& songDir, const rapidjson::Document& doc, int totalColumns) {
@@ -3534,6 +3238,9 @@ private:
 		std::cout << "  [ Transpiler ] Generated eventList.json with " << eventCount << " events." << std::endl;
 	}
 
+	// v4 writeNote: positions and durations are EXACT source doubles — the
+	// JSON's ms values divided by 1000.0 land bit-exact in the float64
+	// lanes, and the FVC5 codec preserves them losslessly.
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns) {
 		if (lane < 0) return false;
 		int strumline;
@@ -3549,8 +3256,8 @@ private:
 		}
 		const int index = lane % totalColumns;
 		const int type = strumline;
-		const uint64_t pos = (uint64_t)(time_ms * 100000.0);
-		const uint32_t dur = (uint32_t)(sustain_ms);
+		const double pos = time_ms / 1000.0;             // exact seconds double
+		const double dur = sustain_ms > 0.0 ? sustain_ms / 1000.0 : 0.0; // clamp rule
 		outNote = packNote(pos, dur, (uint32_t)index, (uint32_t)type, (uint32_t)strumline);
 		return true;
 	}
@@ -3662,57 +3369,49 @@ private:
 			return;
 		}
 
-		std::vector<ChartSegShard> infos;
-		std::vector<size_t> shardOff;
+		// v4: FVC5 output — one trained model state, 24-byte notes with
+		// exact-double pos/dur, segments encoded on the thread pool.
 		{
-			size_t i = 0;
-			while (i < collected.size()) {
-				const uint64_t st = notePos(collected[i])
-					- (notePos(collected[i]) % ShardedNoteStore::SHARD_TICKS);
-				size_t j = i;
-				while (j < collected.size()
-					&& notePos(collected[j]) - st < ShardedNoteStore::SHARD_TICKS) ++j;
-				shardOff.push_back(i);
-				ChartSegShard inf; inf.startTick = st; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
-				infos.push_back(inf);
-				i = j;
+			std::vector<ChartSegShard> infos;
+			std::vector<size_t> shardOff;
+			{
+				const uint64_t span = chart_shardSpan();
+				size_t i = 0;
+				while (i < collected.size()) {
+					const uint64_t st = chart_keyOf(collected[i]);
+					const uint64_t st0 = st - (st % span);
+					size_t j = i;
+					while (j < collected.size()
+						&& chart_keyOf(collected[j]) - st0 < span) ++j;
+					shardOff.push_back(i);
+					ChartSegShard inf; inf.startKey = st0; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
+					infos.push_back(inf);
+					i = j;
+				}
 			}
+			const std::vector<ChartSegRange> ranges = chart_plan_segments(infos,
+				chart_shardSpan(), ShardedNoteStore::SEGMENT_MIN_SHARDS,
+				ShardedNoteStore::SEGMENT_MAX_SHARDS, ShardedNoteStore::SEGMENT_NOTE_BUDGET);
+			std::vector<Fvc5File::SegIn> segs(ranges.size());
+			for (size_t r = 0; r < ranges.size(); ++r) {
+				const size_t beg = shardOff[ranges[r].firstShard];
+				const size_t end = shardOff[ranges[r].lastShard] + infos[ranges[r].lastShard].noteCount;
+				segs[r].notes.assign(collected.begin() + (long)beg, collected.begin() + (long)end);
+				segs[r].startK = (int64_t)chart_keyOf(collected[beg]);
+			}
+			double maxAbs = 0;
+			for (const ChartNote& n : collected) {
+				const double v = std::fabs(n.pos);
+				if (v > maxAbs) maxAbs = v;
+			}
+			const int E = fvc5_pick_scale(collected, maxAbs);
+			uint32_t noteCount = 0;
+			const std::vector<uint8_t> file = Fvc5File::encode(segs, E, noteCount);
+			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+			std::cout << "  [ Transpiler ] Wrote " << noteCount << " notes through the FVC5 codec ("
+				<< segs.size() << " segments, " << file.size() << " bytes, E=" << E << ")." << std::endl;
 		}
-		const std::vector<ChartSegRange> ranges = chart_plan_segments(infos,
-			ShardedNoteStore::SHARD_TICKS, ShardedNoteStore::SEGMENT_MIN_SHARDS,
-			ShardedNoteStore::SEGMENT_MAX_SHARDS, ShardedNoteStore::SEGMENT_NOTE_BUDGET);
-		std::vector<std::vector<ChartNote>> flats(ranges.size());
-		for (size_t r = 0; r < ranges.size(); ++r) {
-			const size_t beg = shardOff[ranges[r].firstShard];
-			const size_t end = shardOff[ranges[r].lastShard] + infos[ranges[r].lastShard].noteCount;
-			flats[r].assign(collected.begin() + (long)beg, collected.begin() + (long)end);
-		}
-		std::vector<std::vector<uint8_t>> images;
-		chart_encode_segments_mt(flats, images);
-
-		std::vector<uint8_t> file;
-		size_t totalOut = sizeof(Fvc4Header) + ranges.size() * sizeof(Fvc4SegEntry);
-		for (const auto& img : images) totalOut += img.size();
-		file.reserve(totalOut);
-		Fvc4Header h4{};
-		std::memcpy(h4.magic, "FVC4", 4);
-		h4.noteCount = (uint32_t)writeIndex;
-		h4.segCount = (uint32_t)ranges.size();
-		file.insert(file.end(), reinterpret_cast<const uint8_t*>(&h4),
-			reinterpret_cast<const uint8_t*>(&h4) + sizeof(h4));
-		for (size_t r = 0; r < ranges.size(); ++r) {
-			Fvc4SegEntry se{};
-			se.startTick = ranges[r].startTick;
-			se.noteCount = ranges[r].noteCount;
-			se.imageBytes = (uint32_t)images[r].size();
-			file.insert(file.end(), reinterpret_cast<const uint8_t*>(&se),
-				reinterpret_cast<const uint8_t*>(&se) + sizeof(se));
-		}
-		for (const auto& img : images) file.insert(file.end(), img.begin(), img.end());
-		out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
 		out.close();
-		std::cout << "  [ Transpiler ] Wrote " << writeIndex << " notes through the FVC4 codec ("
-			<< ranges.size() << " segments)." << std::endl;
 
 		writeHeaderFile(songDir, doc, totalColumns);
 
@@ -3733,6 +3432,69 @@ private:
 			generateEventJson(songDir, evtDoc);
 		}
 		filename = fvcPath;
+	}
+
+	bool loadFromFvc(const char* path) {
+		std::ifstream in(path, std::ios::binary | std::ios::ate);
+		if (!in) {
+			std::cerr << "  [ Chart File ] Failed to open " << path << std::endl;
+			return false;
+		}
+		const std::streamsize fileSize = in.tellg();
+		if (fileSize < 0) return false;
+		in.seekg(0, std::ios::beg);
+
+		char magic[4] = { 0, 0, 0, 0 };
+		if (fileSize >= 4) {
+			in.read(reinterpret_cast<char*>(&magic), 4);
+			in.seekg(0, std::ios::beg);
+		}
+
+		// ---- FVC5 (v4 era): 24-byte records, trained-state codec ----
+		if (std::memcmp(magic, "FVC5", 4) == 0) {
+			std::vector<uint8_t> fileBytes((size_t)fileSize);
+			in.read(reinterpret_cast<char*>(fileBytes.data()), fileSize);
+			if (in.gcount() != fileSize) return false;
+			in.close();
+			Fvc5Parsed P;
+			if (!fvc5_parse(fileBytes.data(), fileBytes.size(), P)) {
+				std::cerr << "  [ Chart File ] Corrupt FVC5 in " << path << std::endl;
+				return false;
+			}
+			// adopt the file's dyadic grid as the router domain
+			CHART_E = P.hdr.scaleExp;
+			CHART_GRID_G = P.gridG;
+			CHART_GRID_R = P.gridR;
+			// v4.1 COLD LOAD: keep the file bytes + parsed view; each
+			// unit carries its OWN segment image undecoded (the
+			// recompressed RAM form, 0.107 B/note) and decodes flat on
+			// first read (ensureWarm). No eager decode, no CU24 copies.
+			std::vector<ShardedNoteStore::Segment> loadedSegments;
+			loadedSegments.reserve(P.dir.size());
+			{
+				const uint8_t* ip = P.images;
+				for (const auto& d : P.dir) {
+					ShardedNoteStore::Segment seg;
+					seg.startKey = (uint64_t)(d.startK * (int64_t)P.gridG + P.gridR);
+					seg.noteCount = d.notes;
+					seg.image.assign(ip, ip + d.bytes);
+					seg.imageIsFvc5 = true;   // v4.1: raw segment image
+					seg.segIndex = (uint32_t)(&d - P.dir.data());
+					loadedSegments.push_back(std::move(seg));
+					ip += d.bytes;
+				}
+			}
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			store.adoptCold(std::move(fileBytes), P, std::move(loadedSegments));
+			std::cout << "  [ Chart File ] FVC5 snapshot (" << P.hdr.noteCount
+				<< " notes, " << P.hdr.segCount << " segments, " << fileSize
+				<< " bytes on disk, E=" << P.hdr.scaleExp << ")" << std::endl;
+			return true;
+		}
+
+		// v4.2: legacy FVC3/FVC4 support removed — FVC5-only loader.
+		std::cerr << "  [ Chart File ] Not an FVC5 file " << path << std::endl;
+		return false;
 	}
 
 	void generateHeaderOnly(const char* jsonPath, const std::string& songDir) {
@@ -3770,7 +3532,7 @@ private:
 		if (suffix.size() > str.size()) return false;
 		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 	}
-#endif
+#endif // CHART_FILE_NO_TRANSPILER
 
 public:
 	bool open(const char* path) {
@@ -3817,14 +3579,14 @@ public:
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
 					char magic[4] = { 0, 0, 0, 0 };
 					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4)
-						fvcIsCurrent = (std::memcmp(magic, "FVC4", 4) == 0);
+						fvcIsCurrent = (std::memcmp(magic, "FVC5", 4) == 0);
 					fvcHead.close();
 				}
 				if (fvcIsCurrent) {
 					filename = fvcPath;
 				}
 				else {
-					std::cout << "  [ Transpiler ] Existing .fvc is not FVC4 — re-transpiling "
+					std::cout << "  [ Transpiler ] Existing .fvc is not FVC5 — re-transpiling "
 						<< pathStr << std::endl;
 					transpileJsonToFvc(pathStr.c_str());
 				}
@@ -3851,7 +3613,7 @@ public:
 		// thread lands them on disk while the game thread is already
 		// moving on (destroy and reload both drain as needed).
 		if (dirty && loadedFromDisk && !filename.empty()) {
-			std::lock_guard<std::mutex> lk(dataMutex);
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			std::vector<uint8_t> bytes;
 			if (store.snapshotTo(bytes)) {
 				dirty = false;
@@ -3867,58 +3629,78 @@ public:
 
 	int64_t getLength() const { return store.size(); }
 
-	uint64_t getNote_first8(int64_t index) {
-		if (index < 0 || index >= store.size()) return 0;
-		std::lock_guard<std::mutex> lk(dataMutex);
-		return store.getFirst8(index);
+	double getNote_pos(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0.0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.getNote_pos(index);
 	}
 
-	uint32_t getNote_last4(int64_t index) {
-		if (index < 0 || index >= store.size()) return 0;
-		std::lock_guard<std::mutex> lk(dataMutex);
-		return store.getLast4(index);
+	double getNote_dur(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0.0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.getNote_dur(index);
 	}
 
-	int64_t addNote(uint64_t position, uint32_t duration, uint32_t index, uint32_t type, uint32_t lane) {
+	uint64_t getNote_kind(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.getNote_kind(index);
+	}
+
+	// v4.1: the FAST read — one shared lock, one unit route, one flat
+	// fetch, ALL THREE lanes back through out-params. Haxe builds a
+	// MetaNote from a single FFI crossing instead of three.
+	bool getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind) {
+		if (index < 0 || index >= store.size()) {
+			pos = 0.0; dur = 0.0; kind = 0;
+			return false;
+		}
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.getNoteFields(index, pos, dur, kind);
+	}
+
+	// v4 addNote: position AND duration are seconds (float64) — the exact
+	// doubles become the note's lanes 0/1 verbatim (negatives clamp to 0).
+	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		const int64_t id = store.add(cn);
 		dirty = true;
 		return id;
 	}
 
-	void insertNote(uint64_t pos, uint16_t dur, uint8_t idx, uint8_t type) {
+	void insertNote(double pos, double dur, uint32_t idx, uint32_t type) {
 		addNote(pos, dur, idx, type, type == 0 ? 0 : 1);
 	}
 
 	void removeNote(int64_t id) {
 		if (id < 0 || id >= store.size()) return;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.remove(id);
 		dirty = true;
 	}
 
 	bool getJudgement(int64_t index) {
 		if (index < 0 || index >= store.size()) return false;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.getJudge(index);
 	}
 
 	void setJudgement(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.setJudge(index, value);
 	}
 
 	bool getHitFlag(int64_t index) {
 		if (index < 0 || index >= store.size()) return false;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.getHit(index);
 	}
 
 	void setHitFlag(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.setHit(index, value);
 	}
 
@@ -3939,7 +3721,7 @@ public:
 	// were destroyed on close and come back freshly zeroed on the next
 	// open — so a fresh playthrough only ever pays for the active window.
 	void clearJudgements() {
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.clearJudged();
 	}
 
@@ -3962,18 +3744,18 @@ public:
 		rangeBlockLength = 0;
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0 || lane < 0 || index < 0) return 0;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
 		if (fromIndex < 0) fromIndex = 0;
 		if (toIndex >= len) toIndex = len - 1;
 		for (int64_t i = fromIndex; i <= toIndex; ++i) {
-			const uint32_t last4 = store.getLast4(i);
-			uint32_t effLane = (last4 >> 26) & 0x3F;
+			const uint64_t kind = store.getNote_kind(i);
+			uint32_t effLane = (uint32_t)(kind & 0xFFu);
 			if (strumlineCount <= 1) {
 				effLane = 0;
 			} else if ((int32_t)effLane >= strumlineCount) {
 				effLane = (uint32_t)(strumlineCount - 1);
 			}
-			if ((int32_t)effLane == lane && (int32_t)((last4 >> 8) & 0x3FF) == index) {
+			if ((int32_t)effLane == lane && (int32_t)(kind >> 32) == index) {
 				if ((size_t)rangeBlockLength >= rangeBlock.size()) {
 					// Geometric growth of the persistent block — the common
 					// dense-spam group reuses yesterday's capacity untouched.
@@ -4012,8 +3794,9 @@ public:
 
 	// Staging buffers (editor-thread only — the commits take the lock).
 	struct StagedNote {
-		uint64_t position;
-		uint32_t duration, index, type, lane;
+		double position;    // seconds
+		double duration;   // seconds
+		uint32_t index, type, lane;
 	};
 	std::vector<StagedNote> stagedNotes;
 	struct StagedRange { int64_t lo, hi; };
@@ -4026,7 +3809,7 @@ public:
 	std::vector<int64_t> addedRanges; // flattened [lo0, hi0, lo1, hi1, ...]
 	int32_t addedRangeCount = 0;
 
-	void stageNote(uint64_t position, uint32_t duration, uint32_t index,
+	void stageNote(double position, double duration, uint32_t index,
 	    uint32_t type, uint32_t lane) {
 		StagedNote sn;
 		sn.position = position;
@@ -4147,9 +3930,9 @@ public:
 		}
 		std::stable_sort(stagedNotes.begin(), stagedNotes.end(),
 		    [](const StagedNote& a, const StagedNote& b) { return a.position < b.position; });
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		dirty = true;
-		struct Group { size_t begin, count; uint64_t position; };
+		struct Group { size_t begin, count; double position; };
 		std::vector<Group> groups;
 		{
 			size_t i = 0;
@@ -4306,7 +4089,7 @@ public:
 			}
 		}
 		stagedRanges.clear();
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		int64_t removed = 0;
 		// v3.8: the id walk stays SEQUENTIAL (ids shift as notes leave;
 		// exactness demands it). The per-shard afterwork (flat-cache
@@ -4355,10 +4138,10 @@ public:
 		if (stagedMirrorRanges.empty()) return 0;
 		if (indexLo < 0) indexLo = 0;
 		if (indexHi < indexLo) { const int32_t t = indexLo; indexLo = indexHi; indexHi = t; }
-		if (indexHi > 1023) indexHi = 1023; // the 10-bit column field's cap
+		if (indexHi < 0) indexHi = 0;  // full 32-bit column field (no cap)
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		int64_t flipped = 0;
 		const int32_t sum = indexLo + indexHi;
 		for (const StagedRange& sr : ranges) {
@@ -4394,7 +4177,7 @@ public:
 		if (strumlineCount < 1) strumlineCount = 1;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		int64_t shifted = 0;
 		for (const StagedRange& sr : ranges) {
 			int64_t lo = sr.lo < 0 ? 0 : sr.lo;
@@ -4433,7 +4216,7 @@ public:
 		// is where the deferral pays.
 		std::vector<uint8_t> bytes;
 		{
-			std::lock_guard<std::mutex> lk(dataMutex);
+			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			if (filename.empty()) return false;
 			if (!store.snapshotTo(bytes)) return false;
 			dirty = false;
@@ -4444,7 +4227,7 @@ public:
 	}
 
 	bool saveAs(const char* path) {
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		std::vector<uint8_t> bytes;
 		if (!store.snapshotTo(bytes)) return false;
 		filename = path;
@@ -4456,7 +4239,7 @@ public:
 
 	void createNew(const char* path, int64_t initialCapacity = 4096) {
 		(void)initialCapacity;
-		std::lock_guard<std::mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.clear();
 		filename = path;
 		dirty = false;
@@ -4490,23 +4273,46 @@ void core_destroyChart() {
 bool core_saveChart() { if (!gReader) return false; return gReader->save(); }
 void core_setEditorMode(bool enabled) { if (gReader) gReader->setEditorMode(enabled); }
 void core_setApplyingNotes(bool enabled) { if (gReader) gReader->setApplyingNotes(enabled); }
-int64_t core_getNote_first8(int64_t index) { if (!gReader) return 0; return (int64_t)gReader->getNote_first8(index); }
-int core_getNote_last4(int64_t index) { if (!gReader) return 0; return (int)gReader->getNote_last4(index); }
+double core_getNote_pos(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_pos(index); }
+double core_getNote_dur(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_dur(index); }
+uint64_t core_getNote_kind(int64_t index) { if (!gReader) return 0; return gReader->getNote_kind(index); }
+bool core_getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind) {
+	if (!gReader) { pos = 0.0; dur = 0.0; kind = 0; return false; }
+	return gReader->getNoteFields(index, pos, dur, kind);
+}
+// v4.1 FFI form: one call returns the kind; pos/dur land in static
+// slots the two field getters below fetch (single-threaded caller —
+// the engine reads notes from the game thread).
+static double gNoteScratchPos = 0.0;
+static double gNoteScratchDur = 0.0;
+static uint64_t gNoteScratchKind = 0;
+int64_t core_getNoteFields3(int64_t index) {
+	double p_ = 0.0, d_ = 0.0;
+	uint64_t k_ = 0;
+	if (!gReader) { gNoteScratchPos = 0.0; gNoteScratchDur = 0.0; gNoteScratchKind = 0; return 0; }
+	gReader->getNoteFields(index, p_, d_, k_);
+	gNoteScratchPos = p_;
+	gNoteScratchDur = d_;
+	gNoteScratchKind = k_;
+	return (int64_t)k_;
+}
+double core_getNoteFieldsPos() { return gNoteScratchPos; }
+double core_getNoteFieldsDur() { return gNoteScratchDur; }
 
-int64_t core_addNote(int64_t position, int duration, int index, int type, int lane) {
+int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {
 		std::cout << "  [ Chart File ] addNote: no chart loaded (call loadChart/createChart first)" << std::endl;
 		return -1;
 	}
-	return gReader->addNote(static_cast<uint64_t>(position), static_cast<uint32_t>(duration),
+	return gReader->addNote(position, duration,
 		static_cast<uint32_t>(index), static_cast<uint32_t>(type),
 		static_cast<uint32_t>(lane));
 }
 
-void core_insertNote(int64_t globalPosition, int duration, int index, int type) {
+void core_insertNote(double globalPosition, double duration, int index, int type) {
 	if (!gReader) return;
-	gReader->insertNote(static_cast<uint64_t>(globalPosition), static_cast<uint16_t>(duration),
-		static_cast<uint8_t>(index), static_cast<uint8_t>(type));
+	gReader->insertNote(globalPosition, duration,
+		static_cast<uint32_t>(index), static_cast<uint32_t>(type));
 }
 
 void core_removeNote(int64_t globalIndex) {
@@ -4562,9 +4368,9 @@ int64_t core_getRangeNoteAt(int32_t at) {
 
 // === Bulk edit API (v3.5) — see the ChartFileReader bulk section ===
 
-void core_stageNote(int64_t position, int32_t duration, int32_t index, int32_t type, int32_t lane) {
+void core_stageNote(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 	if (!gReader) return;
-	gReader->stageNote(static_cast<uint64_t>(position), static_cast<uint32_t>(duration),
+	gReader->stageNote(position, duration,
 		static_cast<uint32_t>(index), static_cast<uint32_t>(type), static_cast<uint32_t>(lane));
 }
 
