@@ -78,11 +78,9 @@ class Note implements Element {
 		if (a < 0) a = 0;
 		if (a > 1) a = 1;
 		initialAlpha = a;
-		if (c != null) {
-			c.aF = a;
-			c.luminanceF = a;
-			c.alpha = Std.int(a * 255);
-		}
+		c.aF = a;
+		c.luminanceF = a;
+		c.alpha = Std.int(a * 255);
 		return a;
 	}
 
