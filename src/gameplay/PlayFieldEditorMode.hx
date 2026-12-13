@@ -235,8 +235,13 @@ class PlayFieldEditorMode {
 		// Temporary test hooks for measuring the dense-chart hot path.
 		var testSeek = Sys.getEnv("FOPV_TEST_SEEK");
 		if (testSeek != null && testSeek != "") {
-			seekTo(Std.parseFloat(testSeek));
-			smoothPosition = field.songPosition;
+			// Direct jump (seekTo clamps against Mixer.length, which is 0
+			// this early in startup, so the test seek would snap to 0).
+			var testPos = Std.parseFloat(testSeek);
+			field.songPosition = testPos;
+			smoothPosition = testPos;
+			if (field.noteSystem != null)
+				field.noteSystem.onSongPositionJump(testPos);
 		}
 		if (Sys.getEnv("FOPV_TEST_SELECTALL") == "1" && edits != null)
 			edits.selectAll();
