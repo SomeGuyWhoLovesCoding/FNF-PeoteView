@@ -875,7 +875,58 @@ class PlayFieldEditorMode {
 		is already continuous) and re-syncs on stop. Returns the position
 		the note system should render at this frame.
 	**/
+	#if cpp
+	// Temporary insert/remove probe (FOPV_TEST_EDIT=N): N single-note
+	// add/remove cycles at the frozen playhead, each followed by the exact
+	// onChartEdited chain a mouse click runs. It waits 120 frames so the
+	// visible window is warm first, then prints the per-op cost.
+	static var editProbeLeft:Int = {
+		var raw = Sys.getEnv("FOPV_TEST_EDIT");
+		raw == null ? 0 : Std.parseInt(raw);
+	};
+	var editProbeFrame:Int = 0;
+	var editProbeDone:Bool = false;
+
+	function runEditProbe() {
+		if (editProbeDone)
+			return;
+		if (++editProbeFrame < 120)
+			return;
+		editProbeDone = true;
+		var pos = MetaNote.floatToMetaNotePosition(field.songPosition);
+		var mania = Chart.header.mania;
+		if (mania < 1)
+			mania = 1;
+		var addTotal = 0.0, addWorst = 0.0;
+		var remTotal = 0.0, remWorst = 0.0;
+		for (i in 0...editProbeLeft) {
+			var t0 = haxe.Timer.stamp();
+			var id = edits.editorAdd(pos, 0, i % mania, notetype, 1);
+			onChartEdited();
+			var addMs = (haxe.Timer.stamp() - t0) * 1000.0;
+			addTotal += addMs;
+			if (addMs > addWorst)
+				addWorst = addMs;
+			t0 = haxe.Timer.stamp();
+			if (id >= 0)
+				edits.editorRemove(id);
+			onChartEdited();
+			var remMs = (haxe.Timer.stamp() - t0) * 1000.0;
+			remTotal += remMs;
+			if (remMs > remWorst)
+				remWorst = remMs;
+		}
+		Sys.println('[EDIT] n=' + editProbeLeft
+			+ ' addAvg=' + (addTotal / editProbeLeft) + 'ms addMax=' + addWorst + 'ms'
+			+ ' remAvg=' + (remTotal / editProbeLeft) + 'ms remMax=' + remWorst + 'ms');
+	}
+	#end
+
 	function advanceSmoothScroll(deltaTime:Float):Float {
+		#if cpp
+		if (editProbeLeft > 0)
+			runEditProbe();
+		#end
 		if (playing) {
 			smoothPosition = field.songPosition;
 			return smoothPosition;
