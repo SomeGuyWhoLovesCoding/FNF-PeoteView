@@ -203,6 +203,20 @@ extern class File {
 	@:native("clipboardHas") static function clipboardHas():Bool;
 	@:native("clipboardClear") static function clipboardClear():Void;
 
+	// === Native removal undo snapshot (v4.5) ===
+	// The delete/cut undo record lives in the core: capture reads the
+	// currently staged removal ranges into a compact native array (the
+	// staged ranges stay staged — the removal commit consumes them),
+	// replay re-adds them with ONE addNotes commit, and the Haxe command
+	// keeps only the returned int id. A select-all delete therefore
+	// allocates ONE native snapshot instead of millions of Haxe objects.
+	/** Snapshot the currently staged removal ranges. Returns the id, or -1 when empty. */
+	@:native("captureRemovalSnapshot") static function captureRemovalSnapshot():Int;
+	/** Re-add a snapshot at its absolute positions. Returns the count; fills the added-range block. */
+	@:native("replayRemovalSnapshot") static function replayRemovalSnapshot(id:Int):Int;
+	/** Free a snapshot (its command left the undo/redo history). */
+	@:native("dropRemovalSnapshot") static function dropRemovalSnapshot(id:Int):Void;
+
 	// === Native slot queries (v4.4) ===
 	/** Exact (index, lane, position); strumlineCount clamps stored lanes like the engine (<= 0 = raw lane). */
 	@:native("editorFindNoteAt") static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):Int64;
@@ -423,6 +437,21 @@ class File {
 
 	@:hlNative("chart_file", "clipboardClear")
 	public static function clipboardClear():Void {}
+
+	// === Native removal undo snapshot (v4.5) ===
+
+	@:hlNative("chart_file", "captureRemovalSnapshot")
+	public static function captureRemovalSnapshot():Int {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "replayRemovalSnapshot")
+	public static function replayRemovalSnapshot(id:Int):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "dropRemovalSnapshot")
+	public static function dropRemovalSnapshot(id:Int):Void {}
 
 	// === Native slot queries (v4.4) ===
 

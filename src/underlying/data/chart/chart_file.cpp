@@ -185,6 +185,20 @@ void clipboardClear(void) {
     core_clipboardClear();
 }
 
+// === Native removal undo snapshot (v4.5) ===
+
+int32_t captureRemovalSnapshot(void) {
+    return core_captureRemovalSnapshot();
+}
+
+int32_t replayRemovalSnapshot(int32_t id) {
+    return core_replayRemovalSnapshot(id);
+}
+
+void dropRemovalSnapshot(int32_t id) {
+    core_dropRemovalSnapshot(id);
+}
+
 // === Native slot queries (v4.4) ===
 
 // The editorFind* names avoid a C++ name collision: these are global

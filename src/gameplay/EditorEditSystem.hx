@@ -66,6 +66,12 @@ class EditNoteData {
 	the Int64 field cannot carry the Int delta). Ids never move, so the
 	recorded ranges stay valid for both replays.
 
+	v4.5 — kind 1 delete/cut carries `snapshotId` instead of `befores`:
+	the removed notes live in a compact native snapshot (File.capture*),
+	replayed by one addNotes commit. `befores` stays for the single-note
+	editorRemove path. A select-all delete therefore builds no per-note
+	Haxe object at all.
+
 	v4.4 — kind 5 = NATIVE PASTE (only `addedRanges`): the clipboard
 	lives in the chart extern, so a paste records only its replay
 	anchor on `befores` (position = seconds, duration = originIndex,
@@ -96,12 +102,15 @@ class EditCmd {
 	var afters:Array<EditNoteData> = null;
 	/** Exact current global index ranges of this command's added notes (null while they are not in the chart). */
 	var addedRanges:Array<SelRange> = null;
+	/** Native removal-snapshot id for a kind-1 delete/cut (-1 = none / single-note path). */
+	var snapshotId:Int = -1;
 
-	function new(kind:Int, befores:Array<EditNoteData>, afters:Array<EditNoteData>, addedRanges:Array<SelRange> = null) {
+	function new(kind:Int, befores:Array<EditNoteData>, afters:Array<EditNoteData>, addedRanges:Array<SelRange> = null, snapshotId:Int = -1) {
 		this.kind = kind;
 		this.befores = befores;
 		this.afters = afters;
 		this.addedRanges = addedRanges;
+		this.snapshotId = snapshotId;
 	}
 }
 
@@ -594,7 +603,7 @@ class EditorEditSystem {
 			return false;
 		// A native paste's redo replays THIS clipboard, so a new copy
 		// invalidates the redo history (the same rule a new edit has).
-		redoStack.resize(0);
+		clearRedo();
 		return true;
 	}
 
@@ -825,19 +834,15 @@ class EditorEditSystem {
 	function deleteSelection():Bool {
 		if (editingActive() || selected.length == 0)
 			return false;
-		// Materialize the selection's ids (ascending) — the spans mutate
-		// as the removal remaps them.
-		var ids:Array<Int64> = [];
-		for (r in selected.copy()) {
-			var i = r.lo;
-			while (i <= r.hi) {
-				ids.push(i);
-				i++;
-			}
-		}
-		if (ids.length == 0)
+		// NO per-id materialization: the live spans go straight to the
+		// bulk removal (it builds its own clamped copy before remapping),
+		// and the undo record is ONE native snapshot. A select-all delete
+		// on the 2.35M chart used to allocate 2.35M Int64s + 2.35M
+		// EditNoteData objects here.
+		var removed = bulkRemoveRanges(selected.copy(), true);
+		if (removed <= 0)
 			return false;
-		removeIdsInternal(ids);
+		pushCmd(new EditCmd(1, null, null, null, lastRemoveSnapshotId));
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
@@ -870,19 +875,26 @@ class EditorEditSystem {
 				cmd.addedRanges = null; // the added notes are about to be gone
 				if (ranges != null && ranges.length > 0)
 					bulkRemoveRanges(ranges);
-			case 1: // undo removes → put them back (ONE bulk add), selected again
-				var ids:Array<Int64> = [];
-				var ranges = bulkAdd(cmd.befores);
+			case 1: // undo removes → put them back (ONE native re-add), selected again
+				var ranges:Array<SelRange>;
+				if (cmd.snapshotId >= 0) {
+					// The compact native snapshot holds the removed notes;
+					// ONE addNotes commit puts them back at their exact
+					// absolute positions.
+					if (File.replayRemovalSnapshot(cmd.snapshotId) <= 0) {
+						redoStack.push(cmd);
+						return;
+					}
+					ranges = readAddedRanges();
+				} else {
+					ranges = bulkAdd(cmd.befores);
+				}
 				cmd.addedRanges = ranges; // exact while they exist — the redo input
 				remapForInsertSpan(ranges);
-				for (r in ranges) {
-					var i = r.lo;
-					while (i <= r.hi) {
-						ids.push(i);
-						i++;
-					}
-				}
-				selectIds(ids);
+				// The added ranges ARE the restored selection — no per-id
+				// materialization (a select-all undo used to build 2.35M
+				// Int64s here).
+				selectRanges(ranges);
 			case 3: // undo a mirror → MIRROR THE NOTES BACK: the same replay
 				var axis = cmd.befores[0];
 				mirrorCommit(cmd.addedRanges != null ? cmd.addedRanges : [], axis.index, axis.lane);
@@ -977,10 +989,27 @@ class EditorEditSystem {
 
 	private function pushCmd(cmd:EditCmd) {
 		undoStack.push(cmd);
-		if (undoStack.length > UNDO_LIMIT)
-			undoStack.shift();
+		if (undoStack.length > UNDO_LIMIT) {
+			var dropped = undoStack.shift();
+			dropCmd(dropped);   // free its native removal snapshot, if any
+		}
 		// A new edit invalidates the redo history (standard editor rule).
+		clearRedo();
+	}
+
+	/** Drops every redo command, freeing the native snapshots they hold. */
+	function clearRedo() {
+		for (cmd in redoStack)
+			dropCmd(cmd);
 		redoStack.resize(0);
+	}
+
+	/** Frees a command's native resources when it leaves the history. */
+	static function dropCmd(cmd:EditCmd) {
+		if (cmd != null && cmd.snapshotId >= 0) {
+			File.dropRemovalSnapshot(cmd.snapshotId);
+			cmd.snapshotId = -1;
+		}
 	}
 
 	/**
@@ -1030,7 +1059,10 @@ class EditorEditSystem {
 		passing a paste command's recorded added-ranges removes every
 		note the paste added and nothing else.
 	**/
-	function bulkRemoveRanges(ranges:Array<SelRange>):Int {
+	/** Native snapshot id of the last `bulkRemoveRanges(..., true)` call. */
+	var lastRemoveSnapshotId:Int = -1;
+
+	function bulkRemoveRanges(ranges:Array<SelRange>, captureUndo:Bool = false):Int {
 		if (ranges.length == 0)
 			return 0;
 		var len = File.getLength();
@@ -1052,7 +1084,19 @@ class EditorEditSystem {
 		File.clearStaged();
 		for (r in spans)
 			File.stageRemovalRange(r.lo, r.hi);
+		// Capture the undo record BEFORE the commit (it reads the staged
+		// ranges; the commit then consumes them). ONE native snapshot.
+		var snapshotId = captureUndo ? File.captureRemovalSnapshot() : -1;
 		var removed = File.removeNotesFromRangeArray();
+		if (captureUndo) {
+			if (removed > 0) {
+				lastRemoveSnapshotId = snapshotId;
+			} else {
+				if (snapshotId >= 0)
+					File.dropRemovalSnapshot(snapshotId);
+				lastRemoveSnapshotId = -1;
+			}
+		}
 		// Then the selection remaps, descending — same end state the
 		// store reached (spans disjoint here: spansFromIds / coalesced
 		// added-ranges / pre-merged inputs).
@@ -1201,21 +1245,20 @@ class EditorEditSystem {
 		count removed.
 	**/
 	function removeIdsInternal(ids:Array<Int64>):Int {
-		var spans = spansFromIds(ids);
+		return removeSpansInternal(spansFromIds(ids));
+	}
+
+	/**
+		The shared span core: ONE bulk removal, ONE native snapshot, ONE
+		kind-1 command. The snapshot id is the whole undo record — no
+		per-note EditNoteData array is built.
+	**/
+	function removeSpansInternal(spans:Array<SelRange>):Int {
 		if (spans.length == 0)
 			return 0;
-		var befores:Array<EditNoteData> = [];
-		for (r in spans) {
-			var i = r.lo;
-			while (i <= r.hi) {
-				if (i >= 0 && i < File.getLength())
-					befores.push(readNoteData(i));
-				i++;
-			}
-		}
-		var removed = bulkRemoveRanges(spans);
+		var removed = bulkRemoveRanges(spans, true);
 		if (removed > 0)
-			pushCmd(new EditCmd(1, befores, null));
+			pushCmd(new EditCmd(1, null, null, null, lastRemoveSnapshotId));
 		return removed;
 	}
 

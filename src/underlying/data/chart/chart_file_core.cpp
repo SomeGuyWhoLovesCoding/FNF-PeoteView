@@ -4618,6 +4618,89 @@ public:
 	bool clipboardHas() const { return !clipboard.empty(); }
 	void clipboardClear() { clipboard.clear(); }
 
+	// === Native removal undo snapshot (v4.5) ===
+	// A delete/cut used to capture one EditNoteData per removed note on
+	// the Haxe side — a select-all delete on the 2.35M chart allocated
+	// 2.35M objects and the GC scanned them all. The snapshot now lives
+	// here as a compact native array: capture reads the staged removal
+	// ranges once (before the removal), replay re-adds them with ONE
+	// addNotes commit, and the Haxe command keeps only an int id.
+	//
+	// UndoNote is 24 bytes (kind packed), vs ~48 B per Haxe object.
+	struct UndoNote {
+		double position;   // seconds, ABSOLUTE (the clipboard is relative)
+		double duration;   // seconds
+		uint64_t kind;     // (idx:32 << 32) | (type:24 << 8) | lane:8
+	};
+	std::unordered_map<int32_t, std::vector<UndoNote>> removalSnapshots;
+	int32_t nextRemovalSnapshotId = 1;
+
+	// Snapshot every note in the CURRENT staged removal ranges. The
+	// ranges are normalized exactly like removeNotesFromRangeArray, but
+	// NOT consumed — the removal that follows clears them. Returns -1
+	// when nothing is staged or the ranges are empty.
+	int32_t captureRemovalSnapshot() {
+		if (stagedRanges.empty()) return -1;
+		std::sort(stagedRanges.begin(), stagedRanges.end(),
+		    [](const StagedRange& a, const StagedRange& b) { return a.lo < b.lo; });
+		std::vector<StagedRange> merged;
+		for (const StagedRange& sr : stagedRanges) {
+			if (!merged.empty() && sr.lo <= merged.back().hi + 1) {
+				if (sr.hi > merged.back().hi) merged.back().hi = sr.hi;
+			} else {
+				merged.push_back(sr);
+			}
+		}
+		std::vector<UndoNote> snap;
+		{
+			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+			const int64_t len = (int64_t)store.size();
+			for (const StagedRange& r : merged) {
+				int64_t lo = r.lo < 0 ? 0 : r.lo;
+				int64_t hi = r.hi >= len ? len - 1 : r.hi;
+				for (int64_t i = lo; i <= hi; ++i) {
+					double p = 0.0, d = 0.0;
+					uint64_t k = 0;
+					if (!store.getNoteFields(i, p, d, k)) continue;
+					UndoNote un;
+					un.position = p;
+					un.duration = d;
+					un.kind = k;
+					snap.push_back(un);
+				}
+			}
+		}
+		if (snap.empty()) return -1;
+		const int32_t id = nextRemovalSnapshotId++;
+		removalSnapshots[id] = std::move(snap);
+		return id;
+	}
+
+	void dropRemovalSnapshot(int32_t id) {
+		removalSnapshots.erase(id);
+	}
+
+	// Re-adds a captured snapshot at its exact absolute positions with
+	// ONE addNotes commit. Fills the added-range block (the following
+	// redo removes exactly those new ids). Returns the number re-added.
+	int32_t replayRemovalSnapshot(int32_t id) {
+		auto it = removalSnapshots.find(id);
+		if (it == removalSnapshots.end() || it->second.empty()) return 0;
+		const std::vector<UndoNote>& snap = it->second;
+		stagedNotes.clear();
+		stagedNotes.reserve(snap.size());
+		for (const UndoNote& un : snap) {
+			StagedNote sn;
+			sn.position = un.position;
+			sn.duration = un.duration;
+			sn.index = (uint32_t)(un.kind >> 32);
+			sn.type = (uint32_t)((un.kind >> 8) & 0xFFFFFFu);
+			sn.lane = (uint32_t)(un.kind & 0xFFu);
+			stagedNotes.push_back(sn);
+		}
+		return addNotes();
+	}
+
 	// Pastes the native clipboard at `anchorPos` (seconds), wrapping the
 	// copied index/lane offsets around `mania`/`strumlineCount` from the
 	// anchor slot. Occupied slots are skipped exactly like the old Haxe
@@ -5022,6 +5105,23 @@ bool core_clipboardHas() {
 void core_clipboardClear() {
 	if (!gReader) return;
 	gReader->clipboardClear();
+}
+
+// === Native removal undo snapshot (v4.5) — see chart_file.h ===
+
+int32_t core_captureRemovalSnapshot() {
+	if (!gReader) return -1;
+	return gReader->captureRemovalSnapshot();
+}
+
+int32_t core_replayRemovalSnapshot(int32_t id) {
+	if (!gReader) return 0;
+	return gReader->replayRemovalSnapshot(id);
+}
+
+void core_dropRemovalSnapshot(int32_t id) {
+	if (!gReader) return;
+	gReader->dropRemovalSnapshot(id);
 }
 
 // === Native slot queries (v4.4) — see chart_file.h ===

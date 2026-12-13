@@ -158,6 +158,23 @@ int32_t clipboardCount(void);
 bool clipboardHas(void);
 void clipboardClear(void);
 
+// === Native removal undo snapshot (v4.5) ===
+// The delete/cut undo record lives in the core as a compact array of
+// absolute note fields. A select-all delete on the 2.35M chart used to
+// allocate one Haxe EditNoteData per removed note; it now allocates ONE
+// native snapshot, and the Haxe command keeps only an int id.
+//   captureRemovalSnapshot: snapshot every note in the CURRENT staged
+//                           removal ranges (normalized like the removal
+//                           commit, but the staging is NOT consumed).
+//                           Returns the snapshot id, or -1 when empty.
+//   replayRemovalSnapshot:  re-add the snapshot at its absolute
+//                           positions with ONE addNotes commit; fills
+//                           the added-range block. Returns the count.
+//   dropRemovalSnapshot:    free a snapshot (the command left history).
+int32_t captureRemovalSnapshot(void);
+int32_t replayRemovalSnapshot(int32_t id);
+void dropRemovalSnapshot(int32_t id);
+
 // === Native slot queries (v4.4) ===
 // The editor used to answer these by walking every note in the snap
 // catchment through File.getNote() (one MetaNote allocation per note per
