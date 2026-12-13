@@ -1,0 +1,32 @@
+{
+  "song": {
+    "song": "AO Test",
+    "bpm": 120,
+    "speed": 1.0,
+    "needsVoices": false,
+    "player1": "bf",
+    "player2": "dad",
+    "stage": "stage",
+    "notes": [
+      {
+        "sectionNotes": [
+          [500, 0, 0, 0],
+          [500, 0, 0, 0],
+          [1500, 0, 0, 0],
+          [2000, 0, 0, 0],
+          [2000, 0, 0, 0],
+          [2050, 0, 0, 0],
+          [3000, 0, 0, 0],
+          [3000, 0, 0, 0],
+          [3000, 0, 0, 0],
+          [3050, 0, 0, 0]
+        ],
+        "lengthInSteps": 16,
+        "mustHitSection": false,
+        "bpm": 120,
+        "changeBPM": false,
+        "timePosition": 0
+      }
+    ]
+  }
+}
