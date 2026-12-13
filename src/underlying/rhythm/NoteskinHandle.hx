@@ -517,15 +517,17 @@ class NoteskinHandle {
 
 	function setProgramsNoteShader(program:CustomProgram) {
 		program.injectIntoFragmentShader('
-			vec4 why(int textureID, float initialAlpha)
+			vec4 why(int textureID, float addedAlpha, float colorAlpha)
 			{
 				vec4 tex = getTextureColor(textureID, vTexCoord);
 				if (tex.a == 0.0) return tex;
-				float newA = clamp(tex.a * initialAlpha, 0.0, 1.0);
+				// The overlap illusion: color.alpha is the base and each
+				// extra folded note adds one more base layer.
+				float newA = clamp(tex.a * colorAlpha * (1.0 + addedAlpha), 0.0, 1.0);
 				return vec4(tex.rgb * (newA / tex.a), newA);
 			}
 		');
-		program.setColorFormula('c * why(noteTexV2_ID, initialAlpha)');
+		program.setColorFormula('vec4(c.rgb, 1.0) * why(noteTexV2_ID, addedAlpha, c.a)');
 	}
 
 	/**

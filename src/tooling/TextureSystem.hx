@@ -68,9 +68,9 @@ class TextureSystem {
 		@param key The texture's key.
 		@param path The texture path.
 	**/
-	static function VRAMCounter():String {
+	/** Raw GPU texture bytes currently held by the texture pool. */
+	static function VRAMBytes():Float {
 		var bytes:Float = 0;
-
 		for (key in pool.keys) {
 			var texture = pool.get(key);
 			if (texture != null) {
@@ -78,6 +78,11 @@ class TextureSystem {
 				bytes += texture.width * texture.height * texture.format.bytesPerPixel;
 			}
 		}
+		return bytes;
+	}
+
+	static function VRAMCounter():String {
+		var bytes:Float = VRAMBytes();
 
 		var val:Float = bytes;
 		var unit = "B";

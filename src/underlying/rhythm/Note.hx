@@ -35,13 +35,14 @@ import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 	    vertex shader: `@const @formula("clipWidth * scale")` etc.
 	    (px/py already used exactly this pattern at zero bytes.)
 	ox/oy stay: they vary per receptor (the clip's draw offset).
-	scale, initialAlpha, x/y, clipX/Y/W/H, texUnit stay: every one is
-	written per element every frame or per skin switch. addedAlpha is
-	GONE: the AO fold writes the combined opacity into initialAlpha and
-	nothing else ever set addedAlpha, so the shader attribute was dead.
+	scale, initialAlpha, x/y, clipX/Y/W/H, texUnit stay. addedAlpha is
+	back as the AO illusion: it is the number of EXTRA notes folded into
+	the head, and the shader computes tex.a * color.alpha * (1.0 +
+	addedAlpha). initialAlpha is now CPU-only: its setter writes the
+	note's color alpha, and the shader reads that color alpha. No base
+	alpha attribute is uploaded separately.
 	The "36 bytes" above is the custom-attribute slice; the full
-	notesBuf element was 240 bytes before the addedAlpha cut and is
-	216 bytes after (measured on the 2.35M-note spam chart).
+	notesBuf element is 216 bytes (measured on the 2.35M-note spam chart).
 **/
 @:publicFields
 class Note implements Element {
@@ -67,16 +68,27 @@ class Note implements Element {
 	// LIVE (user requirement): receptors can be tinted via the why() color formula
 	@color public var c:Color = 0xFFFFFFFF;
 
-	@varying @custom @set("properties") public var initialAlpha(default, set):Float = 1.0;
+	// CPU-only base alpha. The shader uses the COLOR alpha (c.a); this
+	// setter keeps the color in sync, so "initialAlpha" is controlled by
+	// color.alpha instead of by a separate GPU attribute.
+	public var initialAlpha(default, set):Float = 1.0;
 
 	inline public function set_initialAlpha(value:Float) {
-		initialAlpha = value;
-		if (initialAlpha < 0)
-			initialAlpha = 0;
-		if (initialAlpha > 1)
-			initialAlpha = 1;
-		return value;
+		var a = value;
+		if (a < 0) a = 0;
+		if (a > 1) a = 1;
+		initialAlpha = a;
+		if (c != null) {
+			c.aF = a;
+			c.luminanceF = a;
+			c.alpha = Std.int(a * 255);
+		}
+		return a;
 	}
+
+	// The AO illusion: number of extra notes folded into this head.
+	// Shader alpha = tex.a * color.alpha * (1.0 + addedAlpha).
+	@varying @custom @set("properties") public var addedAlpha:Float = 0.0;
 
 	@texUnit public var texUnit:Int = 0;
 
@@ -120,11 +132,12 @@ class Note implements Element {
 	// params are kept so call sites don't change; they seed clipWidth/
 	// clipHeight instead (identical rendering for a fresh element).
 	public function new(x:Int, y:Int, w:Int, h:Int, handle:NoteskinHandle, scale:Float = 1.0, initialAlpha:Float = 1.0) {
-		setProperties(x, y, scale, initialAlpha);
+		setProperties(x, y, scale, 0.0);
 		clipWidth = w;
 		clipHeight = h;
 		setHandle(handle);
 		reset();
+		this.initialAlpha = initialAlpha;
 	}
 
 	static public function init(program:CustomProgram) {}

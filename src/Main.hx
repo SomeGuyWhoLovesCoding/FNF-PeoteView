@@ -332,6 +332,14 @@ class Main extends Application {
 		trace("6");
 		resize(peoteView.width, peoteView.height);
 
+		// Temporary test hook: FOPV_TEST_SONG lets the AO/sustain tests
+		// open one chart directly instead of clicking through Freeplay.
+		var testSong = Sys.getEnv("FOPV_TEST_SONG");
+		if (testSong != null && testSong != "") {
+			songChosen = testSong;
+			switchState(GAMEPLAY);
+		}
+
 		// Only start the frame update loop once every menu/display object this
 		// update() branch dereferences actually exists. update() runs before the
 		// first onRender dispatch that calls this function, so setting _started

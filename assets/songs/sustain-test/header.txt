@@ -1,0 +1,24 @@
+Title: Sustain Test
+Arist: test
+Genre: test
+Speed: 3.2
+BPM: 150
+Time Signature: 4/4
+Stage: stage
+Instrumental: assets/songs/termination/Inst.ogg
+Voices: assets/songs/termination/Voices.ogg
+Mania: 8
+Difficulty: #4
+Game Over:
+Theme: vanilla
+BPM: 150
+Characters:
+dad, enemy
+pos -700 300
+cam 0 45
+gf, other
+pos -100 300
+cam 0 45
+bf, player
+pos 200 300
+cam 0 45

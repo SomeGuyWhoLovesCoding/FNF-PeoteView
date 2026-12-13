@@ -1,12 +1,19 @@
 package underlying.rhythm;
 
 import haxe.Timer;
+import sys.FileSystem;
 
 /**
  * Note-system functionality stats, built as one string in RAM and then
  * appended to a temp log file. It separates the REAL spawned elements
  * (render Note objects / slot bindings) from the 0.1 ms ghost overlaps,
  * so the two can be compared against the RAM numbers.
+ *
+ * Also contains the temporary AO proof: for every finished AO group it
+ * records the head's base alpha, its color alpha, addedAlpha and the
+ * final shader alpha, split into normal 2-note, missed 2-note and
+ * 3-note categories. It also logs process, texture, buffer and audio
+ * memory probes.
  *
  * Temp file: %TEMP%/fopv_note_stats.log (or %TMP%).
  * @since Development
@@ -38,6 +45,14 @@ class NoteStats {
 	static var frameHeads:Float = 0;
 	static var frameGhosted:Float = 0;
 
+	// --- Temporary AO proof (one sample per category) ---
+	static var aoNormal2:Int = 0;
+	static var aoMissed2:Int = 0;
+	static var aoThree:Int = 0;
+	static var aoNormal2Logged:Bool = false;
+	static var aoMissed2Logged:Bool = false;
+	static var aoThreeLogged:Bool = false;
+
 	static function reset() {
 		session++;
 		firstLog = true;
@@ -57,12 +72,70 @@ class NoteStats {
 		frameProcessed = 0;
 		frameHeads = 0;
 		frameGhosted = 0;
+		aoNormal2 = 0;
+		aoMissed2 = 0;
+		aoThree = 0;
+		aoNormal2Logged = false;
+		aoMissed2Logged = false;
+		aoThreeLogged = false;
 	}
 
 	inline static function beginFrame() {
 		frameProcessed = 0;
 		frameHeads = 0;
 		frameGhosted = 0;
+	}
+
+	/** The exact final head alpha the note shader computes. */
+	inline static function aoFinal(base:Float, added:Float):Float {
+		return Math.min(1.0, Math.max(0.0, base * (1.0 + added)));
+	}
+
+	/**
+	 * Called when an AO head group ends (a new head replaces it). The
+	 * head's base alpha lives in color.alpha; addedAlpha is the number
+	 * of extra folded notes. The shader alpha is base * (1 + added).
+	 */
+	static function aoGroupEnd(head:VirtualNote, headNote:Note) {
+		if (head == null || headNote == null)
+			return;
+		var size = Int64.toInt(head.notesInOne);
+		if (size < 2)
+			return;
+		var base = headNote.initialAlpha;
+		var colorA = headNote.c != null ? headNote.c.aF : base;
+		var added = headNote.addedAlpha;
+		var expected = aoFinal(base, added);
+		var finalA = aoFinal(colorA, added);
+
+		if (size == 2 && base >= 0.99) {
+			aoNormal2++;
+			if (!aoNormal2Logged) {
+				aoNormal2Logged = true;
+				logAo("normal2", size, base, colorA, added, expected, finalA);
+			}
+		} else if (size == 2 && base <= 0.51) {
+			aoMissed2++;
+			if (!aoMissed2Logged) {
+				aoMissed2Logged = true;
+				logAo("missed2", size, base, colorA, added, expected, finalA);
+			}
+		} else if (size >= 3) {
+			aoThree++;
+			if (!aoThreeLogged) {
+				aoThreeLogged = true;
+				logAo("three", size, base, colorA, added, expected, finalA);
+			}
+		}
+	}
+
+	static function logAo(tag:String, size:Int, base:Float, colorA:Float, added:Float, expected:Float, finalA:Float) {
+		appendLine('[AoProof] $tag size=$size headBase=${fmt2(base)} colorA=${fmt2(colorA)} '
+			+ 'added=${fmt2(added)} final=${fmt2(finalA)} expected=${fmt2(expected)}');
+	}
+
+	inline static function fmt2(v:Float):String {
+		return Std.string(Math.round(v * 100) / 100);
 	}
 
 	/** Called every frame; writes at most once every 2 seconds. */
@@ -134,6 +207,36 @@ class NoteStats {
 			chartNotes = Int64.toInt(underlying.data.chart.File.getLength());
 		} catch (e:Dynamic) {}
 
+		// --- Memory probes: process / GPU (textures+buffers) / audio ---
+		var procWS = -1.0;
+		var procPriv = -1.0;
+#if cpp
+		try {
+			procWS = underlying.data.chart.File.getProcessWorkingSetMB();
+			procPriv = underlying.data.chart.File.getProcessPrivateMB();
+		} catch (e:Dynamic) {}
+#end
+		var texVRAM = 0.0;
+		try {
+			texVRAM = tooling.TextureSystem.VRAMBytes() / 1048576.0;
+		} catch (e:Dynamic) {}
+
+		var audioTracks = 0;
+		var audioCh = 2;
+		var audioPCM = 0.0;
+		var audioFilesMB = 0.0;
+		try {
+			audioTracks = Mixer.trackCount;
+			audioCh = AudioSampleUnified.surroundEnabled ? 4 : 2;
+			audioPCM = Mixer.length * Mixer.sampleRate * audioCh * 4.0 * audioTracks / 1048576.0;
+			if (Mixer.loadedFiles != null) {
+				for (f in Mixer.loadedFiles) {
+					if (FileSystem.exists(f))
+						audioFilesMB += FileSystem.stat(f).size / 1048576.0;
+				}
+			}
+		} catch (e:Dynamic) {}
+
 		var line = '[NoteStats] $tag run=$session t=${fmt(Timer.stamp())}s pos=${Std.int(pos)} '
 			+ 'chartNotes=$chartNotes window=$window peakWindow=$peakWindow '
 			+ 'activeSlots=$activeSlots peakSlots=$peakActiveSlots '
@@ -144,14 +247,27 @@ class NoteStats {
 			+ 'renderSustainsNew=${Std.int(newRenderSustains)} sustainStorePeak=${pool.peakSustainStore} freeNotes=${pool.freeNoteStore.length} freeSustains=${pool.freeSustainStore.length} '
 			+ 'noteBufElems=$noteBufElems noteBufBytes=$noteBufBytes sustainBufElems=$sustainBufElems sustainBufBytes=$sustainBufBytes '
 			+ 'chartWarmNotes=$warmNotes chartOpenNotes=$openNotes chartWarmMB=${fmt(chartWarmMB)}MB '
-			+ 'gcUsage=${gcUsageMB()}MB gcCurrent=${gcCurrentMB()}MB gcReserved=${gcReservedMB()}MB';
+			+ 'gcUsage=${gcUsageMB()}MB gcCurrent=${gcCurrentMB()}MB gcReserved=${gcReservedMB()}MB '
+			+ 'procWS=${fmt(procWS)}MB procPriv=${fmt(procPriv)}MB '
+			+ 'gpuTexMB=${fmt(texVRAM)}MB gpuNoteBufMB=${fmt(noteBufBytes / 1048576.0)}MB gpuSustainBufMB=${fmt(sustainBufBytes / 1048576.0)}MB '
+			+ 'audioTracks=$audioTracks audioCh=$audioCh audioFilesMB=${fmt(audioFilesMB)} audioPCMEstMB=${fmt(audioPCM)}';
 
 		if (firstLog) {
 			line = '=== NoteStats run $session ===\n' + line;
 			firstLog = false;
+			appendLine('[AoProof] formula normal2 base=1.00 added=1.00 final=${fmt2(aoFinal(1.0, 1.0))}');
+			appendLine('[AoProof] formula missed2 base=0.50 added=1.00 final=${fmt2(aoFinal(0.5, 1.0))}');
+			appendLine('[AoProof] formula three base=1.00 added=2.00 final=${fmt2(aoFinal(1.0, 2.0))}');
 		}
 
 		// String exists in RAM first; only then touch the temp file.
+		appendLine(line);
+
+		if (tag == "dispose")
+			appendLine('[AoProof] groups normal2=$aoNormal2 missed2=$aoMissed2 three=$aoThree');
+	}
+
+	static function appendLine(line:String) {
 		Sys.println(line);
 		try {
 			var dir = Sys.getEnv("TEMP");

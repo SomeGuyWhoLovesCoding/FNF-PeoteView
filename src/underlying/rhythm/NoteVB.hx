@@ -210,6 +210,9 @@ class VirtualNote {
 	// the initial alpha of the note (8 bytes)
 	var initialAlpha:Float;
 
+	// the number of extra notes folded into this head (8 bytes)
+	var addedAlpha:Float;
+
 	// the scale of the note (8 bytes)
 	var scale:Float;
 

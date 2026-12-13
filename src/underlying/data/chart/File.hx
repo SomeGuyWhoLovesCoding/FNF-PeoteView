@@ -73,6 +73,9 @@ extern class File {
 	@:native("getWarmNoteCount") static function getWarmNoteCount():Int64;
 	/** NoteStats probe: notes in live open trees. */
 	@:native("getOpenNoteCount") static function getOpenNoteCount():Int64;
+	/** NoteStats memory probe: process working set / private bytes in MB. */
+	@:native("getProcessWorkingSetMB") static function getProcessWorkingSetMB():Float;
+	@:native("getProcessPrivateMB") static function getProcessPrivateMB():Float;
 	@:native("destroyChart") static function destroyChart():Void;
 	@:native("getJudgement") static function getJudgement(globalIndex:Int64):Bool;
 	@:native("setJudgement") static function setJudgement(globalIndex:Int64, value:Bool):Void;
