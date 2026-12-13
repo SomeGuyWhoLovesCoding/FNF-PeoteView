@@ -629,7 +629,7 @@ class StrumlineNoteInteraction {
 		// (other lanes / strumlines / beyond the catchment), and keep the
 		// note closest to the snap (ties go to the earliest).
 		var best:Int64 = -1;
-		var bestDist:Int64 = 0;
+		var bestDist:Float = 0;
 		var i = lo;
 		while (i < len) {
 			var n = File.getNote(i);
@@ -723,10 +723,10 @@ class StrumlineNoteInteraction {
 
 		// Per-strumline time spans (as tick positions), plus the global
 		// envelope for the binary search below.
-		var siLo:Array<Int64> = [];
-		var siHi:Array<Int64> = [];
-		var globalLo:Int64 = 0;
-		var globalHi:Int64 = 0;
+		var siLo:Array<Float> = [];
+		var siHi:Array<Float> = [];
+		var globalLo:Float = 0;
+		var globalHi:Float = 0;
 		var haveSpan:Bool = false;
 		var luts = noteSystem.movementLUTs;
 		for (si in 0...strumlines.length) {
@@ -841,7 +841,7 @@ class StrumlineNoteInteraction {
 		drawn height). Shared by the boundary-touch capture test and the
 		selection-bounds computation so the two can never disagree.
 	**/
-	function drawnCenterY(note:Note, strumline:Strumline, si:Int, position:Int64):Float {
+	function drawnCenterY(note:Note, strumline:Strumline, si:Int, position:Float):Float {
 		var renderPos = playheadMs();
 		var timeMs = MetaNote.metaNotePositionToSongTime(position);
 		var d = -(timeMs - renderPos) * scrollSpeedClamped();
