@@ -1211,7 +1211,7 @@ class NoteSystem {
 	function dispose() {
 		// Final stats line before the pool/spawner are dropped.
 		if (notePool != null)
-			NoteStats.log(this, parent.songPosition, "dispose");
+			NoteStats.log(this, NoteStats.lastPos, "dispose");
 
 		virtualNoteBuffer.clear();
 

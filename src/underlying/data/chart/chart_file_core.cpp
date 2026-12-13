@@ -2971,6 +2971,9 @@ public:
 	void forceCloseShard(size_t si) { closeUnit(units.at(si)); }
 	void forceCloseAll() { closeAll(); }
 	size_t openShardCountPublic() const { return openCount; }
+	// NoteStats probes: the RAM the flat warm caches really hold.
+	size_t warmNoteCountPublic() const { return warmNoteCount(); }
+	size_t openNoteCountPublic() const { return openNoteCount(); }
 	bool modifiedBit(size_t si) const { return modifiedBits.get(si); }
 	size_t segmentCount() const { return units.size(); }
 	void testMarkModified(size_t si) {
@@ -3688,6 +3691,9 @@ public:
 	ShardedNoteStore* testStore() { return &store; }
 
 	int64_t getLength() const { return store.size(); }
+	// NoteStats probes: flat warm-cache notes and live open-tree notes.
+	size_t warmNoteCountPublic() const { return store.warmNoteCountPublic(); }
+	size_t openNoteCountPublic() const { return store.openNoteCountPublic(); }
 
 	double getNote_pos(int64_t index) {
 		if (index < 0 || index >= store.size()) return 0.0;
@@ -4383,6 +4389,8 @@ void core_removeNote(int64_t globalIndex) {
 	gReader->removeNote(globalIndex);
 }
 int64_t core_getLength() { if (!gReader) return 0; return gReader->getLength(); }
+int64_t core_getWarmNoteCount() { if (!gReader) return 0; return (int64_t)gReader->warmNoteCountPublic(); }
+int64_t core_getOpenNoteCount() { if (!gReader) return 0; return (int64_t)gReader->openNoteCountPublic(); }
 
 bool core_getJudgement(int64_t globalIndex) {
 	if (!gReader) return false;

@@ -64,6 +64,14 @@ int64_t getLength() {
     return core_getLength();
 }
 
+int64_t getWarmNoteCount() {
+    return core_getWarmNoteCount();
+}
+
+int64_t getOpenNoteCount() {
+    return core_getOpenNoteCount();
+}
+
 bool getJudgement(int64_t globalIndex) {
     return core_getJudgement(globalIndex);
 }
