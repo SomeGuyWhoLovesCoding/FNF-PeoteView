@@ -196,6 +196,21 @@ class StrumlineNoteInteraction {
 	/** Marker elements currently in the buffer (rebuilt on seek/edit). */
 	var eventMarkers:Array<RepeatSprite> = [];
 
+	// Temporary input-step probe (FOPV_INPUT_PROBE=1). Times each call in
+	// update() and prints one line per second, so the hot visual step is
+	// named instead of guessed.
+	#if cpp
+	static var inputProbe:Bool = Sys.getEnv("FOPV_INPUT_PROBE") == "1";
+	var ipPan:Float = 0;
+	var ipMarkers:Float = 0;
+	var ipGrid:Float = 0;
+	var ipSel:Float = 0;
+	var ipHit:Float = 0;
+	var ipSquare:Float = 0;
+	var ipFrames:Int = 0;
+	var ipSeconds:Float = 0;
+	#end
+
 	/** X position (display-local) of the event lane's center — just left of the first strumline's receptors. */
 	function eventLaneX():Float {
 		var noteSystem = parent.noteSystem;
@@ -2065,9 +2080,12 @@ class StrumlineNoteInteraction {
 		if (parent.disposed)
 			return;
 
+		#if cpp var ipT = inputProbe ? haxe.Timer.stamp() : 0.0; #end
+
 		// Pan fling: continue the released gesture with the Android-style
 		// slow falloff (no-op while grabbing or with no remaining travel).
 		updatePanFling(deltaTime);
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipPan += ipN - ipT; ipT = ipN; } #end
 
 		// Event markers follow the (smoothed) scroll window.
 		var renderPos = parent.playfieldEditorMode && parent.editorMode != null ? parent.editorMode.smoothPosition : parent.songPosition;
@@ -2075,14 +2093,17 @@ class StrumlineNoteInteraction {
 			lastMarkerRebuildPos = renderPos;
 			rebuildEventMarkers();
 		}
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipMarkers += ipN - ipT; ipT = ipN; } #end
 
 		// The step/beat grid updates in real time (alpha-gated — a
 		// gridAlpha of 0 skips it entirely), even while hold-editing.
 		updateGridVisual();
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipGrid += ipN - ipT; ipT = ipN; } #end
 
 		// The selection highlights follow the scroll window (and the
 		// marquee rectangle follows the cursor) — also while hold-editing.
 		updateSelectionVisual();
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipSel += ipN - ipT; ipT = ipN; } #end
 
 		// While hold-editing, skip hitbox re-detection — the edited note's
 		// slot is frozen at press time and the ruler square below reads
@@ -2090,12 +2111,37 @@ class StrumlineNoteInteraction {
 		// occupancy colors track the (seekable) playhead.
 		if (holdEditing) {
 			updateSquareVisual();
+			#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipSquare += ipN - ipT; ipT = ipN; } #end
+			#if cpp if (inputProbe) probeTick(deltaTime); #end
 			return;
 		}
 		if (hoverLane >= 0 || hoverEventLane || (isDown && downOnGrid))
 			detectHitbox(hoverX, hoverY);
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipHit += ipN - ipT; ipT = ipN; } #end
 		updateSquareVisual();
+		#if cpp if (inputProbe) { var ipN = haxe.Timer.stamp(); ipSquare += ipN - ipT; ipT = ipN; } #end
+		#if cpp if (inputProbe) probeTick(deltaTime); #end
 	}
+
+	#if cpp
+	inline function probeTick(deltaTime:Float) {
+		ipFrames++;
+		ipSeconds += deltaTime * 0.001;
+		if (ipSeconds < 1.0)
+			return;
+		Sys.println('[INPUT] frames=' + ipFrames
+			+ ' pan=' + Std.string(Math.round(ipPan * 100000 / ipFrames) / 100)
+			+ ' markers=' + Std.string(Math.round(ipMarkers * 100000 / ipFrames) / 100)
+			+ ' grid=' + Std.string(Math.round(ipGrid * 100000 / ipFrames) / 100)
+			+ ' sel=' + Std.string(Math.round(ipSel * 100000 / ipFrames) / 100)
+			+ ' hit=' + Std.string(Math.round(ipHit * 100000 / ipFrames) / 100)
+			+ ' square=' + Std.string(Math.round(ipSquare * 100000 / ipFrames) / 100)
+			+ ' ms');
+		ipPan = ipMarkers = ipGrid = ipSel = ipHit = ipSquare = 0;
+		ipFrames = 0;
+		ipSeconds = 0;
+	}
+	#end
 
 	/** Add the square's program AFTER notesProg so it renders on top; bind events. */
 	function attach() {

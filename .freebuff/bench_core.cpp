@@ -38,6 +38,22 @@ int main(int argc, char** argv) {
     printf("load: %.1f ms, len %lld, last %.3f s, mem %.1f MB\n",
         loadMs, (long long)len, last, memMB());
 
+    // Density probe: how many notes share the worst half-snap window?
+    // 522 BPM 16th = 28.7 ms, half = 14.35 ms (the findNoteNear tolerance).
+    if (!selectAllOnly) {
+        int64_t maxCluster = 0;
+        double maxClusterPos = 0;
+        int64_t j = 0;
+        for (int64_t i = 0; i < len; ++i) {
+            if (j < i) j = i;
+            double p0 = core_getNote_pos(i);
+            while (j < len && core_getNote_pos(j) - p0 <= 0.01435) ++j;
+            if (j - i > maxCluster) { maxCluster = j - i; maxClusterPos = p0; }
+        }
+        printf("max half-snap cluster: %lld notes at %.3f s\n",
+            (long long)maxCluster, maxClusterPos);
+    }
+
     if (!selectAllOnly) {
         // Sequential read of the whole chart (the gameplay read path).
         t0 = nowMs();
