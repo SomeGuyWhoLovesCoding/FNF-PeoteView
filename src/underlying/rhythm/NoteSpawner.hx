@@ -304,35 +304,16 @@ class NoteSpawner {
 		var minPos:Float = songPos - despawnDist;
 		var maxPos:Float = songPos + spawnDist;
 
-				// getNotePosition avoids the per-probe MetaNote allocation (the
-		// old getNote(mid).position built one object per binary-search
-		// step, four searches per edit).
-		function lowerBound(target:Float):Int64 {
-			var lo:Int64 = 0, hi:Int64 = len;
-			while (lo < hi) {
-				var mid = (lo + hi) >> 1;
-				if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(mid)) < target)
-					lo = mid + 1;
-				else
-					hi = mid;
-			}
-			return lo;
-		}
-
-		function upperBound(target:Float):Int64 {
-			var lo:Int64 = 0, hi:Int64 = len;
-			while (lo < hi) {
-				var mid = (lo + hi) >> 1;
-				if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(mid)) <= target)
-					lo = mid + 1;
-				else
-					hi = mid;
-			}
-			return lo;
-		}
-
-		var newBottom = lowerBound(minPos);
-		var newTop = upperBound(maxPos);
+		// SEGMENT-DIRECTED BOUNDS (seconds), not a global id search: the
+		// old lowerBound/upperBound here probed GLOBAL ids, so each of
+		// the ~2 x log2(n) probes could decode a whole cold FVC5 segment.
+		// That was the 220-310 ms editor add/remove hitch on the
+		// 2.36M-note chart: the edit itself is O(1)-ish, but its window
+		// reset decoded segments scattered across the whole file. The
+		// native bounds route through the unit directory first, so at
+		// most ONE unit decodes (the playhead's, already warm).
+		var newBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(minPos));
+		var newTop = File.upperBoundPos(MetaNote.floatToMetaNotePosition(maxPos));
 
 		// v3.8.7: recycle the old window's slot bindings (see
 		// NotePool.recycleWindowRange). Must run BEFORE the window edges
