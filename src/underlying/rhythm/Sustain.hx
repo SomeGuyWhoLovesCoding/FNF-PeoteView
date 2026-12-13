@@ -157,18 +157,6 @@ class Sustain implements Element {
 	}
 
 	/**
-		Reset a pooled element before it re-enters sustainsBuf. The old
-		handle may belong to a disposed skin and the clip cache may describe
-		a different lane; clear both so the next changeID does a real lookup.
-	**/
-	inline public function resetForReuse() {
-		setHandle(NoteSystem.typeToHandle[0]);
-		cachedClipHandle = null;
-		cachedClipId = -1;
-		cachedClipMania = -1;
-	}
-
-	/**
 		Set the body/tail coords and rotation from the helper for this lane.
 	**/
 	inline public function changeID(id:Int) {

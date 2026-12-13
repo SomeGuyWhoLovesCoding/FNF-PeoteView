@@ -408,6 +408,10 @@ class NoteSystem {
 					headRow = row;
 					var handle = typeToHandle[virtualNote.ref.type];
 					var note = notePool.acquireNote();
+					// A head starts with zero folded notes. Without this, an
+					// element that was a head with folds last frame but has no
+					// folds this frame keeps the stale count (and brightness).
+					note.addedAlpha = 0;
 
 					// F15/F23: texSlot is gone from the elements (slotless
 					// textures) — the handle compare alone is the change
@@ -435,9 +439,9 @@ class NoteSystem {
 				}
 				// F9: cache the generation this sprite was acquired under.
 				// Strumline.press() compares it against notePool.noteGeneration
-				// before writing to the sprite — an element released by a
-				// later endFrame and re-acquired by an unrelated note is the
-				// same OBJECT, and only the generation proves otherwise.
+				// before writing to the sprite — after a pool reset the same
+				// OBJECT can serve a different note, and only the generation
+				// proves otherwise.
 				receptor.noteToHit_sprite = hitSprite;
 				receptor.noteToHit_spriteGen = (hitSprite != null) ? notePool.noteGeneration : -1;
 			}
@@ -1200,9 +1204,6 @@ class NoteSystem {
 	}
 
 	function dispose() {
-		// Final stats line before the pool/spawner are dropped.
-		if (notePool != null)
-
 		virtualNoteBuffer.clear();
 
 		// F5: teardown order matters. The static GPU buffers are cleared

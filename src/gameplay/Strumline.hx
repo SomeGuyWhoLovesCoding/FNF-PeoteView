@@ -208,10 +208,9 @@ class Strumline {
 
 			var sprite = rec.noteToHit_sprite;
 			// F9: generation guard — the sprite was cached by a render pass
-			// under notePool.noteGeneration; if elements were released since
-			// (endFrame tail-release, a jump reset), this object may already
-			// belong to a different note. The bytePos guard below only
-			// catches the REMOVED case, not the re-acquired case.
+			// under notePool.noteGeneration; after a pool reset, this object
+			// may already belong to a different note. The bytePos guard
+			// below only catches the REMOVED case, not the re-acquired one.
 			if (sprite != null && rec.noteToHit_spriteGen == parent.notePool.noteGeneration) {
 				sprite.initialAlpha = 0;
 				if (@:privateAccess sprite.bytePos != -1)

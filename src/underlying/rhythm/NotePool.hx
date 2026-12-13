@@ -94,11 +94,11 @@ class NotePool {
 	// desyncing the counters (the "element leak forever after" bug).
 	var frameOpen:Bool = false;
 
-	// F9: bumped every time an active element is released, so holders of
-	// pooled sprites (Receptor.noteToHit_sprite) can detect that the sprite
-	// they cached was recycled to the free stack and re-acquired by an
-	// unrelated note. The sprite object may be the same — the generation
-	// is what proves it still belongs to the same acquire.
+	// F9: bumped on every pool reset (seek / playback jump) so holders of
+	// pooled sprites (Receptor.noteToHit_sprite) can detect that the
+	// pool's bindings were invalidated. The sprite object may be the same
+	// after the jump — the generation proves it still belongs to the
+	// same acquire.
 	var noteGeneration:Int = 0;
 
 	var parent(default, null):NoteSystem;
@@ -113,9 +113,7 @@ class NotePool {
 		inactiveVirtualSusses = new Stack<VirtualSustain>();
 		virtualNoteSlots = [];
 		virtualSustainSlots = [];
-		// F19: the element stores replace the free stacks + active arrays
-		// as the mechanism; the old fields stay as null compatibility
-		// views (nothing may push to them anymore).
+		// F19: the element stores are the only note/sustain element owners.
 		noteStore = [];
 		sustainStore = [];
 	}
@@ -506,11 +504,16 @@ class NotePool {
 				inactiveVirtualSusses.push(s);
 		}
 
-		// Park the unused tail of the note store off-screen. Only the
-		// fields renderVirtualNotes rewrites unconditionally next frame.
+		// Park only the elements that were live LAST frame and are not
+		// acquired this frame — [noteSlot, prevNoteCount). Elements at or
+		// above prevNoteCount were never acquired this round (new
+		// elements are created parked), so this is O(count swing), never
+		// O(store peak). Only the fields renderVirtualNotes rewrites
+		// unconditionally next frame are parked.
 		var n = noteStore.length;
+		var parkEnd = prevNoteCount < n ? prevNoteCount : n;
 		var i = noteSlot;
-		while (i < n) {
+		while (i < parkEnd) {
 			var note = noteStore[i];
 			if (note.x != -9999) { // already parked — skip the write
 				note.x = -9999;
@@ -527,8 +530,9 @@ class NotePool {
 		// acquire — but h is a clip-derived field owned by changeID()
 		// (same cache discipline as Note), so it stays untouched.
 		var m = sustainStore.length;
+		var parkSusEnd = prevSustainCount < m ? prevSustainCount : m;
 		var j = sustainSlot;
-		while (j < m) {
+		while (j < parkSusEnd) {
 			var sustain = sustainStore[j];
 			if (sustain.x != -9999) {
 				sustain.x = -9999;
@@ -631,36 +635,21 @@ class NotePool {
 	}
 
 	/**
-	 * Resets the pool for a song-position jump (F19 semantics).
+	 * Rewinds the pool for a song-position jump (F19 semantics).
 	 *
-	 * The old reset recycled elements through buffer remove/clear + free
-	 * stacks. The store-based pool has nothing to recycle: the elements
-	 * STAY in the buffers, the order counters rewind to zero, and the
-	 * very next frame parks everything (endFrame with zero acquires) or
-	 * rewrites it in place. Only the static buffers are re-initialized
-	 * so the receptors re-enter first (they must keep their positions in
-	 * the note buffer ahead of the store's elements), which is the same
-	 * element order the first frame after construction had.
+	 * The elements STAY in the buffers: they are added once at acquire
+	 * and are never removed. Only the ORDER counters rewind to zero and
+	 * the old frame's virtual bindings return to the free stacks.
+	 * prevNoteCount / prevSustainCount are set to the store lengths so
+	 * the next endFrame() parks every old element the new window did not
+	 * re-acquire. Receptors were addElement-ed first at construction and
+	 * stay ahead of the store's elements in the buffer order.
 	 */
 	function reset() {
-		// Clear buffers and re-add receptors (the only persistent elements)
-		NoteSystem.notesBuf.clear();
-		for (strumline in parent.strumlines) {
-			for (receptor in strumline.receptors) {
-				NoteSystem.notesBuf.addElement(receptor.note);
-			}
-		}
-		NoteSystem.sustainsBuf.clear();
-
-		// F19: the stores die whole — the elements' buffer membership
-		// ended with the clear above, and fresh elements will be created
-		// (and addElement-ed once each) as the next frames demand them.
-		noteStore = [];
-		sustainStore = [];
+		prevNoteCount = noteStore.length;
+		prevSustainCount = sustainStore.length;
 		noteSlot = 0;
 		sustainSlot = 0;
-		prevNoteCount = 0;
-		prevSustainCount = 0;
 		frameOpen = false; // a reset mid-bracket re-closes the frame state
 		noteGeneration++; // F9: invalidate every cached sprite reference
 
