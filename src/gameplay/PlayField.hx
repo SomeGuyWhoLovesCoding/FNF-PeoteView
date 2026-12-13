@@ -988,18 +988,19 @@ class PlayField {
 			}
 		}
 
-		luaCall('completeSustainPost', notePos, note.index, note.duration, note.type, note.lane);
-		luaCall('postCompleteSustain', notePos, note.index, note.duration, note.type, note.lane); // alternative syntax
+		luaCall('completeSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCall('postCompleteSustain', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
 	}
 
 	inline function releaseSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		luaCall('releaseSustain', notePos, note.index, note.duration, note.type, note.lane);
+		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		luaCall('releaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		combo = 0;
 
-		luaCall('releaseSustainPost', notePos, note.index, note.duration, note.type, note.lane);
-		luaCall('postReleaseSustain', notePos, note.index, note.duration, note.type, note.lane); // alternative syntax
+		luaCall('releaseSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCall('postReleaseSustain', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
 	}
 
 	var songStartTime:Float = 0.0; // Hardware timestamp when the song actually started

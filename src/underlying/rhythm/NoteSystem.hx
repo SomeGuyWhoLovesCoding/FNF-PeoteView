@@ -119,7 +119,12 @@ class NoteSystem {
 	var notePool(default, null):NotePool;
 	var virtualNoteBuffer(default, null):NoteVB;
 
-	/** Per-lane movement LUTs: movementLUTs[strumline][receptor_index] */
+	/**
+	 * Per-lane movement LUTs: movementLUTs[strumline][receptor_index].
+	 * In linear mode (no note formula) every receptor of a strumline
+	 * points at the SAME LUT — only the formula mode needs per-receptor
+	 * tables.
+	 */
 	var movementLUTs(default, null):Array<Array<NoteMovementLUT>>;
 
 	static var typeToHandle:Array<NoteskinHandle> = [];
@@ -154,11 +159,18 @@ class NoteSystem {
 			strumlines.push(strumline);
 		}
 
-		// v3.7.1: 1 << 10 — the column axis covers the full 10-bit index
-		// field (0..1023), matching the editor's paste-wrap mania cap
-		// and any 10-bit chart the store can hold; 1 << 8 capped it at
-		// 256 columns, which a 10-bit mania could silently walk past.
-		virtualNoteBuffer = new NoteVB(strumlines.length, 1 << 10);
+		// Column axis = the widest strumline's receptor count. The render
+		// loops never walk past `strumline.receptors.length`, so buckets
+		// beyond that could never draw. This used to allocate the full
+		// 1 << 10 axis per strumline (thousands of empty arrays); a note
+		// with a larger index was already dropped by the same bound in
+		// the render loop.
+		var columns = 1;
+		for (strumline in strumlines) {
+			if (strumline.receptors.length > columns)
+				columns = strumline.receptors.length;
+		}
+		virtualNoteBuffer = new NoteVB(strumlines.length, columns);
 
 		// Build movement LUTs — one per (strumline, receptor lane).
 		// Replaces per-note Math.cos/Math.sin with precomputed offset lookups.
@@ -382,7 +394,9 @@ class NoteSystem {
 						// Fold into the head sprite: accumulate the
 						// occlusion shading and skip this note's own
 						// pooled element entirely.
-						headVirtual.addedAlpha = Math.min(headVirtual.addedAlpha + virtualNote.initialAlpha, 256);
+						// Alpha is 0..1 (Note.defaultAlpha = 1, defaultMissAlpha = 0.5) —
+						// clamp to the real range, not the old 0..255 leftover.
+						headVirtual.addedAlpha = Math.min(headVirtual.addedAlpha + virtualNote.initialAlpha, 1.0);
 						headVirtual.notesInOne++;
 						if (headNote != null)
 							headNote.addedAlpha = headVirtual.addedAlpha;
@@ -1102,35 +1116,53 @@ class NoteSystem {
 				movementLUTs[sl] = laneArr;
 			}
 
+			// Linear-scroll LUTs depend only on the strumline's direction, so
+			// every receptor of one strumline shares ONE table. Before this,
+			// each receptor owned an identical 4097-entry copy (~32 KB each).
+			// Formula LUTs still need one per receptor (the formula receives
+			// the receptor index and lane).
+			var sharedLut:NoteMovementLUT = null;
+
 			for (ri in 0...mania) {
 				var receptor = strumline.receptors[ri];
 				var rec = receptor.note;
 
 				if (hasInterp && interp != null) {
-					// Bake the full noteFormula into the LUT
-					if (ri < laneArr.length && laneArr[ri] != null) {
-						laneArr[ri].buildWithInterp(interp, strumline.scrollDirection, scrollSpeed, rec.x, rec.y, rec.scale, ri, sl);
-					} else {
-						var lut = new NoteMovementLUT();
-						lut.buildWithInterp(interp, strumline.scrollDirection, scrollSpeed, rec.x, rec.y, rec.scale, ri, sl);
+					// Bake the full noteFormula into the LUT. Reuse the slot's
+					// old object only when it is not the shared linear table
+					// (slots 1+ can alias slot 0 after a linear build).
+					var reusable = ri < laneArr.length && laneArr[ri] != null
+						&& (ri == 0 || laneArr[ri] != laneArr[0]);
+					var lut = reusable ? laneArr[ri] : new NoteMovementLUT();
+					lut.buildWithInterp(interp, strumline.scrollDirection, scrollSpeed, rec.x, rec.y, rec.scale, ri, sl);
+					if (ri < laneArr.length)
+						laneArr[ri] = lut;
+					else
 						laneArr.push(lut);
-					}
 				} else {
-					// Linear scroll LUT (no formula)
-					if (ri < laneArr.length && laneArr[ri] != null) {
-						laneArr[ri].build(strumline.scrollDirection);
+					// Linear scroll LUT (no formula): build once per strumline.
+					if (sharedLut == null) {
+						sharedLut = (laneArr.length > 0 && laneArr[0] != null) ? laneArr[0] : new NoteMovementLUT();
+						sharedLut.build(strumline.scrollDirection);
+					}
+					if (ri < laneArr.length) {
+						var old = laneArr[ri];
+						laneArr[ri] = sharedLut;
+						// Drop a distinct old LUT (interp → linear switch); a
+						// slot that already aliases the shared table is kept.
+						if (old != null && old != sharedLut)
+							old.dispose();
 					} else {
-						var lut = new NoteMovementLUT();
-						lut.build(strumline.scrollDirection);
-						laneArr.push(lut);
+						laneArr.push(sharedLut);
 					}
 				}
 			}
 
-			// Trim excess per-lane LUTs if mania shrank
+			// Trim excess per-lane LUTs if mania shrank. Never dispose the
+			// shared linear table while the remaining slots still use it.
 			while (laneArr.length > mania) {
 				var old = laneArr.pop();
-				if (old != null)
+				if (old != null && old != sharedLut)
 					old.dispose();
 			}
 		}

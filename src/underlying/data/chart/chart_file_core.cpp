@@ -1740,10 +1740,12 @@ public:
 	// nothing ever closed and the WHOLE chart materialized in RAM (147 MB
 	// steady-state for a 1.96s render window). A note-count budget bounds
 	// memory by notes regardless of how the on-disk segments were packed.
-	// 1M notes ~= 60 MB worst case (btree + flat cache + bits) — generous
-	// headroom over the ~70k-note render window, while still forcing dense
-	// charts to stream through the LRU like sparse ones always did.
-	static constexpr size_t OPEN_NOTE_BUDGET = 1024 * 1024;
+	// The v4 record is 24 B, the quad entry adds a 16 B key, and an open
+	// unit also keeps its 24 B flat read cache: ~64 B per open note.
+	// 256K notes ~= 16 MB worst case — still 3.6x the ~70k-note render
+	// window, while forcing dense charts to stream through the LRU much
+	// sooner than the old 1M cap (which allowed ~64 MB of open notes).
+	static constexpr size_t OPEN_NOTE_BUDGET = 256 * 1024;
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -2164,6 +2166,10 @@ private:
 		}
 		warmLru.insert(warmLru.begin(), ui);
 		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > OPEN_NOTE_BUDGET) {
+			// Never free the unit the caller is about to read. A single
+			// shard larger than the budget must stay warm — over-budget
+			// is safer than returning an emptied vector.
+			if (warmLru.back() == ui) break;
 			Unit& u = units[warmLru.back()];
 			if (u.open) break;   // never evict a shard under live edit state
 			u.freeWarm();
@@ -2247,6 +2253,9 @@ private:
 		// one shard may not be enough, and the LRU entry must be popped
 		// before its unit index is considered again.
 		while (lru.size() > OPEN_SHARD_BUDGET || openNoteCount() > OPEN_NOTE_BUDGET) {
+			// Never close the unit being opened/used: a single shard over
+			// the note budget stays open until another unit is touched.
+			if (lru.back() == ui) break;
 			closeUnit(units[lru.back()]);
 			lru.pop_back();
 		}
