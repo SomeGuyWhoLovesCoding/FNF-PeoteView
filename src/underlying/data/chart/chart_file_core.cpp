@@ -2294,31 +2294,22 @@ private:
 			// file — decoded through the file context). Validation
 			// (payload bounds, hash, exact consumption) still refuses
 			// a corrupt image.
-			// Decode straight into the unit's own flat cache and feed the
-			// tree from it. No second copy: a dense spam segment used to
-			// pay 24 B/note for the local vector AND another 24 B for the
-			// cache assignment at the exact moment the shard opened.
 			std::vector<ChartNote> notes;
 			bool ok = false;
-			const ChartNote* src = nullptr;
-			size_t srcCount = 0;
 			if (u.warm) {
 				// flat cache already holds the notes — load the tree
 				// straight from it
-				ok = u.warmCache.size() == u.noteCount;
-				src = u.warmCache.data();
-				srcCount = u.warmCache.size();
+				notes = u.warmCache;
+				ok = notes.size() == u.noteCount;
 			}
 			else if (u.imageIsFvc5 && haveFile) {
 				ok = fvc5_decodeSeg(fileParsed, u.segIndex, notes)
 					&& notes.size() == u.noteCount;
 				if (ok) {
 					// keep the flat cache (reads stay O(1) after the edit)
-					u.warmCache = std::move(notes);
+					u.warmCache = notes;
 					u.warm = true;
 					++warmCount;
-					src = u.warmCache.data();
-					srcCount = u.warmCache.size();
 				}
 			}
 			else {
@@ -2326,14 +2317,12 @@ private:
 					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
 					&& notes.size() == u.noteCount;
 				if (ok) {
-					u.warmCache = std::move(notes);
+					u.warmCache = notes;
 					u.warm = true;
 					++warmCount;
-					src = u.warmCache.data();
-					srcCount = u.warmCache.size();
 				}
 			}
-			if (ok) ok = (u.quadLoadSorted(src, srcCount), true);
+			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				std::cerr << "  [ Chart File ] CORRUPT SEGMENT — refusing to decode" << std::endl;
 				u.freeBlock();
