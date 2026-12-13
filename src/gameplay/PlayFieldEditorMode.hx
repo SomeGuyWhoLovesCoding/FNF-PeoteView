@@ -897,28 +897,41 @@ class PlayFieldEditorMode {
 		var mania = Chart.header.mania;
 		if (mania < 1)
 			mania = 1;
-		var addTotal = 0.0, addWorst = 0.0;
-		var remTotal = 0.0, remWorst = 0.0;
+		var addStore = 0.0, addStoreMax = 0.0, addReset = 0.0, addResetMax = 0.0;
+		var remStore = 0.0, remStoreMax = 0.0, remReset = 0.0, remResetMax = 0.0;
 		for (i in 0...editProbeLeft) {
 			var t0 = haxe.Timer.stamp();
 			var id = edits.editorAdd(pos, 0, i % mania, notetype, 1);
+			var dt = (haxe.Timer.stamp() - t0) * 1000.0;
+			addStore += dt;
+			if (dt > addStoreMax)
+				addStoreMax = dt;
+			t0 = haxe.Timer.stamp();
 			onChartEdited();
-			var addMs = (haxe.Timer.stamp() - t0) * 1000.0;
-			addTotal += addMs;
-			if (addMs > addWorst)
-				addWorst = addMs;
+			dt = (haxe.Timer.stamp() - t0) * 1000.0;
+			addReset += dt;
+			if (dt > addResetMax)
+				addResetMax = dt;
 			t0 = haxe.Timer.stamp();
 			if (id >= 0)
 				edits.editorRemove(id);
+			dt = (haxe.Timer.stamp() - t0) * 1000.0;
+			remStore += dt;
+			if (dt > remStoreMax)
+				remStoreMax = dt;
+			t0 = haxe.Timer.stamp();
 			onChartEdited();
-			var remMs = (haxe.Timer.stamp() - t0) * 1000.0;
-			remTotal += remMs;
-			if (remMs > remWorst)
-				remWorst = remMs;
+			dt = (haxe.Timer.stamp() - t0) * 1000.0;
+			remReset += dt;
+			if (dt > remResetMax)
+				remResetMax = dt;
 		}
-		Sys.println('[EDIT] n=' + editProbeLeft
-			+ ' addAvg=' + (addTotal / editProbeLeft) + 'ms addMax=' + addWorst + 'ms'
-			+ ' remAvg=' + (remTotal / editProbeLeft) + 'ms remMax=' + remWorst + 'ms');
+		var n = editProbeLeft;
+		Sys.println('[EDIT] n=' + n
+			+ ' addStore=' + (addStore / n) + '/' + addStoreMax + 'ms'
+			+ ' addReset=' + (addReset / n) + '/' + addResetMax + 'ms'
+			+ ' remStore=' + (remStore / n) + '/' + remStoreMax + 'ms'
+			+ ' remReset=' + (remReset / n) + '/' + remResetMax + 'ms');
 	}
 	#end
 

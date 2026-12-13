@@ -333,7 +333,7 @@ class NoteSpawner {
 			parent.notePool.recycleWindowRange(lo, hi);
 		}
 
-		minBottom = lowerBound(songPos + pushToOffset);
+		minBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(songPos + pushToOffset));
 
 		bottom = newBottom;
 		top = newTop;
