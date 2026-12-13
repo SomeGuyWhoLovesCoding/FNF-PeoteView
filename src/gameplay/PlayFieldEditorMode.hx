@@ -88,6 +88,14 @@ class PlayFieldEditorMode {
 	/** True when the chart has unsaved edits. */
 	var dirtyChart:Bool = false;
 
+	// -------------------------------------------------------------------
+	// Autosave — every 10 s, only when dirtyChart is true
+	// -------------------------------------------------------------------
+	/** Autosave period, ms. */
+	static inline var AUTOSAVE_INTERVAL_MS:Float = 10000.0;
+	/** Real time accumulated since the last autosave check. */
+	var autosaveAccum:Float = 0.0;
+
 	/** True while the song transport is running (audible). */
 	var playing:Bool = false;
 
@@ -800,11 +808,28 @@ class PlayFieldEditorMode {
 		Persists the chart. NOTE: must not be named `saveChart` — the
 		local method would shadow File.saveChart in the call below.
 	**/
-	function saveChartToDisk() {
+	function saveChartToDisk(silent:Bool = false) {
 		if (File.saveChart()) {
 			dirtyChart = false;
-			Main.current.playHitsound();
+			if (!silent)
+				Main.current.playHitsound();
 		}
+	}
+
+	/**
+		Autosave tick (called once per editor frame). Every
+		AUTOSAVE_INTERVAL_MS it checks the ONE dirty boolean and saves only
+		when the chart changed — a clean chart never touches the disk. The
+		save itself is the existing deferred snapshot + background writer.
+	**/
+	function tickAutosave(deltaTime:Float) {
+		autosaveAccum += deltaTime;
+		if (autosaveAccum < AUTOSAVE_INTERVAL_MS)
+			return;
+		autosaveAccum = 0.0;
+		if (!dirtyChart)
+			return;
+		saveChartToDisk(true);
 	}
 
 	// -------------------------------------------------------------------

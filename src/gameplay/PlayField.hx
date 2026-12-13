@@ -157,14 +157,6 @@ class PlayField {
 	var noteTime:Float = 0;
 	var noteLatency(default, null):Float = 0;
 
-	#if cpp
-	var __editorFrames:Int = 0;
-	var __editorAccum:Float = 0;
-	var __editorHud:Float = 0;
-	var __editorNotes:Float = 0;
-	var __editorInput:Float = 0;
-	#end
-
 	function updateNoteLatency() {
 		noteLatency = latencyCompensation + Mixer.latency();
 	}
@@ -565,9 +557,6 @@ class PlayField {
 			// songPosition is editor-owned: frozen while silent, driven by
 			// the real audio clock while ENTER playback is on.
 			// ============================================================
-			#if cpp
-			var __t0 = haxe.Timer.stamp();
-			#end
 			Mixer.update(this, deltaTime);
 			updateNoteLatency();
 			noteTime = songPosition - noteLatency;
@@ -575,9 +564,6 @@ class PlayField {
 
 			if (hud != null)
 				hud.update(deltaTime);
-			#if cpp
-			var __tHud = haxe.Timer.stamp();
-			#end
 
 			// Smooth scroll: the note window/conductor run on the
 			// SMOOTHED render position (a fast lerp toward songPosition
@@ -588,9 +574,6 @@ class PlayField {
 			var pos = renderPos;   // ms (NoteSystem domain)
 			if (noteSystem != null)
 				noteSystem.update(pos);
-			#if cpp
-			var __tNotes = haxe.Timer.stamp();
-			#end
 
 			// AFTER hud.update (whose updateScoreText is overwritten) and
 			// AFTER noteSystem.update (so the cull window is this frame's
@@ -598,24 +581,13 @@ class PlayField {
 			if (editorMode != null)
 				editorMode.updateReadout();
 
+			// Autosave: every 10 s, and ONLY when the chart is dirty (the
+			// single boolean check happens before any encode/write work).
+			if (editorMode != null)
+				editorMode.tickAutosave(deltaTime);
+
 			if (editorMode != null && editorMode.strumlineInput != null)
 				editorMode.strumlineInput.update(deltaTime);
-			#if cpp
-			var __tInput = haxe.Timer.stamp();
-			__editorFrames++;
-			__editorAccum += __tInput - __t0;
-			__editorHud += __tHud - __t0;
-			__editorNotes += __tNotes - __tHud;
-			__editorInput += __tInput - __tNotes;
-			if (__editorFrames >= 120) {
-				Sys.println('[EDITOR] avg ms: total=' + (__editorAccum * 1000 / __editorFrames)
-					+ ' hud=' + (__editorHud * 1000 / __editorFrames)
-					+ ' notes=' + (__editorNotes * 1000 / __editorFrames)
-					+ ' input=' + (__editorInput * 1000 / __editorFrames)
-					+ ' window=' + (noteSystem != null && noteSystem.noteSpawner != null ? (noteSystem.noteSpawner.top - noteSystem.noteSpawner.bottom) : -1));
-				__editorFrames = 0; __editorAccum = 0; __editorHud = 0; __editorNotes = 0; __editorInput = 0;
-			}
-			#end
 
 			if (editorMode != null && editorMode.exitPopup != null)
 				editorMode.exitPopup.update(deltaTime);

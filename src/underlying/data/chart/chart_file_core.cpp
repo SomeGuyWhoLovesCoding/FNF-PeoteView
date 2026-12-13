@@ -187,18 +187,6 @@ struct ChartNote {
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
 static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
 
-// Compact leaf record used when a shard's duration is constant: the
-// duration lives ONCE in the shard header, so the leaf stores only the
-// position and the kind word (24 B -> 16 B per note).
-#pragma pack(push, 1)
-struct ChartNoteCompact {
-	double   pos;
-	uint32_t idx;
-	uint32_t kindLo;
-};
-#pragma pack(pop)
-static_assert(sizeof(ChartNoteCompact) == 16, "compact leaf record is 16 bytes");
-
 static inline uint64_t chart_kindOf(const ChartNote& n) {
 	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
 }
@@ -1964,21 +1952,34 @@ private:
 		// positions stay inside one leaf in insertion order, so no key/tie
 		// copy is needed at all.
 		//
-		// CONSTANT-FIELD STORAGE (v4.3): a shard whose notes all share a
+		// CONSTANT-FIELD STORAGE (v4.4): a shard whose notes all share a
 		// field stores that field ONCE in the shard header (constMask +
-		// values) instead of per note. The common case is duration: a shard
-		// of taps has dur == 0 everywhere, so the leaf drops the 8-byte
-		// duration lane (24 B -> 16 B per note). When index/type/lane are
-		// constant too, the leaf drops the kind word as well (8 B per note).
-		// A structural edit that introduces a different value expands the
-		// leaves back to full ChartNote records and clears the mask.
+		// values) instead of per note. EVERY non-constant field has its
+		// own leaf array, so the memory is exactly the bytes the shard
+		// still needs:
+		//   pos  8 B, always
+		//   dur  8 B, only when durations vary
+		//   idx  4 B, only when columns vary
+		//   type 4 B, only when types vary (24 bits used)
+		//   lane 1 B, only when strumlines vary
+		// A shard of identical taps is 8 B/note. A normal chart that varies
+		// every field is 25 B/note at worst (padded per vector, not per
+		// note). This is the same mask the v4 FVC5 directory entry stores,
+		// so the file and the decompressed shard agree.
+		//
+		// A structural edit that introduces a new value for a constant
+		// field MATERIALIZES that one field: the const bit clears and the
+		// old value is filled into that leaf array for every note. Only
+		// that field grows; the others stay compact.
 		struct Leaf {
-			std::vector<ChartNote> entries;          // full 24 B records
-			std::vector<ChartNoteCompact> centries;  // 16 B: pos + idx + kind
-			std::vector<double> pentries;            // 8 B: pos only
+			std::vector<double> pos;      // 8 B, always present
+			std::vector<double> dur;      // 8 B, only when !durConst()
+			std::vector<uint32_t> idx;    // 4 B, only when !idxConst()
+			std::vector<uint32_t> type;   // 4 B, only when !typeConst()
+			std::vector<uint8_t> lane;    // 1 B, only when !laneConst()
 		};
 		std::vector<Leaf> leaves;
-		mutable std::vector<size_t> prefix;   // prefix[i] = entries in leaves[0..i)
+		mutable std::vector<size_t> prefix;   // prefix[i] = notes in leaves[0..i)
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
 
@@ -1989,80 +1990,118 @@ private:
 		uint32_t constLane = 0;
 		double constDur = 0.0;
 
+		bool idxConst() const { return (constMask & 1u) != 0; }
+		bool typeConst() const { return (constMask & 2u) != 0; }
+		bool laneConst() const { return (constMask & 4u) != 0; }
 		bool durConst() const { return (constMask & 8u) != 0; }
 		bool kindConst() const { return (constMask & 7u) == 7u; }
 		uint32_t constKindLo() const {
 			return ((constType & 0xFFFFFFu) << 8) | (constLane & 0xFFu);
 		}
 
-		size_t leafCount(const Leaf& lf) const {
-			if (!durConst()) return lf.entries.size();
-			return kindConst() ? lf.pentries.size() : lf.centries.size();
-		}
-		double leafPos(const Leaf& lf, size_t i) const {
-			if (!durConst()) return lf.entries[i].pos;
-			return kindConst() ? lf.pentries[i] : lf.centries[i].pos;
-		}
+		size_t leafCount(const Leaf& lf) const { return lf.pos.size(); }
+		double leafPos(const Leaf& lf, size_t i) const { return lf.pos[i]; }
 		ChartNote leafNote(const Leaf& lf, size_t i) const {
-			if (!durConst()) return lf.entries[i];
 			ChartNote n;
-			if (kindConst()) {
-				n.pos = lf.pentries[i];
-				n.dur = constDur;
-				n.idx = constIdx;
-				n.kindLo = constKindLo();
-			} else {
-				n.pos = lf.centries[i].pos;
-				n.dur = constDur;
-				n.idx = lf.centries[i].idx;
-				n.kindLo = lf.centries[i].kindLo;
-			}
+			n.pos = lf.pos[i];
+			n.dur = durConst() ? constDur : lf.dur[i];
+			n.idx = idxConst() ? constIdx : lf.idx[i];
+			const uint32_t ty = typeConst() ? constType : lf.type[i];
+			const uint32_t la = laneConst() ? constLane : (uint32_t)lf.lane[i];
+			n.kindLo = ((ty & 0xFFFFFFu) << 8) | (la & 0xFFu);
 			return n;
 		}
 		void leafSet(Leaf& lf, size_t i, const ChartNote& n) {
-			if (!durConst()) { lf.entries[i] = n; return; }
-			if (kindConst()) { lf.pentries[i] = n.pos; return; }
-			lf.centries[i].pos = n.pos;
-			lf.centries[i].idx = n.idx;
-			lf.centries[i].kindLo = n.kindLo;
+			lf.pos[i] = n.pos;
+			if (!durConst()) lf.dur[i] = n.dur;
+			if (!idxConst()) lf.idx[i] = n.idx;
+			if (!typeConst()) lf.type[i] = chart_typeOf(n);
+			if (!laneConst()) lf.lane[i] = (uint8_t)chart_laneOf(n);
 		}
 		void leafPush(Leaf& lf, const ChartNote& n) {
-			if (!durConst()) { lf.entries.push_back(n); return; }
-			if (kindConst()) { lf.pentries.push_back(n.pos); return; }
-			ChartNoteCompact c;
-			c.pos = n.pos; c.idx = n.idx; c.kindLo = n.kindLo;
-			lf.centries.push_back(c);
+			lf.pos.push_back(n.pos);
+			if (!durConst()) lf.dur.push_back(n.dur);
+			if (!idxConst()) lf.idx.push_back(n.idx);
+			if (!typeConst()) lf.type.push_back(chart_typeOf(n));
+			if (!laneConst()) lf.lane.push_back((uint8_t)chart_laneOf(n));
+		}
+		void leafReserve(Leaf& lf, size_t n) {
+			lf.pos.reserve(n);
+			if (!durConst()) lf.dur.reserve(n);
+			if (!idxConst()) lf.idx.reserve(n);
+			if (!typeConst()) lf.type.reserve(n);
+			if (!laneConst()) lf.lane.reserve(n);
+		}
+		void leafResize(Leaf& lf, size_t n) {
+			lf.pos.resize(n);
+			if (!durConst()) lf.dur.resize(n);
+			if (!idxConst()) lf.idx.resize(n);
+			if (!typeConst()) lf.type.resize(n);
+			if (!laneConst()) lf.lane.resize(n);
+		}
+		void leafShrink(Leaf& lf) {
+			lf.pos.shrink_to_fit();
+			lf.dur.shrink_to_fit();
+			lf.idx.shrink_to_fit();
+			lf.type.shrink_to_fit();
+			lf.lane.shrink_to_fit();
 		}
 		void leafInsert(Leaf& lf, size_t off, const ChartNote* cns, size_t m) {
+			if (m == 0) return;
+			const long o = (long)off;
+			if (m == 1) {
+				// Append, then rotate the new tail element into `off`.
+				leafPush(lf, cns[0]);
+				std::rotate(lf.pos.begin() + o, lf.pos.end() - 1, lf.pos.end());
+				if (!durConst()) std::rotate(lf.dur.begin() + o, lf.dur.end() - 1, lf.dur.end());
+				if (!idxConst()) std::rotate(lf.idx.begin() + o, lf.idx.end() - 1, lf.idx.end());
+				if (!typeConst()) std::rotate(lf.type.begin() + o, lf.type.end() - 1, lf.type.end());
+				if (!laneConst()) std::rotate(lf.lane.begin() + o, lf.lane.end() - 1, lf.lane.end());
+				return;
+			}
+			std::vector<double> p;
+			p.reserve(m);
+			for (size_t i = 0; i < m; ++i) p.push_back(cns[i].pos);
+			lf.pos.insert(lf.pos.begin() + o, p.begin(), p.end());
 			if (!durConst()) {
-				lf.entries.insert(lf.entries.begin() + (long)off, cns, cns + m);
-				return;
+				std::vector<double> v;
+				v.reserve(m);
+				for (size_t i = 0; i < m; ++i) v.push_back(cns[i].dur);
+				lf.dur.insert(lf.dur.begin() + o, v.begin(), v.end());
 			}
-			if (kindConst()) {
-				std::vector<double> tmp;
-				tmp.reserve(m);
-				for (size_t i = 0; i < m; ++i) tmp.push_back(cns[i].pos);
-				lf.pentries.insert(lf.pentries.begin() + (long)off, tmp.begin(), tmp.end());
-				return;
+			if (!idxConst()) {
+				std::vector<uint32_t> v;
+				v.reserve(m);
+				for (size_t i = 0; i < m; ++i) v.push_back(cns[i].idx);
+				lf.idx.insert(lf.idx.begin() + o, v.begin(), v.end());
 			}
-			std::vector<ChartNoteCompact> tmp;
-			tmp.reserve(m);
-			for (size_t i = 0; i < m; ++i) {
-				ChartNoteCompact c;
-				c.pos = cns[i].pos; c.idx = cns[i].idx; c.kindLo = cns[i].kindLo;
-				tmp.push_back(c);
+			if (!typeConst()) {
+				std::vector<uint32_t> v;
+				v.reserve(m);
+				for (size_t i = 0; i < m; ++i) v.push_back(chart_typeOf(cns[i]));
+				lf.type.insert(lf.type.begin() + o, v.begin(), v.end());
 			}
-			lf.centries.insert(lf.centries.begin() + (long)off, tmp.begin(), tmp.end());
+			if (!laneConst()) {
+				std::vector<uint8_t> v;
+				v.reserve(m);
+				for (size_t i = 0; i < m; ++i) v.push_back((uint8_t)chart_laneOf(cns[i]));
+				lf.lane.insert(lf.lane.begin() + o, v.begin(), v.end());
+			}
 		}
 		void leafErase(Leaf& lf, size_t off) {
-			if (!durConst()) { lf.entries.erase(lf.entries.begin() + (long)off); return; }
-			if (kindConst()) { lf.pentries.erase(lf.pentries.begin() + (long)off); return; }
-			lf.centries.erase(lf.centries.begin() + (long)off);
+			const long o = (long)off;
+			lf.pos.erase(lf.pos.begin() + o);
+			if (!durConst()) lf.dur.erase(lf.dur.begin() + o);
+			if (!idxConst()) lf.idx.erase(lf.idx.begin() + o);
+			if (!typeConst()) lf.type.erase(lf.type.begin() + o);
+			if (!laneConst()) lf.lane.erase(lf.lane.begin() + o);
 		}
 		void leafClear(Leaf& lf) {
-			std::vector<ChartNote>().swap(lf.entries);
-			std::vector<ChartNoteCompact>().swap(lf.centries);
-			std::vector<double>().swap(lf.pentries);
+			std::vector<double>().swap(lf.pos);
+			std::vector<double>().swap(lf.dur);
+			std::vector<uint32_t>().swap(lf.idx);
+			std::vector<uint32_t>().swap(lf.type);
+			std::vector<uint8_t>().swap(lf.lane);
 		}
 
 		// Detect the shard's constant fields from an ascending run.
@@ -2089,25 +2128,32 @@ private:
 		}
 
 		// A structural edit introduced a value the header cannot represent:
-		// rebuild every leaf as full 24 B records and drop the constants.
-		void expandLeaves() {
-			if (constMask == 0) return;
+		// clear that ONE field's const bit and fill the old constant into
+		// its leaf array for every existing note. The other fields stay
+		// compact. (The old full expand rebuilt 24 B records for all.)
+		void materializeField(uint8_t bit) {
+			if (!(constMask & bit)) return;
+			constMask &= (uint8_t)~bit;
 			for (Leaf& lf : leaves) {
-				const size_t n = leafCount(lf);
-				std::vector<ChartNote> full;
-				full.reserve(n);
-				for (size_t i = 0; i < n; ++i) full.push_back(leafNote(lf, i));
-				lf.entries = std::move(full);
-				std::vector<ChartNoteCompact>().swap(lf.centries);
-				std::vector<double>().swap(lf.pentries);
+				const size_t n = lf.pos.size();
+				if (bit == 1u) lf.idx.assign(n, constIdx);
+				else if (bit == 2u) lf.type.assign(n, constType);
+				else if (bit == 4u) lf.lane.assign(n, (uint8_t)constLane);
+				else if (bit == 8u) lf.dur.assign(n, constDur);
 			}
-			constMask = 0;
 		}
 
-		bool breaksConstants(const ChartNote& n) const {
-			if (durConst() && fvc5_dbits(n.dur) != fvc5_dbits(constDur)) return true;
-			if (kindConst() && (n.idx != constIdx || n.kindLo != constKindLo())) return true;
-			return false;
+		void breakConstants(const ChartNote& n) {
+			uint8_t broken = 0;
+			if (idxConst() && n.idx != constIdx) broken |= 1u;
+			if (typeConst() && chart_typeOf(n) != constType) broken |= 2u;
+			if (laneConst() && chart_laneOf(n) != constLane) broken |= 4u;
+			if (durConst() && fvc5_dbits(n.dur) != fvc5_dbits(constDur)) broken |= 8u;
+			while (broken) {
+				const uint8_t bit = (uint8_t)(broken & (uint8_t)(~broken + 1u));
+				materializeField(bit);
+				broken &= (uint8_t)~bit;
+			}
 		}
 
 		// Leaf slot covering `pos`: the last leaf whose first note is at or
@@ -2169,7 +2215,7 @@ private:
 			if (liveCount == 0) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			if (breaksConstants(cn)) expandLeaves();
+			breakConstants(cn);
 			leafSet(leaves[li], off, cn);
 		}
 
@@ -2183,9 +2229,7 @@ private:
 			for (size_t beg = 0; beg < n; ) {
 				const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
 				Leaf lf;
-				if (!durConst()) lf.entries.reserve(take);
-				else if (kindConst()) lf.pentries.reserve(take);
-				else lf.centries.reserve(take);
+				leafReserve(lf, take);
 				for (size_t k = 0; k < take; ++k)
 					leafPush(lf, data[beg + k]);
 				leaves.push_back(std::move(lf));
@@ -2208,8 +2252,14 @@ private:
 		// positions (upper bound), so insertion order is the tie.
 		size_t quadInsert(const ChartNote& cn) {
 			if (liveCount == 0) {
-				if (breaksConstants(cn)) constMask = 0;
 				leaves.clear();   // drop a stale empty leaf from the last erase
+				// A one-note shard is fully constant: the header carries
+				// all four fields until an edit introduces another value.
+				constMask = 0x0F;
+				constIdx = cn.idx;
+				constType = chart_typeOf(cn);
+				constLane = chart_laneOf(cn);
+				constDur = cn.dur;
 				Leaf lf;
 				leafPush(lf, cn);
 				leaves.push_back(std::move(lf));
@@ -2219,7 +2269,7 @@ private:
 				hlqtRebuildPrefix();
 				return 0;
 			}
-			if (breaksConstants(cn)) expandLeaves();
+			breakConstants(cn);
 			size_t li = hlqtSlotFor(cn.pos);
 			if (li == SIZE_MAX) li = 0;
 			Leaf& lf = leaves[li];
@@ -2253,12 +2303,8 @@ private:
 				const size_t mid = n / 2;
 				Leaf rn;
 				for (size_t i = mid; i < n; ++i) leafPush(rn, leafNote(lf, i));
-				if (!durConst()) lf.entries.resize(mid);
-				else if (kindConst()) lf.pentries.resize(mid);
-				else lf.centries.resize(mid);
-				lf.entries.shrink_to_fit();
-				lf.centries.shrink_to_fit();
-				lf.pentries.shrink_to_fit();
+				leafResize(lf, mid);
+				leafShrink(lf);
 				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 			return rank;
@@ -2268,18 +2314,17 @@ private:
 		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
 			if (liveCount == 0) {
-				for (size_t i = 0; i < m; ++i)
-					if (breaksConstants(cns[i])) { constMask = 0; break; }
+				computeConstants(cns, m);
 				leaves.clear();   // drop a stale empty leaf from the last erase
 				Leaf lf;
+				leafReserve(lf, m);
 				for (size_t i = 0; i < m; ++i) leafPush(lf, cns[i]);
 				leaves.push_back(std::move(lf));
 				liveCount = m;
 				hlqtRebuildPrefix();
 				return;
 			}
-			for (size_t i = 0; i < m; ++i)
-				if (breaksConstants(cns[i])) { expandLeaves(); break; }
+			for (size_t i = 0; i < m; ++i) breakConstants(cns[i]);
 			size_t li, off;
 			hlqtLocate(slot, li, off);
 			Leaf& lf = leaves[li];
@@ -2291,12 +2336,8 @@ private:
 				const size_t mid = n / 2;
 				Leaf rn;
 				for (size_t i = mid; i < n; ++i) leafPush(rn, leafNote(lf, i));
-				if (!durConst()) lf.entries.resize(mid);
-				else if (kindConst()) lf.pentries.resize(mid);
-				else lf.centries.resize(mid);
-				lf.entries.shrink_to_fit();
-				lf.centries.shrink_to_fit();
-				lf.pentries.shrink_to_fit();
+				leafResize(lf, mid);
+				leafShrink(lf);
 				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 		}
@@ -2505,6 +2546,33 @@ private:
 			if (u.open) n += u.live();
 		return n;
 	}
+
+public:
+#ifdef CHART_FILE_TEST
+	// Test-only probe: bytes the OPEN shards' compact leaves occupy.
+	// Used by the core test to prove the constant-field savings.
+	size_t debugLeafBytes() const {
+		size_t b = 0;
+		for (const Unit& u : units) {
+			if (!u.open) continue;
+			for (const Unit::Leaf& lf : u.leaves) {
+				b += lf.pos.capacity() * sizeof(double);
+				b += lf.dur.capacity() * sizeof(double);
+				b += lf.idx.capacity() * sizeof(uint32_t);
+				b += lf.type.capacity() * sizeof(uint32_t);
+				b += lf.lane.capacity() * sizeof(uint8_t);
+			}
+		}
+		return b;
+	}
+	// Test-only probe: the first OPEN shard's constant mask (0 when none).
+	uint8_t debugConstMask() const {
+		for (const Unit& u : units)
+			if (u.open) return u.constMask;
+		return 0;
+	}
+#endif
+private:
 
 	void ensureOpen(size_t ui) {
 		Unit& u = units[ui];
