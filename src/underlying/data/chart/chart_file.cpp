@@ -1,34 +1,5 @@
-#ifdef _WIN32
-#define NOMINMAX
-#include <windows.h>
-#include <psapi.h>
-#pragma comment(lib, "psapi.lib")
-#endif
-
 // Include the core implementation.
 #include "chart_file_core.cpp"
-
-// ============================================================================
-// NoteStats memory probes
-// ============================================================================
-
-double getProcessWorkingSetMB(void) {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS pmc;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc)))
-        return (double)pmc.WorkingSetSize / (1024.0 * 1024.0);
-#endif
-    return -1.0;
-}
-
-double getProcessPrivateMB(void) {
-#ifdef _WIN32
-    PROCESS_MEMORY_COUNTERS_EX pmc;
-    if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc)))
-        return (double)pmc.PrivateUsage / (1024.0 * 1024.0);
-#endif
-    return -1.0;
-}
 
 // ============================================================================
 // Global API (C++ interface)
@@ -93,13 +64,6 @@ int64_t getLength() {
     return core_getLength();
 }
 
-int64_t getWarmNoteCount() {
-    return core_getWarmNoteCount();
-}
-
-int64_t getOpenNoteCount() {
-    return core_getOpenNoteCount();
-}
 
 bool getJudgement(int64_t globalIndex) {
     return core_getJudgement(globalIndex);

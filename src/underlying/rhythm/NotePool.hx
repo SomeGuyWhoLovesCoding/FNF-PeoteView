@@ -539,10 +539,31 @@ class NotePool {
 		if (windowNow < 0)
 			windowNow = 0;
 		var keepVirtual = windowNow + 1024;
-		while (inactiveVirtualNotes.length > keepVirtual)
+		var virtualRemoved = 0;
+		while (inactiveVirtualNotes.length > keepVirtual) {
 			inactiveVirtualNotes.pop();
-		while (inactiveVirtualSusses.length > keepVirtual)
+			++virtualRemoved;
+		}
+		while (inactiveVirtualSusses.length > keepVirtual) {
 			inactiveVirtualSusses.pop();
+			++virtualRemoved;
+		}
+		// Stack.pop() leaves the backing array at its high-water size; rebuild
+		// the stacks when a large tail was dropped so the 150K-slot storage
+		// goes away too (not just the objects).
+		if (virtualRemoved >= GC_TRIM) {
+			var keptNotes = inactiveVirtualNotes;
+			inactiveVirtualNotes = new Stack<VirtualNote>();
+			for (n in keptNotes)
+				inactiveVirtualNotes.push(n);
+			var keptSusses = inactiveVirtualSusses;
+			inactiveVirtualSusses = new Stack<VirtualSustain>();
+			for (s in keptSusses)
+				inactiveVirtualSusses.push(s);
+#if cpp
+			cpp.vm.Gc.run(false);
+#end
+		}
 
 		// Park the unused tail of the note store off-screen. Only the
 		// fields renderVirtualNotes rewrites unconditionally next frame.

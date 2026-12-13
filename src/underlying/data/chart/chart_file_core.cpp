@@ -1,4 +1,3 @@
-#include <iostream>
 #include <fstream>
 #include <cmath>
 #include <vector>
@@ -188,6 +187,18 @@ struct ChartNote {
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
 static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
 
+// Compact leaf record used when a shard's duration is constant: the
+// duration lives ONCE in the shard header, so the leaf stores only the
+// position and the kind word (24 B -> 16 B per note).
+#pragma pack(push, 1)
+struct ChartNoteCompact {
+	double   pos;
+	uint32_t idx;
+	uint32_t kindLo;
+};
+#pragma pack(pop)
+static_assert(sizeof(ChartNoteCompact) == 16, "compact leaf record is 16 bytes");
+
 static inline uint64_t chart_kindOf(const ChartNote& n) {
 	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
 }
@@ -300,7 +311,7 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 #pragma pack(push, 1)
 struct Fvc5Header {
 	char     magic[4];      // "FVC5"
-	uint16_t ver;           // 3 = 24-byte notes (this layout)
+	uint16_t ver;           // 3 = 24-byte notes, 4 = + shard-header constants
 	uint16_t pad;
 	uint32_t noteCount;
 	uint32_t segCount;
@@ -1146,6 +1157,23 @@ struct Fvc5File {
 			dict.push_back(fvc5_dbits(v[i].second));
 	}
 
+	// Per-segment constant fields: bit0 idx, bit1 type, bit2 lane, bit3 dur.
+	static uint8_t segConstMask(const std::vector<ChartNote>& notes,
+		uint32_t& cIdx, uint32_t& cType, uint32_t& cLane, double& cDur) {
+		if (notes.empty()) return 0;
+		uint8_t mask = 0x0F;
+		const ChartNote& f = notes[0];
+		cIdx = f.idx; cType = chart_typeOf(f); cLane = chart_laneOf(f); cDur = f.dur;
+		const uint64_t fDur = fvc5_dbits(f.dur);
+		for (size_t i = 1; i < notes.size() && mask; ++i) {
+			if (notes[i].idx != cIdx) mask &= (uint8_t)~1u;
+			if (chart_typeOf(notes[i]) != cType) mask &= (uint8_t)~2u;
+			if (chart_laneOf(notes[i]) != cLane) mask &= (uint8_t)~4u;
+			if (fvc5_dbits(notes[i].dur) != fDur) mask &= (uint8_t)~8u;
+		}
+		return mask;
+	}
+
 	static std::vector<uint8_t> encode(const std::vector<SegIn>& segs,
 		int scaleExp, uint32_t& outNoteCount) {
 		// 1) kind table (full 64-bit words) over the whole chart
@@ -1244,6 +1272,19 @@ struct Fvc5File {
 				fvc5_putu(dir, s.notes.size());
 				total += (uint32_t)s.notes.size();
 				fvc5_putu(dir, images[si].size());
+				// v4 shard-header constants: store each field that never
+				// changes across this segment ONCE, in the directory entry.
+				uint32_t cIdx = 0, cType = 0, cLane = 0;
+				double cDur = 0.0;
+				const uint8_t cmask = segConstMask(s.notes, cIdx, cType, cLane, cDur);
+				fvc5_putu(dir, cmask);
+				if (cmask & 1u) fvc5_putu(dir, cIdx);
+				if (cmask & 2u) fvc5_putu(dir, cType);
+				if (cmask & 4u) fvc5_putu(dir, cLane);
+				if (cmask & 8u) {
+					const uint64_t b = fvc5_dbits(cDur);
+					for (int q = 0; q < 8; ++q) dir.push_back((uint8_t)(b >> (8 * q)));
+				}
 			}
 			outNoteCount = total;
 		}
@@ -1266,7 +1307,7 @@ struct Fvc5File {
 
 		Fvc5Header h{};
 		std::memcpy(h.magic, "FVC5", 4);
-		h.ver = 3;
+		h.ver = 4;
 		h.noteCount = outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
@@ -1540,7 +1581,15 @@ struct Fvc5Parsed {
 	uint64_t gridG = 1;
 	int64_t gridR = 0;
 	std::vector<uint8_t> state;
-	struct Dir { int64_t startK; uint32_t notes; uint32_t bytes; };
+	struct Dir {
+		int64_t startK; uint32_t notes; uint32_t bytes;
+		// v4 shard-header constants: bit0 idx, bit1 type, bit2 lane, bit3 dur.
+		uint8_t constMask = 0;
+		uint32_t constIdx = 0;
+		uint32_t constType = 0;
+		uint32_t constLane = 0;
+		double constDur = 0.0;
+	};
 	std::vector<Dir> dir;
 	const uint8_t* images = nullptr;
 	const uint8_t* imagesEnd = nullptr;
@@ -1551,7 +1600,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (size < sizeof(Fvc5Header)) return false;
 	std::memcpy(&P.hdr, data, sizeof(P.hdr));
 	if (std::memcmp(P.hdr.magic, "FVC5", 4) != 0) return false;
-	if (P.hdr.ver != 3) return false;
+	if (P.hdr.ver != 3 && P.hdr.ver != 4) return false;
 	const uint8_t* p = data + sizeof(Fvc5Header);
 	const uint8_t* end = data + size;
 	uint64_t kc = 0;
@@ -1619,6 +1668,34 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 			prevStart = d.startK;
 			d.notes = (uint32_t)notes;
 			d.bytes = (uint32_t)bytes;
+			if (P.hdr.ver >= 4) {
+				if (dp >= dend) return false;
+				d.constMask = *dp++;
+				if (d.constMask & 1u) {
+					uint64_t v = 0;
+					dp = fvc5_getu(dp, dend, v);
+					if (!dp) return false;
+					d.constIdx = (uint32_t)v;
+				}
+				if (d.constMask & 2u) {
+					uint64_t v = 0;
+					dp = fvc5_getu(dp, dend, v);
+					if (!dp) return false;
+					d.constType = (uint32_t)v;
+				}
+				if (d.constMask & 4u) {
+					uint64_t v = 0;
+					dp = fvc5_getu(dp, dend, v);
+					if (!dp) return false;
+					d.constLane = (uint32_t)v;
+				}
+				if (d.constMask & 8u) {
+					if ((size_t)(dend - dp) < 8) return false;
+					uint64_t b = 0;
+					for (int q = 0; q < 8; ++q) b |= (uint64_t)(*dp++) << (8 * q);
+					d.constDur = fvc5_dbits(b);
+				}
+			}
 			P.dir.push_back(d);
 		}
 	}
@@ -1650,7 +1727,15 @@ static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote
 	out.clear();
 	out.reserve(d.notes);
 	ChartNote nn;
-	while (dec.pull(nn)) out.push_back(nn);
+	while (dec.pull(nn)) {
+		// v4 shard-header constants: fields that never change across
+		// this segment are restored from the directory entry.
+		if (d.constMask & 1u) nn.idx = d.constIdx;
+		if (d.constMask & 2u) nn.kindLo = (nn.kindLo & ~0xFFFFFF00u) | ((d.constType & 0xFFFFFFu) << 8);
+		if (d.constMask & 4u) nn.kindLo = (nn.kindLo & ~0xFFu) | (d.constLane & 0xFFu);
+		if (d.constMask & 8u) nn.dur = d.constDur;
+		out.push_back(nn);
+	}
 	return dec.consumedAll() && out.size() == d.notes;
 }
 
@@ -1878,13 +1963,152 @@ private:
 		// The leaf table is ascending by each leaf's FIRST position; equal
 		// positions stay inside one leaf in insertion order, so no key/tie
 		// copy is needed at all.
+		//
+		// CONSTANT-FIELD STORAGE (v4.3): a shard whose notes all share a
+		// field stores that field ONCE in the shard header (constMask +
+		// values) instead of per note. The common case is duration: a shard
+		// of taps has dur == 0 everywhere, so the leaf drops the 8-byte
+		// duration lane (24 B -> 16 B per note). When index/type/lane are
+		// constant too, the leaf drops the kind word as well (8 B per note).
+		// A structural edit that introduces a different value expands the
+		// leaves back to full ChartNote records and clears the mask.
 		struct Leaf {
-			std::vector<ChartNote> entries; // ascending by exact position
+			std::vector<ChartNote> entries;          // full 24 B records
+			std::vector<ChartNoteCompact> centries;  // 16 B: pos + idx + kind
+			std::vector<double> pentries;            // 8 B: pos only
 		};
 		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;   // prefix[i] = entries in leaves[0..i)
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
+
+		// Per-shard constant fields (bit0 idx, bit1 type, bit2 lane, bit3 dur).
+		uint8_t constMask = 0;
+		uint32_t constIdx = 0;
+		uint32_t constType = 0;
+		uint32_t constLane = 0;
+		double constDur = 0.0;
+
+		bool durConst() const { return (constMask & 8u) != 0; }
+		bool kindConst() const { return (constMask & 7u) == 7u; }
+		uint32_t constKindLo() const {
+			return ((constType & 0xFFFFFFu) << 8) | (constLane & 0xFFu);
+		}
+
+		size_t leafCount(const Leaf& lf) const {
+			if (!durConst()) return lf.entries.size();
+			return kindConst() ? lf.pentries.size() : lf.centries.size();
+		}
+		double leafPos(const Leaf& lf, size_t i) const {
+			if (!durConst()) return lf.entries[i].pos;
+			return kindConst() ? lf.pentries[i] : lf.centries[i].pos;
+		}
+		ChartNote leafNote(const Leaf& lf, size_t i) const {
+			if (!durConst()) return lf.entries[i];
+			ChartNote n;
+			if (kindConst()) {
+				n.pos = lf.pentries[i];
+				n.dur = constDur;
+				n.idx = constIdx;
+				n.kindLo = constKindLo();
+			} else {
+				n.pos = lf.centries[i].pos;
+				n.dur = constDur;
+				n.idx = lf.centries[i].idx;
+				n.kindLo = lf.centries[i].kindLo;
+			}
+			return n;
+		}
+		void leafSet(Leaf& lf, size_t i, const ChartNote& n) {
+			if (!durConst()) { lf.entries[i] = n; return; }
+			if (kindConst()) { lf.pentries[i] = n.pos; return; }
+			lf.centries[i].pos = n.pos;
+			lf.centries[i].idx = n.idx;
+			lf.centries[i].kindLo = n.kindLo;
+		}
+		void leafPush(Leaf& lf, const ChartNote& n) {
+			if (!durConst()) { lf.entries.push_back(n); return; }
+			if (kindConst()) { lf.pentries.push_back(n.pos); return; }
+			ChartNoteCompact c;
+			c.pos = n.pos; c.idx = n.idx; c.kindLo = n.kindLo;
+			lf.centries.push_back(c);
+		}
+		void leafInsert(Leaf& lf, size_t off, const ChartNote* cns, size_t m) {
+			if (!durConst()) {
+				lf.entries.insert(lf.entries.begin() + (long)off, cns, cns + m);
+				return;
+			}
+			if (kindConst()) {
+				std::vector<double> tmp;
+				tmp.reserve(m);
+				for (size_t i = 0; i < m; ++i) tmp.push_back(cns[i].pos);
+				lf.pentries.insert(lf.pentries.begin() + (long)off, tmp.begin(), tmp.end());
+				return;
+			}
+			std::vector<ChartNoteCompact> tmp;
+			tmp.reserve(m);
+			for (size_t i = 0; i < m; ++i) {
+				ChartNoteCompact c;
+				c.pos = cns[i].pos; c.idx = cns[i].idx; c.kindLo = cns[i].kindLo;
+				tmp.push_back(c);
+			}
+			lf.centries.insert(lf.centries.begin() + (long)off, tmp.begin(), tmp.end());
+		}
+		void leafErase(Leaf& lf, size_t off) {
+			if (!durConst()) { lf.entries.erase(lf.entries.begin() + (long)off); return; }
+			if (kindConst()) { lf.pentries.erase(lf.pentries.begin() + (long)off); return; }
+			lf.centries.erase(lf.centries.begin() + (long)off);
+		}
+		void leafClear(Leaf& lf) {
+			std::vector<ChartNote>().swap(lf.entries);
+			std::vector<ChartNoteCompact>().swap(lf.centries);
+			std::vector<double>().swap(lf.pentries);
+		}
+
+		// Detect the shard's constant fields from an ascending run.
+		void computeConstants(const ChartNote* data, size_t n) {
+			constMask = 0;
+			if (n == 0) return;
+			uint8_t mask = 0x0F;
+			const ChartNote& f = data[0];
+			const uint32_t fType = chart_typeOf(f);
+			const uint32_t fLane = chart_laneOf(f);
+			const uint64_t fDur = fvc5_dbits(f.dur);
+			for (size_t i = 1; i < n && mask; ++i) {
+				if (data[i].idx != f.idx) mask &= (uint8_t)~1u;
+				if (chart_typeOf(data[i]) != fType) mask &= (uint8_t)~2u;
+				if (chart_laneOf(data[i]) != fLane) mask &= (uint8_t)~4u;
+				if (fvc5_dbits(data[i].dur) != fDur) mask &= (uint8_t)~8u;
+			}
+			if (mask == 0) return;
+			constMask = mask;
+			constIdx = f.idx;
+			constType = fType;
+			constLane = fLane;
+			constDur = f.dur;
+		}
+
+		// A structural edit introduced a value the header cannot represent:
+		// rebuild every leaf as full 24 B records and drop the constants.
+		void expandLeaves() {
+			if (constMask == 0) return;
+			for (Leaf& lf : leaves) {
+				const size_t n = leafCount(lf);
+				std::vector<ChartNote> full;
+				full.reserve(n);
+				for (size_t i = 0; i < n; ++i) full.push_back(leafNote(lf, i));
+				lf.entries = std::move(full);
+				std::vector<ChartNoteCompact>().swap(lf.centries);
+				std::vector<double>().swap(lf.pentries);
+			}
+			constMask = 0;
+		}
+
+		bool breaksConstants(const ChartNote& n) const {
+			if (durConst() && fvc5_dbits(n.dur) != fvc5_dbits(constDur)) return true;
+			if (kindConst() && (n.idx != constIdx || n.kindLo != constKindLo())) return true;
+			return false;
+		}
 
 		// Leaf slot covering `pos`: the last leaf whose first note is at or
 		// below pos. The leaf table is sorted by first position, so this
@@ -1896,7 +2120,7 @@ private:
 			size_t lo = 0, hi = leaves.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (!leaves[mid].entries.empty() && leaves[mid].entries.front().pos <= pos) lo = mid + 1;
+				if (leafCount(leaves[mid]) > 0 && leafPos(leaves[mid], 0) <= pos) lo = mid + 1;
 				else hi = mid;
 			}
 			return lo == 0 ? 0 : lo - 1;
@@ -1906,7 +2130,7 @@ private:
 			prefix.resize(leaves.size() + 1);
 			prefix[0] = 0;
 			for (size_t i = 0; i < leaves.size(); ++i)
-				prefix[i + 1] = prefix[i] + leaves[i].entries.size();
+				prefix[i + 1] = prefix[i] + leafCount(leaves[i]);
 			prefixDirty = false;
 		}
 
@@ -1915,6 +2139,7 @@ private:
 			prefix.clear();
 			prefixDirty = true;
 			liveCount = 0;
+			constMask = 0;
 		}
 
 		size_t live() const { return liveCount; }
@@ -1932,33 +2157,37 @@ private:
 			offOut = r - prefix[lo];
 		}
 
-		// note()/setNote() keep the store-facing surface
-		const ChartNote& note(size_t r) const {
-			static ChartNote zero = { 0, 0 };
-			if (liveCount == 0) return zero;
+		// note()/setNote() keep the store-facing surface. note() returns by
+		// VALUE now: a compact leaf has no ChartNote to hand back by ref.
+		ChartNote note(size_t r) const {
+			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			return leaves[li].entries[off];
+			return leafNote(leaves[li], off);
 		}
 		void setNote(size_t r, const ChartNote& cn) {
 			if (liveCount == 0) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			leaves[li].entries[off] = cn;
+			if (breaksConstants(cn)) expandLeaves();
+			leafSet(leaves[li], off, cn);
 		}
 
 		// Bulk-load an ascending run (adopt/open path). Equal positions
 		// keep the run's order; the leaf order is the tie.
 		void quadLoadSorted(const ChartNote* data, size_t n) {
 			hlqtInit();
+			computeConstants(data, n);
 			if (n == 0) return;
 			liveCount = n;
 			for (size_t beg = 0; beg < n; ) {
 				const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
 				Leaf lf;
-				lf.entries.reserve(take);
+				if (!durConst()) lf.entries.reserve(take);
+				else if (kindConst()) lf.pentries.reserve(take);
+				else lf.centries.reserve(take);
 				for (size_t k = 0; k < take; ++k)
-					lf.entries.push_back(data[beg + k]);
+					leafPush(lf, data[beg + k]);
 				leaves.push_back(std::move(lf));
 				beg += take;
 			}
@@ -1969,16 +2198,20 @@ private:
 		void quadExport(std::vector<ChartNote>& out) const {
 			out.clear();
 			out.reserve(liveCount);
-			for (const Leaf& lf : leaves)
-				for (const ChartNote& n : lf.entries) out.push_back(n);
+			for (const Leaf& lf : leaves) {
+				const size_t n = leafCount(lf);
+				for (size_t i = 0; i < n; ++i) out.push_back(leafNote(lf, i));
+			}
 		}
 
 		// Single insert; equal positions land AFTER existing equal
 		// positions (upper bound), so insertion order is the tie.
 		size_t quadInsert(const ChartNote& cn) {
 			if (liveCount == 0) {
+				if (breaksConstants(cn)) constMask = 0;
+				leaves.clear();   // drop a stale empty leaf from the last erase
 				Leaf lf;
-				lf.entries.push_back(cn);
+				leafPush(lf, cn);
 				leaves.push_back(std::move(lf));
 				liveCount = 1;
 				judge.insert(0, false);
@@ -1986,13 +2219,14 @@ private:
 				hlqtRebuildPrefix();
 				return 0;
 			}
+			if (breaksConstants(cn)) expandLeaves();
 			size_t li = hlqtSlotFor(cn.pos);
 			if (li == SIZE_MAX) li = 0;
 			Leaf& lf = leaves[li];
-			if (cn.pos < lf.entries.front().pos) {
+			if (cn.pos < leafPos(lf, 0)) {
 				// below every leaf: new leaf at the front
 				Leaf nl;
-				nl.entries.push_back(cn);
+				leafPush(nl, cn);
 				leaves.insert(leaves.begin(), std::move(nl));
 				++liveCount;
 				prefixDirty = true;
@@ -2000,27 +2234,31 @@ private:
 				hit.insert(0, false);
 				return 0;  // rank 0: it sorts below everything present
 			}
-			size_t lo = 0, hi = lf.entries.size();
+			size_t lo = 0, hi = leafCount(lf);
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (lf.entries[mid].pos <= cn.pos) lo = mid + 1;
+				if (leafPos(lf, mid) <= cn.pos) lo = mid + 1;
 				else hi = mid;
 			}
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t rank = prefix[li] + lo;
 			judge.insert(rank, false);   // bits shift with the insert
 			hit.insert(rank, false);
-			lf.entries.insert(lf.entries.begin() + (long)lo, cn);
+			leafInsert(lf, lo, &cn, 1);
 			++liveCount;
 			prefixDirty = true;
-			if (lf.entries.size() > HLQT_LEAF_CAP) {
+			if (leafCount(lf) > HLQT_LEAF_CAP) {
 				// split: the right half becomes the next leaf
-				const size_t n = lf.entries.size();
+				const size_t n = leafCount(lf);
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
-				lf.entries.resize(mid);
+				for (size_t i = mid; i < n; ++i) leafPush(rn, leafNote(lf, i));
+				if (!durConst()) lf.entries.resize(mid);
+				else if (kindConst()) lf.pentries.resize(mid);
+				else lf.centries.resize(mid);
 				lf.entries.shrink_to_fit();
+				lf.centries.shrink_to_fit();
+				lf.pentries.shrink_to_fit();
 				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 			return rank;
@@ -2030,26 +2268,35 @@ private:
 		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
 			if (liveCount == 0) {
+				for (size_t i = 0; i < m; ++i)
+					if (breaksConstants(cns[i])) { constMask = 0; break; }
+				leaves.clear();   // drop a stale empty leaf from the last erase
 				Leaf lf;
-				lf.entries.assign(cns, cns + m);
+				for (size_t i = 0; i < m; ++i) leafPush(lf, cns[i]);
 				leaves.push_back(std::move(lf));
 				liveCount = m;
 				hlqtRebuildPrefix();
 				return;
 			}
+			for (size_t i = 0; i < m; ++i)
+				if (breaksConstants(cns[i])) { expandLeaves(); break; }
 			size_t li, off;
 			hlqtLocate(slot, li, off);
 			Leaf& lf = leaves[li];
-			lf.entries.insert(lf.entries.begin() + (long)off, cns, cns + m);
+			leafInsert(lf, off, cns, m);
 			liveCount += m;
 			prefixDirty = true;
-			if (lf.entries.size() > HLQT_LEAF_CAP) {
-				const size_t n = lf.entries.size();
+			if (leafCount(lf) > HLQT_LEAF_CAP) {
+				const size_t n = leafCount(lf);
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
-				lf.entries.resize(mid);
+				for (size_t i = mid; i < n; ++i) leafPush(rn, leafNote(lf, i));
+				if (!durConst()) lf.entries.resize(mid);
+				else if (kindConst()) lf.pentries.resize(mid);
+				else lf.centries.resize(mid);
 				lf.entries.shrink_to_fit();
+				lf.centries.shrink_to_fit();
+				lf.pentries.shrink_to_fit();
 				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 		}
@@ -2059,12 +2306,12 @@ private:
 			if (liveCount == 0) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
-			leaves[li].entries.erase(leaves[li].entries.begin() + (long)off);
+			leafErase(leaves[li], off);
 			--liveCount;
 			judge.erase(r);   // bits shift with the erase
 			hit.erase(r);
 			prefixDirty = true;
-			if (leaves[li].entries.empty() && leaves.size() > 1) {
+			if (leafCount(leaves[li]) == 0 && leaves.size() > 1) {
 				leaves.erase(leaves.begin() + (long)li);
 			}
 		}
@@ -2076,18 +2323,17 @@ private:
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t s = hlqtSlotFor(pos);
 			const Leaf& lf = leaves[s];
-			size_t lo = 0, hi = lf.entries.size();
+			size_t lo = 0, hi = leafCount(lf);
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (lf.entries[mid].pos <= pos) lo = mid + 1;
+				if (leafPos(lf, mid) <= pos) lo = mid + 1;
 				else hi = mid;
 			}
 			return prefix[s] + lo;
 		}
 
 		void freeBlock() {
-			for (Leaf& lf : leaves)
-				std::vector<ChartNote>().swap(lf.entries);
+			for (Leaf& lf : leaves) leafClear(lf);
 			std::vector<Leaf>().swap(leaves);
 			std::vector<size_t>().swap(prefix);
 			liveCount = 0;
@@ -2298,7 +2544,6 @@ private:
 			}
 			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
-				std::cerr << "  [ Chart File ] CORRUPT SEGMENT — refusing to decode" << std::endl;
 				if (u.warm) { u.freeWarm(); --warmCount; warmForget(ui); }
 				u.freeBlock();
 				std::vector<uint8_t>().swap(u.image);
@@ -2518,7 +2763,7 @@ public:
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
 		if (u.open) {
-			const ChartNote& n = u.note(slot);
+			const ChartNote n = u.note(slot);
 			pos = n.pos;
 			dur = n.dur;
 			kind = chart_kindOf(n);
@@ -2684,7 +2929,7 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		ChartNote n = u.note(slot); // a COPY: note() returns const& from the tree
+		ChartNote n = u.note(slot); // a COPY: note() returns by value
 		n.idx = (uint32_t)sum - n.idx;  // full 32-bit field, involution intact
 		u.setNote(slot, n); // rewrite the leaf entry in place
 		if (u.warm) u.warmCache[slot] = n;   // keep the flat copy coherent
@@ -2703,7 +2948,7 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		ChartNote n = u.note(slot); // copy — note() hands back const&
+		ChartNote n = u.note(slot); // copy — note() returns by value
 		// Non-negative modulo (C++ % keeps the dividend's sign; the
 		// editor's deltas can be negative — Alt+Left is dIndex -1).
 		auto wrapMod = [](int64_t v, int64_t m) -> int64_t {
@@ -2941,9 +3186,6 @@ public:
 	void forceCloseShard(size_t si) { closeUnit(units.at(si)); }
 	void forceCloseAll() { closeAll(); }
 	size_t openShardCountPublic() const { return openCount; }
-	// NoteStats probes: the RAM the flat warm caches really hold.
-	size_t warmNoteCountPublic() const { return warmNoteCount(); }
-	size_t openNoteCountPublic() const { return openNoteCount(); }
 	bool modifiedBit(size_t si) const { return modifiedBits.get(si); }
 	size_t segmentCount() const { return units.size(); }
 	void testMarkModified(size_t si) {
@@ -3080,13 +3322,11 @@ private:
 		{
 			std::ofstream fout(tmp, std::ios::binary | std::ios::trunc);
 			if (!fout) {
-				std::cerr << "  [ Chart File ] deferred save: cannot open " << tmp << std::endl;
 				return;
 			}
 			fout.write(reinterpret_cast<const char*>(j.bytes.data()),
 				(std::streamsize)j.bytes.size());
 			if (!fout.good()) {
-				std::cerr << "  [ Chart File ] deferred save: write failed for " << tmp << std::endl;
 				return;
 			}
 		}
@@ -3094,7 +3334,6 @@ private:
 		std::remove(j.path.c_str());
 #endif
 		if (std::rename(tmp.c_str(), j.path.c_str()) != 0) {
-			std::cerr << "  [ Chart File ] deferred save: rename failed " << tmp << " -> " << j.path << std::endl;
 		}
 	}
 	std::mutex qMutex;
@@ -3166,11 +3405,9 @@ private:
 		if (voicesPlayer.good()) { voicesPlayer.close(); useTwoVoiceFiles = true; }
 		if (voicesOpponent.good()) { voicesOpponent.close(); useTwoVoiceFiles = true; }
 		if (useTwoVoiceFiles) {
-			std::cout << "  [ Transpiler ] Detected Voices-Player.ogg/Voices-Opponent.ogg for " << title << std::endl;
 			out << "Voices: " << songDir << "/Voices-Player.ogg, " << songDir << "/Voices-Opponent.ogg\n";
 		}
 		else {
-			std::cout << "  [ Transpiler ] Detected Voices.ogg for " << title << std::endl;
 			out << "Voices: " << songDir << "/Voices.ogg\n";
 		}
 		out << "Mania: " << totalColumns << "\n";
@@ -3189,7 +3426,6 @@ private:
 		out << "pos 200 300\n";
 		out << "cam 0 45";
 		out.close();
-		std::cout << "  [ Transpiler ] Generated header.txt for " << title << std::endl;
 	}
 
 	void generateEventJson(const std::string& songDir, const rapidjson::Document& doc) {
@@ -3268,7 +3504,6 @@ private:
 		rapidjson::PrettyWriter<rapidjson::OStreamWrapper> writer(osw);
 		outDoc.Accept(writer);
 		ofs.close();
-		std::cout << "  [ Transpiler ] Generated eventList.json with " << eventCount << " events." << std::endl;
 	}
 
 	// v4 writeNote: positions and durations are EXACT source doubles — the
@@ -3298,7 +3533,6 @@ private:
 	void transpileJsonToFvc(const char* jsonPath) {
 		std::ifstream ifs(jsonPath);
 		if (!ifs) {
-			std::cerr << "  [ Transpiler ] Failed to open JSON: " << jsonPath << std::endl;
 			return;
 		}
 		rapidjson::IStreamWrapper isw(ifs);
@@ -3306,7 +3540,6 @@ private:
 		doc.ParseStream(isw);
 		ifs.close();
 		if (doc.HasParseError()) {
-			std::cerr << "  [ Transpiler ] JSON Parse Error at offset " << doc.GetErrorOffset() << std::endl;
 			return;
 		}
 
@@ -3335,7 +3568,6 @@ private:
 			if (doc.HasMember("mania") && doc["mania"].IsInt()) totalColumns = doc["mania"].GetInt();
 		}
 		if (totalColumns < 4) totalColumns = ammo[totalColumns];
-		std::cout << "  [ Transpiler ] Detected Mania/Key Count: " << totalColumns << "K" << std::endl;
 
 		std::string fvcPath = std::string(jsonPath);
 		size_t dot = fvcPath.find_last_of('.');
@@ -3344,7 +3576,6 @@ private:
 
 		std::ofstream out(fvcPath, std::ios::binary | std::ios::trunc);
 		if (!out) {
-			std::cerr << "  [ Transpiler ] Failed to create .fvc file." << std::endl;
 			return;
 		}
 
@@ -3397,7 +3628,6 @@ private:
 		writeIndex = collected.size();
 		if (writeIndex == 0) {
 			out.close();
-			std::cerr << "  [ Transpiler ] No valid notes found." << std::endl;
 			std::remove(fvcPath.c_str());
 			return;
 		}
@@ -3441,8 +3671,6 @@ private:
 			uint32_t noteCount = 0;
 			const std::vector<uint8_t> file = Fvc5File::encode(segs, E, noteCount);
 			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
-			std::cout << "  [ Transpiler ] Wrote " << noteCount << " notes through the FVC5 codec ("
-				<< segs.size() << " segments, " << file.size() << " bytes, E=" << E << ")." << std::endl;
 		}
 		out.close();
 
@@ -3459,7 +3687,6 @@ private:
 			evtDoc.ParseStream(jsw);
 			ifs_.close();
 			if (evtDoc.HasParseError()) {
-				std::cerr << "  [ Transpiler ] JSON Parse Error in events.json at offset " << evtDoc.GetErrorOffset() << std::endl;
 				return;
 			}
 			generateEventJson(songDir, evtDoc);
@@ -3470,7 +3697,6 @@ private:
 	bool loadFromFvc(const char* path) {
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
 		if (!in) {
-			std::cerr << "  [ Chart File ] Failed to open " << path << std::endl;
 			return false;
 		}
 		const std::streamsize fileSize = in.tellg();
@@ -3491,7 +3717,6 @@ private:
 			in.close();
 			Fvc5Parsed P;
 			if (!fvc5_parse(fileBytes.data(), fileBytes.size(), P)) {
-				std::cerr << "  [ Chart File ] Corrupt FVC5 in " << path << std::endl;
 				return false;
 			}
 			// adopt the file's dyadic grid as the router domain
@@ -3519,21 +3744,16 @@ private:
 			}
 			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			store.adoptCold(std::move(fileBytes), P, std::move(loadedSegments));
-			std::cout << "  [ Chart File ] FVC5 snapshot (" << P.hdr.noteCount
-				<< " notes, " << P.hdr.segCount << " segments, " << fileSize
-				<< " bytes on disk, E=" << P.hdr.scaleExp << ")" << std::endl;
 			return true;
 		}
 
 		// v4.2: legacy FVC3/FVC4 support removed — FVC5-only loader.
-		std::cerr << "  [ Chart File ] Not an FVC5 file " << path << std::endl;
 		return false;
 	}
 
 	void generateHeaderOnly(const char* jsonPath, const std::string& songDir) {
 		std::ifstream ifs(jsonPath);
 		if (!ifs) {
-			std::cerr << "  [ Transpiler ] Failed to open JSON for header generation: " << jsonPath << std::endl;
 			return;
 		}
 		rapidjson::IStreamWrapper isw(ifs);
@@ -3541,7 +3761,6 @@ private:
 		doc.ParseStream(isw);
 		ifs.close();
 		if (doc.HasParseError()) {
-			std::cerr << "  [ Transpiler ] JSON Parse Error at offset " << doc.GetErrorOffset() << std::endl;
 			return;
 		}
 		bool isPsych = doc.HasMember("song");
@@ -3558,7 +3777,6 @@ private:
 		if (totalColumns < 4) totalColumns = ammo[0];
 		writeHeaderFile(songDir, doc, totalColumns);
 		generateEventJson(songDir, doc);
-		std::cout << "  [ Transpiler ] Generated missing header.txt from " << jsonPath << std::endl;
 	}
 
 	bool ends_with(const std::string& str, const std::string& suffix) {
@@ -3575,8 +3793,6 @@ public:
 
 #ifdef CHART_FILE_NO_TRANSPILER
 		if (!ends_with_fvc(pathStr)) {
-			std::cerr << "  [ Chart File ] Non-.fvc input '" << pathStr
-				<< "' needs the transpiler (built with CHART_FILE_NO_TRANSPILER)." << std::endl;
 			return false;
 		}
 		filename = pathStr;
@@ -3597,7 +3813,6 @@ public:
 					generateHeaderOnly(jsonPath.c_str(), songDir);
 				}
 				else {
-					std::cerr << "[Transpiler] Cannot generate header.txt: " << jsonPath << " not found." << std::endl;
 				}
 			}
 		}
@@ -3619,8 +3834,6 @@ public:
 					filename = fvcPath;
 				}
 				else {
-					std::cout << "  [ Transpiler ] Existing .fvc is not FVC5 — re-transpiling "
-						<< pathStr << std::endl;
 					transpileJsonToFvc(pathStr.c_str());
 				}
 				if (!headerExists) generateHeaderOnly(pathStr.c_str(), songDir);
@@ -3633,8 +3846,6 @@ public:
 
 		if (!loadFromFvc(filename.c_str())) return false;
 		loadedFromDisk = true;
-		std::cout << "  [ Chart File ] Loaded " << store.size() << " notes ("
-			<< store.shardCount() << " segments) from " << filename << std::endl;
 		return true;
 	}
 
@@ -3661,9 +3872,6 @@ public:
 	ShardedNoteStore* testStore() { return &store; }
 
 	int64_t getLength() const { return store.size(); }
-	// NoteStats probes: flat warm-cache notes and live open-tree notes.
-	size_t warmNoteCountPublic() const { return store.warmNoteCountPublic(); }
-	size_t openNoteCountPublic() const { return store.openNoteCountPublic(); }
 
 	double getNote_pos(int64_t index) {
 		if (index < 0 || index >= store.size()) return 0.0;
@@ -4281,7 +4489,6 @@ public:
 		dirty = false;
 		loadedFromDisk = true;
 		std::ofstream file(path, std::ios::binary | std::ios::trunc);
-		std::cout << "  [ Chart File ] Created new chart: " << path << std::endl;
 	}
 };
 
@@ -4337,7 +4544,6 @@ double core_getNoteFieldsDur() { return gNoteScratchDur; }
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {
-		std::cout << "  [ Chart File ] addNote: no chart loaded (call loadChart/createChart first)" << std::endl;
 		return -1;
 	}
 	return gReader->addNote(position, duration,
@@ -4353,14 +4559,11 @@ void core_insertNote(double globalPosition, double duration, int index, int type
 
 void core_removeNote(int64_t globalIndex) {
 	if (!gReader) {
-		std::cout << "  [ Chart File ] removeNote: no chart loaded (call loadChart/createChart first)" << std::endl;
 		return;
 	}
 	gReader->removeNote(globalIndex);
 }
 int64_t core_getLength() { if (!gReader) return 0; return gReader->getLength(); }
-int64_t core_getWarmNoteCount() { if (!gReader) return 0; return (int64_t)gReader->warmNoteCountPublic(); }
-int64_t core_getOpenNoteCount() { if (!gReader) return 0; return (int64_t)gReader->openNoteCountPublic(); }
 
 bool core_getJudgement(int64_t globalIndex) {
 	if (!gReader) return false;
@@ -4414,7 +4617,6 @@ void core_stageNote(double position, double duration, int32_t index, int32_t typ
 
 int32_t core_addNotes() {
 	if (!gReader) {
-		std::cout << "  [ Chart File ] addNotes: no chart loaded (call loadChart/createChart first)" << std::endl;
 		return 0;
 	}
 	return gReader->addNotes();
@@ -4427,7 +4629,6 @@ void core_stageRemovalRange(int64_t lo, int64_t hi) {
 
 int32_t core_removeNotesFromRangeArray() {
 	if (!gReader) {
-		std::cout << "  [ Chart File ] removeNotesFromRangeArray: no chart loaded (call loadChart/createChart first)" << std::endl;
 		return 0;
 	}
 	return gReader->removeNotesFromRangeArray();

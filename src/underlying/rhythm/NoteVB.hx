@@ -123,7 +123,10 @@ class NoteVB {
 			registerTouchedNote(lane, idx);
 			touchedNoteFlag[lane][idx] = true;
 		}
-		arr[len] = note;
+		if (len == arr.length)
+			arr.push(note);
+		else
+			arr[len] = note;
 		len++;
 		noteLength[lane][idx] = len;
 		if (len > noteCap[lane][idx])
@@ -146,7 +149,10 @@ class NoteVB {
 			registerTouchedSustain(lane, idx);
 			touchedSusFlag[lane][idx] = true;
 		}
-		arr[len] = sustain;
+		if (len == arr.length)
+			arr.push(sustain);
+		else
+			arr[len] = sustain;
 		len++;
 		sustainLength[lane][idx] = len;
 		if (len > sustainCap[lane][idx])

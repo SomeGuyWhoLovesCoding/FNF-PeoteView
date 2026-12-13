@@ -63,6 +63,14 @@ class NoteSpawner {
 	// same-position notes (a stack or chord) are never dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
 
+	// Editor-only window size cap. The 1300 ms spawn distance is the
+	// gameplay lead; in a dense chart it can hold >150K notes at once, and
+	// the editor (which has no judgement) would materialise all of them on
+	// open and re-per-frame. A hard note budget keeps the editor bounded
+	// regardless of how dense the current section is; the cull re-expands
+	// as the playhead scrolls into later notes.
+	static var EDITOR_SPAWN_NOTE_CAP:Int = 16384;
+
 	// Set by the light reset (onChartMutated) so the binary-search edge
 	// recycle runs exactly once per mutation — after the new window is
 	// derived, before the edges take effect (v3.8.7).
@@ -165,6 +173,8 @@ class NoteSpawner {
 
 		// === FORWARD: Include notes now within spawn range ===
 		while (top < len) {
+			if (parent.parent.playfieldEditorMode && top - bottom >= EDITOR_SPAWN_NOTE_CAP)
+				break;
 			File.readCmd(top, cullCmd);
 			if (MetaNote.metaNotePositionToSongTime(cullCmd.position) - pos >= spawnDist)
 				break;

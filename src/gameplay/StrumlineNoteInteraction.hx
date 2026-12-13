@@ -637,6 +637,11 @@ class StrumlineNoteInteraction {
 				break;
 			if (n.index == lane && NoteSystem.clampLane(n.lane, parent.noteSystem.strumlines.length) == strumlineIdx) {
 				var d = n.position > target ? n.position - target : target - n.position;
+				// Exact snap hit: nothing can be closer. Return at once so a
+				// dense spam section does not walk its whole snap catchment
+				// on every hover frame (thousands of native reads).
+				if (d == 0)
+					return i;
 				if (best < 0 || d < bestDist) {
 					best = i;
 					bestDist = d;

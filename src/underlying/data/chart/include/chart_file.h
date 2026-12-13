@@ -1,6 +1,5 @@
 #ifndef CHART_FILE_H
 #define CHART_FILE_H
-#include <iostream>
 #include <vector>
 #include <cstdio>
 #include <cstdint>
@@ -21,12 +20,6 @@ int64_t getNoteFields3(int64_t index);
 double getNoteFieldsPos(void);
 double getNoteFieldsDur(void);
 int64_t getLength(void);
-// NoteStats probes: flat warm-cache notes and live open-tree notes.
-int64_t getWarmNoteCount(void);
-int64_t getOpenNoteCount(void);
-// NoteStats memory probes: this process's working set and private bytes.
-double getProcessWorkingSetMB(void);
-double getProcessPrivateMB(void);
 void destroyChart();
 // Primary add API: addNote(position, duration, index, type, lane).
 //   position: seconds (float64; the exact double becomes the note's lane 0)
