@@ -214,17 +214,25 @@ static inline ChartNote packNote(double position, double duration, uint32_t inde
 static int    CHART_E = 49;        // dyadic scale (file-global on load)
 static int64_t CHART_GRID_R = 0;   // grid residue of the loaded FVC5
 static uint64_t CHART_GRID_G = 1;  // grid gcd of the loaded FVC5
+// Router key: round(pos * 2^E) - grid residue, clamped to int64. A
+// position beyond the loaded file's dyadic scale (or a negative/NaN
+// product) must not wrap: the high end clamps to INT64_MAX, so an
+// appended far note still routes to the last shard and orders by its
+// exact double in the tree.
+static inline int64_t chart_scaledKey(double p) {
+	const double scaled = p * std::ldexp(1.0, CHART_E);
+	if (!(scaled > 0.0)) return 0;
+	if (scaled >= 9223372036854775807.0) return INT64_MAX;
+	return (int64_t)std::llround(scaled);
+}
 static inline uint64_t chart_keyOfPos(double pos) {
 	const double p = pos > 0.0 ? pos : 0.0;
-	int64_t k = (int64_t)std::llround(p * std::ldexp(1.0, CHART_E)) - CHART_GRID_R;
+	int64_t k = chart_scaledKey(p) - CHART_GRID_R;
 	if (k < 0) k = 0;
 	return (uint64_t)(k / (int64_t)CHART_GRID_G);
 }
 static inline uint64_t chart_keyOf(const ChartNote& n) {
-	const double p = n.pos > 0.0 ? n.pos : 0.0;
-	int64_t k = (int64_t)std::llround(p * std::ldexp(1.0, CHART_E)) - CHART_GRID_R;
-	if (k < 0) k = 0;
-	return (uint64_t)(k / (int64_t)CHART_GRID_G);
+	return chart_keyOfPos(n.pos);
 }
 // reset the router to the default scale (fresh charts / scale-lossy loads)
 static inline void chart_router_reset() {
@@ -233,8 +241,13 @@ static inline void chart_router_reset() {
 	CHART_GRID_G = 1;
 }
 static inline uint64_t chart_shardSpan() {
-	// 2.5 s worth of router keys (the LRU shard span)
-	uint64_t s = (uint64_t)std::llround(2.5 * std::ldexp(1.0, CHART_E)) / CHART_GRID_G;
+	// 2.5 s worth of router keys (the LRU shard span), clamped like the
+	// note key so a high-E loaded file cannot overflow the span.
+	const double scaled = 2.5 * std::ldexp(1.0, CHART_E);
+	uint64_t s = scaled >= 9223372036854775807.0
+		? (uint64_t)INT64_MAX
+		: (uint64_t)std::llround(scaled);
+	s /= CHART_GRID_G;
 	return s ? s : 1;
 }
 
@@ -1765,9 +1778,9 @@ public:
 	// nothing ever closed and the WHOLE chart materialized in RAM (147 MB
 	// steady-state for a 1.96s render window). A note-count budget bounds
 	// memory by notes regardless of how the on-disk segments were packed.
-	// The v4 record is 24 B, the quad entry adds a 16 B key, and an open
-	// unit also keeps its 24 B flat read cache: ~64 B per open note.
-	// 512K notes ~= 32 MB worst case (half the old 1M cap's ~64 MB).
+	// The v4 record is 24 B and the HLQT leaf stores exactly that record:
+	// no 16 B key/tie copy and no second 24 B flat cache for open units.
+	// 512K notes ~= 12 MB worst case (the old keyed+flat form was ~64 B).
 	// It must hold MORE THAN ONE unit of a dense chart: the 2.36M-note
 	// spam chart packs ~131K notes per segment, and the ~1.6 s render
 	// window can span a segment boundary. A 256K cap held only one such
@@ -1816,18 +1829,18 @@ private:
 	//     structural sweep (postRemoveOpenShards materialized EVERY
 	//     open shard after a bulk edit); the leaves ARE the storage now,
 	//     so that afterwork disappears entirely.
-	//   - per-open-note memory: 28 B (16 B key + 12 B note) plus vector
-	//     slack, vs the btree's ~56 B/node path PLUS the cache's 28 B.
+	//   - per-open-note memory: 24 B per note (the ChartNote record)
+	//     plus vector slack, vs the btree's path PLUS the old flat cache.
 	//   - bulk runs (addNotes' insertPlanned) land in ONE leaf-vector
 	//     insert per group instead of a tree insert + two cache
 	//     memmoves per note.
 	//   - sequential reads (the render/judge hot path) carry a cursor:
 	//     thousands of consecutive ids never leave one leaf.
 	//
-	// The ordering contract is unchanged: Key = (position, tieRank),
-	// tieRank from a monotonic counter, so equal positions keep their
-	// insertion order — the added-range exactness of addNotes still
-	// holds (insertPlanned's planned-slot proof needs no changes).
+	// Ordering: leaves ascend by exact position; equal positions keep
+	// their insertion order (upper-bound inserts), so addNotes' added-
+	// range exactness still holds (insertPlanned's planned-slot proof
+	// needs no changes).
 	// Id-based reads (id is the in-order RANK) walk subtree counts:
 	// O(log4 leafCount) node hops + one in-leaf lookup.
 	struct Unit {
@@ -1838,9 +1851,9 @@ private:
 		bool dirty = false;
 		bool warm = false;    // flat cache materialized (the read form)
 		// judge/hit are sized for the current live order. Gameplay allocates
-		// them WITHOUT building the quad tree (see ensureBits): a dense spam
-		// segment is ~131K notes, and the 40 B/note tree cost ~5 MB per shard
-		// just to read one judgement bit.
+		// them WITHOUT building the tree (see ensureBits): a dense spam
+		// segment is ~131K notes, and even the 24 B/note tree would cost
+		// ~3 MB per shard just to read one judgement bit.
 		bool judgeReady = false;
 		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
 		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
@@ -1852,45 +1865,38 @@ private:
 		static constexpr uint32_t QUAD_LEAF_CAP = 16384;
 
 		// ============================================================
-		// HLQT — the Hashed Linear Quad Tree (v4.2 tree).
-		// Leaf-only linear quad: leaves are dyadic key ranges held in
-		// ONE sorted vector (base ascending); an open-addressing hash
-		// maps a position to its covering leaf O(1) (no root-to-leaf
-		// pointer walk); a prefix-count array answers in-order ranks
-		// without accumulation walks. Splits amortize like the old
-		// quad: an over-capacity leaf sheds its right half as a new
-		// leaf in sorted position.
+		// HLQT — the Linear Leaf table (v4.2 tree).
+		// Leaves are sorted note vectors held in ONE table ascending by
+		// each leaf's first position; a binary search routes a position,
+		// and a prefix-count array answers in-order ranks without walks.
+		// An over-capacity leaf splits at the median into the next table
+		// slot.
 		// ============================================================
 		static constexpr uint32_t HLQT_LEAF_CAP = 16384;
-		static constexpr uint32_t HLQT_LEVELS = 6;      // 11-bit levels
-		static constexpr uint64_t HLQT_LEVEL_MASK = 0x7FF;
 
+		// Leaves are plain sorted note vectors, ascending by exact position.
+		// The leaf table is ascending by each leaf's FIRST position; equal
+		// positions stay inside one leaf in insertion order, so no key/tie
+		// copy is needed at all.
 		struct Leaf {
-			uint64_t base = 0;              // dyadic interval start
 			std::vector<ChartNote> entries; // ascending by exact position
 		};
-		std::vector<Leaf> leaves;      // sorted by base
+		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;   // prefix[i] = entries in leaves[0..i)
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
 
-		// ---- dyadic helpers ----
-		static uint64_t hlqtBaseOf(uint64_t pos, uint32_t lv) {
-			const uint32_t shift = 11 * (HLQT_LEVELS - 1 - lv);
-			return (pos >> shift) << shift;
-		}
-
-		// Leaf slot covering `pos`: the last leaf whose base <= pos.
-		// The leaves are sorted by base, so this binary search is exact.
-		// (The old hash probe walked six ancestors, discarded the hit,
-		// and still ran this search — removing it takes that work out
-		// of every read, insert, erase and split.)
-		size_t hlqtSlotFor(uint64_t pos) const {
+		// Leaf slot covering `pos`: the last leaf whose first note is at or
+		// below pos. The leaf table is sorted by first position, so this
+		// binary search is exact. (Routing by a coarse dyadic leaf base
+		// could insert a split leaf before its equal-base left sibling and
+		// invert the in-order rank once a shard crossed 16K notes.)
+		size_t hlqtSlotFor(double pos) const {
 			if (leaves.empty()) return SIZE_MAX;
 			size_t lo = 0, hi = leaves.size();
 			while (lo < hi) {
 				const size_t mid = (lo + hi) / 2;
-				if (leaves[mid].base <= pos) lo = mid + 1;
+				if (!leaves[mid].entries.empty() && leaves[mid].entries.front().pos <= pos) lo = mid + 1;
 				else hi = mid;
 			}
 			return lo == 0 ? 0 : lo - 1;
@@ -1950,7 +1956,6 @@ private:
 			for (size_t beg = 0; beg < n; ) {
 				const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
 				Leaf lf;
-				lf.base = hlqtBaseOf(chart_keyOf(data[beg]), 0);
 				lf.entries.reserve(take);
 				for (size_t k = 0; k < take; ++k)
 					lf.entries.push_back(data[beg + k]);
@@ -1971,10 +1976,8 @@ private:
 		// Single insert; equal positions land AFTER existing equal
 		// positions (upper bound), so insertion order is the tie.
 		size_t quadInsert(const ChartNote& cn) {
-			const uint64_t pos = chart_keyOf(cn);
 			if (liveCount == 0) {
 				Leaf lf;
-				lf.base = hlqtBaseOf(pos, 0);
 				lf.entries.push_back(cn);
 				leaves.push_back(std::move(lf));
 				liveCount = 1;
@@ -1983,17 +1986,14 @@ private:
 				hlqtRebuildPrefix();
 				return 0;
 			}
-			size_t li = hlqtSlotFor(pos);
+			size_t li = hlqtSlotFor(cn.pos);
 			if (li == SIZE_MAX) li = 0;
 			Leaf& lf = leaves[li];
-			if (pos < lf.base) {
-				// below this leaf's range: new leaf in sorted position
+			if (cn.pos < lf.entries.front().pos) {
+				// below every leaf: new leaf at the front
 				Leaf nl;
-				nl.base = hlqtBaseOf(pos, 0);
 				nl.entries.push_back(cn);
-				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), pos,
-					[](const Leaf& L, uint64_t v) { return L.base < v; });
-				leaves.insert(ins, std::move(nl));
+				leaves.insert(leaves.begin(), std::move(nl));
 				++liveCount;
 				prefixDirty = true;
 				judge.insert(0, false);   // rank 0 insert
@@ -2014,18 +2014,14 @@ private:
 			++liveCount;
 			prefixDirty = true;
 			if (lf.entries.size() > HLQT_LEAF_CAP) {
-				// split: the right half becomes a new leaf, in sorted
-				// position (the overflow amortization the quad had)
+				// split: the right half becomes the next leaf
 				const size_t n = lf.entries.size();
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.base = hlqtBaseOf(chart_keyOf(lf.entries[mid]), 0);
 				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
 				lf.entries.resize(mid);
 				lf.entries.shrink_to_fit();
-				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
-					[](const Leaf& L, uint64_t v) { return L.base < v; });
-				leaves.insert(ins, std::move(rn));
+				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 			return rank;
 		}
@@ -2035,7 +2031,6 @@ private:
 			if (m == 0) return;
 			if (liveCount == 0) {
 				Leaf lf;
-				lf.base = hlqtBaseOf(chart_keyOf(cns[0]), 0);
 				lf.entries.assign(cns, cns + m);
 				leaves.push_back(std::move(lf));
 				liveCount = m;
@@ -2052,13 +2047,10 @@ private:
 				const size_t n = lf.entries.size();
 				const size_t mid = n / 2;
 				Leaf rn;
-				rn.base = hlqtBaseOf(chart_keyOf(lf.entries[mid]), 0);
 				rn.entries.assign(lf.entries.begin() + (long)mid, lf.entries.end());
 				lf.entries.resize(mid);
 				lf.entries.shrink_to_fit();
-				const auto ins = std::lower_bound(leaves.begin(), leaves.end(), rn.base,
-					[](const Leaf& L, uint64_t v) { return L.base < v; });
-				leaves.insert(ins, std::move(rn));
+				leaves.insert(leaves.begin() + (long)li + 1, std::move(rn));
 			}
 		}
 
@@ -2082,7 +2074,7 @@ private:
 		size_t quadUpperBound(double pos) const {
 			if (liveCount == 0) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
-			const size_t s = hlqtSlotFor(chart_keyOfPos(pos));
+			const size_t s = hlqtSlotFor(pos);
 			const Leaf& lf = leaves[s];
 			size_t lo = 0, hi = lf.entries.size();
 			while (lo < hi) {
@@ -2113,9 +2105,9 @@ private:
 			warm = false;
 		}
 
-		// Gameplay judgement state only needs the flat cache and two bit
-		// arrays — not the quad tree. This is what keeps a spam segment from
-		// materializing its 40 B/note tree on every judgement read.
+		// Gameplay judgement state needs only two bit arrays — not the tree
+		// and not a flat decode. This keeps a spam segment from materializing
+		// notes just to read one judgement bit.
 		void ensureBits() {
 			if (judgeReady) return;
 			const size_t n = warm ? warmCache.size() : size();
@@ -2192,9 +2184,9 @@ private:
 		}
 	}
 
-	// v4.1: the READ path — materialize the flat cache if needed.
-	// WARM units index directly; the quad tree is never touched here.
-	// Returns nullptr only on a corrupt image (caller falls back).
+	// CLOSED units materialize their flat decode cache here; OPEN units
+	// read the tree directly (getNoteFields) and are never warm. Returns
+	// nullptr only on a corrupt image (caller falls back).
 	const ChartNote* ensureWarm(size_t ui) {
 		Unit& u = units[ui];
 		// Open units read the tree directly (see getNoteFields); only
@@ -2488,9 +2480,9 @@ public:
 		modifiedBits = BitArray();
 	}
 
-	// v4.1 READ path: flat warm cache, no tree, no note-ensureOpen.
-	// (These run under the READER's shared lock; the caller guarantees
-	// the store is not being structurally mutated concurrently.)
+	// READ path: open units read the HLQT leaves, closed units their flat
+	// decode cache. (These run under the READER's shared lock; the caller
+	// guarantees the store is not structurally mutated concurrently.)
 	double getNote_pos(int64_t id) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
@@ -2519,7 +2511,8 @@ public:
 		return chart_kindOf(p[slot]);
 	}
 
-	// v4.1: one route + one warm fetch, all three lanes.
+	// One route + one read (tree when open, flat cache when closed), all
+	// three lanes.
 	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
@@ -2540,8 +2533,8 @@ public:
 		return true;
 	}
 
-	// Gameplay judgement: flat cache + bits only. The quad tree is for
-	// structural edits; building it here cost ~5 MB per dense shard.
+	// Gameplay judgement: bits only. No note decode and no tree build —
+	// a dense segment is judged with two bit arrays.
 	bool getJudge(int64_t id) {
 		const size_t ui = unitById(id);
 
