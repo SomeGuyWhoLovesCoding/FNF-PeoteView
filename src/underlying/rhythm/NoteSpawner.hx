@@ -51,10 +51,10 @@ class NoteSpawner {
 	// per note; NotePool copies it into the stable per-slot MetaNote.
 	var cmd = new MetaNoteCmd();
 
-	// Notes tighter than 0.1 ms on the SAME lane/type/duration are a ghost
-	// of the previous note: they get no slot and no behaviour pass (the
-	// head note represents them). Different lanes/types (a chord) still
-	// draw. The render-side ambient-occlusion fold is untouched.
+	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
+	// head note's row, so the render-side ambient-occlusion fold can merge
+	// their sprites. Every note still draws and judges on its own index;
+	// same-position notes (a stack or chord) are never dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
 
 	// Set by the light reset (onChartMutated) so the binary-search edge
@@ -109,29 +109,28 @@ class NoteSpawner {
 
 		var i = (minBottom != -1 && bottom < minBottom) ? minBottom : bottom;
 		var scrollSpeed = parent.parent.scrollSpeed;
-		// 0.1 ms ghost chain, reset every frame. The first note of a
-		// cluster is the head that is drawn/judged; a tighter note of the
-		// same lane, type and duration is a ghost of it and is skipped.
-		var lastPos:Float = -1e9;
-		var lastLane:Int = -1;
-		var lastType:Int = -1;
-		var lastDur:Float = -1;
+		// 0.1 ms ghost overlap chain, reset every frame. A note tighter
+		// than the window on the same lane/type/duration takes the head's
+		// row; it is still drawn and judged, so no note is lost.
+		var headPos:Float = -1e9;
+		var headLane:Int = -1;
+		var headType:Int = -1;
+		var headDur:Float = -1;
 
 		while (i < top) {
 			if (parent.strumlines.length == 0)
 				break; // no receptors available; nothing can be drawn
 			// Flat feed: no MetaNote allocation in the hot loop.
 			File.readCmd(i, cmd);
-			if (cmd.position - lastPos <= GHOST_WINDOW_SECONDS
-				&& cmd.lane == lastLane && cmd.type == lastType
-				&& cmd.duration == lastDur) {
-				++i;
-				continue; // ghost of the head note — no slot, no judgement
-			}
-			lastPos = cmd.position;
-			lastLane = cmd.lane;
-			lastType = cmd.type;
-			lastDur = cmd.duration;
+			if (cmd.position > headPos
+				&& cmd.position - headPos <= GHOST_WINDOW_SECONDS
+				&& cmd.lane == headLane && cmd.type == headType
+				&& cmd.duration == headDur)
+				cmd.position = headPos;
+			headPos = cmd.position;
+			headLane = cmd.lane;
+			headType = cmd.type;
+			headDur = cmd.duration;
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.position) - pos) * scrollSpeed;
 			parent.drawNote(pos, cmd, diff, i);
 			++i;
