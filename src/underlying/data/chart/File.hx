@@ -34,12 +34,11 @@ extern class File {
 		return new MetaNote.MetaNoteImpl(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
 	/**
-	 * Refills `out` with the note at `atIndex` in place. The note pool
-	 * reuses one MetaNote per visible slot, so the hot per-frame note
-	 * loop makes no heap allocation (the old getNote path did, for every
-	 * note, every frame — the spam-section GC spike).
+	 * Refills `out` (the spawner's one flat MetaNoteCmd) with the note at
+	 * `atIndex` in place — no MetaNote object is built in the hot loop.
+	 * The note pool copies the cmd into its stable per-slot MetaNote.
 	 */
-	@:runtime inline static function readNoteInto(atIndex:Int64, out:MetaNote):Void {
+	@:runtime inline static function readCmd(atIndex:Int64, out:MetaNoteCmd):Void {
 		final kind = _getNoteFields3(atIndex);
 		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
@@ -213,6 +212,11 @@ class File {
 	@:runtime inline public static function getNote(atIndex:Int64):MetaNote {
 		final kind = getNoteFields3(atIndex);
 		return new MetaNote.MetaNoteImpl(getNoteFieldsPos(), getNoteFieldsDur(), kind);
+	}
+
+	/** Refills one flat MetaNoteCmd in place (the spawner's feed record). */
+	public static function readCmd(atIndex:hl.I64, out:MetaNoteCmd):Void {
+		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), getNoteFields3(atIndex));
 	}
 
 	@:hlNative("chart_file", "getNoteFields3")

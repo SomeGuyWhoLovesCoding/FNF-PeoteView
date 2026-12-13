@@ -47,6 +47,16 @@ class NoteSpawner {
 	var timeSpentOnIt:Float = 0;
 	var timeSpentOnItIncrement:Float = 0;
 
+	// ONE flat feed record for the whole loop. File.readCmd refills it
+	// per note; NotePool copies it into the stable per-slot MetaNote.
+	var cmd = new MetaNoteCmd();
+
+	// Notes tighter than 0.1 ms render as a ghost overlap of the previous
+	// note (same row), so the ambient-occlusion fold can merge their
+	// sprites. Judgement still runs per note: this is a visual fold, not
+	// a skipped note.
+	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
+
 	// Set by the light reset (onChartMutated) so the binary-search edge
 	// recycle runs exactly once per mutation — after the new window is
 	// derived, before the edges take effect (v3.8.7).
@@ -99,15 +109,21 @@ class NoteSpawner {
 
 		var i = (minBottom != -1 && bottom < minBottom) ? minBottom : bottom;
 		var scrollSpeed = parent.parent.scrollSpeed;
+		// 0.1 ms ghost overlap chain, reset every frame. The first note of
+		// a cluster is the head; each tighter note takes the head's row.
+		var ghostPos:Float = -1e9;
 
 		while (i < top) {
 			if (parent.strumlines.length == 0)
 				break; // no receptors available; nothing can be drawn
-			// Reuse the slot's MetaNote instead of allocating a new heap
-			// object for every visible note every frame.
-			var n = parent.notePool.getReadNote(i);
-			var diff = (MetaNote.metaNotePositionToSongTime(n.position) - pos) * scrollSpeed;
-			parent.drawNote(pos, n, diff, i);
+			// Flat feed: no MetaNote allocation in the hot loop.
+			File.readCmd(i, cmd);
+			if (cmd.position - ghostPos <= GHOST_WINDOW_SECONDS)
+				cmd.position = ghostPos;
+			else
+				ghostPos = cmd.position;
+			var diff = (MetaNote.metaNotePositionToSongTime(cmd.position) - pos) * scrollSpeed;
+			parent.drawNote(pos, cmd, diff, i);
 			++i;
 		}
 

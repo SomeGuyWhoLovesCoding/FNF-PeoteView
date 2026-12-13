@@ -65,18 +65,30 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	}
 
 	inline function get_index():Int {
-		// Mask the HIGH 32 bits FIRST, then shift them down. Masking
-		// after the shift erased every index (the high-word mask and the
-		// shifted-down value never overlap).
-		return Int64.toInt((this.kind & IDX_MASK) >> IDX_SHIFT);
+		return kindIndex(this.kind);
 	}
 
 	inline function get_type():Int {
-		return Int64.toInt((this.kind >> TYPE_SHIFT) & TYPE_MASK);
+		return kindType(this.kind);
 	}
 
 	inline function get_lane():Int {
-		return Int64.toInt(this.kind & LANE_MASK);
+		return kindLane(this.kind);
+	}
+
+	// Static decoders, shared with MetaNoteCmd so the kind word has ONE
+	// definition. Mask the HIGH 32 bits FIRST, then shift them down:
+	// masking after the shift erased every index.
+	inline static function kindIndex(kind:Int64):Int {
+		return Int64.toInt((kind & IDX_MASK) >> IDX_SHIFT);
+	}
+
+	inline static function kindType(kind:Int64):Int {
+		return Int64.toInt((kind >> TYPE_SHIFT) & TYPE_MASK);
+	}
+
+	inline static function kindLane(kind:Int64):Int {
+		return Int64.toInt(kind & LANE_MASK);
 	}
 
 	// Time conversion — units are SECONDS on the wire now.

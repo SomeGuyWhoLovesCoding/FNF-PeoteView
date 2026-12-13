@@ -728,23 +728,25 @@ class NoteSystem {
 		return bestId;
 	}
 
-	function drawNote(pos:Float, note:MetaNote, diff:Float, _id:Int64):VirtualNote {
-		var index = note.index;
-		var duration:Float = note.duration * MetaNote.MS_PER_SECOND;   // ms
-		var position:Float = MetaNote.metaNotePositionToSongTime(note.position); // ms
+	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64):VirtualNote {
+		var index = cmd.index;
+		var duration:Float = cmd.duration * MetaNote.MS_PER_SECOND;   // ms
+		var position:Float = MetaNote.metaNotePositionToSongTime(cmd.position); // ms
 
 		// The lane is STORED on the note (v2 format) — no more deriving
 		// it from the notetype routing table at every draw.
-		var lane = clampLane(note.lane, strumlines.length);
+		var lane = clampLane(cmd.lane, strumlines.length);
 
 		var strumline = strumlines[lane];
 		var receptor = strumline.receptors[index];
 		var rec = receptor.note;
-		var handle = NoteSystem.typeToHandle[note.type];
+		var handle = NoteSystem.typeToHandle[cmd.type];
 
-		var noteSpr = notePool.getNote(index, note, _id);
+		var noteSpr = notePool.getNote(index, cmd, _id);
 		if (noteSpr == null)
 			return noteSpr;
+		// Stable per-slot MetaNote, refilled from the flat cmd above.
+		var note = noteSpr.ref;
 		// F3: the sustain binding is acquired LAZILY, at the sites that
 		// actually add it to the render buffer. It used to be acquired
 		// unconditionally whenever duration != 0 — including for notes

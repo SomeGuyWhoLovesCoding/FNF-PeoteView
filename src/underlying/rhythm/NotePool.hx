@@ -115,44 +115,16 @@ class NotePool {
 	}
 
 	/**
-	 * Returns the MetaNote already bound to this global slot, or null.
-	 * The render slot owns one persistent MetaNote for its whole stay in
-	 * the window; refilling it avoids a heap allocation per note per frame.
-	 */
-	function cachedNoteAt(index:Int64):MetaNote {
-		var slot = Int64.toInt(index);
-		if (slot < slotBase)
-			return null;
-		var local = slot - slotBase;
-		if (local < 0 || local >= virtualNoteSlots.length)
-			return null;
-		var obj = virtualNoteSlots[local];
-		return obj != null ? obj.ref : null;
-	}
-
-	/**
-	 * Read one note for the behavior pass. Reuses the slot's MetaNote when
-	 * it exists (the common case after the first frame); allocates only
-	 * the first time a note enters the window.
-	 */
-	inline function getReadNote(index:Int64):MetaNote {
-		var ref = cachedNoteAt(index);
-		if (ref != null) {
-			File.readNoteInto(index, ref);
-			return ref;
-		}
-		return File.getNote(index);
-	}
-
-	/**
 	 * Gets or creates a VirtualNote for the given index.
 	 * Reuses inactive notes from the pool if available, otherwise creates a new one.
+	 * The slot's MetaNote is a stable render buffer: it is allocated once
+	 * per pool object and refilled from the flat MetaNoteCmd each frame.
 	 * @param id The note sprite ID (unused in current implementation).
-	 * @param n The underlying meta note to reference.
+	 * @param cmd The flat feed record for this note.
 	 * @param index The global note index for array access.
 	 * @return The allocated VirtualNote at the given index.
 	 */
-	function getNote(id:Int, n:MetaNote, index:Int64):VirtualNote {
+	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
 		var slot = Int64.toInt(index);
 		// F7: a backward scroll can walk the window below slotBase —
 		// grow headroom so the local index is never negative.
@@ -179,7 +151,12 @@ class NotePool {
 		obj.initialAlpha = Note.defaultAlpha;
 		obj.addedAlpha = 0;
 		obj.notesInOne = 1;
-		obj.ref = n;
+		// Stable per-slot MetaNote: allocate only the first time this
+		// pooled object takes a slot, then refill in place. The spawner's
+		// one MetaNoteCmd is a flat feed, not a retained reference.
+		if (obj.ref == null)
+			obj.ref = File.getNote(index);
+		obj.ref.setFields(cmd.position, cmd.duration, cmd.kind);
 		return obj;
 	}
 
@@ -277,7 +254,8 @@ class NotePool {
 		if (local >= 0 && local < virtualNoteSlots.length) {
 			var obj = virtualNoteSlots[local];
 			if (obj != null) {
-				obj.ref = null; // drop the MetaNote ref early
+				// Keep obj.ref: it is the slot's stable MetaNote render
+				// buffer, reused when this pooled object takes a slot again.
 				// F2: refuse a duplicate push — an object already on the
 				// free stack must never be pushed again (two slots aliasing
 				// one object was the reset()-after-edit duplicate leak).
@@ -706,7 +684,7 @@ class NotePool {
 			var obj = virtualNoteSlots[i];
 			if (obj != null) {
 				obj.onFreeStack = false; // fresh stack — object was only in a slot
-				obj.ref = null;
+				// Keep obj.ref (stable slot MetaNote buffer; refilled on reuse).
 				inactiveVirtualNotes.push(obj);
 				virtualNoteSlots[i] = null;
 			}
