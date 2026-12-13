@@ -3,11 +3,11 @@ package underlying.rhythm;
 /**
  * This is where notes behave when interconnected to the note system.
  * The behavior pass COUNTS EVERY NOTE: processNotes draws — and therefore
- * judges — each note in the window on its own timing. No overlap folding
- * happens here anymore; the ambient note occlusion lives in the render
- * block now (NoteSystem.renderVirtualNotes / renderVirtualSustains),
- * which is decoupled from this pass, so combo counting stays 100%
- * accurate while the pixels still fold.
+ * judges — each note in the window on its own real timing. Notes within
+ * 0.1 ms on the same lane/type/duration are fed the head note's RENDER
+ * row only; the ambient note occlusion that folds those pixels lives in
+ * the render block (NoteSystem.renderVirtualNotes / renderVirtualSustains),
+ * decoupled from this pass, so combo counting stays 100% accurate.
  * @since Development
  */
 @:publicFields
@@ -50,6 +50,12 @@ class NoteSpawner {
 	// ONE flat feed record for the whole loop. File.readCmd refills it
 	// per note; NotePool copies it into the stable per-slot MetaNote.
 	var cmd = new MetaNoteCmd();
+	// One ghost head per lane, reset each frame. A separate cmd for the
+	// cull probes so they do not allocate a MetaNote per note.
+	var cullCmd = new MetaNoteCmd();
+	var ghostHeadPos:Array<Float> = [];
+	var ghostHeadType:Array<Int> = [];
+	var ghostHeadDur:Array<Float> = [];
 
 	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
 	// head note's row, so the render-side ambient-occlusion fold can merge
@@ -97,6 +103,7 @@ class NoteSpawner {
 	function processNotes(pos:Float) {
 		// pos is already latency-corrected noteTime as Int64 from PlayField
 		// No conductor.offset adjustment needed
+		NoteStats.beginFrame();
 
 		// === COUNT EVERY NOTE ===
 		// Every note in the window is drawn — and therefore judged — on its
@@ -112,25 +119,47 @@ class NoteSpawner {
 		// 0.1 ms ghost overlap chain, reset every frame. A note tighter
 		// than the window on the same lane/type/duration takes the head's
 		// row; it is still drawn and judged, so no note is lost.
-		var headPos:Float = -1e9;
-		var headLane:Int = -1;
-		var headType:Int = -1;
-		var headDur:Float = -1;
+		var lanes = parent.strumlines.length;
+		while (ghostHeadPos.length < lanes) {
+			ghostHeadPos.push(-1e9);
+			ghostHeadType.push(-1);
+			ghostHeadDur.push(-1);
+		}
+		for (l in 0...lanes) {
+			ghostHeadPos[l] = -1e9;
+			ghostHeadType[l] = -1;
+			ghostHeadDur[l] = -1;
+		}
 
 		while (i < top) {
-			if (parent.strumlines.length == 0)
+			if (lanes == 0)
 				break; // no receptors available; nothing can be drawn
 			// Flat feed: no MetaNote allocation in the hot loop.
 			File.readCmd(i, cmd);
-			if (cmd.position > headPos
-				&& cmd.position - headPos <= GHOST_WINDOW_SECONDS
-				&& cmd.lane == headLane && cmd.type == headType
-				&& cmd.duration == headDur)
-				cmd.renderPosition = headPos;
-			headPos = cmd.position;
-			headLane = cmd.lane;
-			headType = cmd.type;
-			headDur = cmd.duration;
+			NoteStats.frameProcessed++;
+			NoteStats.processed++;
+			var lane = cmd.lane;
+			if (lane < 0)
+				lane = 0;
+			else if (lane >= lanes)
+				lane = lanes - 1;
+			var hp = ghostHeadPos[lane];
+			if (cmd.position > hp
+				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
+				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
+				// Same lane/type/duration and within 0.1 ms of the head:
+				// render on the head's row. Do NOT move the head, or the
+				// rest of the chain drifts off the head row.
+				cmd.renderPosition = hp;
+				NoteStats.frameGhosted++;
+				NoteStats.ghosted++;
+			} else {
+				NoteStats.frameHeads++;
+				NoteStats.heads++;
+				ghostHeadPos[lane] = cmd.position;
+				ghostHeadType[lane] = cmd.type;
+				ghostHeadDur[lane] = cmd.duration;
+			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
 			parent.drawNote(pos, cmd, diff, i);
 			++i;
@@ -143,8 +172,8 @@ class NoteSpawner {
 
 		// === FORWARD: Include notes now within spawn range ===
 		while (top < len) {
-			var n = File.getNote(top);
-			if (MetaNote.metaNotePositionToSongTime(n.position) - pos >= spawnDist)
+			File.readCmd(top, cullCmd);
+			if (MetaNote.metaNotePositionToSongTime(cullCmd.position) - pos >= spawnDist)
 				break;
 			++top;
 		}
@@ -160,8 +189,8 @@ class NoteSpawner {
 		// wedged the renderer in empty sections (top == bottom could
 		// never move backward).
 		while (top > 0) {
-			var n = File.getNote(top - 1);
-			if (MetaNote.metaNotePositionToSongTime(n.position) - pos < spawnDist)
+			File.readCmd(top - 1, cullCmd);
+			if (MetaNote.metaNotePositionToSongTime(cullCmd.position) - pos < spawnDist)
 				break;
 			--top;
 		}
@@ -175,13 +204,13 @@ class NoteSpawner {
 
 		// === FORWARD: Exclude notes that have despawned ===
 		while (bottom < len) {
-			var n = File.getNote(bottom);
-			var despawnCheck = pos - n.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(n.position);
+			File.readCmd(bottom, cullCmd);
+			var despawnCheck = pos - cullCmd.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(cullCmd.position);
 			if (despawnCheck <= despawnDist)
 				break;
 			var notePool = parent.notePool;
-			notePool.putNote(n, bottom);
-			notePool.putSustain(n, bottom);
+			notePool.putNote(cullCmd, bottom);
+			notePool.putSustain(cullCmd, bottom);
 			++bottom;
 		}
 
@@ -195,8 +224,8 @@ class NoteSpawner {
 		// wedge (an empty section scrolled INTO could never reopen
 		// backward either).
 		while (bottom > 0) {
-			var n = File.getNote(bottom - 1);
-			var despawnCheck = pos - n.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(n.position);
+			File.readCmd(bottom - 1, cullCmd);
+			var despawnCheck = pos - cullCmd.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(cullCmd.position);
 			if (despawnCheck > despawnDist)
 				break;
 			--bottom;

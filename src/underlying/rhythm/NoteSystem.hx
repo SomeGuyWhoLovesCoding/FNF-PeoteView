@@ -133,6 +133,7 @@ class NoteSystem {
 
 	function new(parent:PlayField) {
 		this.parent = parent;
+		NoteStats.reset();
 
 		var display = parent.display;
 
@@ -207,6 +208,9 @@ class NoteSystem {
 
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
+
+		// One stats line every 2 s (written to %TEMP%/fopv_note_stats.log).
+		NoteStats.tick(this, pos);
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
@@ -566,10 +570,10 @@ class NoteSystem {
 		if (nextId >= len)
 			return baseThreshold;
 
-		var nextNote = File.getNote(nextId);
+		File.readCmd(nextId, scanCmd);
 
 		// Time gap (ms) between the start of this note and the start of the next.
-		var timeGapMs = MetaNote.metaNotePositionToSongTime(nextNote.position)
+		var timeGapMs = MetaNote.metaNotePositionToSongTime(scanCmd.position)
 			- MetaNote.metaNotePositionToSongTime(currentNote.position);
 
 		// For sustain notes, the receptor is held for `sustainDuration` ms first,
@@ -587,7 +591,7 @@ class NoteSystem {
 
 		// === Factor 2: index proximity ===
 		// 1.0 = same lane, 0.5 = adjacent lane, 0.33 = two-away, etc.
-		var indexGap = Math.abs(nextNote.index - currentNote.index);
+		var indexGap = Math.abs(scanCmd.index - currentNote.index);
 		var indexProximity:Float = 1.0 / (1.0 + indexGap);
 
 		// Combined proximity — only shorten when both factors are non-trivial.
@@ -612,8 +616,8 @@ class NoteSystem {
 		var sameLaneTimeGap = 0.0;
 
 		while (nextSameLaneId < len) {
-			var n = File.getNote(nextSameLaneId);
-			var gapMs = MetaNote.metaNotePositionToSongTime(n.position)
+			File.readCmd(nextSameLaneId, scanCmd);
+			var gapMs = MetaNote.metaNotePositionToSongTime(scanCmd.position)
 				- MetaNote.metaNotePositionToSongTime(currentNote.position);
 
 			// Stop scanning if we've passed the window where the cap could matter
@@ -621,7 +625,7 @@ class NoteSystem {
 				break;
 			}
 
-			if (n.index == currentNote.index) {
+			if (scanCmd.index == currentNote.index) {
 				foundSameLane = true;
 				sameLaneTimeGap = gapMs;
 				break;
@@ -670,7 +674,7 @@ class NoteSystem {
 			var h = hi;
 			while (l < h) {
 				var mid:Int64 = Int64.add(l, Int64.div(Int64.sub(h, l), 2));
-				if (MetaNote.metaNotePositionToSongTime(File.getNote(mid).position) < target)
+				if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(mid)) < target)
 					l = Int64.add(mid, 1);
 				else
 					h = mid;
@@ -689,14 +693,14 @@ class NoteSystem {
 		var found = false;
 
 		inline function consider(i:Int64) {
-			var n = File.getNote(i);
+			File.readCmd(i, scanCmd);
 			// Window guard: a loop only breaks on its near side, so check the
 			// far side here (at most the anchor note can be far-future).
 			// (ms domain — one converter per probe.)
-			var nPosMs = MetaNote.metaNotePositionToSongTime(n.position);
+			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
 			if (nPosMs < late || nPosMs > early)
 				return;
-			if (n.index == index && clampLane(n.lane, laneCount) == lane && !File.getJudgement(i)) {
+			if (scanCmd.index == index && clampLane(scanCmd.lane, laneCount) == lane && !File.getJudgement(i)) {
 				// Among hittable notes keep the earliest (smallest position) so a
 				// jack progresses in order; once `found`, only a smaller index can
 				// replace it.
@@ -710,7 +714,7 @@ class NoteSystem {
 		// Backward: notes at or just before the playhead (already somewhat late).
 		var i = bi;
 		while (i >= spawner.bottom) {
-			if (MetaNote.metaNotePositionToSongTime(File.getNote(i).position) < late)
+			if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(i)) < late)
 				break;
 			consider(i);
 			i = Int64.sub(i, 1);
@@ -719,7 +723,7 @@ class NoteSystem {
 		// Forward: upcoming notes within the hit window.
 		i = Int64.add(p, 1);
 		while (i < spawner.top) {
-			if (MetaNote.metaNotePositionToSongTime(File.getNote(i).position) > early)
+			if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(i)) > early)
 				break;
 			consider(i);
 			i = Int64.add(i, 1);
@@ -1064,6 +1068,9 @@ class NoteSystem {
 
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
+	// Reusable feed for the hold-threshold and hit-search probes. No
+	// MetaNote allocation per scanned note.
+	var scanCmd = new MetaNoteCmd();
 
 	function setScrollSpeed(value:Float) {
 		noteSpawner.spawnDist = 1600 / value;
@@ -1202,6 +1209,10 @@ class NoteSystem {
 	}
 
 	function dispose() {
+		// Final stats line before the pool/spawner are dropped.
+		if (notePool != null)
+			NoteStats.log(this, parent.songPosition, "dispose");
+
 		virtualNoteBuffer.clear();
 
 		// F5: teardown order matters. The static GPU buffers are cleared

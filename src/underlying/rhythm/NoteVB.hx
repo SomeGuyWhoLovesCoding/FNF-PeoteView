@@ -191,7 +191,8 @@ class NoteVB {
 }
 
 /**
- * This object is the POD of the note element. 56-byte class.
+ * This object is the POD of the note element. It carries one extra
+ * 8-byte renderPos field for the 0.1 ms ghost-overlap row.
  * @since Development
 **/
 #if cpp

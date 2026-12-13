@@ -42,6 +42,11 @@ extern class File {
 		final kind = _getNoteFields3(atIndex);
 		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
+	/** Position-only read for search/scan probes — no MetaNote allocation. */
+	@:runtime inline static function getNotePosition(atIndex:Int64):Float {
+		_getNoteFields3(atIndex); // fills the shared pos/dur slots
+		return _getNoteFieldsPos();
+	}
 	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
@@ -217,6 +222,12 @@ class File {
 	/** Refills one flat MetaNoteCmd in place (the spawner's feed record). */
 	public static function readCmd(atIndex:hl.I64, out:MetaNoteCmd):Void {
 		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), getNoteFields3(atIndex));
+	}
+
+	/** Position-only read for search/scan probes — no MetaNote allocation. */
+	public static function getNotePosition(atIndex:hl.I64):Float {
+		getNoteFields3(atIndex);
+		return getNoteFieldsPos();
 	}
 
 	@:hlNative("chart_file", "getNoteFields3")

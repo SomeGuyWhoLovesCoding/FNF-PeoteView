@@ -125,6 +125,7 @@ class NotePool {
 	 * @return The allocated VirtualNote at the given index.
 	 */
 	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
+		NoteStats.slotCalls++;
 		var slot = Int64.toInt(index);
 		// F7: a backward scroll can walk the window below slotBase —
 		// grow headroom so the local index is never negative.
@@ -139,9 +140,12 @@ class NotePool {
 			obj = virtualNoteSlots[local];
 
 		if (obj == null) {
+			NoteStats.newSlots++;
 			obj = inactiveVirtualNotes.pop();
-			if (obj == null)
+			if (obj == null) {
+				NoteStats.newVirtualNotes++;
 				obj = new VirtualNote(0, 0, 0);
+			}
 			obj.onFreeStack = false; // F2: leaving the stack
 			if (local >= virtualNoteSlots.length)
 				virtualNoteSlots.resize(local + 1);
@@ -218,19 +222,18 @@ class NotePool {
 	 * bindings in the strip. In that case the whole window strip is
 	 * recycled instead (same logic as the light-reset edge recycler).
 	 */
-	function putNote(n:MetaNote, index:Int64) {
+	function putNote(cmd:MetaNoteCmd, index:Int64) {
 		var slot = Int64.toInt(index);
 		var local = slot - slotBase; // F7: slots are slotBase-relative
 		if (local >= 0 && local < virtualNoteSlots.length) {
 			var obj = virtualNoteSlots[local];
-			// Identity check — BY VALUE: File.getNote() builds a fresh
-			// MetaNote wrapper on every call, so object identity is never
-			// stable across calls. The packed (high, low) words are the
-			// note's full immutable state; a mismatch means the chart
-			// shifted under us since this binding was made. A null ref is
-			// a half-recycled binding — treated as a mismatch (the strip
-			// recycle is the conservative action either way).
-			if (obj != null && (obj.ref == null || !MetaNote.sameNote(obj.ref, n))) {
+							// Field check: note reads build a fresh wrapper on every
+				// call, so object identity is never stable. A field mismatch
+				// means the chart shifted under us since this binding was
+				// made. A null ref is a half-recycled binding — treated as a
+				// mismatch (the strip recycle is the conservative action).
+				if (obj != null && (obj.ref == null || !MetaNote.sameFields(obj.ref,
+					cmd.position, cmd.duration, cmd.index, cmd.type, cmd.lane))) {
 				// Structural edit: recycle the whole affected strip. The
 				// spawner knows the window; route through it.
 				if (parent.noteSpawner != null)
@@ -275,7 +278,7 @@ class NotePool {
 	 * same F4 structural-edit identity check as putNote: on a mismatch, the
 	 * whole window strip is recycled instead of this one slot.
 	 */
-	function putSustain(n:MetaNote, index:Int64) {
+	function putSustain(cmd:MetaNoteCmd, index:Int64) {
 		var slot = Int64.toInt(index);
 		var local = slot - slotBase; // F7: slots are slotBase-relative
 		if (local >= 0 && local < virtualSustainSlots.length) {
@@ -287,7 +290,8 @@ class NotePool {
 			// means the binding is already half-recycled — treat as a
 			// mismatch and strip-recycle.
 			if (obj != null && (obj.ref == null || obj.ref.ref == null
-				|| !MetaNote.sameNote(obj.ref.ref, n))) {
+				|| !MetaNote.sameFields(obj.ref.ref, cmd.position, cmd.duration,
+					cmd.index, cmd.type, cmd.lane))) {
 				if (parent.noteSpawner != null)
 					parent.noteSpawner.recycleWindowForEdit();
 				else
@@ -397,6 +401,7 @@ class NotePool {
 		// constructor calls reset(), which applies the idle clip — w/h
 		// are never zeroed here (clip-cache discipline, see endFrame).
 		var note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
+		NoteStats.newRenderNotes++;
 		note.x = -9999;
 		note.y = -9999;
 		note.initialAlpha = 0;
@@ -421,6 +426,7 @@ class NotePool {
 		// render loop, h is clip-derived (changeID's cache), so neither
 		// is zeroed at birth.
 		var sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
+		NoteStats.newRenderSustains++;
 		sustain.x = -9999;
 		sustain.y = -9999;
 		NoteSystem.sustainsBuf.addElement(sustain);

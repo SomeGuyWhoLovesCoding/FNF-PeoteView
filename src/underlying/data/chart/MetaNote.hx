@@ -55,11 +55,15 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	 * recycled the whole window.
 	 */
 	inline static function sameNote(a:MetaNote, b:MetaNote):Bool {
-		return a.position == b.position
-			&& a.duration == b.duration
-			&& a.index == b.index
-			&& a.type == b.type
-			&& a.lane == b.lane;
+		return sameFields(a, b.position, b.duration, b.index, b.type, b.lane);
+	}
+
+	inline static function sameFields(a:MetaNote, pos:Float, dur:Float, idx:Int, typ:Int, lane:Int):Bool {
+		return a.position == pos
+			&& a.duration == dur
+			&& a.index == idx
+			&& a.type == typ
+			&& a.lane == lane;
 	}
 
 	// Immutable core fields
