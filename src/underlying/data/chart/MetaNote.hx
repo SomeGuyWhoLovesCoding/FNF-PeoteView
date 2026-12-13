@@ -54,7 +54,10 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	}
 
 	inline function get_index():Int {
-		return Int64.toInt((this.kind >> IDX_SHIFT) & IDX_MASK);
+		// Mask the HIGH 32 bits FIRST, then shift them down. Masking
+		// after the shift erased every index (the high-word mask and the
+		// shifted-down value never overlap).
+		return Int64.toInt((this.kind & IDX_MASK) >> IDX_SHIFT);
 	}
 
 	inline function get_type():Int {

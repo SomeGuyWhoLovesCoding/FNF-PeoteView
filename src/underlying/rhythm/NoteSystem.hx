@@ -185,7 +185,7 @@ class NoteSystem {
 	}
 
 	var movingBackward(default, null):Bool = false;
-	private var _stableLastPos:Int64;
+	private var _stableLastPos:Float;
 
 	function update(pos:Float) {
 		movingBackward = pos < _stableLastPos;
@@ -767,8 +767,8 @@ class NoteSystem {
 			if (sustainSpr != null) {
 				sustainSpr.speed = parent.scrollSpeed;
 				sustainSpr.scale = rec.scale;
-				sustainSpr.length = duration - SUSTAIN_TAIL;
-				sustainSpr.w = duration - SUSTAIN_TAIL;
+				sustainSpr.length = Std.int(duration - SUSTAIN_TAIL);
+				sustainSpr.w = Std.int(duration - SUSTAIN_TAIL);
 				sustainSpr.followNote(noteSpr.Sx + receptor.sustainPivotX, noteSpr.Sy + receptor.sustainPivotY, index);
 				sustainSpr.diff = Std.int(diff);
 				if (lut.hasExtendedLUT) {
@@ -944,7 +944,7 @@ class NoteSystem {
 
 				if (sustainExists) {
 					receptor.sustainResolved = false;
-					receptor.sustainToHold_duration = duration;
+					receptor.sustainToHold_duration = Std.int(duration);
 					sustainSpr.followNote(rec.x + receptor.sustainPivotX, rec.y + receptor.sustainPivotY, index);
 					sustainSpr.w = sustainSpr.length - leftover;
 					if (sustainSpr.w < 0)
@@ -973,7 +973,7 @@ class NoteSystem {
 		}
 
 		// --- Sustain handling ---
-		var sustainLength = duration - SUSTAIN_TAIL;
+		var sustainLength:Int = Std.int(duration) - SUSTAIN_TAIL;
 		if (sustainExists) {
 			sustainSpr.ref = noteSpr;
 			sustainSpr.speed = parent.scrollSpeed;

@@ -232,7 +232,7 @@ class Strumline {
 			File.setJudgement(noteIndex, true);
 
 			var durMs = noteToHit.duration * MetaNote.MS_PER_SECOND;
-			rec.sustainToHold_duration = durMs;
+			rec.sustainToHold_duration = Std.int(durMs);
 			rec.sustainResolved = false;
 
 			if (durMs > 20) {

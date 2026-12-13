@@ -920,12 +920,14 @@ class PlayField {
 	}
 
 	function postHitNote(notePos:Float, note:MetaNote, timing:Float) {
+		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
 		luaCall('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane); // alternative syntax
 	}
 
 	function missNote(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
+		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
 		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
 			return;
 		}
@@ -959,6 +961,7 @@ class PlayField {
 
 	function completeSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
+		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
 		luaCall('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		// Stored lane — same rule as hitNote (the type is a free skin id).

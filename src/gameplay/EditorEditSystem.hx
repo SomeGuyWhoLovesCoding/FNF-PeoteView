@@ -917,7 +917,7 @@ class EditorEditSystem {
 			case 4: // undo a shift → SHIFT BY THE INVERSE DELTA on the same ranges
 				var d = cmd.befores[0];
 				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
-					-d.duration, -d.index, d.type, d.lane);
+					Std.int(-d.duration), -d.index, d.type, d.lane);
 			default: // undo a replace → remove the replacement, restore the original
 				var curId = findNoteByData(cmd.afters[0]);
 				var wasSelected = curId >= 0 && isSelected(curId);
@@ -959,7 +959,7 @@ class EditorEditSystem {
 			case 4: // redo a shift → the original delta forward again
 				var d = cmd.befores[0];
 				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
-					d.duration, d.index, d.type, d.lane);
+					Std.int(d.duration), d.index, d.type, d.lane);
 			default: // redo a replace → remove the original, put the replacement back
 				var oldId = findNoteByData(cmd.befores[0]);
 				var wasSelected = oldId >= 0 && isSelected(oldId);
@@ -1278,7 +1278,7 @@ class EditorEditSystem {
 		this lane index + stored strumline at this position? (Type does
 		not matter — two notes on one slot collide whatever their types.)
 	**/
-	function findNoteAtSlot(index:Int, lane:Int, position:Int64):Int64 {
+	function findNoteAtSlot(index:Int, lane:Int, position:Float):Int64 {
 		var len = File.getLength();
 		if (len <= 0)
 			return -1;
