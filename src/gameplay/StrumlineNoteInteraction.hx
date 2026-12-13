@@ -233,8 +233,6 @@ class StrumlineNoteInteraction {
 		(and its buffer upload) is skipped while the editor sits still. */
 	/** Selection-visual scratch: one feed record for every sampled note. */
 	var selReadCmd:MetaNoteCmd = new MetaNoteCmd();
-	/** FOPV_SEL_DEBUG, read once per process (was a Sys.getEnv per frame). */
-	#if cpp static var SEL_DEBUG:Bool = Sys.getEnv("FOPV_SEL_DEBUG") == "1"; #end
 
 	var gridLastPos:Float = Math.NaN;
 	var gridLastSpeed:Float = 0;
@@ -874,9 +872,8 @@ class StrumlineNoteInteraction {
 		// cheap whatever the chart size.
 		var samplesLeft = 256;
 		// One reusable feed record for the whole walk (a per-frame
-		// allocation otherwise) — the debug flag is read once, not per frame.
+		// allocation otherwise).
 		var cmd = selReadCmd;
-		#if cpp if (SEL_DEBUG) Sys.println('SELVIS ranges=' + edits.selected.length + ' loIdx=' + loIdx + ' hiEndIdx=' + hiEndIdx + ' len=' + len); #end
 		for (r in edits.selected) {
 			var lo = r.lo < loIdx ? loIdx : r.lo;
 			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
@@ -884,7 +881,6 @@ class StrumlineNoteInteraction {
 				continue;
 			var count = Int64.toInt(hi - lo) + 1;
 			var take = count > samplesLeft ? samplesLeft : count;
-			#if cpp if (SEL_DEBUG) Sys.println('SELVIS range lo=' + lo + ' hi=' + hi + ' count=' + count + ' take=' + take); #end
 			if (take <= 0)
 				break;
 			var step = take > 1 ? Std.int((count - 1) / (take - 1)) : 0;
@@ -918,7 +914,6 @@ class StrumlineNoteInteraction {
 			if (samplesLeft <= 0)
 				break;
 		}
-		#if cpp if (SEL_DEBUG) Sys.println('SELVIS done have=' + haveBounds); #end
 		if (haveBounds)
 			selectionBounds.setBox(bMinX, bMinY, bMaxX, bMaxY);
 		else
