@@ -231,6 +231,16 @@ class PlayFieldEditorMode {
 		strumlineInput.chartPath = field.chartPathForEditor();
 		strumlineInput.attach();
 		attachKeys();
+		#if cpp
+		// Temporary test hooks for measuring the dense-chart hot path.
+		var testSeek = Sys.getEnv("FOPV_TEST_SEEK");
+		if (testSeek != null && testSeek != "") {
+			seekTo(Std.parseFloat(testSeek));
+			smoothPosition = field.songPosition;
+		}
+		if (Sys.getEnv("FOPV_TEST_SELECTALL") == "1" && edits != null)
+			edits.selectAll();
+		#end
 		exitPopup = new EditorExitPopup(this);
 		instructionsPopup = new EditorInstructionsPopup(this);
 	}

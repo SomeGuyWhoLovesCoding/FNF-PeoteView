@@ -892,17 +892,31 @@ class StrumlineNoteInteraction {
 		var haveBounds = false;
 		var bMinX = 0.0, bMaxX = 0.0, bMinY = 0.0, bMaxY = 0.0;
 		// ONE reusable flat feed record: File.readCmd fills it in place,
-		// so the walk allocates no MetaNote per note (the old getNote did
-		// — a dense window made tens of thousands of objects per frame
-		// and the GC scanned them all).
+		// so the sampling allocates no MetaNote per note.
+		//
+		// BOUNDED SAMPLING: a select-all on the 2.35M spam chart puts
+		// ~45K notes inside this 2 s window. Reading every one through
+		// File.readCmd cost 166 ms PER FRAME (measured). The box only
+		// needs extremes: notes are time-sorted, so the visible slice's
+		// endpoints carry the Y extremes, and a bounded spread of samples
+		// finds the lane/column X extremes (a dense chart shows every
+		// column within a few notes). Cap the reads so the box stays
+		// cheap whatever the chart size.
+		var samplesLeft = 256;
 		var cmd = new MetaNoteCmd();
 		for (r in edits.selected) {
 			var lo = r.lo < loIdx ? loIdx : r.lo;
 			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
 			if (lo > hi)
 				continue;
-			var i = lo;
-			while (i <= hi) {
+			var count = Int64.toInt(hi - lo) + 1;
+			var take = count > samplesLeft ? samplesLeft : count;
+			if (take <= 0)
+				break;
+			var step = take > 1 ? Std.int((count - 1) / (take - 1)) : 0;
+			for (k in 0...take) {
+				// Last sample is the exact end of the slice.
+				var i:Int64 = (k == take - 1) ? hi : lo + step * k;
 				File.readCmd(i, cmd);
 				var si = NoteSystem.clampLane(cmd.lane, strumlines.length);
 				var strumline = strumlines[si];
@@ -925,8 +939,10 @@ class StrumlineNoteInteraction {
 						if (cy + halfH > bMaxY) bMaxY = cy + halfH;
 					}
 				}
-				i++;
 			}
+			samplesLeft -= take;
+			if (samplesLeft <= 0)
+				break;
 		}
 		if (haveBounds)
 			selectionBounds.setBox(bMinX, bMinY, bMaxX, bMaxY);
