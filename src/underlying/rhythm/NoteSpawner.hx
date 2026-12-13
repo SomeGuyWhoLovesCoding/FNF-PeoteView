@@ -103,7 +103,6 @@ class NoteSpawner {
 	function processNotes(pos:Float) {
 		// pos is already latency-corrected noteTime as Int64 from PlayField
 		// No conductor.offset adjustment needed
-		NoteStats.beginFrame();
 
 		// === COUNT EVERY NOTE ===
 		// Every note in the window is drawn — and therefore judged — on its
@@ -136,8 +135,6 @@ class NoteSpawner {
 				break; // no receptors available; nothing can be drawn
 			// Flat feed: no MetaNote allocation in the hot loop.
 			File.readCmd(i, cmd);
-			NoteStats.frameProcessed++;
-			NoteStats.processed++;
 			var lane = cmd.lane;
 			if (lane < 0)
 				lane = 0;
@@ -151,11 +148,7 @@ class NoteSpawner {
 				// render on the head's row. Do NOT move the head, or the
 				// rest of the chain drifts off the head row.
 				cmd.renderPosition = hp;
-				NoteStats.frameGhosted++;
-				NoteStats.ghosted++;
 			} else {
-				NoteStats.frameHeads++;
-				NoteStats.heads++;
 				ghostHeadPos[lane] = cmd.position;
 				ghostHeadType[lane] = cmd.type;
 				ghostHeadDur[lane] = cmd.duration;

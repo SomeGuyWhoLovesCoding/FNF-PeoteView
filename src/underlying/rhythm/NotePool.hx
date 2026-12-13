@@ -138,7 +138,6 @@ class NotePool {
 	 * @return The allocated VirtualNote at the given index.
 	 */
 	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
-		NoteStats.slotCalls++;
 		var slot = Int64.toInt(index);
 		// F7: a backward scroll can walk the window below slotBase —
 		// grow headroom so the local index is never negative.
@@ -153,10 +152,8 @@ class NotePool {
 			obj = virtualNoteSlots[local];
 
 		if (obj == null) {
-			NoteStats.newSlots++;
 			obj = inactiveVirtualNotes.pop();
 			if (obj == null) {
-				NoteStats.newVirtualNotes++;
 				obj = new VirtualNote(0, 0, 0);
 			}
 			obj.onFreeStack = false; // F2: leaving the stack
@@ -426,7 +423,6 @@ class NotePool {
 			NoteSystem.notesBuf.addElement(note);
 		} else {
 			note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
-			NoteStats.newRenderNotes++;
 			note.x = -9999;
 			note.y = -9999;
 			note.initialAlpha = 0;
@@ -463,7 +459,6 @@ class NotePool {
 			NoteSystem.sustainsBuf.addElement(sustain);
 		} else {
 			sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
-			NoteStats.newRenderSustains++;
 			sustain.x = -9999;
 			sustain.y = -9999;
 			NoteSystem.sustainsBuf.addElement(sustain);
@@ -529,10 +524,25 @@ class NotePool {
 	 */
 	static var TRIM_GAP:Int = 384;
 
-	function endFrame() {
+		function endFrame() {
 		if (!frameOpen)
 			return;
 		frameOpen = false;
+
+		// A density collapse (leaving the spam section, a seek to a sparse
+		// part) can leave >100K inactive VirtualNote objects — and their
+		// MetaNote refs — rooted forever in the free stacks. Keep only the
+		// current spawn window plus a small reuse cache.
+		var windowNow = 0;
+		if (parent.noteSpawner != null)
+			windowNow = Int64.toInt(Int64.sub(parent.noteSpawner.top, parent.noteSpawner.bottom));
+		if (windowNow < 0)
+			windowNow = 0;
+		var keepVirtual = windowNow + 1024;
+		while (inactiveVirtualNotes.length > keepVirtual)
+			inactiveVirtualNotes.pop();
+		while (inactiveVirtualSusses.length > keepVirtual)
+			inactiveVirtualSusses.pop();
 
 		// Park the unused tail of the note store off-screen. Only the
 		// fields renderVirtualNotes rewrites unconditionally next frame.

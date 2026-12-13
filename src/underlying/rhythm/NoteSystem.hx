@@ -133,7 +133,6 @@ class NoteSystem {
 
 	function new(parent:PlayField) {
 		this.parent = parent;
-		NoteStats.reset();
 
 		var display = parent.display;
 
@@ -208,9 +207,6 @@ class NoteSystem {
 
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
-
-		// One stats line every 2 s (written to %TEMP%/fopv_note_stats.log).
-		NoteStats.tick(this, pos);
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
@@ -413,8 +409,6 @@ class NoteSystem {
 						continue;
 					}
 
-					if (headVirtual != null)
-						NoteStats.aoGroupEnd(headVirtual, headNote);
 					headVirtual = virtualNote;
 					headRow = row;
 					var handle = typeToHandle[virtualNote.ref.type];
@@ -1213,7 +1207,6 @@ class NoteSystem {
 	function dispose() {
 		// Final stats line before the pool/spawner are dropped.
 		if (notePool != null)
-			NoteStats.log(this, NoteStats.lastPos, "dispose");
 
 		virtualNoteBuffer.clear();
 

@@ -69,11 +69,11 @@ extern class File {
 	/** Writes the live sharded store back out as a .fvc snapshot. */
 	@:native("saveChart") static function saveChart():Bool;
 	@:native("getLength") static function getLength():Int64;
-	/** NoteStats probe: notes in the flat warm caches. */
+	/** Chart-core probe: notes in the flat warm caches. */
 	@:native("getWarmNoteCount") static function getWarmNoteCount():Int64;
-	/** NoteStats probe: notes in live open trees. */
+	/** Chart-core probe: notes in live open trees. */
 	@:native("getOpenNoteCount") static function getOpenNoteCount():Int64;
-	/** NoteStats memory probe: process working set / private bytes in MB. */
+	/** Chart-core memory probe: process working set / private bytes in MB. */
 	@:native("getProcessWorkingSetMB") static function getProcessWorkingSetMB():Float;
 	@:native("getProcessPrivateMB") static function getProcessPrivateMB():Float;
 	@:native("destroyChart") static function destroyChart():Void;

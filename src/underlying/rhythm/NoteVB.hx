@@ -35,6 +35,14 @@ class NoteVB {
 	var touchedSusIdx:Array<Int>;
 	var touchedSusCount:Int;
 
+	// Per-pair "used in the frame being cleared" flags. clear() shrinks
+	// the arrays of pairs that were NOT used, so a dense section's
+	// high-water arrays are freed as soon as the scroll leaves it — the
+	// touched lists alone would keep those arrays alive forever (the
+	// sparse editor section still paid for the spam-time arrays).
+	var touchedNoteFlag:Array<Array<Bool>>;
+	var touchedSusFlag:Array<Array<Bool>>;
+
 	/**
 	 * This array and the one below are not meant to be touched. They are just a small virtual buffer meant to grow continuously if the rendered note count ever reaches above `length`.
 	 * And yes, they are 3 dimensional so they're easy to make note jack optimizations out of.
@@ -67,12 +75,18 @@ class NoteVB {
 
 		noteCap = [];
 		sustainCap = [];
+		touchedNoteFlag = [];
+		touchedSusFlag = [];
 		for (lane in 0...lanes) {
 			noteCap[lane] = [];
 			sustainCap[lane] = [];
+			touchedNoteFlag[lane] = [];
+			touchedSusFlag[lane] = [];
 			for (idx in 0...indexes) {
 				noteCap[lane][idx] = 0;
 				sustainCap[lane][idx] = 0;
+				touchedNoteFlag[lane][idx] = false;
+				touchedSusFlag[lane][idx] = false;
 			}
 		}
 
@@ -105,8 +119,10 @@ class NoteVB {
 			return;
 		var arr = notes[lane][idx];
 		var len = noteLength[lane][idx];
-		if (len == 0)
+		if (len == 0) {
 			registerTouchedNote(lane, idx);
+			touchedNoteFlag[lane][idx] = true;
+		}
 		arr[len] = note;
 		len++;
 		noteLength[lane][idx] = len;
@@ -126,8 +142,10 @@ class NoteVB {
 			return;
 		var arr = sustains[lane][idx];
 		var len = sustainLength[lane][idx];
-		if (len == 0)
+		if (len == 0) {
 			registerTouchedSustain(lane, idx);
+			touchedSusFlag[lane][idx] = true;
+		}
 		arr[len] = sustain;
 		len++;
 		sustainLength[lane][idx] = len;
@@ -171,6 +189,10 @@ class NoteVB {
 			var cap = noteCap[i][j];
 			for (k in 0...cap)
 				arr[k] = null;
+			// The array may be longer than this frame's high-water (an
+			// earlier dense section); drop the excess slots now.
+			if (arr.length > cap)
+				arr.resize(cap);
 			noteCap[i][j] = 0;
 			noteLength[i][j] = 0;
 		}
@@ -183,10 +205,30 @@ class NoteVB {
 			var cap = sustainCap[i][j];
 			for (k in 0...cap)
 				arr[k] = null;
+			if (arr.length > cap)
+				arr.resize(cap);
 			sustainCap[i][j] = 0;
 			sustainLength[i][j] = 0;
 		}
 		touchedSusCount = 0;
+
+		// Free the arrays of pairs that were NOT used in the frame just
+		// cleared. A dense/spam section leaves high-water arrays in its
+		// pairs; after the scroll moves to a sparse section those pairs are
+		// never touched again, so without this they (and the GC's scan of
+		// them) stay allocated forever. The used pairs keep their arrays:
+		// the next frame reuses the same capacity.
+		for (lane in 0...lanes) {
+			var n = notes[lane].length;
+			for (idx in 0...n) {
+				if (!touchedNoteFlag[lane][idx] && notes[lane][idx].length > 0)
+					notes[lane][idx].resize(0);
+				if (!touchedSusFlag[lane][idx] && sustains[lane][idx].length > 0)
+					sustains[lane][idx].resize(0);
+				touchedNoteFlag[lane][idx] = false;
+				touchedSusFlag[lane][idx] = false;
+			}
+		}
 	}
 }
 
