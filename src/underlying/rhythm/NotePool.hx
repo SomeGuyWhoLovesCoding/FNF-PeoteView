@@ -90,7 +90,7 @@ class NotePool {
 	var freeNoteStore:Array<Note> = [];
 	var freeSustainStore:Array<Sustain> = [];
 	static var KEEP_GAP:Int = 64;
-	static var FREE_CACHE:Int = 128;
+	static var FREE_CACHE:Int = 1024;
 	static var GC_TRIM:Int = 2048;
 
 	// F1: true between beginFrame() and endFrame(). endFrame() must run
@@ -415,6 +415,9 @@ class NotePool {
 		var note:Note;
 		if (freeNoteStore.length > 0) {
 			note = freeNoteStore.pop();
+			// The old skin handle may have been disposed; reset against the
+			// default handle first, then let the render loop set the real one.
+			note.setHandle(NoteSystem.typeToHandle[0]);
 			note.reset();
 			note.x = -9999;
 			note.y = -9999;
