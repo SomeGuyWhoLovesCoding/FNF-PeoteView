@@ -1742,10 +1742,14 @@ public:
 	// memory by notes regardless of how the on-disk segments were packed.
 	// The v4 record is 24 B, the quad entry adds a 16 B key, and an open
 	// unit also keeps its 24 B flat read cache: ~64 B per open note.
-	// 256K notes ~= 16 MB worst case — still 3.6x the ~70k-note render
-	// window, while forcing dense charts to stream through the LRU much
-	// sooner than the old 1M cap (which allowed ~64 MB of open notes).
-	static constexpr size_t OPEN_NOTE_BUDGET = 256 * 1024;
+	// 512K notes ~= 32 MB worst case (half the old 1M cap's ~64 MB).
+	// It must hold MORE THAN ONE unit of a dense chart: the 2.36M-note
+	// spam chart packs ~131K notes per segment, and the ~1.6 s render
+	// window can span a segment boundary. A 256K cap held only one such
+	// segment, so every judgement read alternated units and re-decoded
+	// a 131K-note segment — the notes stalled and jumped. 512K holds
+	// 3-4 of those segments while still halving the old worst case.
+	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
