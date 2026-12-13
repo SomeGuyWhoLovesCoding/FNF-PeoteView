@@ -80,6 +80,19 @@ class NotePool {
 	var prevNoteCount:Int = 0;
 	var prevSustainCount:Int = 0;
 
+	// High-water probes and a small reuse cache. A density collapse
+	// trims the store down to the live count + KEEP_GAP; up to
+	// FREE_CACHE removed elements are kept for reuse, the rest are
+	// dropped and collected. This stops the next spam burst from
+	// allocating a whole new element set.
+	var peakNoteStore:Int = 0;
+	var peakSustainStore:Int = 0;
+	var freeNoteStore:Array<Note> = [];
+	var freeSustainStore:Array<Sustain> = [];
+	static var KEEP_GAP:Int = 64;
+	static var FREE_CACHE:Int = 128;
+	static var GC_TRIM:Int = 2048;
+
 	// F1: true between beginFrame() and endFrame(). endFrame() must run
 	// exactly once per beginFrame() EVEN IF a render loop threw midway —
 	// renderNotes() wraps the loops in try/catch and calls endFrame() in
@@ -396,18 +409,30 @@ class NotePool {
 		var slot = noteSlot++;
 		if (slot < noteStore.length)
 			return noteStore[slot];
-		// Grow the store by exactly one: create, add to the buffer ONCE,
-		// park it until this frame's writes position it. F21: the
-		// constructor calls reset(), which applies the idle clip — w/h
-		// are never zeroed here (clip-cache discipline, see endFrame).
-		var note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
-		NoteStats.newRenderNotes++;
-		note.x = -9999;
-		note.y = -9999;
-		note.initialAlpha = 0;
-		note.addedAlpha = 0;
-		NoteSystem.notesBuf.addElement(note);
+		// Grow the store by exactly one. Reuse a trimmed element when the
+		// free cache has one (reset applies the idle clip again), else
+		// create a new element. Park it until this frame's writes.
+		var note:Note;
+		if (freeNoteStore.length > 0) {
+			note = freeNoteStore.pop();
+			note.reset();
+			note.x = -9999;
+			note.y = -9999;
+			note.initialAlpha = 0;
+			note.addedAlpha = 0;
+			NoteSystem.notesBuf.addElement(note);
+		} else {
+			note = new Note(0, 0, 0, 0, NoteSystem.typeToHandle[0]);
+			NoteStats.newRenderNotes++;
+			note.x = -9999;
+			note.y = -9999;
+			note.initialAlpha = 0;
+			note.addedAlpha = 0;
+			NoteSystem.notesBuf.addElement(note);
+		}
 		noteStore.push(note);
+		if (noteStore.length > peakNoteStore)
+			peakNoteStore = noteStore.length;
 		return note;
 	}
 
@@ -423,14 +448,25 @@ class NotePool {
 		if (slot < sustainStore.length)
 			return sustainStore[slot];
 		// F21: only position is parked — w is rewritten by the sustain
-		// render loop, h is clip-derived (changeID's cache), so neither
-		// is zeroed at birth.
-		var sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
-		NoteStats.newRenderSustains++;
-		sustain.x = -9999;
-		sustain.y = -9999;
-		NoteSystem.sustainsBuf.addElement(sustain);
+		// render loop, h is clip-derived (changeID's cache). Reuse a
+		// trimmed element first; the render loop rewrites every field.
+		var sustain:Sustain;
+		if (freeSustainStore.length > 0) {
+			sustain = freeSustainStore.pop();
+			sustain.x = -9999;
+			sustain.y = -9999;
+			sustain.w = 0;
+			NoteSystem.sustainsBuf.addElement(sustain);
+		} else {
+			sustain = new Sustain(-9999, -9999, 0, 0, NoteSystem.typeToHandle[0], 0, 1, 1, 0);
+			NoteStats.newRenderSustains++;
+			sustain.x = -9999;
+			sustain.y = -9999;
+			NoteSystem.sustainsBuf.addElement(sustain);
+		}
 		sustainStore.push(sustain);
+		if (sustainStore.length > peakSustainStore)
+			peakSustainStore = sustainStore.length;
 		return sustain;
 	}
 
@@ -513,13 +549,19 @@ class NotePool {
 		// F22: trim an oversized parked tail out of the buffer. The tail
 		// is physically last, so removing from the TOP of the store
 		// backwards keeps every removal on peote's O(1) no-swap path.
-		// Trim target leaves half the gap as headroom.
+		// Keep only KEEP_GAP above the live count (minimal store); up to
+		// FREE_CACHE elements survive for reuse, the rest are collectable.
+		var removed = 0;
 		if (n - noteSlot > TRIM_GAP) {
-			var keep = noteSlot + Std.int(TRIM_GAP / 2);
+			var keep = noteSlot + KEEP_GAP;
 			var k = n - 1;
 			while (k >= keep) {
-				NoteSystem.notesBuf.removeElement(noteStore[k]);
+				var old = noteStore[k];
+				NoteSystem.notesBuf.removeElement(old);
 				noteStore.pop();
+				if (freeNoteStore.length < FREE_CACHE)
+					freeNoteStore.push(old);
+				removed++;
 				k--;
 			}
 		}
@@ -543,13 +585,25 @@ class NotePool {
 
 		// F22: same trim for sustains.
 		if (m - sustainSlot > TRIM_GAP) {
-			var keepSus = sustainSlot + Std.int(TRIM_GAP / 2);
+			var keepSus = sustainSlot + KEEP_GAP;
 			var k = m - 1;
 			while (k >= keepSus) {
-				NoteSystem.sustainsBuf.removeElement(sustainStore[k]);
+				var oldSus = sustainStore[k];
+				NoteSystem.sustainsBuf.removeElement(oldSus);
 				sustainStore.pop();
+				if (freeSustainStore.length < FREE_CACHE)
+					freeSustainStore.push(oldSus);
+				removed++;
 				k--;
 			}
+		}
+
+		// A density collapse can drop thousands of elements. Collect the
+		// dropped ones now instead of waiting for the next allocation burst.
+		if (removed >= GC_TRIM) {
+#if cpp
+			cpp.vm.Gc.run(false);
+#end
 		}
 	}
 
@@ -572,6 +626,8 @@ class NotePool {
 	function dispose() {
 		noteStore = null;
 		sustainStore = null;
+		freeNoteStore = null;
+		freeSustainStore = null;
 		inactiveVirtualNotes = null;
 		inactiveVirtualSusses = null;
 		virtualNoteSlots = null;
@@ -670,6 +726,10 @@ class NotePool {
 		// (and addElement-ed once each) as the next frames demand them.
 		noteStore = [];
 		sustainStore = [];
+		freeNoteStore = [];
+		freeSustainStore = [];
+		peakNoteStore = 0;
+		peakSustainStore = 0;
 		noteSlot = 0;
 		sustainSlot = 0;
 		prevNoteCount = 0;

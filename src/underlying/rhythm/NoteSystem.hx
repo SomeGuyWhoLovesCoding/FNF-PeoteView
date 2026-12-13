@@ -395,15 +395,22 @@ class NoteSystem {
 						&& virtualNote.ref.lane == headVirtual.ref.lane
 						&& virtualNote.ref.type == headVirtual.ref.type
 						&& virtualNote.ref.duration == headVirtual.ref.duration) {
-						// Fold into the head sprite: accumulate the
-						// occlusion shading and skip this note's own
-						// pooled element entirely.
-						// Alpha is 0..1 (Note.defaultAlpha = 1, defaultMissAlpha = 0.5) —
-						// clamp to the real range, not the old 0..255 leftover.
-						headVirtual.addedAlpha = Math.min(headVirtual.addedAlpha + virtualNote.initialAlpha, 1.0);
+						// Fold into the head sprite: ONE combined alpha, computed
+						// as stacked opacity 1 - (1-a)(1-b). The old code summed
+						// alpha into addedAlpha, so three overlaps clamped at 1.0
+						// and a missed head plus one normal note looked fully
+						// opaque. This keeps the group alpha consistent.
+						var foldA = virtualNote.initialAlpha;
+						if (foldA < 0) foldA = 0; else if (foldA > 1) foldA = 1;
+						var headA = headVirtual.initialAlpha;
+						if (headA < 0) headA = 0; else if (headA > 1) headA = 1;
+						headVirtual.initialAlpha = 1 - (1 - headA) * (1 - foldA);
+						headVirtual.addedAlpha = 0;
 						headVirtual.notesInOne++;
-						if (headNote != null)
-							headNote.addedAlpha = headVirtual.addedAlpha;
+						if (headNote != null) {
+							headNote.initialAlpha = headVirtual.initialAlpha;
+							headNote.addedAlpha = 0;
+						}
 						// A folded note can still be the receptor's
 						// noteToHit (the earliest un-judged note) — its
 						// visual IS the head sprite.

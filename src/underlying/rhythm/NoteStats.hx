@@ -140,8 +140,8 @@ class NoteStats {
 			+ 'processedTotal=${Std.int(processed)} headsTotal=${Std.int(heads)} ghostedTotal=${Std.int(ghosted)} '
 			+ 'frameNotes=${Std.int(frameProcessed)} frameHeads=${Std.int(frameHeads)} frameGhosts=${Std.int(frameGhosted)} ghostPct=${fmt(ghostPct)}% '
 			+ 'slotCalls=${Std.int(slotCalls)} newSlots=${Std.int(newSlots)} newVirtualNotes=${Std.int(newVirtualNotes)} '
-			+ 'renderNotesNew=${Std.int(newRenderNotes)} renderNotesLive=${pool.prevNoteCount} peakRenderNotes=$peakRenderNotes renderNoteStore=${pool.noteStore.length} '
-			+ 'renderSustainsNew=${Std.int(newRenderSustains)} '
+			+ 'renderNotesNew=${Std.int(newRenderNotes)} renderNotesLive=${pool.prevNoteCount} peakRenderNotes=$peakRenderNotes renderNoteStore=${pool.noteStore.length} noteStorePeak=${pool.peakNoteStore} '
+			+ 'renderSustainsNew=${Std.int(newRenderSustains)} sustainStorePeak=${pool.peakSustainStore} freeNotes=${pool.freeNoteStore.length} freeSustains=${pool.freeSustainStore.length} '
 			+ 'noteBufElems=$noteBufElems noteBufBytes=$noteBufBytes sustainBufElems=$sustainBufElems sustainBufBytes=$sustainBufBytes '
 			+ 'chartWarmNotes=$warmNotes chartOpenNotes=$openNotes chartWarmMB=${fmt(chartWarmMB)}MB '
 			+ 'gcUsage=${gcUsageMB()}MB gcCurrent=${gcCurrentMB()}MB gcReserved=${gcReservedMB()}MB';
