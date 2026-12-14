@@ -354,7 +354,7 @@ static void buildGapDict(const PosPlan& plan, std::vector<uint64_t>& dict) {
 	for (size_t i = 0; i < tc; ++i) dict.push_back(top[i].v);
 }
 
-static bool encodePos(const Note* notes, size_t n, int E, PosPlan& plan,
+static bool encodePos(const Note* notes, size_t n, int& E, PosPlan& plan,
 					  std::vector<uint8_t>& out, bool& anyEscape) {
 	chooseScale(notes, n, E, anyEscape, plan);
 	buildGapDict(plan, plan.gapDict);
