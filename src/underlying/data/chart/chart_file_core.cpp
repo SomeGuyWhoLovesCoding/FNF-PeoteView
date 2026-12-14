@@ -3213,8 +3213,10 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		u.judge.insertRun(slot, 1);
-		u.hit.insertRun(slot, 1);
+		// The judge/hit bitsets are left alone on purpose: their size no
+		// longer matches live(), so the next open re-inits them (exactly
+		// what a plain add() does). Shifting them here would need the
+		// "ready" invariant that a closed unit does not carry.
 		u.quadInsertRun(slot, &cn, 1);
 		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
 		u.dirty = true;
