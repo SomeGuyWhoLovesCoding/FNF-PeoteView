@@ -20,19 +20,13 @@
 //   * split at 32769 notes, merge below 8192 notes;
 //   * one flat allocation per open shard, freed on close;
 //   * dirty-shard-only re-encoding on save;
-//   * a 0.03 ms same-lane/type/duration run reader for the note loop,
-//     which finds both the window end and the run end by binary search.
-//
-// The game chart core (chart_file_core.cpp) uses this header for every
-// chart file it writes and for closed-shard RAM images. FVC5 files are
-// still accepted on load for backward compatibility.
+//   * a 0.03 ms same-lane/type/duration run reader for the note loop.
 //
 // SPDX-License-Identifier: MIT
 #ifndef FVC6_H
 #define FVC6_H
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -40,7 +34,6 @@
 #include <cmath>
 #include <memory>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -93,11 +86,6 @@ static inline Note makeNote(double pos, double dur, uint32_t idx, uint32_t type,
 }
 static inline uint64_t bitsOf(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 static inline double doubleOf(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
-// Clamp a stored lane the way the game does (`laneCount == 0` = raw lane).
-static inline uint32_t clampLaneOf(uint32_t lane, uint32_t laneCount) {
-	if (laneCount == 0) return lane;
-	return lane >= laneCount ? laneCount - 1 : lane;
-}
 
 static inline uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 	for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
@@ -285,49 +273,6 @@ static inline int bitsFor(uint32_t v) {
 	int b = 0;
 	while (v) { ++b; v >>= 1; }
 	return b ? b : 1;
-}
-
-// ============================================================
-// Whole-file validation
-//
-// Validates a complete FVC6 image and exposes its directory. The
-// directory pointer refers into `data`; the caller keeps the buffer
-// alive. `Store::load`, the game chart core, and the unit-image reader
-// all use this one check.
-// ============================================================
-struct ParsedFile {
-	FileHeader hdr{};
-	const DirEntry* dir = nullptr;
-	bool ok = false;
-};
-
-static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) {
-	out = ParsedFile();
-	if (!data || size < sizeof(FileHeader)) return false;
-	FileHeader h;
-	std::memcpy(&h, data, sizeof(h));
-	if (std::memcmp(h.magic, "FVC6", 4) != 0 || h.ver != 1 || h.headerBytes != sizeof(FileHeader)) return false;
-	if (h.shardNotes != kShardNotes) return false;
-	if (h.dirOffset != sizeof(FileHeader)) return false;
-	const uint64_t dirBytes = (uint64_t)h.shardCount * sizeof(DirEntry);
-	if (h.dirOffset + dirBytes > size || h.dataOffset != h.dirOffset + dirBytes) return false;
-	if (h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
-	const DirEntry* dir = reinterpret_cast<const DirEntry*>(data + h.dirOffset);
-	uint64_t sum = 0;
-	uint64_t prevFirst = 0;
-	for (uint32_t i = 0; i < h.shardCount; ++i) {
-		if (dir[i].noteCount == 0 || dir[i].noteCount > kShardNotes) return false;
-		if (dir[i].compressedBytes < sizeof(ShardHeader)) return false;
-		if (dir[i].dataOffset < h.dataOffset || dir[i].dataOffset + dir[i].compressedBytes > h.fileBytes) return false;
-		if (i > 0 && dir[i].firstPosBits < prevFirst) return false;
-		prevFirst = dir[i].firstPosBits;
-		sum += dir[i].noteCount;
-	}
-	if (sum != h.noteCount) return false;
-	out.hdr = h;
-	out.dir = dir;
-	out.ok = true;
-	return true;
 }
 
 // ============================================================
@@ -1050,82 +995,6 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (h.constType & 0xFFFFFFu) << 8;
 	} else if (!decodePlaneInto(ts, h.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
 							   sizeof(Note), 8, 0xFFFFFF00u)) return false;
-			return true;
-	}
-
-// ============================================================
-// Whole-file encode: sorted notes -> complete FVC6 file image.
-// Every kShardNotes notes is one independent shard, so the shard blobs
-// encode in parallel when threads > 1 (shard 0 never needs shard 1).
-// ============================================================
-static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 1) {
-	for (size_t i = 1; i < n; ++i)
-		if (notes[i].pos < notes[i - 1].pos) return false;
-	const size_t shardCount = n == 0 ? 0 : (n + kShardNotes - 1) / kShardNotes;
-	const uint64_t dirBytes = (uint64_t)shardCount * sizeof(DirEntry);
-	std::vector<std::vector<uint8_t>> blobs(shardCount);
-	std::atomic<size_t> next{ 0 };
-	auto work = [&]() {
-		for (;;) {
-			const size_t s = next.fetch_add(1);
-			if (s >= shardCount) break;
-			const size_t beg = s * (size_t)kShardNotes;
-			const size_t take = std::min<size_t>(kShardNotes, n - beg);
-			blobs[s] = encodeShard(notes + beg, take);
-		}
-	};
-	const int T = threads > 1 ? threads : 1;
-	if (T <= 1 || shardCount <= 1) {
-		work();
-	} else {
-		std::vector<std::thread> ts;
-		const int spawn = (int)std::min<size_t>((size_t)T - 1, shardCount - 1);
-		try { ts.reserve((size_t)spawn); } catch (...) {}
-		for (int t = 0; t < spawn; ++t) {
-			try { ts.emplace_back(work); } catch (...) { break; }
-		}
-		work();
-		for (std::thread& th : ts) th.join();
-	}
-	std::vector<DirEntry> dir(shardCount);
-	uint64_t off = sizeof(FileHeader) + dirBytes;
-	uint64_t bodyHash = 0xcbf29ce484222325ull;
-	for (size_t s = 0; s < shardCount; ++s) {
-		if (blobs[s].empty() || blobs[s].size() > 0xFFFFFFFFull) return false;
-		const size_t beg = s * (size_t)kShardNotes;
-		const size_t take = std::min<size_t>(kShardNotes, n - beg);
-		DirEntry e{};
-		e.firstPosBits = bitsOf(notes[beg].pos);
-		e.lastPosBits = bitsOf(notes[beg + take - 1].pos);
-		e.dataOffset = off;
-		e.compressedBytes = (uint32_t)blobs[s].size();
-		e.noteCount = (uint32_t)take;
-		ShardHeader h{};
-		std::memcpy(&h, blobs[s].data(), sizeof(h));
-		e.checksum = h.payloadHash;
-		off += blobs[s].size();
-		bodyHash = fnv1a(blobs[s].data(), blobs[s].size(), bodyHash);
-		dir[s] = e;
-	}
-	FileHeader fh{};
-	std::memcpy(fh.magic, "FVC6", 4);
-	fh.ver = 1;
-	fh.headerBytes = sizeof(FileHeader);
-	fh.shardNotes = kShardNotes;
-	fh.shardCount = (uint32_t)shardCount;
-	fh.noteCount = n;
-	fh.dirOffset = sizeof(FileHeader);
-	fh.dataOffset = sizeof(FileHeader) + dirBytes;
-	fh.fileBytes = off;
-	fh.bodyHash = bodyHash;
-	out.resize((size_t)off);
-	std::memcpy(out.data(), &fh, sizeof(fh));
-	if (dirBytes) std::memcpy(out.data() + fh.dirOffset, dir.data(), (size_t)dirBytes);
-	size_t at = (size_t)fh.dataOffset;
-	for (size_t s = 0; s < shardCount; ++s) {
-		std::memcpy(out.data() + at, blobs[s].data(), blobs[s].size());
-		at += blobs[s].size();
-	}
 	return true;
 }
 
@@ -1250,12 +1119,33 @@ public:
 		clear();
 		path_ = path;
 		if (!map_.open(path)) return false;
-		ParsedFile pf;
-		if (!parseFile(map_.data(), map_.size(), pf)) { map_.close(); return false; }
-		FileHeader h = pf.hdr;
+		if (map_.size() < sizeof(FileHeader)) { map_.close(); return false; }
+		FileHeader h;
+		std::memcpy(&h, map_.data(), sizeof(h));
+		if (std::memcmp(h.magic, "FVC6", 4) != 0 || h.ver != 1 || h.headerBytes != sizeof(FileHeader)) {
+			map_.close();
+			return false;
+		}
+		if (h.shardNotes != kShardNotes) { map_.close(); return false; }
+		if (h.dirOffset != sizeof(FileHeader)) { map_.close(); return false; }
+		const uint64_t dirBytes = (uint64_t)h.shardCount * sizeof(DirEntry);
+		if (h.dirOffset + dirBytes > map_.size() || h.dataOffset != h.dirOffset + dirBytes) { map_.close(); return false; }
+		if (h.dataOffset > h.fileBytes || h.fileBytes != map_.size()) { map_.close(); return false; }
 		notes_ = h.noteCount;
 
-		const DirEntry* dir = pf.dir;
+		const DirEntry* dir = reinterpret_cast<const DirEntry*>(map_.data() + h.dirOffset);
+		uint64_t sum = 0;
+		uint64_t prevFirst = 0;
+		for (uint32_t i = 0; i < h.shardCount; ++i) {
+			if (dir[i].noteCount == 0 || dir[i].noteCount > kShardNotes) { map_.close(); return false; }
+			if (dir[i].compressedBytes < sizeof(ShardHeader)) { map_.close(); return false; }
+			if (dir[i].dataOffset < h.dataOffset || dir[i].dataOffset + dir[i].compressedBytes > h.fileBytes) { map_.close(); return false; }
+			if (i > 0 && dir[i].firstPosBits < prevFirst) { map_.close(); return false; }
+			prevFirst = dir[i].firstPosBits;
+			sum += dir[i].noteCount;
+		}
+		if (sum != h.noteCount) { map_.close(); return false; }
+
 		blocks_.clear();
 		blockFw_.clear();
 		for (uint32_t i = 0; i < h.shardCount; ++i) {
@@ -1559,65 +1449,28 @@ public:
 	// (inclusive) belong to the same lane/type/duration run and are within
 	// `window` seconds of the head. The caller advances its loop index by
 	// the returned count. Only the shard holding `id` is decoded.
-	//
-	// BINARY SEARCH, not a walk:
-	//   1. Binary search the shard's sorted positions for the last note
-	//      within `head.pos + window` (the window end).
-	//   2. Binary search the same-field predicate inside that range for
-	//      the run end.
-	// The field predicate is monotone only while equal-time notes keep the
-	// head's fields; a tight verification pass over the candidate prefix
-	// keeps the answer exact when lanes interleave at equal positions, so
-	// no note is ever folded into another lane's run. On a uniform shard
-	// (the spam case the skip exists for) the binary search alone answers.
-	size_t readRun(int64_t id, double window, Note& head, uint32_t laneCount = 0) {
+	size_t readRun(int64_t id, double window, Note& head) {
 		size_t bi, si, local;
 		if (!locateId(id, bi, si, local)) return 0;
 		if (!ensureOpen(bi, si)) return 0;
 		Shard& s = blocks_[bi].shards[si];
-		const Note* notes = s.notes.data();
-		const size_t count = s.count;
-		head = notes[local];
-		const double headPos = head.pos;
-		const uint32_t headLane = clampLaneOf(laneOf(head), laneCount);
-		const uint32_t headType = typeOf(head);
-		const uint64_t headDur = bitsOf(head.dur);
-		// 1) window end: first index with pos - head.pos > window.
-		//    Positions are sorted, so this predicate is monotone.
-		size_t lo = local, hi = count;
-		while (lo < hi) {
-			const size_t mid = lo + (hi - lo) / 2;
-			if (notes[mid].pos - headPos > window) hi = mid;
-			else lo = mid + 1;
-		}
-		const size_t winEnd = lo;
-		auto matches = [&](size_t i) {
-			const Note& m = notes[i];
-			return bitsOf(m.dur) == headDur && typeOf(m) == headType
-				&& clampLaneOf(laneOf(m), laneCount) == headLane;
-		};
+		head = s.notes[local];
+		const uint32_t lane = laneOf(head);
+		const uint32_t type = typeOf(head);
+		const uint64_t dur = bitsOf(head.dur);
 		size_t run = 1;
-		if (winEnd > local + 1) {
-			// 2) field boundary: binary search [local+1, winEnd) for the
-			//    first note that differs (a = last matching probe, b = the
-			//    exclusive candidate end).
-			size_t a = local, b = winEnd;
-			while (a + 1 < b) {
-				const size_t mid = a + (b - a) / 2;
-				if (matches(mid)) a = mid;
-				else b = mid;
-			}
-			// Exact check of the candidate prefix (monotone or not).
-			size_t k = local + 1;
-			while (k < b && matches(k)) ++k;
-			run = k - local;
+		while (local + run < s.count) {
+			const Note& n = s.notes[local + run];
+			if (n.pos - head.pos > window) break;
+			if (laneOf(n) != lane || typeOf(n) != type || bitsOf(n.dur) != dur) break;
+			++run;
 		}
 		touch(s);
 		evict(bi, si);
 		return run;
 	}
 	// Overload matching the game's default skip window.
-	size_t readRun(int64_t id, Note& head) { return readRun(id, kSkipSeconds, head, 0); }
+	size_t readRun(int64_t id, Note& head) { return readRun(id, kSkipSeconds, head); }
 
 	bool flushDirty() {
 		for (size_t bi = 0; bi < blocks_.size(); ++bi)
