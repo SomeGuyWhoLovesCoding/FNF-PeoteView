@@ -389,6 +389,16 @@ static inline int64_t fvc5_pos_to_k(double pos, int E) {
 static inline double fvc5_k_to_pos(int64_t k, int E) {
     return (double)k * std::ldexp(1.0, -E);
 }
+// Hot loops hoist the power of two: pos * 2^E is one multiply and the
+// result is bit-identical to the per-call ldexp form.
+static inline int64_t fvc5_kof(double pos, double scale) {
+    return (int64_t)std::llround(pos * scale);
+}
+static inline double fvc5_posOf(int64_t k, double invScale) {
+    return (double)k * invScale;
+}
+// Reused by every segment encode on this thread (no per-segment alloc).
+static thread_local std::vector<uint32_t> fvc5_kidScratch;
 static inline bool fvc5_scale_exact(const std::vector<ChartNote>& notes, int E) {
     for (const ChartNote& n : notes)
         if (fvc5_k_to_pos(fvc5_pos_to_k(n.pos, E), E) != n.pos) return false;
@@ -1186,6 +1196,7 @@ struct Fvc5File {
 
 	static std::vector<uint8_t> encode(const std::vector<SegIn>& segs,
 		int scaleExp, uint64_t& outNoteCount) {
+		const double scale = std::ldexp(1.0, scaleExp);
 		// 1) kind table (full 64-bit words) over the whole chart
 		std::vector<uint64_t> kinds;
 		std::unordered_map<uint64_t, uint32_t> kid;
@@ -1212,7 +1223,7 @@ struct Fvc5File {
 			int64_t prevK = 0;
 			bool first = true;
 			for (const SegIn& s : segs) for (const ChartNote& n : s.notes) {
-				const int64_t k = fvc5_pos_to_k(n.pos, scaleExp);
+				const int64_t k = fvc5_kof(n.pos, scale);
 				if (first) { prevK = k; first = false; continue; }
 				const uint64_t d = (uint64_t)(k > prevK ? k - prevK : prevK - k);
 				if (d) gridG = gridG ? gcd(gridG, d) : d;
@@ -1223,7 +1234,7 @@ struct Fvc5File {
 			gridR = 0;
 			for (const SegIn& s : segs) {
 				if (!s.notes.empty()) {
-					gridR = fvc5_pos_to_k(s.notes.front().pos, scaleExp) % (int64_t)gridG;
+					gridR = fvc5_kof(s.notes.front().pos, scale) % (int64_t)gridG;
 					break;
 				}
 			}
@@ -1237,9 +1248,9 @@ struct Fvc5File {
 		{
 			int64_t pos = 0;
 			for (const SegIn& s : segs) {
-				pos = s.notes.empty() ? s.startK : fvc5_pos_to_k(s.notes.front().pos, scaleExp);
+				pos = s.notes.empty() ? s.startK : fvc5_kof(s.notes.front().pos, scale);
 				pos = (pos - gridR) / (int64_t)gridG;   // grid coords
-				encodeSegRows(tr, s.notes, scaleExp, pos, gridG, gridR);
+				encodeSegRows(tr, s.notes, scale, pos, gridG, gridR);
 			}
 		}
 		// 3) per-segment images with the trained state, encoded in parallel
@@ -1254,15 +1265,15 @@ struct Fvc5File {
 			c.rc.encInit(img);
 			// first K anchor (grid coords): (k - r) / G
 			const int64_t firstK = segs[si].notes.empty() ? segs[si].startK
-				: fvc5_pos_to_k(segs[si].notes.front().pos, scaleExp);
+				: fvc5_kof(segs[si].notes.front().pos, scale);
 			fvc5_puti(img, (firstK - gridR) / (int64_t)gridG);
 			int64_t pos = (firstK - gridR) / (int64_t)gridG;
-			encodeSegRows(c, segs[si].notes, scaleExp, pos, gridG, gridR);
+			encodeSegRows(c, segs[si].notes, scale, pos, gridG, gridR);
 			c.rc.encFlush();
 			// 8-byte hash of the segment's notes (pos as k, dur as exact bits)
 			uint64_t h = 0xcbf29ce484222325ull;
 			for (const ChartNote& n : segs[si].notes) {
-				h ^= fvc5_noteHash(n, scaleExp);
+				h ^= fvc5_noteHash(n, scale);
 				h *= 0x100000001b3ull;
 			}
 			for (int i = 0; i < 8; ++i) img.push_back((uint8_t)(h >> (8 * i)));
@@ -1337,32 +1348,46 @@ struct Fvc5File {
 	// ---- row encoding of one segment (shared by train & final) ----
 	// pos is in GRID coordinates: k' = (k - gridR) / gridG.
 	static void encodeSegRows(Fvc5RowCoder& c, const std::vector<ChartNote>& notes,
-		int scaleExp, int64_t& pos, uint64_t gridG, int64_t gridR) {
+		double scale, int64_t& pos, uint64_t gridG, int64_t gridR) {
 		const size_t n = notes.size();
-		// kid lookup for this note range (kind word -> id in c.kinds)
-		std::vector<uint32_t> kid(n);
-		std::unordered_map<uint64_t, uint32_t> kindMap;
-		for (size_t q = 0; q < c.kinds.size(); ++q) kindMap.emplace(c.kinds[q], (uint32_t)q);
-		for (size_t q = 0; q < n; ++q)
-			kid[q] = kindMap.at(chart_kindOf(notes[q]));
+		// kid lookup for this note range: c.kinds is sorted, so the id IS the
+		// index. One binary search per kind CHANGE (a one-entry cache; charts
+		// run long stretches of one kind) replaces the per-segment hash map.
+		std::vector<uint32_t>& kid = fvc5_kidScratch;
+		kid.resize(n);
+		{
+			const std::vector<uint64_t>& ks = c.kinds;
+			uint64_t lastKw = ~0ull;
+			uint32_t lastId = 0;
+			for (size_t q = 0; q < n; ++q) {
+				const uint64_t kw = chart_kindOf(notes[q]);
+				if (kw != lastKw) {
+					lastKw = kw;
+					lastId = (uint32_t)(std::lower_bound(ks.begin(), ks.end(), kw) - ks.begin());
+				}
+				kid[q] = lastId;
+			}
+		}
+		const int64_t g = (int64_t)gridG;
 		size_t i = 0;
 		while (i < n) {
-			size_t j = i;
-			const int64_t k = (fvc5_pos_to_k(notes[i].pos, scaleExp) - gridR) / (int64_t)gridG;
-			while (j < n && (fvc5_pos_to_k(notes[j].pos, scaleExp) - gridR) / (int64_t)gridG == k
-				&& (j - i) < 255) ++j;
+			// One position conversion per note: the raw k decides the row, so
+			// the grid divide happens once per row instead of once per note.
+			const int64_t kRaw = fvc5_kof(notes[i].pos, scale);
+			const int64_t k = (kRaw - gridR) / g;
+			size_t j = i + 1;
+			while (j < n && (j - i) < 255 && fvc5_kof(notes[j].pos, scale) == kRaw) ++j;
 			const int64_t gap = k - pos;
 			pos = k;
-			const uint32_t count = (uint32_t)(j - i);
-			fvc5_encodeRow(c, gap, count, notes.data(), i, j, kid);
+			fvc5_encodeRow(c, gap, (uint32_t)(j - i), notes.data(), i, j, kid);
 			i = j;
 		}
 	}
 
 	// hash of one note (position as k; duration as exact bits; kind word)
-	static uint64_t fvc5_noteHash(const ChartNote& n, int scaleExp) {
+	static uint64_t fvc5_noteHash(const ChartNote& n, double scale) {
 		uint64_t h = 0xcbf29ce484222325ull;
-		const int64_t k = fvc5_pos_to_k(n.pos, scaleExp);
+		const int64_t k = fvc5_kof(n.pos, scale);
 		const uint64_t db = fvc5_dbits(n.dur);
 		const uint64_t kw = chart_kindOf(n);
 		uint8_t b[24];
@@ -1389,6 +1414,7 @@ struct Fvc5Decoder {
 	std::vector<uint64_t> kinds;
 	std::vector<double> durDict;
 	int scaleExp = 0;
+	double scale = 1.0, invScale = 1.0;
 	uint64_t wantHash = 0;
 	uint64_t runningHash = 0xcbf29ce484222325ull;
 	uint64_t noteCount = 0, taken = 0;
@@ -1405,6 +1431,8 @@ struct Fvc5Decoder {
 		uint64_t noteCount_, uint64_t gridG_, int64_t gridR_) {
 		gridG = gridG_; gridR = gridR_;
 		scaleExp = scaleExp_;
+		scale = std::ldexp(1.0, scaleExp_);
+		invScale = std::ldexp(1.0, -scaleExp_);
 		kinds = kinds_;
 		durDict = durDict_;
 		noteCount = noteCount_;
@@ -1463,14 +1491,14 @@ struct Fvc5Decoder {
 					if (id >= kinds.size()) { ok = false; return false; }
 					const uint64_t du = c.rowDurs[prBeg + m];   // exact duration bits
 					ChartNote nn;
-					nn.pos = fvc5_k_to_pos((int64_t)pos * (int64_t)gridG + gridR, scaleExp);
+					nn.pos = fvc5_posOf((int64_t)pos * (int64_t)gridG + gridR, invScale);
 					nn.dur = fvc5_dbits(du);
 					const uint64_t kw = kinds[id];
 					nn.idx = (uint32_t)(kw >> 32);
 					nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
 					pend.push_back(nn);
 					// hash
-					runningHash ^= Fvc5File::fvc5_noteHash(nn, scaleExp);
+					runningHash ^= Fvc5File::fvc5_noteHash(nn, scale);
 					runningHash *= 0x100000001b3ull;
 					// dynamic state
 					if (c.M.kindCount > 1) { c.prevKind2 = c.prevKind; c.prevKind = id; }
@@ -1556,13 +1584,13 @@ struct Fvc5Decoder {
 		}
 		for (uint32_t m = 0; m < count; ++m) {
 			ChartNote nn;
-			nn.pos = fvc5_k_to_pos((int64_t)pos * (int64_t)gridG + gridR, scaleExp);
+			nn.pos = fvc5_posOf((int64_t)pos * (int64_t)gridG + gridR, invScale);
 			nn.dur = fvc5_dbits(decDurBits[m]);
 			const uint64_t kw = kinds[decIds[m]];
 			nn.idx = (uint32_t)(kw >> 32);
 			nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
 			pend.push_back(nn);
-			runningHash ^= Fvc5File::fvc5_noteHash(nn, scaleExp);
+			runningHash ^= Fvc5File::fvc5_noteHash(nn, scale);
 			runningHash *= 0x100000001b3ull;
 		}
 		for (uint32_t m = 0; m < count; ++m) {
@@ -1605,6 +1633,7 @@ struct Fvc5Parsed {
 	std::vector<Dir> dir;
 	const uint8_t* images = nullptr;
 	const uint8_t* imagesEnd = nullptr;
+	std::vector<uint64_t> imgOff;   // prefix sums of Dir::bytes (one scan at load)
 	bool ok = false;
 };
 
@@ -1686,6 +1715,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 		uint64_t nseg = 0;
 		dp = fvc5_getu(dp, dend, nseg);
 		if (!dp || nseg != P.hdr.segCount) return false;
+		P.dir.reserve((size_t)nseg);
 		int64_t prevStart = 0;
 		for (uint64_t i = 0; i < nseg; ++i) {
 			int64_t dStart = 0;
@@ -1733,6 +1763,9 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	p += P.hdr.dirBytes;
 	P.images = p;
 	P.imagesEnd = end;
+	P.imgOff.resize(P.dir.size() + 1);
+	P.imgOff[0] = 0;
+	for (size_t i = 0; i < P.dir.size(); ++i) P.imgOff[i + 1] = P.imgOff[i] + P.dir[i].bytes;
 	uint64_t sum = 0;
 	for (auto& d : P.dir) sum += d.notes;
 	P.ok = (sum == P.noteCount);
@@ -1744,8 +1777,7 @@ static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote
 	if (si >= P.dir.size()) return false;
 	const auto& d = P.dir[si];
 	const uint8_t* ip = P.images;
-	uint64_t off = 0;
-	for (size_t q = 0; q < si; ++q) off += P.dir[q].bytes;
+	const uint64_t off = P.imgOff[si];
 	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
 	ip += off;
 	Fvc5Decoder dec;
@@ -1780,8 +1812,7 @@ static bool fvc5_firstNote(const Fvc5Parsed& P, size_t si, ChartNote& out) {
 	if (si >= P.dir.size()) return false;
 	const auto& d = P.dir[si];
 	const uint8_t* ip = P.images;
-	uint64_t off = 0;
-	for (size_t q = 0; q < si; ++q) off += P.dir[q].bytes;
+	const uint64_t off = P.imgOff[si];
 	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
 	ip += off;
 	Fvc5Decoder dec;
@@ -1865,17 +1896,25 @@ struct ChartUnitImageHeader {
 #pragma pack(pop)
 static_assert(sizeof(ChartUnitImageHeader) == 20, "unit image header is 20 bytes (64-bit count)");
 
+// FNV over the 24-byte records, one 64-bit word per mix. CU24 images live in
+// RAM only (they are re-encoded on close), so the formula is free to change;
+// encode and decode share it.
+static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (size_t i = 0; i < count; ++i) {
+		uint64_t w[3];
+		std::memcpy(w, &n[i], sizeof(w));
+		for (int k = 0; k < 3; ++k) { h ^= w[k]; h *= 0x100000001b3ull; }
+	}
+	return h;
+}
+
 static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
 	ChartUnitImageHeader h{};
 	std::memcpy(h.magic, "CU24", 4);
 	h.noteCount = (uint64_t)notes.size();
-	uint64_t hv = 0xcbf29ce484222325ull;
-	for (const ChartNote& n : notes) {
-		const uint8_t* b = reinterpret_cast<const uint8_t*>(&n);
-		for (size_t k = 0; k < sizeof(ChartNote); ++k) { hv ^= b[k]; hv *= 0x100000001b3ull; }
-	}
-	h.hash = hv;
+	h.hash = chart_records_hash(notes.data(), notes.size());
 	out.reserve(sizeof(h) + notes.size() * sizeof(ChartNote));
 	out.insert(out.end(), reinterpret_cast<const uint8_t*>(&h),
 		reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
@@ -1893,12 +1932,8 @@ static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vecto
 	if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
 	const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
 	if ((uint64_t)n != h.noteCount) return false;
-	uint64_t hv = 0xcbf29ce484222325ull;
 	const uint8_t* raw = data + sizeof(h);
-	for (size_t i = 0; i < n; ++i) {
-		for (size_t k = 0; k < sizeof(ChartNote); ++k) { hv ^= raw[i * sizeof(ChartNote) + k]; hv *= 0x100000001b3ull; }
-	}
-	if (hv != h.hash) return false;
+	if (chart_records_hash(reinterpret_cast<const ChartNote*>(raw), n) != h.hash) return false;
 	out.resize(n);
 	if (n) std::memcpy(out.data(), raw, n * sizeof(ChartNote));
 	return true;
@@ -3365,13 +3400,14 @@ public:
 			if (v > maxAbs) maxAbs = v;
 		}
 		const int E = fvc5_pick_scale_collected(segs, maxAbs);
+		const double scaleE = std::ldexp(1.0, E);
 		{
 			auto gcd = [](uint64_t a, uint64_t b) { while (b) { const uint64_t t = a % b; a = b; b = t; } return a; };
 			uint64_t G = 0;
 			int64_t prev = 0;
 			bool first = true;
 			for (const Fvc5File::SegIn& s : segs) for (const ChartNote& n : s.notes) {
-				const int64_t k = fvc5_pos_to_k(n.pos, E);
+				const int64_t k = fvc5_kof(n.pos, scaleE);
 				if (first) { prev = k; first = false; continue; }
 				const uint64_t d = (uint64_t)(k > prev ? k - prev : prev - k);
 				if (d) G = G ? gcd(G, d) : d;
@@ -3383,7 +3419,7 @@ public:
 			CHART_GRID_R = 0;
 			for (const Fvc5File::SegIn& s : segs) {
 				if (!s.notes.empty()) {
-					CHART_GRID_R = fvc5_pos_to_k(s.notes.front().pos, E) % (int64_t)G;
+					CHART_GRID_R = fvc5_kof(s.notes.front().pos, scaleE) % (int64_t)G;
 					break;
 				}
 			}
