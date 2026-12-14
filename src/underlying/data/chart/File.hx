@@ -48,6 +48,7 @@ extern class File {
 		return _getNoteFieldsPos();
 	}
 	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
+	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
 	 *   position: seconds (float64 — the exact double is stored on the note)
@@ -296,6 +297,11 @@ class File {
 
 	@:hlNative("chart_file", "insertNote")
 	public static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void {}
+
+	@:hlNative("chart_file", "insertNoteAtId")
+	public static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {
+		return 0;
+	}
 
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.

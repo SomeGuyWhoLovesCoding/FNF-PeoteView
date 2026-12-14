@@ -104,13 +104,16 @@ class EditCmd {
 	var addedRanges:Array<SelRange> = null;
 	/** Native removal-snapshot id for a kind-1 delete/cut (-1 = none / single-note path). */
 	var snapshotId:Int = -1;
+	/** The exact id a single-note add/remove/replace wrote, so undo/redo can restore it in the same slot. */
+	var ids:Array<Int64> = null;
 
-	function new(kind:Int, befores:Array<EditNoteData>, afters:Array<EditNoteData>, addedRanges:Array<SelRange> = null, snapshotId:Int = -1) {
+	function new(kind:Int, befores:Array<EditNoteData>, afters:Array<EditNoteData>, addedRanges:Array<SelRange> = null, snapshotId:Int = -1, ids:Array<Int64> = null) {
 		this.kind = kind;
 		this.befores = befores;
 		this.afters = afters;
 		this.addedRanges = addedRanges;
 		this.snapshotId = snapshotId;
+		this.ids = ids;
 	}
 }
 
@@ -518,7 +521,9 @@ class EditorEditSystem {
 		if (ranges.length == 0)
 			return -1;
 		remapForInsertSpan(ranges);
-		pushCmd(new EditCmd(0, null, [readNoteData(ranges[0].lo)], ranges));
+		// The exact id is recorded: redo re-inserts the note on the SAME id
+		// instead of appending it after the ties at its position.
+		pushCmd(new EditCmd(0, null, [readNoteData(ranges[0].lo)], ranges, -1, [ranges[0].lo]));
 		return ranges[0].lo;
 	}
 
@@ -532,7 +537,8 @@ class EditorEditSystem {
 			return false;
 		var data = readNoteData(id);
 		bulkRemoveRanges([new SelRange(id, id)]);
-		pushCmd(new EditCmd(1, [data], null));
+		// The removed id is recorded: undo puts the note back on that id.
+		pushCmd(new EditCmd(1, [data], null, null, -1, [id]));
 		return true;
 	}
 
@@ -570,14 +576,15 @@ class EditorEditSystem {
 		var wasSelected = isSelected(oldId);
 		File.removeNote(oldId);
 		remapForRemove(oldId);
-		var ranges = bulkAdd([new EditNoteData(position, duration, index, type, lane)]);
-		if (ranges.length == 0)
+		// The replacement takes the REMOVED note's id (not the end of the
+		// tie group), so no id after it moves and every recorded range stays
+		// valid for the rest of the history.
+		var newId = silentInsertAt(oldId, new EditNoteData(position, duration, index, type, lane));
+		if (newId < 0)
 			return -1;
-		remapForInsertSpan(ranges);
-		var newId = ranges[0].lo;
 		if (wasSelected && !isSelected(newId))
 			insertId(newId);
-		pushCmd(new EditCmd(2, [before], [readNoteData(newId)]));
+		pushCmd(new EditCmd(2, [before], [readNoteData(newId)], null, -1, [newId]));
 		return newId;
 	}
 
@@ -871,23 +878,38 @@ class EditorEditSystem {
 		var cmd = undoStack.pop();
 		switch (cmd.kind) {
 			case 0: // undo adds → remove EXACTLY the recorded added ranges
-				var ranges = cmd.addedRanges;
-				cmd.addedRanges = null; // the added notes are about to be gone
-				if (ranges != null && ranges.length > 0)
-					bulkRemoveRanges(ranges);
-			case 1: // undo removes → put them back (ONE native re-add), selected again
+				var added0 = cmd.addedRanges;
+				// A command only moves to the redo stack when the chart really
+				// changed: a stale range would record a lie and the next redo
+				// would then alter the chart for good.
+				if (added0 == null || added0.length == 0 || bulkRemoveRanges(added0) <= 0) {
+					undoStack.push(cmd);
+					return;
+				}
+				cmd.addedRanges = null; // the added notes are now gone
+			case 1: // undo removes → put them back on their EXACT ids, selected again
 				var ranges:Array<SelRange>;
 				if (cmd.snapshotId >= 0) {
-					// The compact native snapshot holds the removed notes;
-					// ONE addNotes commit puts them back at their exact
-					// absolute positions.
+					// The native snapshot holds the removed notes AND their ids;
+					// the replay inserts each one back in its own slot.
 					if (File.replayRemovalSnapshot(cmd.snapshotId) <= 0) {
-						redoStack.push(cmd);
+						undoStack.push(cmd);
 						return;
 					}
 					ranges = readAddedRanges();
+				} else if (cmd.ids != null && cmd.ids.length > 0) {
+					var backId = silentInsertAt(cmd.ids[0], cmd.befores[0]);
+					if (backId < 0) {
+						undoStack.push(cmd);
+						return;
+					}
+					ranges = [new SelRange(backId, backId)];
 				} else {
 					ranges = bulkAdd(cmd.befores);
+					if (ranges.length == 0) {
+						undoStack.push(cmd);
+						return;
+					}
 				}
 				cmd.addedRanges = ranges; // exact while they exist — the redo input
 				remapForInsertSpan(ranges);
@@ -896,25 +918,49 @@ class EditorEditSystem {
 				// Int64s here).
 				selectRanges(ranges);
 			case 3: // undo a mirror → MIRROR THE NOTES BACK: the same replay
-				var axis = cmd.befores[0];
-				mirrorCommit(cmd.addedRanges != null ? cmd.addedRanges : [], axis.index, axis.lane);
-			case 4: // undo a shift → SHIFT BY THE INVERSE DELTA on the same ranges
-				var d = cmd.befores[0];
-				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
-					Std.int(-d.duration), -d.index, d.type, d.lane);
-			case 5: // undo a native paste → remove EXACTLY the recorded added ranges
-				var ranges = cmd.addedRanges;
-				cmd.addedRanges = null;
-				if (ranges != null && ranges.length > 0)
-					bulkRemoveRanges(ranges);
-			default: // undo a replace → remove the replacement, restore the original
-				var curId = findNoteByData(cmd.afters[0]);
-				var wasSelected = curId >= 0 && isSelected(curId);
-				if (removeNoteByData(cmd.afters[0])) {
-					var id = silentAdd(cmd.befores[0]);
-					if (wasSelected && id >= 0 && !isSelected(id))
-						insertId(id);
+				var spans3 = cmd.addedRanges;
+				if (spans3 == null || spans3.length == 0) {
+					undoStack.push(cmd);
+					return;
 				}
+				var axis = cmd.befores[0];
+				if (mirrorCommit(spans3, axis.index, axis.lane) <= 0) {
+					undoStack.push(cmd);
+					return;
+				}
+			case 4: // undo a shift → SHIFT BY THE INVERSE DELTA on the same ranges
+				var spans4 = cmd.addedRanges;
+				if (spans4 == null || spans4.length == 0) {
+					undoStack.push(cmd);
+					return;
+				}
+				var d = cmd.befores[0];
+				if (shiftCommit(spans4, Std.int(-d.duration), -d.index, d.type, d.lane) <= 0) {
+					undoStack.push(cmd);
+					return;
+				}
+			case 5: // undo a native paste → remove EXACTLY the recorded added ranges
+				var added5 = cmd.addedRanges;
+				if (added5 == null || added5.length == 0 || bulkRemoveRanges(added5) <= 0) {
+					undoStack.push(cmd);
+					return;
+				}
+				cmd.addedRanges = null;
+			default: // undo a replace → remove the replacement, restore the original IN ITS SLOT
+				var curId = cmd.ids != null && cmd.ids.length > 0 ? cmd.ids[0] : findNoteByData(cmd.afters[0]);
+				if (!noteMatches(curId, cmd.afters[0])) {
+					undoStack.push(cmd);
+					return;
+				}
+				var wasSelected = isSelected(curId);
+				silentRemove(curId);
+				var id = silentInsertAt(curId, cmd.befores[0]);
+				if (id < 0) {
+					undoStack.push(cmd);
+					return;
+				}
+				if (wasSelected && !isSelected(id))
+					insertId(id);
 		}
 		redoStack.push(cmd);
 		Main.current.playScrollSound();
@@ -932,39 +978,71 @@ class EditorEditSystem {
 			return;
 		var cmd = redoStack.pop();
 		switch (cmd.kind) {
-			case 0: // redo adds (e.g. a paste) → re-add them (ONE bulk add), selected again
-				var ranges = bulkAdd(cmd.afters);
-				cmd.addedRanges = ranges; // exact again — the next undo's input
-				remapForInsertSpan(ranges);
-				selectRanges(ranges);
+			case 0: // redo adds → put the note back on its ORIGINAL id, selected again
+				var id0 = cmd.ids != null && cmd.ids.length > 0
+					? silentInsertAt(cmd.ids[0], cmd.afters[0])
+					: silentAdd(cmd.afters[0]);
+				if (id0 < 0) {
+					redoStack.push(cmd);
+					return;
+				}
+				var ranges0 = [new SelRange(id0, id0)];
+				cmd.addedRanges = ranges0; // exact again — the next undo's input
+				selectRanges(ranges0);
 			case 1: // redo removes → remove EXACTLY the re-added ranges
-				var ranges = cmd.addedRanges;
+				var gone = cmd.addedRanges;
+				if (gone == null || gone.length == 0 || bulkRemoveRanges(gone) <= 0) {
+					redoStack.push(cmd);
+					return;
+				}
 				cmd.addedRanges = null;
-				if (ranges != null && ranges.length > 0)
-					bulkRemoveRanges(ranges);
 			case 3: // redo a mirror → the same replay, forward is inverse here
-				var axis = cmd.befores[0];
-				mirrorCommit(cmd.addedRanges != null ? cmd.addedRanges : [], axis.index, axis.lane);
+				var spans3r = cmd.addedRanges;
+				if (spans3r == null || spans3r.length == 0) {
+					redoStack.push(cmd);
+					return;
+				}
+				var axis3r = cmd.befores[0];
+				if (mirrorCommit(spans3r, axis3r.index, axis3r.lane) <= 0) {
+					redoStack.push(cmd);
+					return;
+				}
 			case 4: // redo a shift → the original delta forward again
-				var d = cmd.befores[0];
-				shiftCommit(cmd.addedRanges != null ? cmd.addedRanges : [],
-					Std.int(d.duration), d.index, d.type, d.lane);
+				var spans4r = cmd.addedRanges;
+				if (spans4r == null || spans4r.length == 0) {
+					redoStack.push(cmd);
+					return;
+				}
+				var d4r = cmd.befores[0];
+				if (shiftCommit(spans4r, Std.int(d4r.duration), d4r.index, d4r.type, d4r.lane) <= 0) {
+					redoStack.push(cmd);
+					return;
+				}
 			case 5: // redo a native paste → replay the clipboard at the recorded anchor
 				var a = cmd.befores[0];
-				if (File.clipboardPaste(a.position, Std.int(a.duration), a.index, a.type, a.lane) > 0) {
-					var ranges = readAddedRanges();
-					cmd.addedRanges = ranges;
-					remapForInsertSpan(ranges);
-					selectRanges(ranges);
+				if (File.clipboardPaste(a.position, Std.int(a.duration), a.index, a.type, a.lane) <= 0) {
+					redoStack.push(cmd);
+					return;
 				}
-			default: // redo a replace → remove the original, put the replacement back
-				var oldId = findNoteByData(cmd.befores[0]);
-				var wasSelected = oldId >= 0 && isSelected(oldId);
-				if (removeNoteByData(cmd.befores[0])) {
-					var id = silentAdd(cmd.afters[0]);
-					if (wasSelected && id >= 0 && !isSelected(id))
-						insertId(id);
+				var ranges5 = readAddedRanges();
+				cmd.addedRanges = ranges5;
+				remapForInsertSpan(ranges5);
+				selectRanges(ranges5);
+			default: // redo a replace → remove the original, put the replacement back IN ITS SLOT
+				var oldId = cmd.ids != null && cmd.ids.length > 0 ? cmd.ids[0] : findNoteByData(cmd.befores[0]);
+				if (!noteMatches(oldId, cmd.befores[0])) {
+					redoStack.push(cmd);
+					return;
 				}
+				var wasSelected = isSelected(oldId);
+				silentRemove(oldId);
+				var id = silentInsertAt(oldId, cmd.afters[0]);
+				if (id < 0) {
+					redoStack.push(cmd);
+					return;
+				}
+				if (wasSelected && !isSelected(id))
+					insertId(id);
 		}
 		undoStack.push(cmd);
 		Main.current.playScrollSound();
@@ -1121,6 +1199,28 @@ class EditorEditSystem {
 		if (id >= 0)
 			remapForInsert(id);
 		return id;
+	}
+
+	/**
+		Add WITHOUT recording, at an EXACT id — the undo/redo path. The note
+		lands in the slot the id names, so the ids of every note after it do
+		not move: history entries recorded before this write stay valid.
+	**/
+	function silentInsertAt(id:Int64, d:EditNoteData):Int64 {
+		var got = File.insertNoteAtId(id, d.position, d.duration, d.index, d.type, d.lane);
+		if (got >= 0)
+			remapForInsert(got);
+		return got;
+	}
+
+	/** True when the note at `id` still carries exactly these fields. */
+	function noteMatches(id:Int64, d:EditNoteData):Bool {
+		if (id < 0 || id >= File.getLength())
+			return false;
+		var n = File.getNote(id);
+		return n != null
+			&& n.position == d.position && n.duration == d.duration
+			&& n.index == d.index && n.type == d.type && n.lane == d.lane;
 	}
 
 	/** Remove WITHOUT recording — the undo/redo playback path. */

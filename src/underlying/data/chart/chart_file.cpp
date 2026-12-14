@@ -52,6 +52,10 @@ void insertNote(double globalPosition, double duration, int index, int type) {
     core_insertNote(globalPosition, duration, index, type);
 }
 
+int64_t insertNoteAtId(int64_t id, double position, double duration, int index, int type, int lane) {
+    return core_insertNoteAtId(id, position, duration, index, type, lane);
+}
+
 void removeNote(int64_t globalIndex) {
     core_removeNote(globalIndex);
 }

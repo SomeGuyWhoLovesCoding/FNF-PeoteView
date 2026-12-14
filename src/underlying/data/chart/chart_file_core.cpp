@@ -3202,6 +3202,29 @@ public:
 		return u.baseId + (int64_t)slot;
 	}
 
+	// Exact-rank insert: the note lands at the id the caller names instead
+	// of after the equal-position ties. Undo uses it so an undone delete
+	// restores every note on its ORIGINAL id — surviving ids never move,
+	// which is what the recorded id ranges of older history entries need.
+	// Callers insert ASCENDING, so each slot is the note's final rank.
+	int64_t insertAtId(int64_t id, const ChartNote& cn) {
+		if (id < 0 || id >= totalNotes) return add(cn);
+		size_t ui = unitById(id);
+		ensureOpen(ui);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		u.judge.insertRun(slot, 1);
+		u.hit.insertRun(slot, 1);
+		u.quadInsertRun(slot, &cn, 1);
+		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
+		u.dirty = true;
+		modifiedBits.set(ui, true);
+		++totalNotes;
+		for (size_t k = ui + 1; k < units.size(); ++k) ++units[k].baseId;
+		lastUnit = ui;
+		return id;
+	}
+
 	// (v3.7) In-place column flip for ONE note: index := sum - index
 	// (the mirror axis pair's sum). Touches ONLY the 10-bit index field
 	// of last4 — position, duration, type and lane are untouched, the
@@ -4230,6 +4253,18 @@ public:
 		return id;
 	}
 
+	// Undo/redo replace helper: re-insert at the id a note was removed
+	// from, so a replacement keeps the removed note's slot and no id after
+	// it moves.
+	int64_t insertNoteAtId(int64_t id, double position, double duration,
+		uint32_t index, uint32_t type, uint32_t lane) {
+		const ChartNote cn = packNote(position, duration, index, type, lane);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		const int64_t got = store.insertAtId(id, cn);
+		dirty = true;
+		return got;
+	}
+
 	void insertNote(double pos, double dur, uint32_t idx, uint32_t type) {
 		addNote(pos, dur, idx, type, type == 0 ? 0 : 1);
 	}
@@ -4871,6 +4906,7 @@ public:
 	//
 	// UndoNote is 24 bytes (kind packed), vs ~48 B per Haxe object.
 	struct UndoNote {
+		int64_t id;        // the id the note held BEFORE the removal
 		double position;   // seconds, ABSOLUTE (the clipboard is relative)
 		double duration;   // seconds
 		uint64_t kind;     // (idx:32 << 32) | (type:24 << 8) | lane:8
@@ -4906,6 +4942,7 @@ public:
 					uint64_t k = 0;
 					if (!store.getNoteFields(i, p, d, k)) continue;
 					UndoNote un;
+					un.id = i;
 					un.position = p;
 					un.duration = d;
 					un.kind = k;
@@ -4923,25 +4960,30 @@ public:
 		removalSnapshots.erase(id);
 	}
 
-	// Re-adds a captured snapshot at its exact absolute positions with
-	// ONE addNotes commit. Fills the added-range block (the following
-	// redo removes exactly those new ids). Returns the number re-added.
+	// Re-adds a captured snapshot at the EXACT ids the notes were removed
+	// from, ascending. Every surviving note keeps its id, so the id ranges
+	// older history entries recorded stay valid. The old position-insert
+	// form appended the restored notes AFTER the ties at their position,
+	// which shifted ids and made later undo/redo touch the wrong notes.
+	// Fills the added-range block. Returns the number re-added.
 	int64_t replayRemovalSnapshot(int32_t id) {
 		auto it = removalSnapshots.find(id);
 		if (it == removalSnapshots.end() || it->second.empty()) return 0;
 		const std::vector<UndoNote>& snap = it->second;
-		stagedNotes.clear();
-		stagedNotes.reserve(snap.size());
+		addedRangeCount = 0;
+		addedRanges.clear();
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		int64_t reAdded = 0;
 		for (const UndoNote& un : snap) {
-			StagedNote sn;
-			sn.position = un.position;
-			sn.duration = un.duration;
-			sn.index = (uint32_t)(un.kind >> 32);
-			sn.type = (uint32_t)((un.kind >> 8) & 0xFFFFFFu);
-			sn.lane = (uint32_t)(un.kind & 0xFFu);
-			stagedNotes.push_back(sn);
+			const ChartNote cn = packNote(un.position, un.duration,
+				(uint32_t)(un.kind >> 32), (uint32_t)((un.kind >> 8) & 0xFFFFFFu),
+				(uint32_t)(un.kind & 0xFFu));
+			const int64_t at = store.insertAtId(un.id, cn);
+			pushAddedRange(at, at);
+			++reAdded;
 		}
-		return addNotes();
+		if (reAdded > 0) dirty = true;
+		return reAdded;
 	}
 
 	// Pastes the native clipboard at `anchorPos` (seconds), wrapping the
@@ -5190,6 +5232,14 @@ int64_t core_addNote(double position, double duration, int index, int type, int 
 		return -1;
 	}
 	return gReader->addNote(position, duration,
+		static_cast<uint32_t>(index), static_cast<uint32_t>(type),
+		static_cast<uint32_t>(lane));
+}
+
+int64_t core_insertNoteAtId(int64_t id, double position, double duration,
+	int index, int type, int lane) {
+	if (!gReader) return -1;
+	return gReader->insertNoteAtId(id, position, duration,
 		static_cast<uint32_t>(index), static_cast<uint32_t>(type),
 		static_cast<uint32_t>(lane));
 }

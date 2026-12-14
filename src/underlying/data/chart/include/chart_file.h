@@ -31,6 +31,8 @@ void destroyChart();
 int64_t addNote(double position, double duration, int index, int type, int lane);
 // Legacy alias: the lane is derived from the type (0 → strumline 0, else 1).
 void insertNote(double globalPosition, double duration, int index, int type);
+// Undo/redo replace: insert at the id the note was removed from.
+int64_t insertNoteAtId(int64_t id, double position, double duration, int index, int type, int lane);
 // Remove by global chart index (the id addNote returned).
 void removeNote(int64_t id);
 bool saveChart(void);
