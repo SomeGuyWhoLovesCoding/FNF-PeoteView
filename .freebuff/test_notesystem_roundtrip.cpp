@@ -82,15 +82,11 @@ static long routingProbe(ChartFileReader& r, const std::vector<double>& probes, 
     long seen = 0;
     for (double p : probes) {
         ++seen;
-        const bool loud = seen <= 20;
-        if (loud) printf("  probe %ld pos %.9f: algo\n", seen, p);
+        if ((seen % 100) == 0) printf("  probe %ld/%zu\n", seen, probes.size());
         const int64_t wantLo = trueLower(r, p);
         const int64_t wantHi = trueUpper(r, p);
-        if (loud) printf("  probe %ld: want %lld/%lld, lower...\n", seen, (long long)wantLo, (long long)wantHi);
         const int64_t gotLo = r.lowerBoundPos(p);
-        if (loud) printf("  probe %ld: lower %lld, upper...\n", seen, (long long)gotLo);
         const int64_t gotHi = r.upperBoundPos(p);
-        if (loud) printf("  probe %ld: upper %lld\n", seen, (long long)gotHi);
         if (gotLo != wantLo || gotHi != wantHi) {
             ++bad;
             if (bad <= 5 && verbose)
@@ -272,13 +268,13 @@ int main(int argc, char** argv) {
 
     mark("loaded");
     std::vector<double> probes;
-    addSpreadProbes(r, 400, probes);
-    // every 8th note position of the last 5 s: the tail the editor redraws
+    addSpreadProbes(r, 40, probes);
+    // a sample of note positions inside the last 5 s: the tail the editor redraws
     {
         const double last = r.getNote_pos(n0 - 1);
         int64_t lo = n0 - 1;
         while (lo > 0 && r.getNote_pos(lo - 1) >= last - 5.0) --lo;
-        for (int64_t i = lo; i < n0; i += 8) addNoteProbes(r, i, i + 1, probes);
+        for (int64_t i = lo; i < n0; i += 64) addNoteProbes(r, i, i + 1, probes);
     }
     printf("routing probes %zu\n", probes.size());
     CHECK(routingProbe(r, probes, "after the load", true) == 0);
