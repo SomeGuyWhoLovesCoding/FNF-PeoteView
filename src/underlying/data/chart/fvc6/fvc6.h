@@ -266,6 +266,13 @@ static inline int ceilLog2(uint32_t v) {
 	while ((1ull << b) < (uint64_t)v) ++b;
 	return b;
 }
+// Bits needed to hold v (1..32). Handles 0xFFFFFFFF without the v+1 wrap
+// that made the index plane ask for a zero-bit field.
+static inline int bitsFor(uint32_t v) {
+	int b = 0;
+	while (v) { ++b; v >>= 1; }
+	return b ? b : 1;
+}
 
 // ============================================================
 // Position codec (per shard)
@@ -598,7 +605,7 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
 	uint32_t maxV = 0;
 	for (size_t i = 0; i < n; ++i) if (v[i] > maxV) maxV = v[i];
-	const int rawBits = maxV ? ceilLog2(maxV + 1) : 1;
+	const int rawBits = bitsFor(maxV);
 	const int fb = fieldBytes(field);
 
 	auto bitSize = [&](int bits) { return (size_t)((n * (uint64_t)bits + 7) / 8); };
@@ -1383,6 +1390,13 @@ public:
 		std::memcpy(&h, blobOf(*s), sizeof(h));
 		return h.payloadHash;
 	}
+	uint16_t debugShardFlags(size_t i) const {
+		const Shard* s = shardAt(i);
+		if (!s || s->blobBytes < sizeof(ShardHeader)) return 0;
+		ShardHeader h{};
+		std::memcpy(&h, blobOf(*s), sizeof(h));
+		return h.flags;
+	}
 
 private:
 	struct Shard {
@@ -1545,10 +1559,15 @@ private:
 		if (s.open) return true;
 		const uint8_t* blob = blobOf(s);
 		if (!blob || s.blobBytes < sizeof(ShardHeader)) return false;
-		std::vector<Note> notes;
-		if (!decodeShard(blob, s.blobBytes, s.count, notes) || notes.size() != s.count) return false;
+		// Decode straight into the shard's one persistent block: the
+		// codec resizes it, the reserved capacity makes that allocation
+		// free, and no second 786 KiB copy is made.
+		s.notes.clear();
 		s.notes.reserve(kShardNotes);
-		s.notes.assign(notes.begin(), notes.end());
+		if (!decodeShard(blob, s.blobBytes, s.count, s.notes) || s.notes.size() != s.count) {
+			std::vector<Note>().swap(s.notes);
+			return false;
+		}
 		s.open = true;
 		s.dirty = false;
 		openShards_++;
