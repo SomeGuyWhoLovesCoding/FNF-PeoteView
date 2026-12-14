@@ -1825,7 +1825,7 @@ struct ChartUnitImageHeader {
 	uint64_t hash;          // FNV over the raw records
 };
 #pragma pack(pop)
-static_assert(sizeof(ChartUnitImageHeader) == 24, "unit image header is 24 bytes (64-bit count)");
+static_assert(sizeof(ChartUnitImageHeader) == 20, "unit image header is 20 bytes (64-bit count)");
 
 static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
