@@ -153,7 +153,18 @@ class NoteSpawner {
 			if (lanes == 0)
 				break; // no receptors available; nothing can be drawn
 			// Flat feed: no MetaNote allocation in the hot loop.
-			File.readCmd(i, cmd);
+			//
+			// REUSE OVER RE-READ: a note that kept its pooled binding from
+			// the previous frame is not read from the chart again — the
+			// binding proves the note at this index is unchanged, and a
+			// scroll keeps almost every visible note. That removes three
+			// FFI crossings per unchanged note per frame; only the notes
+			// that scrolled INTO the window are read.
+			var bound = parent.notePool.peekNote(i);
+			if (bound != null)
+				cmd.setFields(bound.position, bound.duration, bound.kindWord);
+			else
+				File.readCmd(i, cmd);
 			var lane = cmd.lane;
 			if (lane < 0)
 				lane = 0;

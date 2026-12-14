@@ -66,6 +66,17 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 			&& a.lane == lane;
 	}
 
+	/**
+	 * The raw (idx:32 << 32) | (type:24 << 8) | lane:8 word. Exposed so a
+	 * caller that already holds a MetaNote can refill a MetaNoteCmd
+	 * without a chart read (NoteSpawner's reuse path).
+	**/
+	var kindWord(get, never):Int64;
+
+	inline function get_kindWord():Int64 {
+		return this.kind;
+	}
+
 	// Immutable core fields
 	var position(get, never):Float;   // SECONDS (float64, exact)
 	var duration(get, never):Float;   // SECONDS (float64, exact)

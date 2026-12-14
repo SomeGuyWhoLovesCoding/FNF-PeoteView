@@ -167,6 +167,24 @@ class NotePool {
 	}
 
 	/**
+	 * The note bound to a global index by the previous frame's draw pass,
+	 * or null when nothing is bound there. The spawner uses it to skip a
+	 * chart read for a note that is still on screen unchanged.
+	 *
+	 * A live binding is proof the chart note at that index did not change:
+	 * every chart mutation (edit, undo, paste, delete) recycles the window's
+	 * bindings through the light reset, and a seek/jump through reset().
+	 * Only a plain scroll keeps bindings alive.
+	**/
+	inline function peekNote(index:Int64):MetaNote {
+		var local = Int64.toInt(index) - slotBase;
+		if (local < 0 || local >= virtualNoteSlots.length)
+			return null;
+		var obj = virtualNoteSlots[local];
+		return obj == null ? null : obj.ref;
+	}
+
+	/**
 	 * Gets or creates a VirtualSustain for the given index.
 	 * Reuses inactive sustains from the pool if available, otherwise creates a new one.
 	 * @param id The sustain sprite ID (unused in current implementation).
@@ -611,23 +629,77 @@ class NotePool {
 		@:privateAccess buf._growSize = wanted - free;
 	}
 
+	// Growth targets recorded by reserveWindow and applied on an editor
+	// STILL frame (applyPendingGrowth) so a buffer rebuild — the one full
+	// GL reallocation in this system — never lands in the middle of a
+	// scroll through a dense section.
+	var pendingNoteGrow:Int = 0;
+	var pendingSustainGrow:Int = 0;
+
 	/**
 	 * Pre-sizes the element buffers for the window being rendered. The
 	 * window's note count is the worst case for sprite count (ambient-
 	 * occlusion folding only ever draws fewer). The target grows
 	 * geometrically (at most a few times the store already allocated),
-	 * so a jump into a dense section costs a handful of buffer rebuilds
-	 * instead of one per 256 sprites, and no memory is wasted beyond that.
+	 * so a dense section costs a handful of buffer rebuilds instead of
+	 * one per 256 sprites.
+	 *
+	 * Two things happen here:
+	 *   1. the buffer's growth SIZE is seeded, so a growth that becomes
+	 *      unavoidable mid-scroll is one big step, not a 256-slot trickle;
+	 *   2. the demand is recorded, so the editor can do the rebuild on the
+	 *      next still frame instead (applyPendingGrowth).
 	**/
 	function reserveWindow(bottom:Int64, top:Int64) {
 		var count = Int64.toInt(Int64.sub(top, bottom));
 		if (count <= 0)
 			return;
-		var ceiling = noteStore.length * 3 + 1024;
-		if (count > ceiling)
-			count = ceiling;
-		reserveNoteGrowth(NoteSystem.notesBuf, count);
-		reserveSustainGrowth(NoteSystem.sustainsBuf, count);
+		var noteTarget = count > noteStore.length * 3 + 1024 ? noteStore.length * 3 + 1024 : count;
+		var susTarget = count > sustainStore.length * 3 + 1024 ? sustainStore.length * 3 + 1024 : count;
+		reserveNoteGrowth(NoteSystem.notesBuf, noteTarget);
+		reserveSustainGrowth(NoteSystem.sustainsBuf, susTarget);
+		if (noteTarget > pendingNoteGrow)
+			pendingNoteGrow = noteTarget;
+		if (susTarget > pendingSustainGrow)
+			pendingSustainGrow = susTarget;
+	}
+
+	/**
+	 * Grows the element buffers to the recorded demand NOW. Meant for an
+	 * editor STILL frame only: the rebuild is a full GL buffer
+	 * reallocation plus a pointer allocation per element, so paying it
+	 * while nothing moves is invisible, while paying it mid-scroll is the
+	 * one-second hitch in a dense section.
+	**/
+	function applyPendingGrowth() {
+		if (pendingNoteGrow > 0) {
+			growNoteBuffer(NoteSystem.notesBuf, pendingNoteGrow);
+			pendingNoteGrow = 0;
+		}
+		if (pendingSustainGrow > 0) {
+			growSustainBuffer(NoteSystem.sustainsBuf, pendingSustainGrow);
+			pendingSustainGrow = 0;
+		}
+	}
+
+	static function growNoteBuffer(buf:Buffer<Note>, wanted:Int) {
+		if (buf == null || wanted <= 0)
+			return;
+		var used:Int = @:privateAccess buf._maxElements;
+		var capacity:Int = @:privateAccess buf._elements.length;
+		if (capacity - used >= wanted)
+			return;
+		@:privateAccess buf.changeBufferSize(used + wanted);
+	}
+
+	static function growSustainBuffer(buf:Buffer<Sustain>, wanted:Int) {
+		if (buf == null || wanted <= 0)
+			return;
+		var used:Int = @:privateAccess buf._maxElements;
+		var capacity:Int = @:privateAccess buf._elements.length;
+		if (capacity - used >= wanted)
+			return;
+		@:privateAccess buf.changeBufferSize(used + wanted);
 	}
 
 	/**

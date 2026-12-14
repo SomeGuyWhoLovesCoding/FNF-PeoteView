@@ -198,6 +198,21 @@ class NoteSystem {
 		movingBackward = pos < _stableLastPos;
 		_stableLastPos = pos;
 
+		// EDITOR IDLE SKIP (see renderNotes): the playhead did not move and
+		// nothing changed, so this pass would re-read and re-draw exactly the
+		// same notes. That pass IS the dense-window cost — one chart read per
+		// visible note per frame — paid while the user is only LOOKING at a
+		// dense section. Gameplay never skips: judgement and receptor state
+		// advance with the clock, not with the window.
+		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastRenderPos) {
+			// A still frame is the one safe place for a sprite-buffer
+			// rebuild (see NotePool.applyPendingGrowth): it costs one GL
+			// reallocation, and here nothing is moving to be stuttered.
+			if (notePool != null)
+				notePool.applyPendingGrowth();
+			return;
+		}
+
 		virtualNoteBuffer.clear();
 
 		if (noteSpawner != null)
@@ -239,6 +254,9 @@ class NoteSystem {
 	 */
 	function onChartMutated(pos:Float) {
 		_stableLastPos = pos;
+		// The store re-sorted: the window's notes are different now even
+		// though the playhead did not move.
+		markRenderDirty();
 
 		// The edit may have ERASED notes the render buffer still holds
 		// refs to (a remove/undo). The next update() would clear() first
@@ -276,6 +294,19 @@ class NoteSystem {
 	}
 
 	function renderNotes(pos:Float) {
+		// EDITOR IDLE SKIP: a frozen editor frame at the SAME position is
+		// byte-for-byte what the last frame already put on the GPU — the
+		// acquire pass and the full-buffer upload would rewrite identical
+		// values. Nothing else moves a note in the editor (receptors never
+		// animate there), so the frame is skipped until the position or the
+		// chart changes (markRenderDirty). Gameplay never takes this path:
+		// receptor animations and judgement write outside the pool and must
+		// reach the GPU every frame.
+		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastRenderPos)
+			return;
+		_lastRenderPos = pos;
+		_renderDirty = false;
+
 		// Editor mode always uses its own songPosition (startedCountdown is
 		// false there); the latency split below is the vanilla gameplay path.
 		var t = parent.playfieldEditorMode ? parent.songPosition : (parent.startedCountdown ? parent.noteTime : parent.songPosition);
@@ -1062,6 +1093,17 @@ class NoteSystem {
 
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
+
+	// Editor idle-skip state (see renderNotes): the position of the last
+	// rendered frame, and a dirty bit that every event able to change a
+	// note's pixels WITHOUT moving the playhead must raise.
+	var _lastRenderPos:Float = 0;
+	var _renderDirty:Bool = true;
+
+	/** Forces the next editor frame to redraw (see renderNotes). */
+	inline function markRenderDirty() {
+		_renderDirty = true;
+	}
 	// Reusable feed for the hold-threshold and hit-search probes. No
 	// MetaNote allocation per scanned note.
 	var scanCmd = new MetaNoteCmd();
@@ -1071,10 +1113,12 @@ class NoteSystem {
 		noteSpawner.despawnDist = 360 / Math.min(Math.max(value, 0.0001), 1.0);
 		_cachedScrollSpeed = value;
 		rebuildMovementLUTs();
+		markRenderDirty();
 		return value;
 	}
 
 	function resetStrumlines(resetAnims:Bool = true) {
+		markRenderDirty();
 		for (i in 0...strumlines.length) {
 			var strumline = strumlines[i];
 			strumline.x = STRUMLINE_X_OFFSET + Std.int(Main.INITIAL_WIDTH * (i / strumlines.length)); // v3.7: same /count layout as the creation loop (Main.STRUMLINE_COUNT)

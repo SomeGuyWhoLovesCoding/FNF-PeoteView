@@ -857,7 +857,19 @@ class PlayFieldEditorMode {
 		}
 		if (playing)
 			return;
-		if (strumlineInput != null && (strumlineInput.isDown || strumlineInput.holdEditing))
+		// Never start the full-chart encode while the user is still
+		// scrolling: a wheel notch, a pan grab, a released fling and the
+		// smooth-scroll glide all read as "the editor is in motion". The
+		// encode runs on the game thread, so starting it there is exactly
+		// the one-second freeze in the middle of a scroll. The timer stays
+		// expired and the save fires on the first still frame.
+		if (strumlineInput != null) {
+			if (strumlineInput.isDown || strumlineInput.holdEditing)
+				return;
+			if (strumlineInput.panning || Math.abs(strumlineInput.panFlingMs) >= 0.5)
+				return;
+		}
+		if (Math.abs(smoothPosition - field.songPosition) > SMOOTH_SNAP_MS)
 			return;
 		autosaveLastStamp = now;
 		saveChartToDisk(true);
