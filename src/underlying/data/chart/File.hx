@@ -26,6 +26,12 @@ extern class File {
 	@:native("getNoteFields3") static function _getNoteFields3(atIndex:Int64):Int64;
 	@:native("getNoteFieldsPos") static function _getNoteFieldsPos():Float;
 	@:native("getNoteFieldsDur") static function _getNoteFieldsDur():Float;
+	// 0.03 ms run read: returns the run length and leaves the head's
+	// pos/dur/kind in the same scratch slots as the triplet above.
+	@:native("getNoteRun") static function _getNoteRun(atIndex:Int64, window:Float, laneCount:Int):Int64;
+	@:native("getNoteRunKind") static function _getNoteRunKind():Int64;
+	// Resolves a skipped run (judgement bit + hit flag) in ONE native pass.
+	@:native("setJudgedRange") static function setJudgedRange(lo:Int64, hi:Int64, missed:Bool):Void;
 	@:runtime inline static function getNote(atIndex:Int64):MetaNote {
 		// ONE FFI crossing: the kind word returns; pos/dur land in the
 		// C++ static slots the two getters fetch. (Single-threaded
@@ -41,6 +47,26 @@ extern class File {
 	@:runtime inline static function readCmd(atIndex:Int64, out:MetaNoteCmd):Void {
 		final kind = _getNoteFields3(atIndex);
 		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
+	}
+	/**
+	 * Reads the whole 0.03 ms run that starts at `atIndex` in ONE native
+	 * crossing: same clamped lane, same type, same duration, and each
+	 * member within `window` seconds of the head. `out` receives the head
+	 * fields plus overlapCount/overlapTail; the caller advances by the
+	 * returned count. Falls back to a single read when the run is empty.
+	 */
+	@:runtime inline static function readCmdSkip(atIndex:Int64, out:MetaNoteCmd, laneCount:Int, window:Float = 0.00003):Int {
+		final count = _getNoteRun(atIndex, window, laneCount);
+		if (count <= 0) {
+			readCmd(atIndex, out);
+			return 1;
+		}
+		final n = Int64.toInt(count);
+		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), _getNoteRunKind());
+		out.overlapCount = n;
+		out.overlapTail = atIndex + Int64.ofInt(n - 1);
+		out.renderPosition = out.position;
+		return n;
 	}
 	/** Position-only read for search/scan probes — no MetaNote allocation. */
 	@:runtime inline static function getNotePosition(atIndex:Int64):Float {
@@ -280,6 +306,24 @@ class File {
 		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), kind);
 	}
 
+	/**
+	 * Reads the whole 0.03 ms run that starts at `atIndex` in ONE native
+	 * crossing. See the cpp target's docs.
+	 */
+	public static function readCmdSkip(atIndex:hl.I64, out:MetaNoteCmd, laneCount:Int, window:Float = 0.00003):Int {
+		final count = getNoteRun(atIndex, window, laneCount);
+		if (count <= 0) {
+			readCmd(atIndex, out);
+			return 1;
+		}
+		final n = Int64.toInt(count);
+		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), getNoteRunKind());
+		out.overlapCount = n;
+		out.overlapTail = atIndex + Int64.ofInt(n - 1);
+		out.renderPosition = out.position;
+		return n;
+	}
+
 	/** Position-only read for search/scan probes — no MetaNote allocation. */
 	public static function getNotePosition(atIndex:hl.I64):Float {
 		getNoteFields3(atIndex);
@@ -300,6 +344,19 @@ class File {
 	public static function getNoteFieldsDur():Float {
 		return 0.0;
 	}
+
+	@:hlNative("chart_file", "getNoteRun")
+	public static function getNoteRun(atIndex:hl.I64, window:Float, laneCount:Int):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getNoteRunKind")
+	public static function getNoteRunKind():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "setJudgedRange")
+	public static function setJudgedRange(lo:hl.I64, hi:hl.I64, missed:Bool):Void {}
 
 	@:hlNative("chart_file", "insertNote")
 	public static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void {}

@@ -19,6 +19,15 @@ bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind);
 int64_t getNoteFields3(int64_t index);
 double getNoteFieldsPos(void);
 double getNoteFieldsDur(void);
+// 0.03 ms run read: returns the number of consecutive same-lane/type/
+// duration notes within `window` seconds of the head (>= 1), and leaves
+// the head's pos/dur/kind in the getNoteFieldsPos/Dur scratch slots.
+// The note loop advances by the count and judges the run in one go.
+int64_t getNoteRun(int64_t index, double window, int32_t laneCount);
+int64_t getNoteRunKind(void);
+// Sets the judgement bit and the hit flag (missed) on [lo..hi] in one
+// locked native pass, for a skipped run.
+void setJudgedRange(int64_t lo, int64_t hi, bool missed);
 int64_t getLength(void);
 void destroyChart();
 // Primary add API: addNote(position, duration, index, type, lane).

@@ -42,6 +42,10 @@ bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind) {
 int64_t getNoteFields3(int64_t index) { return core_getNoteFields3(index); }
 double getNoteFieldsPos(void) { return core_getNoteFieldsPos(); }
 double getNoteFieldsDur(void) { return core_getNoteFieldsDur(); }
+int64_t getNoteRun(int64_t index, double window, int32_t laneCount) {
+    return core_getNoteRun(index, window, laneCount);
+}
+int64_t getNoteRunKind(void) { return core_getNoteRunKind(); }
 
 // v4: position and duration are SECONDS (float64) — stored bit-exact.
 int64_t addNote(double position, double duration, int index, int type, int lane) {
@@ -75,6 +79,10 @@ bool getJudgement(int64_t globalIndex) {
 
 void setJudgement(int64_t globalIndex, bool value) {
     core_setJudgement(globalIndex, value);
+}
+
+void setJudgedRange(int64_t lo, int64_t hi, bool missed) {
+    core_setJudgedRange(lo, hi, missed);
 }
 
 bool getHitFlag(int64_t globalIndex) {

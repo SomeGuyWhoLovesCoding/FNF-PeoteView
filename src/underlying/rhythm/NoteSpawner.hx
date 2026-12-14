@@ -50,18 +50,17 @@ class NoteSpawner {
 	// ONE flat feed record for the whole loop. File.readCmd refills it
 	// per note; NotePool copies it into the stable per-slot MetaNote.
 	var cmd = new MetaNoteCmd();
-	// One ghost head per lane, reset each frame. A separate cmd for the
-	// cull probes so they do not allocate a MetaNote per note.
+	// A separate cmd for the cull probes so they do not allocate a MetaNote
+	// per note.
 	var cullCmd = new MetaNoteCmd();
-	var ghostHeadPos:Array<Float> = [];
-	var ghostHeadType:Array<Int> = [];
-	var ghostHeadDur:Array<Float> = [];
 
-	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
-	// head note's row, so the render-side ambient-occlusion fold can merge
-	// their sprites. Every note still draws and judges on its own index;
-	// same-position notes (a stack or chord) are never dropped.
-	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
+	// 0.03 ms run skip. Notes on the SAME clamped lane/type/duration
+	// within this window of the head are one draw/judgement group: the
+	// loop advances by MetaNoteCmd.overlapCount instead of reading every
+	// member, and File.setJudgedRange resolves the whole run. Same-
+	// position stacks/chords still split by lane/index (the native scan
+	// compares the clamped lane), so nothing is silently dropped.
+	static var SKIP_WINDOW_SECONDS:Float = 0.00003;
 
 	// Index distance above which an editor position move is a JUMP, not a
 	// scroll. Below it the incremental cull walk is the cheaper path;
@@ -134,20 +133,7 @@ class NoteSpawner {
 
 		var i = (minBottom != -1 && bottom < minBottom) ? minBottom : bottom;
 		var scrollSpeed = parent.parent.scrollSpeed;
-		// 0.1 ms ghost overlap chain, reset every frame. A note tighter
-		// than the window on the same lane/type/duration takes the head's
-		// row; it is still drawn and judged, so no note is lost.
 		var lanes = parent.strumlines.length;
-		while (ghostHeadPos.length < lanes) {
-			ghostHeadPos.push(-1e9);
-			ghostHeadType.push(-1);
-			ghostHeadDur.push(-1);
-		}
-		for (l in 0...lanes) {
-			ghostHeadPos[l] = -1e9;
-			ghostHeadType[l] = -1;
-			ghostHeadDur[l] = -1;
-		}
 
 		while (i < top) {
 			if (lanes == 0)
@@ -157,35 +143,30 @@ class NoteSpawner {
 			// REUSE OVER RE-READ: a note that kept its pooled binding from
 			// the previous frame is not read from the chart again — the
 			// binding proves the note at this index is unchanged, and a
-			// scroll keeps almost every visible note. That removes three
-			// FFI crossings per unchanged note per frame; only the notes
-			// that scrolled INTO the window are read.
+			// scroll keeps almost every visible note. The binding also
+			// carries the run's overlapCount, so a skipped group is not
+			// re-scanned every frame.
 			var bound = parent.notePool.peekNote(i);
-			if (bound != null)
+			if (bound != null) {
 				cmd.setFields(bound.position, bound.duration, bound.kindWord);
-			else
-				File.readCmd(i, cmd);
-			var lane = cmd.lane;
-			if (lane < 0)
-				lane = 0;
-			else if (lane >= lanes)
-				lane = lanes - 1;
-			var hp = ghostHeadPos[lane];
-			if (cmd.position > hp
-				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
-				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
-				// Same lane/type/duration and within 0.1 ms of the head:
-				// render on the head's row. Do NOT move the head, or the
-				// rest of the chain drifts off the head row.
-				cmd.renderPosition = hp;
+				cmd.overlapCount = bound.overlap > 0 ? bound.overlap : 1;
+				if (cmd.overlapCount > 1 && i + Int64.ofInt(cmd.overlapCount - 1) >= top)
+					cmd.overlapCount = Int64.toInt(top - i);
+				cmd.overlapTail = i + Int64.ofInt(cmd.overlapCount - 1);
+				cmd.renderPosition = cmd.position;
 			} else {
-				ghostHeadPos[lane] = cmd.position;
-				ghostHeadType[lane] = cmd.type;
-				ghostHeadDur[lane] = cmd.duration;
+				final n = File.readCmdSkip(i, cmd, lanes, SKIP_WINDOW_SECONDS);
+				if (n > 1 && i + Int64.ofInt(n - 1) >= top) {
+					// Never fold a note that the spawn window has not
+					// admitted yet — it must draw/judge on its own pass.
+					final room = Int64.toInt(top - i);
+					cmd.overlapCount = room;
+					cmd.overlapTail = i + Int64.ofInt(room - 1);
+				}
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
 			parent.drawNote(pos, cmd, diff, i);
-			++i;
+			i += Int64.ofInt(cmd.overlapCount);
 		}
 
 	}

@@ -22,6 +22,14 @@ class MetaNoteCmd {
 	var type:Int;
 	var lane:Int;
 
+	// 0.03 ms run skip: how many consecutive same-lane/type/duration notes
+	// this head stands for (>= 1), and the last member's global index.
+	// The note loop advances by overlapCount; the pool copies the value to
+	// the sprite's notesInOne/addedAlpha and to the stable MetaNote, so
+	// rendering and scoring count the folded notes exactly once.
+	var overlapCount:Int;
+	var overlapTail:Int64;
+
 	inline function new() {
 		position = 0;
 		renderPosition = 0;
@@ -30,6 +38,8 @@ class MetaNoteCmd {
 		index = 0;
 		type = 0;
 		lane = 0;
+		overlapCount = 1;
+		overlapTail = 0;
 	}
 
 	inline function setFields(pos:Float, dur:Float, k:Int64) {
@@ -40,5 +50,7 @@ class MetaNoteCmd {
 		index = MetaNote.kindIndex(k);
 		type = MetaNote.kindType(k);
 		lane = MetaNote.kindLane(k);
+		overlapCount = 1;
+		overlapTail = 0;
 	}
 }

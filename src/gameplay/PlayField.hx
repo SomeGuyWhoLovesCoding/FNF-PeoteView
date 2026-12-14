@@ -906,7 +906,10 @@ class PlayField {
 			return;
 		}
 
-		combo += 1;
+		// A 0.03 ms skipped run is ONE sprite/head with overlap N. The
+		// combo/score/accuracy still count all N notes; health and the
+		// Lua/rating callbacks stay one per group.
+		combo += note.overlap;
 
 		health += healthGain[lane];
 		if (health > 1) {
@@ -947,8 +950,8 @@ class PlayField {
 		if (hud != null && preferences.ratingPopup)
 			hud.respondWithRatingID(judgementID);
 		playJudgementHitsound(judgementID);
-		accuracy.addScored(ratingAccDeltas[rating], 10000);
-		score += ratingScores[rating];
+		accuracy.addScored(ratingAccDeltas[rating] * note.overlap, 10000 * note.overlap);
+		score += ratingScores[rating] * note.overlap;
 		postHitNote(notePos, note, timing);
 	}
 
@@ -991,9 +994,9 @@ class PlayField {
 		health -= healthLoss[lane];
 
 		combo = 0;
-		score -= 50;
-		misses += 1;
-		accuracy.addMissed(10000);
+		score -= 50 * note.overlap;
+		misses += note.overlap;
+		accuracy.addMissed(10000 * note.overlap);
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);

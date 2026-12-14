@@ -4368,6 +4368,55 @@ public:
 		store.setHit(index, value);
 	}
 
+	// One locked native scan of a same-lane/type/duration run. The Haxe
+	// note loop advances by the returned count instead of crossing the FFI
+	// once per note. `window` is the head-relative position window (the
+	// game uses 0.03 ms); laneCount > 0 compares the CLAMPED lane, exactly
+	// like the render path.
+	int64_t readNoteRun(int64_t id, double window, int32_t laneCount,
+		double& pos, double& dur, uint64_t& kind) {
+		pos = 0.0; dur = 0.0; kind = 0;
+		if (id < 0 || id >= store.size()) return 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		if (!store.getNoteFields(id, pos, dur, kind)) return 0;
+		int32_t headLane = (int32_t)(kind & 0xFFu);
+		if (laneCount > 0) {
+			if (headLane >= laneCount) headLane = laneCount - 1;
+			if (headLane < 0) headLane = 0;
+		}
+		const uint32_t headType = (uint32_t)((kind >> 8) & 0xFFFFFFu);
+		const int64_t len = store.size();
+		int64_t count = 1;
+		for (int64_t j = id + 1; j < len; ++j) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			if (!store.getNoteFields(j, p, d, k)) break;
+			if (p - pos > window) break;
+			int32_t lane = (int32_t)(k & 0xFFu);
+			if (laneCount > 0) {
+				if (lane >= laneCount) lane = laneCount - 1;
+				if (lane < 0) lane = 0;
+			}
+			if (lane != headLane || d != dur || ((k >> 8) & 0xFFFFFFu) != headType) break;
+			++count;
+		}
+		return count;
+	}
+
+	// Resolve a whole skipped run in ONE call: judgement bit + hit flag on
+	// every member, so no folded note is left unjudged.
+	void setJudgedRange(int64_t lo, int64_t hi, bool missed) {
+		const int64_t len = store.size();
+		if (lo < 0) lo = 0;
+		if (hi >= len) hi = len - 1;
+		if (hi < lo) return;
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		for (int64_t i = lo; i <= hi; ++i) {
+			store.setJudge(i, true);
+			store.setHit(i, missed);
+		}
+	}
+
 	// ================================================================
 	// Judgement state — per-shard, in-RAM, flat.
 	//
@@ -5293,7 +5342,27 @@ int64_t core_getNoteFields3(int64_t index) {
 	return (int64_t)k_;
 }
 double core_getNoteFieldsPos() { return gNoteScratchPos; }
+
 double core_getNoteFieldsDur() { return gNoteScratchDur; }
+
+// Native 0.03 ms run read: returns the run length and leaves the head's
+// pos/dur/kind in the SAME scratch slots the FFI triplet uses. One lock
+// and one unit route serve the whole run.
+int64_t core_getNoteRun(int64_t index, double window, int32_t laneCount) {
+	double p_ = 0.0, d_ = 0.0;
+	uint64_t k_ = 0;
+	if (!gReader) { gNoteScratchPos = 0.0; gNoteScratchDur = 0.0; gNoteScratchKind = 0; return 0; }
+	const int64_t count = gReader->readNoteRun(index, window, laneCount, p_, d_, k_);
+	gNoteScratchPos = p_;
+	gNoteScratchDur = d_;
+	gNoteScratchKind = k_;
+	return count;
+}
+int64_t core_getNoteRunKind() { return (int64_t)gNoteScratchKind; }
+void core_setJudgedRange(int64_t lo, int64_t hi, bool missed) {
+	if (!gReader) return;
+	gReader->setJudgedRange(lo, hi, missed);
+}
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {
