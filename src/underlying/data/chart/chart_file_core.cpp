@@ -3513,7 +3513,7 @@ public:
 		// position, and the units are in position order.
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			if (unitFirst[ui] == SIZE_MAX) continue;
-			if (false) units[ui].startKey = chart_keyOf(all[unitFirst[ui]]);   // TEMP: prove the test catches the stale key
+			units[ui].startKey = chart_keyOf(all[unitFirst[ui]]);
 		}
 		lastUnit = 0;
 		uint64_t noteCount = 0;

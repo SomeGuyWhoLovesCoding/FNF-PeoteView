@@ -220,14 +220,16 @@ class NoteSystem {
 		// OLD notes, the next update() saw a clean flag at the same
 		// position and skipped, and the edit stayed invisible until some
 		// later edit set the flag again (the "redo does not show up" bug).
-		_lastDataPos = pos;
-		_renderDirty = false;
-
 		virtualNoteBuffer.clear();
 
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
 
+		// Cleared only AFTER the pass that reads the chart: an exception
+		// above leaves the flag set, so the next frame retries instead of
+		// freezing the old notes on screen.
+		_lastDataPos = pos;
+		_renderDirty = false;
 		// The buffer now holds this position's notes: the render pass must
 		// emit them even if the playhead did not move.
 		_bufferDirty = true;
