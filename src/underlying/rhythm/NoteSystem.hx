@@ -233,6 +233,8 @@ class NoteSystem {
 		// The buffer now holds this position's notes: the render pass must
 		// emit them even if the playhead did not move.
 		_bufferDirty = true;
+
+		Sys.println(notesBuf.length);
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
