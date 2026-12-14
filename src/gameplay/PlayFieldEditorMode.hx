@@ -839,7 +839,7 @@ class PlayFieldEditorMode {
 		lagging frame cannot stretch the interval.
 
 		The save is skipped while the transport is playing or a mouse
-		hold-edit is in flight: the FVC5 encode runs on the game thread, and
+		hold-edit is in flight: the chart encode runs on the game thread, and
 		a 10-second hitch during playback is worse than the wait. The timer
 		stays expired and the save fires on the first idle frame.
 	**/
