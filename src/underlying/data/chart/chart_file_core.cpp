@@ -3393,10 +3393,14 @@ public:
 		// the game thread; writeTo/save() just hand it the bytes.)
 		std::vector<ChartNote> exportBuf;
 		std::vector<Fvc5File::SegIn> segs;
+		std::vector<ChartNote> all;
+		// First note of each unit inside `all` (SIZE_MAX: the unit
+		// contributes nothing). Used to re-key the units below.
+		std::vector<size_t> unitFirst(units.size(), SIZE_MAX);
 		{
-			std::vector<ChartNote> all;
 			for (size_t ui = 0; ui < units.size(); ++ui) {
 				Unit& u = units[ui];
+				const size_t before = all.size();
 				if (u.open && u.live() > 0) {
 					if (u.warm) {
 						// v4.1: the flat cache IS the export — no tree walk
@@ -3425,6 +3429,7 @@ public:
 						|| notes.size() != u.noteCount) return false;
 					all.insert(all.end(), notes.begin(), notes.end());
 				}
+				if (all.size() != before) unitFirst[ui] = before;
 			}
 			// segment the flat stream into ~2.5s shards, then planner
 			// segments (same packing discipline as the old FVC4 path)
@@ -3496,6 +3501,21 @@ public:
 		// scaleExp exactly.
 		for (Fvc5File::SegIn& s : segs)
 			if (!s.notes.empty()) s.startK = (int64_t)chart_keyOf(s.notes.front());
+		// The LIVE units need the same treatment. CHART_E/G/R just changed
+		// to the domain of the file being written, so every start key this
+		// store holds was computed in the OLD domain. A position query then
+		// lands on the wrong shard without any read failing: the note
+		// system's whole render window is two of those queries, so the
+		// window can miss notes the chart still holds — they never draw
+		// until a later edit moves a shard key by luck. Re-key each unit
+		// from its first note in the NEW domain, exactly as a load does
+		// (adoptCold). Keys stay monotonic: chart_keyOf is monotone in the
+		// position, and the units are in position order.
+		for (size_t ui = 0; ui < units.size(); ++ui) {
+			if (unitFirst[ui] == SIZE_MAX) continue;
+			units[ui].startKey = chart_keyOf(all[unitFirst[ui]]);
+		}
+		lastUnit = 0;
 		uint64_t noteCount = 0;
 		out = Fvc5File::encode(segs, E, noteCount);
 		return true;
@@ -3576,6 +3596,40 @@ public:
 			w.u0ImageBytes = units[0].image.size();
 		}
 		return w;
+	}
+
+	// TEST HOOK: every unit's start key must be the key of its FIRST note in
+	// the CURRENT router domain, and the keys must never go backward. Note
+	// reads do not use these keys, so a stale key is invisible to them — but
+	// every position query routes through it, and the note system's whole
+	// render window is two position queries.
+	bool testRouterKeysOk() {
+		uint64_t prev = 0;
+		bool havePrev = false;
+		for (size_t ui = 0; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (u.size() == 0) continue;
+			double p = 0.0;
+			if (u.open) p = u.note(0).pos;
+			else if (u.imageIsFvc5 && haveFile) {
+				// Cheap first-note read: no full segment decode (the path
+				// adoptCold uses to re-key after a load).
+				ChartNote first;
+				if (!fvc5_firstNote(fileParsed, u.segIndex, first)) return false;
+				p = first.pos;
+			}
+			else {
+				const ChartNote* w = ensureWarm(ui);
+				if (!w) return false;
+				p = w[0].pos;
+			}
+			const uint64_t k = chart_keyOfPos(p);
+			if (k != u.startKey) return false;
+			if (havePrev && k < prev) return false;
+			prev = k;
+			havePrev = true;
+		}
+		return true;
 	}
 };
 
