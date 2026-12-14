@@ -204,7 +204,7 @@ class NoteSystem {
 		// visible note per frame — paid while the user is only LOOKING at a
 		// dense section. Gameplay never skips: judgement and receptor state
 		// advance with the clock, not with the window.
-		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastRenderPos) {
+		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastDataPos) {
 			// A still frame is the one safe place for a sprite-buffer
 			// rebuild (see NotePool.applyPendingGrowth): it costs one GL
 			// reallocation, and here nothing is moving to be stuttered.
@@ -213,10 +213,24 @@ class NoteSystem {
 			return;
 		}
 
+		// THIS pass owns _renderDirty: it is the pass that reads the chart,
+		// so it is the pass that consumes "the chart changed". Clearing the
+		// flag in renderNotes instead let a render that ran between the
+		// mutation and the next update() swallow it: the buffer kept the
+		// OLD notes, the next update() saw a clean flag at the same
+		// position and skipped, and the edit stayed invisible until some
+		// later edit set the flag again (the "redo does not show up" bug).
+		_lastDataPos = pos;
+		_renderDirty = false;
+
 		virtualNoteBuffer.clear();
 
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
+
+		// The buffer now holds this position's notes: the render pass must
+		// emit them even if the playhead did not move.
+		_bufferDirty = true;
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
@@ -298,14 +312,14 @@ class NoteSystem {
 		// byte-for-byte what the last frame already put on the GPU — the
 		// acquire pass and the full-buffer upload would rewrite identical
 		// values. Nothing else moves a note in the editor (receptors never
-		// animate there), so the frame is skipped until the position or the
-		// chart changes (markRenderDirty). Gameplay never takes this path:
-		// receptor animations and judgement write outside the pool and must
-		// reach the GPU every frame.
-		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastRenderPos)
+		// animate there), so the frame is skipped until the DATA pass refills
+		// the buffer (update() sets _bufferDirty) or the position changes.
+		// Gameplay never takes this path: receptor animations and judgement
+		// write outside the pool and must reach the GPU every frame.
+		if (parent.playfieldEditorMode && !_bufferDirty && pos == _lastRenderPos)
 			return;
 		_lastRenderPos = pos;
-		_renderDirty = false;
+		_bufferDirty = false;
 
 		// Editor mode always uses its own songPosition (startedCountdown is
 		// false there); the latency split below is the vanilla gameplay path.
@@ -1094,13 +1108,22 @@ class NoteSystem {
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
 
-	// Editor idle-skip state (see renderNotes): the position of the last
-	// rendered frame, and a dirty bit that every event able to change a
-	// note's pixels WITHOUT moving the playhead must raise.
+	// Editor idle-skip state. TWO flags, one per pass, because the two
+	// passes consume different work:
+	//   _renderDirty — the CHART changed (or the strumlines/LUTs did). Only
+	//                  update() may clear it, because update() is the pass
+	//                  that re-reads the chart into virtualNoteBuffer.
+	//   _bufferDirty — the BUFFER was refilled and the render pass has not
+	//                  emitted it yet. Only renderNotes() may clear it.
+	// One shared flag let a render that ran between a mutation and the next
+	// update() clear the chart-changed bit, so the data pass skipped and the
+	// edit never reached the screen until the next edit.
+	var _lastDataPos:Float = 0;
 	var _lastRenderPos:Float = 0;
 	var _renderDirty:Bool = true;
+	var _bufferDirty:Bool = true;
 
-	/** Forces the next editor frame to redraw (see renderNotes). */
+	/** Forces the next editor frame to re-read the chart and redraw. */
 	inline function markRenderDirty() {
 		_renderDirty = true;
 	}

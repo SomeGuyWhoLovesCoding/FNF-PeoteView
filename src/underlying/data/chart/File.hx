@@ -271,7 +271,13 @@ class File {
 
 	/** Refills one flat MetaNoteCmd in place (the spawner's feed record). */
 	public static function readCmd(atIndex:hl.I64, out:MetaNoteCmd):Void {
-		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), getNoteFields3(atIndex));
+		// The index read MUST run first: it is what fills the shared pos/dur
+		// slots. Reading them as call arguments left the order up to the
+		// compiler, and a left-to-right build handed the cmd the PREVIOUS
+		// note's position and duration (the hl target already does it this
+		// way).
+		final kind = getNoteFields3(atIndex);
+		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), kind);
 	}
 
 	/** Position-only read for search/scan probes — no MetaNote allocation. */

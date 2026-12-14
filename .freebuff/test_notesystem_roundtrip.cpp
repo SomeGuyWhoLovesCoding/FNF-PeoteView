@@ -314,6 +314,8 @@ int main(int argc, char** argv) {
     const int64_t addId = r.addNote(addPos, addDur, (uint32_t)addIdx, (uint32_t)addType, (uint32_t)addLane);
     CHECK(addId >= 0);
     CHECK(r.getLength() == n0 + 1);
+    hashes.push_back(chartHash(r));
+    fillPositions(r);
     checkKeys(r, "after the add");
     for (double p : few) windowStep(r, e, p, "after the add");
     mark("add checked");
@@ -321,6 +323,7 @@ int main(int argc, char** argv) {
     CHECK(r.save());   // the editor's autosave: snapshotTo sets a new router domain
     printf("after save: E %d G %llu R %lld\n", CHART_E,
         (unsigned long long)CHART_GRID_G, (long long)CHART_GRID_R);
+    fillPositions(r);
     checkKeys(r, "after the save");
     for (double p : few) windowStep(r, e, p, "after the save");
     mark("save checked");
@@ -331,11 +334,14 @@ int main(int argc, char** argv) {
     CHECK(r.removeNotesFromRangeArray() == 1);
     CHECK(r.getLength() == n0);
     CHECK(chartHash(r) == hashes[0]);   // the undo restored the exact chart
+    fillPositions(r);
     checkKeys(r, "after the undo");
     for (double p : few) windowStep(r, e, p, "after the undo");
 
     // redo the add: the exact id again
     CHECK(r.insertNoteAtId(addId, addPos, addDur, (uint32_t)addIdx, (uint32_t)addType, (uint32_t)addLane) == addId);
+    CHECK(chartHash(r) == hashes[1]);   // the redo restored the exact chart
+    fillPositions(r);
     checkKeys(r, "after the redo");
     for (double p : few) windowStep(r, e, p, "after the redo");
     CHECK(r.save());
@@ -363,10 +369,12 @@ int main(int argc, char** argv) {
         const int32_t snap = r.captureRemovalSnapshot();
         CHECK(snap >= 0);
         CHECK(r.removeNotesFromRangeArray() == (hi - lo + 1));
+        fillPositions(r);
         checkKeys(r, "after the tail delete");
         windowStep(r, e, watch, "after the tail delete");
 
         CHECK(r.replayRemovalSnapshot(snap) > 0);
+        fillPositions(r);
         checkKeys(r, "after the tail undo");
         windowStep(r, e, watch, "after the tail undo");
         for (double p : few) windowStep(r, e, p, "after the tail undo (spread)");
@@ -376,13 +384,15 @@ int main(int argc, char** argv) {
         const int32_t rangeCount = r.getAddedRangeCount();
         for (int32_t k = 0; k < rangeCount; ++k) r.stageRemovalRange(r.getAddedRangeLo(k), r.getAddedRangeHi(k));
         CHECK(r.removeNotesFromRangeArray() > 0);
+        fillPositions(r);
         checkKeys(r, "after the tail redo");
         windowStep(r, e, watch, "after the tail redo");
 
         // and back once more (the undo has to rebuild the tail again)
         CHECK(r.replayRemovalSnapshot(snap) > 0);
+        fillPositions(r);
         checkKeys(r, "after the tail undo again");
-        CHECK(chartHash(r) == hashes[0]);   // the second undo is exact again
+        CHECK(chartHash(r) == hashes[1]);   // the second undo is exact again
         windowStep(r, e, watch, "after the tail undo again");
         for (double p : frames) windowStep(r, e, p, "after the tail undo again (spread)");
         mark("tail checked");
