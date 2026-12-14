@@ -1192,14 +1192,14 @@ public:
 			s.owned = false;
 			s.firstPosBits = bitsOf(n.pos);
 			s.lastPosBits = bitsOf(n.pos);
-			s.notes.reset(new Note[1]);
-			s.notes[0] = n;
+			s.notes.reserve(kShardNotes);
+			s.notes.push_back(n);
 			blocks_[0].shards.push_back(std::move(s));
 			blocks_[0].rebuild();
 			rebuildBlockFw();
 			notes_ = 1;
 			openShards_ = 1;
-			openBytes_ = sizeof(Note);
+			openBytes_ = blocks_[0].shards[0].notes.capacity() * sizeof(Note);
 			touch(blocks_[0].shards[0]);
 			return 0;
 		}
@@ -1215,8 +1215,9 @@ public:
 			else hi = mid;
 		}
 		const int64_t id = globalId(bi, si, lo);
-		std::memmove(s.notes.get() + lo + 1, s.notes.get() + lo, (oldCount - lo) * sizeof(Note));
-		s.notes[lo] = n;
+		const size_t oldCap = s.notes.capacity();
+		s.notes.insert(s.notes.begin() + (long)lo, n);
+		openBytes_ += (s.notes.capacity() - oldCap) * sizeof(Note);
 		if (lo == 0) s.firstPosBits = bitsOf(n.pos);
 		if (lo == oldCount) s.lastPosBits = bitsOf(n.pos);
 		s.count = oldCount + 1;
@@ -1233,7 +1234,7 @@ public:
 		if (!locateId(id, bi, si, local)) return false;
 		if (!ensureOpen(bi, si)) return false;
 		Shard& s = blocks_[bi].shards[si];
-		std::memmove(s.notes.get() + local, s.notes.get() + local + 1, (s.count - local - 1) * sizeof(Note));
+		s.notes.erase(s.notes.begin() + (long)local);
 		--s.count;
 		s.dirty = true;
 		addCount(bi, si, -1);
@@ -1395,7 +1396,10 @@ private:
 		bool dirty = false;
 		uint64_t lastUse = 0;
 		std::vector<uint8_t> blob;
-		std::unique_ptr<Note[]> notes;
+		// One contiguous 24-byte note block. reserve() is called when the
+		// shard opens, so an edit never reallocates until the 32769th note
+		// (which splits). The whole vector is freed on close.
+		std::vector<Note> notes;
 	};
 
 	struct Block {
@@ -1543,12 +1547,12 @@ private:
 		if (!blob || s.blobBytes < sizeof(ShardHeader)) return false;
 		std::vector<Note> notes;
 		if (!decodeShard(blob, s.blobBytes, s.count, notes) || notes.size() != s.count) return false;
-		s.notes.reset(new Note[s.count]);
-		std::memcpy(s.notes.get(), notes.data(), notes.size() * sizeof(Note));
+		s.notes.reserve(kShardNotes);
+		s.notes.assign(notes.begin(), notes.end());
 		s.open = true;
 		s.dirty = false;
 		openShards_++;
-		openBytes_ += s.count * sizeof(Note);
+		openBytes_ += s.notes.capacity() * sizeof(Note);
 		s.lastUse = ++clock_;
 		return true;
 	}
@@ -1556,7 +1560,7 @@ private:
 	bool encodeOpen(size_t bi, size_t si) {
 		Shard& s = blocks_[bi].shards[si];
 		if (!s.open) return true;
-		std::vector<uint8_t> blob = encodeShard(s.notes.get(), s.count);
+		std::vector<uint8_t> blob = encodeShard(s.notes.data(), s.count);
 		if (blob.empty()) return false;
 		s.blob = std::move(blob);
 		s.owned = true;
@@ -1569,8 +1573,8 @@ private:
 		Shard& s = blocks_[bi].shards[si];
 		if (!s.open) return;
 		if (s.dirty) encodeOpen(bi, si);
-		openBytes_ -= s.count * sizeof(Note);
-		s.notes.reset();       // the decompressed block is gone
+		openBytes_ -= s.notes.capacity() * sizeof(Note);
+		std::vector<Note>().swap(s.notes);   // the decompressed block is gone
 		s.open = false;
 		openShards_--;
 	}
@@ -1581,10 +1585,12 @@ private:
 		const uint32_t n = s.count;
 		const uint32_t left = n / 2;          // 16384
 		const uint32_t right = n - left;
-		std::unique_ptr<Note[]> a(new Note[left]);
-		std::unique_ptr<Note[]> c(new Note[right]);
-		std::memcpy(a.get(), s.notes.get(), left * sizeof(Note));
-		std::memcpy(c.get(), s.notes.get() + left, right * sizeof(Note));
+		const size_t oldCap = s.notes.capacity();
+		std::vector<Note> a, c;
+		a.reserve(kShardNotes);
+		c.reserve(kShardNotes);
+		a.assign(s.notes.begin(), s.notes.begin() + (long)left);
+		c.assign(s.notes.begin() + (long)left, s.notes.end());
 		Shard ns;
 		ns.count = right;
 		ns.open = true;
@@ -1599,7 +1605,7 @@ private:
 		s.dirty = true;
 		s.firstPosBits = bitsOf(s.notes[0].pos);
 		s.lastPosBits = bitsOf(s.notes[left - 1].pos);
-		openBytes_ += (left + right - n) * sizeof(Note); // 0, the block was already counted
+		openBytes_ += (s.notes.capacity() + ns.notes.capacity() - oldCap) * sizeof(Note);
 		b.shards.insert(b.shards.begin() + (long)si + 1, std::move(ns));
 		openShards_++;
 		b.rebuild();
@@ -1623,8 +1629,8 @@ private:
 		Shard& s = blocks_[bi].shards[si];
 		if (s.open) {
 			if (s.dirty) encodeOpen(bi, si);
-			openBytes_ -= s.count * sizeof(Note);
-			s.notes.reset();
+			openBytes_ -= s.notes.capacity() * sizeof(Note);
+			std::vector<Note>().swap(s.notes);
 			s.open = false;
 			openShards_--;
 		}
@@ -1649,18 +1655,22 @@ private:
 			if ((uint64_t)a.count + c.count <= kShardNotes) {
 				if (!ensureOpen(bi, si + 1)) return;
 				const uint32_t n = a.count + c.count;
-				std::unique_ptr<Note[]> m(new Note[n]);
-				std::memcpy(m.get(), a.notes.get(), a.count * sizeof(Note));
-				std::memcpy(m.get() + a.count, c.notes.get(), c.count * sizeof(Note));
+				const size_t aCap = a.notes.capacity();
+				const size_t cCap = c.notes.capacity();
+				std::vector<Note> m;
+				m.reserve(kShardNotes);
+				m.insert(m.end(), a.notes.begin(), a.notes.end());
+				m.insert(m.end(), c.notes.begin(), c.notes.end());
 				a.notes = std::move(m);
+				openBytes_ += (a.notes.capacity() - aCap) * sizeof(Note);
 				a.count = n;
 				a.lastPosBits = bitsOf(a.notes[n - 1].pos);
 				a.dirty = true;
 				// remove the tail shard without touching notes_ (the merge
 				// does not change the total).
 				if (c.open) {
-					openBytes_ -= c.count * sizeof(Note);
-					c.notes.reset();
+					openBytes_ -= cCap * sizeof(Note);
+					std::vector<Note>().swap(c.notes);
 					c.open = false;
 					openShards_--;
 				}
@@ -1676,16 +1686,20 @@ private:
 			if ((uint64_t)a.count + c.count <= kShardNotes) {
 				if (!ensureOpen(bi, si - 1)) return;
 				const uint32_t n = a.count + c.count;
-				std::unique_ptr<Note[]> m(new Note[n]);
-				std::memcpy(m.get(), a.notes.get(), a.count * sizeof(Note));
-				std::memcpy(m.get() + a.count, c.notes.get(), c.count * sizeof(Note));
+				const size_t aCap = a.notes.capacity();
+				const size_t cCap = c.notes.capacity();
+				std::vector<Note> m;
+				m.reserve(kShardNotes);
+				m.insert(m.end(), a.notes.begin(), a.notes.end());
+				m.insert(m.end(), c.notes.begin(), c.notes.end());
 				a.notes = std::move(m);
+				openBytes_ += (a.notes.capacity() - aCap) * sizeof(Note);
 				a.count = n;
 				a.lastPosBits = bitsOf(a.notes[n - 1].pos);
 				a.dirty = true;
 				if (c.open) {
-					openBytes_ -= c.count * sizeof(Note);
-					c.notes.reset();
+					openBytes_ -= cCap * sizeof(Note);
+					std::vector<Note>().swap(c.notes);
 					c.open = false;
 					openShards_--;
 				}
