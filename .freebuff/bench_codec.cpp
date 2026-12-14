@@ -87,6 +87,17 @@ int main(int argc, char** argv) {
     }
     printf("unit    %8zu notes  x10     : %8.1f ms\n", chunk.size(), nowMs() - t0);
 
+    // whole-store save path: scale detection (the old form copied every note)
+    t0 = nowMs();
+    std::vector<ChartNote> flatCopy;
+    flatCopy.reserve(flat.size());
+    for (const auto& s : segs) flatCopy.insert(flatCopy.end(), s.notes.begin(), s.notes.end());
+    const double copyMs = nowMs() - t0;
+    t0 = nowMs();
+    const int E2 = fvc5_pick_scale_collected(segs, flat.back().pos);
+    printf("scale   %8zu notes  %5zu segs : %8.2f ms   (old note copy alone %.2f ms)  E=%d\n",
+        flat.size(), segs.size(), nowMs() - t0, copyMs, E2);
+
     // exactness check
     size_t bad = 0;
     for (size_t si = 0; si < P.dir.size(); ++si) {

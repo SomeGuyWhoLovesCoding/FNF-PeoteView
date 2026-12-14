@@ -1399,11 +1399,40 @@ struct Fvc5File {
 	}
 };
 
-// segments-flavored wrapper (whole-store save path)
+// segments-flavored wrapper (whole-store save path). Walks the segments
+// directly: the old form copied every note into one flat vector first
+// (24 B/note of RAM plus a full memcpy per save) only to scan positions.
 static inline int fvc5_pick_scale_collected(const std::vector<Fvc5File::SegIn>& segs, double maxAbsPos) {
-	std::vector<ChartNote> flat;
-	for (const Fvc5File::SegIn& s : segs) flat.insert(flat.end(), s.notes.begin(), s.notes.end());
-	return fvc5_pick_scale(flat, maxAbsPos);
+	int need = 0;
+	for (const Fvc5File::SegIn& s : segs) for (const ChartNote& n : s.notes) {
+		const double d = n.pos;
+		if (d == 0.0) continue;
+		int e;
+		std::frexp(d, &e);
+		const int exactNeed = 52 - e;
+		if (exactNeed > need) need = exactNeed;
+	}
+	double m = maxAbsPos > 0 ? maxAbsPos : 1.0;
+	int cap = 0;
+	std::frexp(m, &cap);
+	const int safe = 62 - cap;
+	if (need > safe) need = safe;
+	if (need < 0) need = 0;
+	int E = need;
+	int capMax = 62 - cap;
+	if (capMax < E) capMax = E;
+	for (; E <= capMax; ++E) {
+		const double sc = std::ldexp(1.0, E), inv = std::ldexp(1.0, -E);
+		bool exact = true;
+		for (const Fvc5File::SegIn& s : segs) {
+			for (const ChartNote& n : s.notes) {
+				if (fvc5_posOf(fvc5_kof(n.pos, sc), inv) != n.pos) { exact = false; break; }
+			}
+			if (!exact) break;
+		}
+		if (exact) return E;
+	}
+	return E;
 }
 // fvc5_dec.h — FVC5 decode: per-segment streaming + parallel whole-file decode.
 // Include AFTER fvc5_codec.h + fvc5_ac.h + fvc5_full.h.
