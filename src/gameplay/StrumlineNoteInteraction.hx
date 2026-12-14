@@ -618,7 +618,7 @@ class StrumlineNoteInteraction {
 		var count = File.findNotesNear(lane, strumlineIdx, target, tol,
 			parent.noteSystem.strumlines.length);
 		var ids:Array<Int64> = [];
-		for (k in 0...count)
+		for (k in 0...Int64.toInt(count))
 			ids.push(File.getRangeNoteAt(k));
 		return ids;
 	}

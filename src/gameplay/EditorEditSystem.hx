@@ -544,7 +544,7 @@ class EditorEditSystem {
 		File.removeNotesFromRangeArray commit, however many notes. Returns
 		the count removed.
 	**/
-	function removeNotesByIds(ids:Array<Int64>):Int {
+	function removeNotesByIds(ids:Array<Int64>):Int64 {
 		var len = File.getLength();
 		var valid:Array<Int64> = [];
 		for (id in ids) {
@@ -802,7 +802,7 @@ class EditorEditSystem {
 		File.shiftNotesFromSelectionRanges call. Returns the number of
 		notes shifted.
 	**/
-	function shiftCommit(ranges:Array<SelRange>, dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int {
+	function shiftCommit(ranges:Array<SelRange>, dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int64 {
 		if (ranges.length == 0)
 			return 0;
 		File.clearStaged();
@@ -817,7 +817,7 @@ class EditorEditSystem {
 		File.mirrorNotesFromSelectionRanges call. Returns the number of
 		notes flipped.
 	**/
-	function mirrorCommit(ranges:Array<SelRange>, indexLo:Int, indexHi:Int):Int {
+	function mirrorCommit(ranges:Array<SelRange>, indexLo:Int, indexHi:Int):Int64 {
 		if (ranges.length == 0)
 			return 0;
 		File.clearStaged();
@@ -1062,7 +1062,7 @@ class EditorEditSystem {
 	/** Native snapshot id of the last `bulkRemoveRanges(..., true)` call. */
 	var lastRemoveSnapshotId:Int = -1;
 
-	function bulkRemoveRanges(ranges:Array<SelRange>, captureUndo:Bool = false):Int {
+	function bulkRemoveRanges(ranges:Array<SelRange>, captureUndo:Bool = false):Int64 {
 		if (ranges.length == 0)
 			return 0;
 		var len = File.getLength();
@@ -1244,7 +1244,7 @@ class EditorEditSystem {
 		selection following along via the per-span remaps. Returns the
 		count removed.
 	**/
-	function removeIdsInternal(ids:Array<Int64>):Int {
+	function removeIdsInternal(ids:Array<Int64>):Int64 {
 		return removeSpansInternal(spansFromIds(ids));
 	}
 
@@ -1253,7 +1253,7 @@ class EditorEditSystem {
 		kind-1 command. The snapshot id is the whole undo record — no
 		per-note EditNoteData array is built.
 	**/
-	function removeSpansInternal(spans:Array<SelRange>):Int {
+	function removeSpansInternal(spans:Array<SelRange>):Int64 {
 		if (spans.length == 0)
 			return 0;
 		var removed = bulkRemoveRanges(spans, true);
