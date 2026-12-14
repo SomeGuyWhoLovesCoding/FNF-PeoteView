@@ -243,12 +243,15 @@ static void gridDomainCheck() {
     const std::string p = tempPath("fvc_grid_domain.fvc");
     std::remove(p.c_str());
     ChartFileReader g;
-    for (int i = 0; i < 40; ++i)
+    // 100 s of a 0.5 s grid: more than SEGMENT_MAX_SHARDS (32) shards, so the
+    // file really has several segments and the start keys matter.
+    for (int i = 0; i < 200; ++i)
         g.addNote(0.5 * i, 0.0, (uint32_t)(i % 4), 1, (uint32_t)(i % 2));
     CHECK(g.saveAs(p.c_str()));
     const uint64_t gBefore = CHART_GRID_G;
     CHECK(gBefore > 1);
     CHECK(g.open(p.c_str()));
+    CHECK(g.testStore()->segmentCount() >= 2);
     CHECK(g.testStore()->testRouterKeysOk());
     const int64_t id = g.addNote(3.0001234, 0.0, 1, 1, 0);
     CHECK(id >= 0);
