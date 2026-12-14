@@ -120,12 +120,15 @@ public:
 		put((uint32_t)(v & 0xFFFFFFFFu), 32);
 		put((uint32_t)(v >> 32), 32);
 	}
+	// Bit-level varint: 7 data bits + a continuation bit, written through
+	// the same accumulator as every other field. Mixing raw push_back bytes
+	// with pending bits silently reordered the stream.
 	inline void putU(uint64_t v) {
 		while (v >= 0x80) {
-			out.push_back((uint8_t)((v & 0x7F) | 0x80));
+			put((uint32_t)((v & 0x7F) | 0x80), 8);
 			v >>= 7;
 		}
-		out.push_back((uint8_t)v);
+		put((uint32_t)v, 8);
 	}
 	inline void putI(int64_t v) { putU((uint64_t)((v << 1) ^ (v >> 63))); }
 	void flush() {
