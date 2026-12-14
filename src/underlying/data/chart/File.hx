@@ -59,8 +59,6 @@ extern class File {
 		final count = _getNoteRun(atIndex, window, laneCount);
 		if (count <= 0) {
 			readCmd(atIndex, out);
-			out.overlapCount = 1;
-			out.overlapTail = atIndex;
 			return 1;
 		}
 		final n = Int64.toInt(count);
@@ -316,8 +314,6 @@ class File {
 		final count = getNoteRun(atIndex, window, laneCount);
 		if (count <= 0) {
 			readCmd(atIndex, out);
-			out.overlapCount = 1;
-			out.overlapTail = atIndex;
 			return 1;
 		}
 		final n = Int64.toInt(count);

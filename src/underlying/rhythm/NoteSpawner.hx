@@ -2,11 +2,12 @@ package underlying.rhythm;
 
 /**
  * This is where notes behave when interconnected to the note system.
- * The behavior pass groups notes into 0.03 ms runs: a run is one head
- * sprite with MetaNoteCmd.overlapCount members. The loop advances by the
- * run length instead of reading/drawing each member; the native
- * setJudgedRange call resolves every member, and the pool carries the
- * count to rendering (addedAlpha/notesInOne) and scoring (MetaNote.overlap).
+ * The behavior pass COUNTS EVERY NOTE: processNotes draws — and therefore
+ * judges — each note in the window on its own real timing. Notes within
+ * 0.1 ms on the same lane/type/duration are fed the head note's RENDER
+ * row only; the ambient note occlusion that folds those pixels lives in
+ * the render block (NoteSystem.renderVirtualNotes / renderVirtualSustains),
+ * decoupled from this pass, so combo counting stays 100% accurate.
  * @since Development
  */
 @:publicFields
@@ -155,8 +156,6 @@ class NoteSpawner {
 				cmd.renderPosition = cmd.position;
 			} else {
 				final n = File.readCmdSkip(i, cmd, lanes, SKIP_WINDOW_SECONDS);
-				if (cmd.overlapTail < i)
-					cmd.overlapTail = i;
 				if (n > 1 && i + Int64.ofInt(n - 1) >= top) {
 					// Never fold a note that the spawn window has not
 					// admitted yet — it must draw/judge on its own pass.

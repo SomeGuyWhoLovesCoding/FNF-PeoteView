@@ -163,10 +163,8 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 }
 
 /**
- * The underlying struct implementation of the MetaNote class. The
- * THREE CHART LANES are pos | dur | kind (the 24-byte record). `overlap`
- * is runtime-only multiplicity from the 0.03 ms run skip; it is never
- * written to the chart file.
+ * The underlying struct implementation of the MetaNote class, to be specific.
+ * The three 64-bit lanes of the 24-byte record: pos | dur | kind.
  */
 #if cpp
 @:unreflective
@@ -176,7 +174,7 @@ class MetaNoteImpl {
 	public var pos:Float;   // seconds — exact source double
 	public var dur:Float;   // seconds — exact double (0 = tap)
 	public var kind:Int64;  // (idx:32 << 32) | (type:24 << 8) | lane:8
-	public var overlap:Int; // render/score multiplicity (not chart data)
+	public var overlap:Int = 1; // render/score multiplicity (not chart data)
 
 	public inline function new(pos, dur, kind) {
 		this.pos = pos;

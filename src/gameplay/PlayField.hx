@@ -872,9 +872,9 @@ class PlayField {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		// Lane (stored on the note) goes LAST in the Lua arg lists, after
 		// the type — old scripts that destructure a prefix keep working.
-		// A 0.03 ms skipped run is one head with overlap N. The callbacks
-		// fire once for the group, but combo/score/accuracy multiply by
-		// note.overlap so the totals still match every chart note.
+		// One note, one judgement: the ambient-occlusion overlap folding is
+		// render-only, so every note fires this on its own timing and the
+		// combo counts each of them — no notesInOne multiplicity anymore.
 		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
 		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
 			return;
