@@ -77,20 +77,6 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 		return this.kind;
 	}
 
-	// 0.03 ms run skip multiplicity: the number of chart notes this one
-	// sprite/head stands for (1 = no fold). It is NOT part of the 24-byte
-	// chart record; the note pool writes it from MetaNoteCmd each frame,
-	// and scoring uses it so a folded run still counts every note.
-	var overlap(get, set):Int;
-
-	inline function get_overlap():Int {
-		return this.overlap;
-	}
-
-	inline function set_overlap(value:Int):Int {
-		return this.overlap = value;
-	}
-
 	// Immutable core fields
 	var position(get, never):Float;   // SECONDS (float64, exact)
 	var duration(get, never):Float;   // SECONDS (float64, exact)
@@ -174,12 +160,10 @@ class MetaNoteImpl {
 	public var pos:Float;   // seconds — exact source double
 	public var dur:Float;   // seconds — exact double (0 = tap)
 	public var kind:Int64;  // (idx:32 << 32) | (type:24 << 8) | lane:8
-	public var overlap:Int = 1; // render/score multiplicity (not chart data)
 
 	public inline function new(pos, dur, kind) {
 		this.pos = pos;
 		this.dur = dur;
 		this.kind = kind;
-		this.overlap = 1;
 	}
 }

@@ -154,18 +154,14 @@ class NotePool {
 		}
 
 		obj.initialAlpha = Note.defaultAlpha;
-		// 0.03 ms run skip: the head stands for overlapCount chart notes.
-		// addedAlpha is the shader's EXTRA-layer count; notesInOne is the
-		// full multiplicity scoring reads through MetaNote.overlap.
-		obj.addedAlpha = cmd.overlapCount - 1;
-		obj.notesInOne = cmd.overlapCount;
+		obj.addedAlpha = 0;
+		obj.notesInOne = 1;
 		// Stable per-slot MetaNote: allocate only the first time this
 		// pooled object takes a slot, then refill in place. The spawner's
 		// one MetaNoteCmd is a flat feed, not a retained reference.
 		if (obj.ref == null)
 			obj.ref = File.getNote(index);
 		obj.ref.setFields(cmd.position, cmd.duration, cmd.kind);
-		obj.ref.overlap = cmd.overlapCount;
 		obj.renderPos = cmd.renderPosition;
 		return obj;
 	}

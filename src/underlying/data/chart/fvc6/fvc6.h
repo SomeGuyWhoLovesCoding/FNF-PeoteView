@@ -27,7 +27,6 @@
 #define FVC6_H
 
 #include <algorithm>
-#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -678,148 +677,6 @@ static bool decodePlane(const uint8_t* data, size_t bytes, size_t n, std::vector
 }
 
 // ============================================================
-// Direct decoders: write the 24-byte block in ONE pass.
-// The first version decoded five separate planes and then interleaved
-// them, which cost a temporary vector per field and five extra passes
-// over the shard. These write each field straight into its lane.
-// ============================================================
-static bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
-						  uint16_t flags, Note* out) {
-	if (flags & kFlagPosRaw) {
-		BitReader r(data, bytes);
-		for (size_t i = 0; i < n; ++i) out[i].pos = doubleOf(r.get64());
-		if (!r.ok || !r.done()) return false;
-	} else {
-		BitReader r(data, bytes);
-		const uint64_t q0 = r.getU();
-		const uint64_t G = r.getU();
-		const uint64_t R = r.getU();
-		const uint32_t dictCount = r.get(4);
-		if (dictCount > 8 || G == 0) return false;
-		uint64_t dict[8];
-		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.getU();
-
-		auto writeAt = [&](size_t i, uint64_t q) -> bool {
-			if (q > (UINT64_MAX - R) / G) return false;
-			const uint64_t uk = q * G + R;
-			if (uk > (uint64_t)INT64_MAX) return false;
-			out[i].pos = posOfK((int64_t)uk, E);
-			return true;
-		};
-		if (!writeAt(0, q0)) return false;
-		if (n > 1) {
-			uint64_t q = q0 + r.getU();
-			uint64_t prevGap = q - q0;
-			if (!writeAt(1, q)) return false;
-			const int gapBits = ceilLog2(dictCount);
-			for (size_t i = 2; i < n; ++i) {
-				uint64_t g;
-				if (r.get(1)) g = prevGap;
-				else if (r.get(1)) {
-					const uint32_t id = r.get(gapBits);
-					if (id >= dictCount) return false;
-					g = dict[id];
-				} else {
-					const int64_t d = r.getI();
-					g = (uint64_t)((int64_t)prevGap + d);
-				}
-				if (q > UINT64_MAX - g) return false;
-				q += g;
-				if (!writeAt(i, q)) return false;
-				prevGap = g;
-			}
-		}
-		if (flags & kFlagPosEscapes) {
-			std::vector<uint8_t> esc(n);
-			for (size_t i = 0; i < n; ++i) esc[i] = (uint8_t)r.get(1);
-			for (size_t i = 0; i < n; ++i)
-				if (esc[i]) out[i].pos = doubleOf(r.get64());
-		}
-		if (!r.ok || !r.done()) return false;
-	}
-	for (size_t i = 0; i < n; ++i)
-		if (!std::isfinite(out[i].pos) || out[i].pos < 0.0) return false;
-	for (size_t i = 1; i < n; ++i)
-		if (out[i].pos < out[i - 1].pos) return false;
-	return true;
-}
-
-static bool decodeDurInto(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
-						  bool isConst, bool raw, Note* out) {
-	if (isConst) {
-		const double d = doubleOf(constBits);
-		if (!std::isfinite(d) || d < 0.0) return false;
-		for (size_t i = 0; i < n; ++i) out[i].dur = d;
-		return true;
-	}
-	BitReader r(data, bytes);
-	if (raw) {
-		for (size_t i = 0; i < n; ++i) out[i].dur = doubleOf(r.get64());
-	} else {
-		const uint32_t dictCount = r.get(8);
-		if (dictCount > 63) return false;
-		uint64_t dict[63];
-		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.get64();
-		const int idBits = ceilLog2(dictCount);
-		uint64_t prev = bitsOf(0.0);
-		for (size_t i = 0; i < n; ++i) {
-			uint64_t b;
-			if (r.get(1)) b = prev;
-			else if (r.get(1)) b = bitsOf(0.0);
-			else if (r.get(1)) {
-				const uint32_t id = r.get(idBits);
-				if (id >= dictCount) return false;
-				b = dict[id];
-			} else b = r.get64();
-			const double d = doubleOf(b);
-			if (!std::isfinite(d) || d < 0.0) return false;
-			out[i].dur = d;
-			prev = b;
-		}
-	}
-	return r.ok && r.done();
-}
-
-// Writes a plane straight into one 32-bit field of every 24-byte note.
-static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
-							size_t offset, size_t stride, int shift, uint32_t mask) {
-	BitReader r(data, bytes);
-	const uint32_t mode = r.get(8);
-	uint32_t pal[64];
-	auto set = [&](size_t i, uint32_t v) {
-		char* p = base + i * stride + offset;
-		uint32_t cur;
-		std::memcpy(&cur, p, 4);
-		cur = (cur & ~mask) | ((v << shift) & mask);
-		std::memcpy(p, &cur, 4);
-	};
-	if (mode == 0) {
-		const uint32_t count = r.get(8);
-		if (count == 0 || count > 64) return false;
-		for (uint32_t i = 0; i < count; ++i) pal[i] = r.get(32);
-		const int bits = ceilLog2(count);
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t id = r.get(bits);
-			if (id >= count) return false;
-			set(i, pal[id]);
-		}
-	} else if (mode == 1) {
-		const uint32_t bits = r.get(8);
-		if (bits == 0 || bits > 32) return false;
-		for (size_t i = 0; i < n; ++i) set(i, r.get((int)bits));
-	} else if (mode == 2) {
-		const uint32_t fb = r.get(8);
-		if (fb != 1 && fb != 3 && fb != 4) return false;
-		for (size_t i = 0; i < n; ++i) {
-			uint32_t v = 0;
-			for (uint32_t b = 0; b < fb; ++b) v |= (uint32_t)r.get(8) << (8 * b);
-			set(i, v);
-		}
-	} else return false;
-	return r.ok && r.done();
-}
-
-// ============================================================
 // Shard encode / decode
 // ============================================================
 static inline bool allSameU32(const Note* notes, size_t n, uint32_t (*get)(const Note&), uint32_t& out) {
@@ -978,23 +835,26 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 	if (!ps || !ds || !is || !ls || !ts) return false;
 	if (off != payloadBytes) return false;
 
-	// Zero the block once; planes then patch their own 8/24 bits.
-	std::memset(out.data(), 0, n * sizeof(Note));
-	if (!decodePosInto(ps, h.posBytes, n, h.scaleExp, h.flags, out.data())) return false;
-	if (!decodeDurInto(ds, h.durBytes, n, h.constDurBits, (h.constMask & 8u) != 0,
-					   (h.flags & kFlagDurRaw) != 0, out.data())) return false;
-	if (h.constMask & 1u) {
-		for (size_t i = 0; i < n; ++i) out[i].idx = h.constIdx;
-	} else if (!decodePlaneInto(is, h.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
-							   sizeof(Note), 0, 0xFFFFFFFFu)) return false;
-	if (h.constMask & 4u) {
-		for (size_t i = 0; i < n; ++i) out[i].kindLo |= h.constLane & 0xFFu;
-	} else if (!decodePlaneInto(ls, h.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
-							   sizeof(Note), 0, 0xFFu)) return false;
-	if (h.constMask & 2u) {
-		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (h.constType & 0xFFFFFFu) << 8;
-	} else if (!decodePlaneInto(ts, h.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
-							   sizeof(Note), 8, 0xFFFFFF00u)) return false;
+	std::vector<double> pos, dur;
+	std::vector<uint32_t> idx, lane, type;
+	if (!decodePos(ps, h.posBytes, n, h.scaleExp, h.flags, pos)) return false;
+	if (!decodeDur(ds, h.durBytes, n, h.constDurBits, (h.constMask & 8u) != 0,
+				   (h.flags & kFlagDurRaw) != 0, dur)) return false;
+	if (h.constMask & 1u) idx.assign(n, h.constIdx);
+	else if (!decodePlane(is, h.idxBytes, n, idx)) return false;
+	if (h.constMask & 4u) lane.assign(n, h.constLane & 0xFFu);
+	else if (!decodePlane(ls, h.laneBytes, n, lane)) return false;
+	if (h.constMask & 2u) type.assign(n, h.constType & 0xFFFFFFu);
+	else if (!decodePlane(ts, h.typeBytes, n, type)) return false;
+
+	for (size_t i = 0; i < n; ++i) {
+		if (!std::isfinite(pos[i]) || !std::isfinite(dur[i]) || dur[i] < 0.0) return false;
+		if (i && pos[i] < pos[i - 1]) return false;
+		out[i].pos = pos[i];
+		out[i].dur = dur[i];
+		out[i].idx = idx[i];
+		out[i].kindLo = ((type[i] & 0xFFFFFFu) << 8) | (lane[i] & 0xFFu);
+	}
 	return true;
 }
 

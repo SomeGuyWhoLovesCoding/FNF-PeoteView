@@ -455,11 +455,10 @@ class NoteSystem {
 					headRow = row;
 					var handle = typeToHandle[virtualNote.ref.type];
 					var note = notePool.acquireNote();
-					// The 0.03 ms run skip already folded overlapCount-1 notes
-					// into this head (they never enter the virtual buffer), so
-					// start from the count getNote recorded. Any render-side
-					// folds below add to it. A head with no folds carries 0.
-					note.addedAlpha = virtualNote.addedAlpha;
+					// A head starts with zero folded notes. Without this, an
+					// element that was a head with folds last frame but has no
+					// folds this frame keeps the stale count (and brightness).
+					note.addedAlpha = 0;
 
 					// F15/F23: texSlot is gone from the elements (slotless
 					// textures) — the handle compare alone is the change
@@ -943,10 +942,10 @@ class NoteSystem {
 					noteSpr.initialAlpha = Note.defaultMissAlpha;
 					File.setHitFlag(_id, true); // chosen to miss
 					isMissed = true;
-					// Resolve the WHOLE 0.03 ms run in one native pass: every
-					// folded member gets the judgement bit and the missed
-					// flag, so none is left unjudged when the loop skips it.
-					File.setJudgedRange(_id, cmd.overlapTail, true);
+					// Judged on the note's own flat shard bit — one note,
+					// one judgement, one combo entry: every note of the
+					// chart counts on its own timing.
+					File.setJudgement(_id, true);
 
 					var type = note.type;
 
@@ -979,9 +978,13 @@ class NoteSystem {
 				// opponent hit: judged as hit (missed=false)
 				File.setHitFlag(_id, false);
 				isHit = true;
-				// Resolve the whole 0.03 ms run: the botplay/opponent branch
-				// hits every member, not just the head sprite.
-				File.setJudgedRange(_id, cmd.overlapTail, false);
+				// Judged on the note's own flat shard bit — one note, one
+				// judgement, one combo entry. This is the botplay path too
+				// (botplay routes the player strumline through the opponent
+				// branch): every note of a dense spam burst hits and counts
+				// on its own timing, 100% accurate, while the RENDER block
+				// folds their pixels into one visual note.
+				File.setJudgement(_id, true);
 
 				if (!rec.confirmed())
 					rec.confirm();

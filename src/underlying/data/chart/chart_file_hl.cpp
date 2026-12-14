@@ -40,12 +40,6 @@ HL_PRIM double HL_NAME(getNoteFieldsPos)(_NO_ARG) {
 HL_PRIM double HL_NAME(getNoteFieldsDur)(_NO_ARG) {
     return core_getNoteFieldsDur();
 }
-HL_PRIM int64_t HL_NAME(getNoteRun)(int64_t atIndex, double window, int laneCount) {
-    return core_getNoteRun(atIndex, window, laneCount);
-}
-HL_PRIM int64_t HL_NAME(getNoteRunKind)(_NO_ARG) {
-    return core_getNoteRunKind();
-}
 
 HL_PRIM int64_t HL_NAME(addNote)(double position, double duration, int index, int type, int lane) {
     return core_addNote(position, duration, index, type, lane);
@@ -81,10 +75,6 @@ HL_PRIM bool HL_NAME(getJudgement)(int64_t globalIndex) {
 
 HL_PRIM void HL_NAME(setJudgement)(int64_t globalIndex, bool value) {
     core_setJudgement(globalIndex, value);
-}
-
-HL_PRIM void HL_NAME(setJudgedRange)(int64_t lo, int64_t hi, bool missed) {
-    core_setJudgedRange(lo, hi, missed);
 }
 
 HL_PRIM bool HL_NAME(getHitFlag)(int64_t globalIndex) {
@@ -198,9 +188,6 @@ DEFINE_PRIM(_I64,  getLength, _NO_ARG)
 DEFINE_PRIM(_VOID, destroyChart, _NO_ARG)
 DEFINE_PRIM(_BOOL, getJudgement, _I64)
 DEFINE_PRIM(_VOID, setJudgement, _I64 _BOOL)
-DEFINE_PRIM(_I64, getNoteRun, _I64 _F64 _I32)
-DEFINE_PRIM(_I64, getNoteRunKind, _NO_ARG)
-DEFINE_PRIM(_VOID, setJudgedRange, _I64 _I64 _BOOL)
 DEFINE_PRIM(_BOOL, getHitFlag, _I64)
 DEFINE_PRIM(_VOID, setHitFlag, _I64 _BOOL)
 DEFINE_PRIM(_VOID, setEditorMode, _BOOL)
