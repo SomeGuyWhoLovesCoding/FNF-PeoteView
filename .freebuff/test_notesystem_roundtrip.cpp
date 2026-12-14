@@ -65,16 +65,20 @@ static uint64_t chartHash(ChartFileReader& r) {
     return h;
 }
 
-// Ground truth: plain binary search over the notes (no router, no shard keys).
-static int64_t trueLower(ChartFileReader& r, double p) {
-    int64_t lo = 0, hi = r.getLength();
-    while (lo < hi) { const int64_t m = lo + (hi - lo) / 2; if (r.getNote_pos(m) < p) lo = m + 1; else hi = m; }
-    return lo;
+// Ground truth: the note positions, read ONCE in order (a random-id binary
+// search per probe would re-decode a shard per step and make the test hours
+// long), then plain binary search. No router, no shard keys.
+static std::vector<double> gPos;
+static void fillPositions(ChartFileReader& r) {
+    const int64_t n = r.getLength();
+    gPos.resize((size_t)n);
+    for (int64_t i = 0; i < n; ++i) gPos[(size_t)i] = r.getNote_pos(i);
 }
-static int64_t trueUpper(ChartFileReader& r, double p) {
-    int64_t lo = 0, hi = r.getLength();
-    while (lo < hi) { const int64_t m = lo + (hi - lo) / 2; if (r.getNote_pos(m) <= p) lo = m + 1; else hi = m; }
-    return lo;
+static int64_t trueLower(ChartFileReader&, double p) {
+    return (int64_t)(std::lower_bound(gPos.begin(), gPos.end(), p) - gPos.begin());
+}
+static int64_t trueUpper(ChartFileReader&, double p) {
+    return (int64_t)(std::upper_bound(gPos.begin(), gPos.end(), p) - gPos.begin());
 }
 
 static long routingProbe(ChartFileReader& r, const std::vector<double>& probes, const char* tag, bool verbose) {
@@ -267,8 +271,10 @@ int main(int argc, char** argv) {
     hashes.push_back(chartHash(r));
 
     mark("loaded");
+    fillPositions(r);
+    mark("positions read");
     std::vector<double> probes;
-    addSpreadProbes(r, 40, probes);
+    addSpreadProbes(r, 4000, probes);
     // a sample of note positions inside the last 5 s: the tail the editor redraws
     {
         const double last = r.getNote_pos(n0 - 1);
@@ -308,7 +314,6 @@ int main(int argc, char** argv) {
     const int64_t addId = r.addNote(addPos, addDur, (uint32_t)addIdx, (uint32_t)addType, (uint32_t)addLane);
     CHECK(addId >= 0);
     CHECK(r.getLength() == n0 + 1);
-    hashes.push_back(chartHash(r));
     checkKeys(r, "after the add");
     for (double p : few) windowStep(r, e, p, "after the add");
     mark("add checked");
@@ -325,13 +330,12 @@ int main(int argc, char** argv) {
     r.stageRemovalRange(addId, addId);
     CHECK(r.removeNotesFromRangeArray() == 1);
     CHECK(r.getLength() == n0);
-    hashes.push_back(chartHash(r));
+    CHECK(chartHash(r) == hashes[0]);   // the undo restored the exact chart
     checkKeys(r, "after the undo");
     for (double p : few) windowStep(r, e, p, "after the undo");
 
     // redo the add: the exact id again
     CHECK(r.insertNoteAtId(addId, addPos, addDur, (uint32_t)addIdx, (uint32_t)addType, (uint32_t)addLane) == addId);
-    hashes.push_back(chartHash(r));
     checkKeys(r, "after the redo");
     for (double p : few) windowStep(r, e, p, "after the redo");
     CHECK(r.save());
@@ -359,12 +363,10 @@ int main(int argc, char** argv) {
         const int32_t snap = r.captureRemovalSnapshot();
         CHECK(snap >= 0);
         CHECK(r.removeNotesFromRangeArray() == (hi - lo + 1));
-        hashes.push_back(chartHash(r));
         checkKeys(r, "after the tail delete");
         windowStep(r, e, watch, "after the tail delete");
 
         CHECK(r.replayRemovalSnapshot(snap) > 0);
-        hashes.push_back(chartHash(r));
         checkKeys(r, "after the tail undo");
         windowStep(r, e, watch, "after the tail undo");
         for (double p : few) windowStep(r, e, p, "after the tail undo (spread)");
@@ -374,14 +376,13 @@ int main(int argc, char** argv) {
         const int32_t rangeCount = r.getAddedRangeCount();
         for (int32_t k = 0; k < rangeCount; ++k) r.stageRemovalRange(r.getAddedRangeLo(k), r.getAddedRangeHi(k));
         CHECK(r.removeNotesFromRangeArray() > 0);
-        hashes.push_back(chartHash(r));
         checkKeys(r, "after the tail redo");
         windowStep(r, e, watch, "after the tail redo");
 
         // and back once more (the undo has to rebuild the tail again)
         CHECK(r.replayRemovalSnapshot(snap) > 0);
-        hashes.push_back(chartHash(r));
         checkKeys(r, "after the tail undo again");
+        CHECK(chartHash(r) == hashes[0]);   // the second undo is exact again
         windowStep(r, e, watch, "after the tail undo again");
         for (double p : frames) windowStep(r, e, p, "after the tail undo again (spread)");
         mark("tail checked");
@@ -391,6 +392,7 @@ int main(int argc, char** argv) {
     const uint64_t finalHash = chartHash(r);
     CHECK(r.saveAs(workPath.c_str()));
     CHECK(chartHash(r) == finalHash);
+    fillPositions(r);
     checkKeys(r, "after the final save");
     {
         const long bad = routingProbe(r, probes, "after the final save", true);
@@ -409,6 +411,7 @@ int main(int argc, char** argv) {
         (unsigned long long)CHART_GRID_G, (long long)CHART_GRID_R);
     CHECK(chartHash(r) == finalHash);
     CHECK(r.testStore()->isSorted());
+    fillPositions(r);
     checkKeys(r, "after the reload");
     {
         const long bad = routingProbe(r, probes, "after the reload", true);
