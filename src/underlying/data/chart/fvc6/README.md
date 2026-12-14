@@ -1,12 +1,10 @@
 # FVC6 — sharded chart format
 
-FVC6 is the chart container the game uses. It keeps the engine's 24-byte
-note record, splits the chart into **independent 32,768-note shards**, and
-uses only codecs that beat raw bytes on the shard they are applied to. The
-implementation is `fvc6.h`; the game's chart core (`../chart_file_core.cpp`)
-writes every chart file and every closed-shard RAM image with it. The
-reference tests and benchmark are in `../test/fvc6_test.cpp`; the chart-core
-test is `../test/fvc6_core_test.cpp`.
+FVC6 is the reference design for the next chart container. It keeps the
+engine's 24-byte note record, splits the chart into **independent 32,768-note
+shards**, and uses only codecs that beat raw bytes on the shard they are
+applied to. The implementation is `fvc6.h`; the tests and benchmark are in
+`../test/fvc6_test.cpp`.
 
 ```
 96-byte file header | 40-byte directory entry per shard | shard payloads
@@ -227,30 +225,12 @@ The note loop used to cross the FFI and draw/judge every note. At 6M notes/s,
 FVC6 exposes:
 
 ```c++
-size_t readRun(int64_t id, double window, Note& head, uint32_t laneCount = 0);
+size_t readRun(int64_t id, double window, Note& head);
 ```
 
-It is a binary search, not a walk:
-
-1. **Window end.** Binary search the shard's sorted positions for the first
-   note with `pos - head.pos > window` (the exact head-relative predicate
-   the linear scan used).
-2. **Run end.** Binary search `[id + 1, windowEnd)` for the first note whose
-   clamped lane, type or duration differs from the head.
-3. **Uniform-shard fast path.** Each decoded shard lazily caches whether all
-   its notes share one (lane, type, duration). When they do, the window end
-   is the run end: two binary searches, no scan. Edits invalidate the cache.
-4. **Exactness guard.** When fields vary, the candidate prefix gets a tight
-   compare pass, so interleaved lanes at equal positions end the run at the
-   first real mismatch and a note is never folded into another lane's run.
-
-It routes once, opens one shard, and returns the run length and the head
-note.
-
-The live store's `ShardedNoteStore::readRun` does the same two binary
-searches over its units. An open unit with constant lane/type/duration
-answers without a per-note scan, and the window can continue into the next
-unit when a run crosses an FVC6 shard boundary after reload.
+It routes once, opens one shard, and scans forward while the note is within
+`window` seconds of the head and has the same clamped lane, type and
+duration. It returns the run length and the head note.
 
 The game path mirrors that:
 
@@ -275,7 +255,7 @@ The game path mirrors that:
 
 The run is clamped to `top`, so a note the spawn window has not admitted yet
 is never folded early. Same-position stacks/chords split by lane/index (the
-binary search compares the clamped lane), so a chord is not one run.
+native scan compares the clamped lane), so a chord is not one run.
 
 ## 9. Measurements
 
@@ -285,21 +265,17 @@ is a 1/16 grid with repeating durations):
 ```
 file              815,430 bytes   0.778 B/note   (30.9x smaller than 24 B/note)
 shards            32              (<= 32,768 notes each)
-codec decode      2.202 ms/shard  14.9 M notes/s 357 MB/s
-encode            172.9 ms        6.1 M notes/s
-save              25.1 ms
-load (directory)  0.1 ms          no payload decode
-decode all        124.9 ms        8.4 M notes/s   202 MB/s output
-sequential read   122.0 ms        8.6 M notes/s   LRU max 24.0 MiB
-cold shard open   2.13 ms/shard   369.5 MB/s decoded
-insert            24.6 us/note
-remove            8.6 us/note
-0.03 ms skip      0.044 ms for 32,768 notes -> 182 loop iterations (180x fewer)
+codec decode      2.785 ms/shard  11.8 M notes/s 282 MB/s
+encode            189.1 ms       5.5 M notes/s
+save              9.6 ms
+load (directory)  0.1 ms         no payload decode
+decode all        145.7 ms       7.2 M notes/s   173 MB/s output
+sequential read   156.6 ms       6.7 M notes/s   LRU max 24.0 MiB
+cold shard open   3.34 ms/shard  235.5 MB/s decoded
+insert            43.8 us/note
+remove            10.1 us/note
+0.03 ms skip      2.9 ms for 32,768 notes -> 182 loop iterations (180x fewer)
 ```
-
-The skip line is the warm-shard skip (two binary searches per run over the
-whole 32,768-note shard). A first read that has to open the shard adds the
-~2.1 ms shard decode.
 
 Codec shapes (bytes/note):
 
@@ -321,40 +297,10 @@ pathological shard the fallbacks still cap the size at raw + header.
 
 Single-note insert/remove is a memmove inside one 786 KiB shard. Bulk edits
 should stage notes and rebuild the affected shard once; `transformAll` is the
-bounded-memory path for whole-chart field changes.
-
-## 9b. Integration in the chart core
-
-`chart_file_core.cpp` uses FVC6 for every file it writes and for closed-shard
-RAM images. The live `ShardedNoteStore` (HLQT leaves, judgement bits, editor
-and undo API) stays; only its persistence and cold-image codec changed:
-
-- `using ChartNote = fvc6::Note` — the 24-byte record IS the codec record,
-  so there is no conversion copy on load or save.
-- **Load.** `fvc6::parseFile` validates the image; one store unit is created
-  per shard, routed by the directory's first position (`startKey`), so a load
-  decodes no payload. A unit decodes (warm or open) its shard on first
-  access. Legacy FVC5 files are still read through the old reader and become
-  FVC6 on the next save; JSON charts transpile straight to FVC6.
-- **Save.** `ShardedNoteStore::snapshotTo` drains units in order, re-keys
-  them in the current router domain, and calls
-  `fvc6::encodeFile(notes, n, out, chart_threads())` — 32,768-note shards
-  encoded in parallel, since shards are independent. Every saved file and
-  every transpiled file starts with magic `FVC6`.
-- **Closed-shard RAM images.** An LRU close of an edited unit encodes it with
-  `fvc6::encodeFile`; the next open/warm decodes it with `fvc6::parseFile` +
-  `fvc6::decodeShard`. The old raw CU24 mirror is gone.
-- **Note skip.** `getNoteRun` (0.03 ms skip) calls
-  `ShardedNoteStore::readRun`, the binary search in section 8.
-- **Router.** FVC6 shards carry their own scale and grid, so loading FVC6
-  resets the router to its default integer scale. Legacy FVC5 loads keep
-  adopting the file's dyadic grid.
-
-Size trade-off on real charts: FVC6 keeps only codecs that beat raw on each
-shard, so a beat-grid chart is ~0.67–0.8 B/note, while a chart with unique
-non-grid positions pays ~4.8–8.8 B/note (irregular gaps). The legacy FVC5
-arithmetic coder was smaller on the 2.36M-note irregular test chart (251 KB
-vs 11.3 MB) but needed global model state and a serial decode.
+bounded-memory path for whole-chart field changes. The reference header is
+standalone: the live `chart_file_core.cpp` still runs FVC5, and the migration
+is a separate step that swaps its `ShardedNoteStore` for this `Store` while
+keeping the editor/undo API.
 
 ## 10. Test coverage
 
@@ -366,24 +312,13 @@ vs 11.3 MB) but needed global model state and a serial decode.
 - store create/save/load, exact sequential reads, bounds, LRU open-byte
   accounting and full deallocation;
 - 30,000 random edits against a reference vector;
-- split/merge, `transformAll`, and the 0.03 ms run skip (including
-  interleaved lanes, clamped lanes and the uniform-shard fast path);
-- `encodeFile`/`parseFile`: multi-shard round-trip, parallel encode, empty
-  and unsorted input;
+- split/merge, `transformAll`, and the 0.03 ms run skip;
 - corruption rejection (magic, hash, truncated payload);
 - the 1M-note benchmark above.
-
-`../test/fvc6_core_test.cpp` covers the chart core integration: create/add ->
-save (FVC6 on disk) -> reload parity, closed-shard FVC6 RAM images, bulk and
-single edits after load, the binary-search skip before and after reload
-(including across an FVC6 shard boundary and with clamped lanes), `setJudgedRange`,
-legacy FVC5 load + convert-on-save, and JSON transpile -> FVC6.
 
 Build and run:
 
 ```
 src/underlying/data/chart/test/build_fvc6_test.bat
 src/underlying/data/chart/test/fvc6_test.exe
-src/underlying/data/chart/test/build_fvc6_test.bat fvc6_core_test.cpp
-src/underlying/data/chart/test/fvc6_core_test.exe [legacy_copy.fvc] [chart.json copy]
 ```

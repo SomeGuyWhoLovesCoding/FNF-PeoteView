@@ -13,7 +13,7 @@ package underlying.data.chart;
  * AVX-256 load, and the codec encodes/decodes whole segments on
  * 2/4 threads. Positions and durations are the EXACT doubles the
  * source chart carried (the JSON's ms/1000.0) — preserved bit-exact
- * through the FVC6 chart codec end to end.
+ * through the FVC5 codec end to end.
  * @since Development
  */
 @:publicFields
