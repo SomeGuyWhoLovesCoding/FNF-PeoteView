@@ -81,11 +81,16 @@ static long routingProbe(ChartFileReader& r, const std::vector<double>& probes, 
     long bad = 0;
     long seen = 0;
     for (double p : probes) {
-        if ((++seen % 500) == 0) printf("  probe %ld/%zu pos %.6f\n", seen, probes.size(), p);
+        ++seen;
+        const bool loud = seen <= 20;
+        if (loud) printf("  probe %ld pos %.9f: algo\n", seen, p);
         const int64_t wantLo = trueLower(r, p);
         const int64_t wantHi = trueUpper(r, p);
+        if (loud) printf("  probe %ld: want %lld/%lld, lower...\n", seen, (long long)wantLo, (long long)wantHi);
         const int64_t gotLo = r.lowerBoundPos(p);
+        if (loud) printf("  probe %ld: lower %lld, upper...\n", seen, (long long)gotLo);
         const int64_t gotHi = r.upperBoundPos(p);
+        if (loud) printf("  probe %ld: upper %lld\n", seen, (long long)gotHi);
         if (gotLo != wantLo || gotHi != wantHi) {
             ++bad;
             if (bad <= 5 && verbose)
