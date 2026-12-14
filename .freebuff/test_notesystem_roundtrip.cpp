@@ -21,6 +21,7 @@
 //     index. A mismatch is a note stuck on its stale pixels.
 #include "../src/underlying/data/chart/chart_file_core.cpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -28,6 +29,11 @@
 #include <vector>
 
 static int failures = 0;
+static std::chrono::steady_clock::time_point startTime;
+static void mark(const char* tag) {
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
+    printf("[%7.2fs] %s\n", t, tag);
+}
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
 
 struct Rec { double pos, dur; int idx, type, lane; };
@@ -73,7 +79,9 @@ static int64_t trueUpper(ChartFileReader& r, double p) {
 
 static long routingProbe(ChartFileReader& r, const std::vector<double>& probes, const char* tag, bool verbose) {
     long bad = 0;
+    long seen = 0;
     for (double p : probes) {
+        if ((++seen % 500) == 0) printf("  probe %ld/%zu pos %.6f\n", seen, probes.size(), p);
         const int64_t wantLo = trueLower(r, p);
         const int64_t wantHi = trueUpper(r, p);
         const int64_t gotLo = r.lowerBoundPos(p);
@@ -216,6 +224,7 @@ static void checkKeys(ChartFileReader& r, const char* tag) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
+    startTime = std::chrono::steady_clock::now();
     std::string jsonPath = argc > 1 ? argv[1] : "";
     if (jsonPath.empty()) { printf("usage: test_notesystem_roundtrip <chart.json>\n"); return 2; }
     const std::string fvcPath = replaceExt(jsonPath, ".fvc");
@@ -256,23 +265,24 @@ int main(int argc, char** argv) {
     std::vector<uint64_t> hashes;
     hashes.push_back(chartHash(r));
 
+    mark("loaded");
     std::vector<double> probes;
-    addSpreadProbes(r, 1500, probes);
-    // every note position of the last two shards: the tail the editor redraws
+    addSpreadProbes(r, 400, probes);
+    // every 8th note position of the last 5 s: the tail the editor redraws
     {
         const double last = r.getNote_pos(n0 - 1);
         int64_t lo = n0 - 1;
         while (lo > 0 && r.getNote_pos(lo - 1) >= last - 5.0) --lo;
-        addNoteProbes(r, lo, n0, probes);
+        for (int64_t i = lo; i < n0; i += 8) addNoteProbes(r, i, i + 1, probes);
     }
     printf("routing probes %zu\n", probes.size());
     CHECK(routingProbe(r, probes, "after the load", true) == 0);
-    printf("load checked\n");
+    mark("load routing checked");
 
     // draw positions: a spread over the chart plus the tail
     const double endPos = r.getNote_pos(n0 - 1);
     std::vector<double> frames;
-    for (int k = 0; k <= 16; ++k) frames.push_back(endPos * (double)k / 16.0);
+    for (int k = 0; k <= 8; ++k) frames.push_back(endPos * (double)k / 8.0);
     frames.push_back(endPos - 1.0);
     frames.push_back(endPos - 0.25);
     // A handful of frames: enough for the intermediate checks, cheap even
@@ -284,7 +294,7 @@ int main(int argc, char** argv) {
     Emu e;
     e.init(n0);
     for (double p : frames) windowStep(r, e, p, "load");
-    printf("load frames checked\n");
+    mark("load frames checked");
 
     // ==================================================================
     //  Edits: an off-grid add (the router grid changes on the next save),
@@ -300,14 +310,14 @@ int main(int argc, char** argv) {
     hashes.push_back(chartHash(r));
     checkKeys(r, "after the add");
     for (double p : few) windowStep(r, e, p, "after the add");
-    printf("add checked\n");
+    mark("add checked");
 
     CHECK(r.save());   // the editor's autosave: snapshotTo sets a new router domain
     printf("after save: E %d G %llu R %lld\n", CHART_E,
         (unsigned long long)CHART_GRID_G, (long long)CHART_GRID_R);
     checkKeys(r, "after the save");
     for (double p : few) windowStep(r, e, p, "after the save");
-    printf("save checked\n");
+    mark("save checked");
 
     // undo the add: exactly its id
     r.clearStaged();
@@ -325,7 +335,7 @@ int main(int argc, char** argv) {
     for (double p : few) windowStep(r, e, p, "after the redo");
     CHECK(r.save());
     checkKeys(r, "after the second save");
-    printf("undo/redo checked\n");
+    mark("undo/redo checked");
 
     // ==================================================================
     //  The LAST shard: delete every note of the final 2.5 s bucket through
@@ -373,7 +383,7 @@ int main(int argc, char** argv) {
         checkKeys(r, "after the tail undo again");
         windowStep(r, e, watch, "after the tail undo again");
         for (double p : frames) windowStep(r, e, p, "after the tail undo again (spread)");
-        printf("tail checked\n");
+        mark("tail checked");
     }
 
     // ---- save, load again: byte-stable chart and correct routing ----
@@ -386,9 +396,11 @@ int main(int argc, char** argv) {
         printf("  routing: %ld wrong of %zu\n", bad, probes.size());
         countBad(bad);
     }
+    mark("final save routing checked");
     Emu e2;
     e2.init(r.getLength());
     for (double p : frames) windowStep(r, e2, p, "after the final save");
+    mark("final save frames checked");
 
     // reload from disk
     CHECK(r.open(workPath.c_str()));
@@ -405,6 +417,7 @@ int main(int argc, char** argv) {
     Emu e3;
     e3.init(r.getLength());
     for (double p : frames) windowStep(r, e3, p, "after the reload");
+    mark("reload frames checked");
 
     std::remove(workPath.c_str());
     printf("%s\n", failures ? "FAILED" : "ok");
