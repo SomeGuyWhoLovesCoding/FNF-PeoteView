@@ -299,7 +299,8 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 #pragma pack(push, 1)
 struct Fvc5Header {
 	char     magic[4];      // "FVC5"
-	uint16_t ver;           // 3 = 24-byte notes, 4 = + shard-header constants
+	uint16_t ver;           // 3 = 24-byte notes, 4 = + shard-header constants,
+	                        // 5 = 64-bit count (see Fvc5Header5)
 	uint16_t pad;
 	// ON-DISK width: the count field of the fixed 32-byte file header.
 	// Every IN-MEMORY count is 64-bit; encode() refuses a save whose
@@ -313,6 +314,24 @@ struct Fvc5Header {
 };
 #pragma pack(pop)
 static_assert(sizeof(Fvc5Header) == 32, "Fvc5Header must be exactly 32 bytes!");
+
+// v5 header: identical fields, but the TOTAL note count is 64-bit so a
+// chart may hold more than 4.29G notes. 36 bytes on disk. The reader
+// still accepts v3/v4 (32-byte, 32-bit count) files unchanged.
+#pragma pack(push, 1)
+struct Fvc5Header5 {
+	char     magic[4];      // "FVC5"
+	uint16_t ver;           // 5 = 64-bit note count in the header
+	uint16_t pad;
+	uint64_t noteCount;
+	uint32_t segCount;
+	int32_t  scaleExp;      // E: pos = k * 2^-E, k integer per note
+	uint32_t dictBytes;     // duration dictionary blob size
+	uint32_t stateBytes;    // trained model state block size
+	uint32_t dirBytes;      // packed segment directory size
+};
+#pragma pack(pop)
+static_assert(sizeof(Fvc5Header5) == 36, "Fvc5Header5 must be exactly 36 bytes!");
 
 // ---- varint helpers (shared blob format) ----
 static inline void fvc5_putu(std::vector<uint8_t>& o, uint64_t v) {
@@ -1296,12 +1315,10 @@ struct Fvc5File {
 		fvc5_putu(gridBlob, gridG);
 		fvc5_puti(gridBlob, gridR);
 
-		Fvc5Header h{};
+		Fvc5Header5 h{};
 		std::memcpy(h.magic, "FVC5", 4);
-		h.ver = 4;
-		if (outNoteCount > 0xFFFFFFFFull)
-			return {};   // wider than the format's 32-bit count field
-		h.noteCount = (uint32_t)outNoteCount;
+		h.ver = 5;   // 64-bit total count (charts above 4.29G notes)
+		h.noteCount = outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
 		h.dictBytes = (uint32_t)dictBlob.size();
@@ -1568,14 +1585,16 @@ struct Fvc5Decoder {
 
 // ---- parsed file ----
 struct Fvc5Parsed {
-	Fvc5Header hdr;
+	Fvc5Header hdr;          // shared header fields (v3/v4 view)
+	uint64_t noteCount = 0;  // the file's total count (64-bit since v5)
+	uint16_t ver = 0;        // the file's version (3, 4 or 5)
 	std::vector<uint64_t> kinds;
 	std::vector<double> durDict;
 	uint64_t gridG = 1;
 	int64_t gridR = 0;
 	std::vector<uint8_t> state;
 	struct Dir {
-		int64_t startK; uint32_t notes; uint32_t bytes;
+		int64_t startK; uint64_t notes; uint32_t bytes;
 		// v4 shard-header constants: bit0 idx, bit1 type, bit2 lane, bit3 dur.
 		uint8_t constMask = 0;
 		uint32_t constIdx = 0;
@@ -1593,12 +1612,31 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (size < sizeof(Fvc5Header)) return false;
 	std::memcpy(&P.hdr, data, sizeof(P.hdr));
 	if (std::memcmp(P.hdr.magic, "FVC5", 4) != 0) return false;
-	if (P.hdr.ver != 3 && P.hdr.ver != 4) return false;
-	const uint8_t* p = data + sizeof(Fvc5Header);
+	if (P.hdr.ver != 3 && P.hdr.ver != 4 && P.hdr.ver != 5) return false;
+	P.ver = P.hdr.ver;
+	const uint8_t* p = nullptr;
+	if (P.hdr.ver == 5) {
+		// v5: the total count is 64-bit. Same fields, 4 bytes further on.
+		if (size < sizeof(Fvc5Header5)) return false;
+		Fvc5Header5 h5;
+		std::memcpy(&h5, data, sizeof(h5));
+		P.hdr.segCount = h5.segCount;
+		P.hdr.scaleExp = h5.scaleExp;
+		P.hdr.dictBytes = h5.dictBytes;
+		P.hdr.stateBytes = h5.stateBytes;
+		P.hdr.dirBytes = h5.dirBytes;
+		P.noteCount = h5.noteCount;
+		P.hdr.noteCount = (uint32_t)h5.noteCount;   // low half, legacy view
+		p = data + sizeof(Fvc5Header5);
+	}
+	else {
+		P.noteCount = P.hdr.noteCount;
+		p = data + sizeof(Fvc5Header);
+	}
 	const uint8_t* end = data + size;
 	uint64_t kc = 0;
 	p = fvc5_getu(p, end, kc);
-	if (!p || kc == 0 || kc > 65536 || kc > P.hdr.noteCount) return false;
+	if (!p || kc == 0 || kc > 65536 || kc > P.noteCount) return false;
 	P.kinds.resize((size_t)kc);
 	{
 		uint64_t prev = 0;
@@ -1659,9 +1697,9 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 			Fvc5Parsed::Dir d;
 			d.startK = prevStart + dStart;
 			prevStart = d.startK;
-			d.notes = (uint32_t)notes;
+			d.notes = notes;
 			d.bytes = (uint32_t)bytes;
-			if (P.hdr.ver >= 4) {
+			if (P.ver >= 4) {
 				if (dp >= dend) return false;
 				d.constMask = *dp++;
 				if (d.constMask & 1u) {
@@ -1697,7 +1735,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	P.imagesEnd = end;
 	uint64_t sum = 0;
 	for (auto& d : P.dir) sum += d.notes;
-	P.ok = (sum == P.hdr.noteCount);
+	P.ok = (sum == P.noteCount);
 	return P.ok;
 }
 
@@ -1761,8 +1799,8 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 	Fvc5Parsed P;
 	if (!fvc5_parse(data, size, P)) return false;
 	out.clear();
-	out.reserve(P.hdr.noteCount);
-	if (P.dir.size() == 0) return P.hdr.noteCount == 0;
+	out.reserve(P.noteCount);
+	if (P.dir.size() == 0) return P.noteCount == 0;
 	std::vector<std::vector<ChartNote>> outs(P.dir.size());
 	bool allOk = true;
 	const int T = chart_threads();
@@ -1771,7 +1809,7 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 	});
 	if (!allOk) return false;
 	for (auto& v : outs) out.insert(out.end(), v.begin(), v.end());
-	return out.size() == P.hdr.noteCount;
+	return out.size() == P.noteCount;
 }
 
 struct ChartSegShard { uint64_t startKey; uint64_t noteCount; bool modified; };
