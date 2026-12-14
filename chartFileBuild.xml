@@ -7,11 +7,7 @@
 		<compilerflag value="-I${PROJECT_DIR}/data/chart" />
 		<compilerflag value="-I${PROJECT_DIR}/data/chart/include" />
 		<compilerflag value="-fpermissive" if="linux" />
-		<file name="${PROJECT_DIR}/data/chart/chart_file.cpp">
-			<depend name="${PROJECT_DIR}/data/chart/chart_file_core.cpp" />
-			<depend name="${PROJECT_DIR}/data/chart/fvc6/fvc6.h" />
-			<depend name="${PROJECT_DIR}/data/chart/include/chart_file.h" />
-		</file>
+		<file name="${PROJECT_DIR}/data/chart/chart_file.cpp" />
 	</files>
 	
 	<target id="haxe">
