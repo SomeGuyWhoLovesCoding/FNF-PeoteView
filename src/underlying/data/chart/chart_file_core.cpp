@@ -28,6 +28,12 @@
 #include <unistd.h>
 #endif
 
+// FVC6 — the chart codec. Every chart file this core writes, and every
+// closed-shard RAM image, is an FVC6 shard (32,768-note independent
+// shards). Legacy FVC5 files are still accepted on load and become FVC6
+// on the next save.
+#include "./fvc6/fvc6.h"
+
 #ifndef CHART_FILE_NO_TRANSPILER
 #include "./include/rapidjson/document.h"
 #include "./include/rapidjson/istreamwrapper.h"
@@ -176,14 +182,11 @@ public:
 // is three 64-bit words (pos | dur | kind), an AVX-256 load, and
 // the codec encodes/decodes whole segments on 2/4 threads.
 // ============================================================
-#pragma pack(push, 1)
-struct ChartNote {
-	double   pos;      // seconds — exact source double
-	double   dur;      // seconds — exact double, 0 = tap
-	uint32_t idx;      // column index, full 32 bits
-	uint32_t kindLo;   // (type:24 << 8) | lane:8
-};
-#pragma pack(pop)
+// THE NOTE RECORD — 24 bytes, the game's internal note format. The
+// struct itself is fvc6::Note; this alias keeps every call site on the
+// same type the codec encodes (pos:float64 | dur:float64 | idx:32 |
+// type:24 | lane:8), with no conversion copy on load or save.
+using ChartNote = fvc6::Note;
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
 static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
 
@@ -1912,60 +1915,30 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 	return plan;
 }
 
-// ---- unit image: the 24-byte records verbatim + 8-byte count/hash ----
-// LRU close/reopen is the hot path (a shard scrolls out of the render
-// window and back): a raw mirror round-trips at memcpy speed with zero
-// model math, and the whole-file FVC5 compression happens at save time.
-#pragma pack(push, 1)
-struct ChartUnitImageHeader {
-	char     magic[4];      // "CU24"
-	uint64_t noteCount;
-	uint64_t hash;          // FNV over the raw records
-};
-#pragma pack(pop)
-static_assert(sizeof(ChartUnitImageHeader) == 20, "unit image header is 20 bytes (64-bit count)");
-
-// FNV over the 24-byte records, one 64-bit word per mix. CU24 images live in
-// RAM only (they are re-encoded on close), so the formula is free to change;
-// encode and decode share it.
-static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
-	uint64_t h = 0xcbf29ce484222325ull;
-	for (size_t i = 0; i < count; ++i) {
-		uint64_t w[3];
-		std::memcpy(w, &n[i], sizeof(w));
-		for (int k = 0; k < 3; ++k) { h ^= w[k]; h *= 0x100000001b3ull; }
-	}
-	return h;
-}
-
+// ---- unit image: a complete FVC6 image (one or more independent
+// shards) held in RAM. LRU close/reopen uses the SAME codec the file
+// uses: close encodes the unit's flat notes, open/warm decodes them.
 static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
-	ChartUnitImageHeader h{};
-	std::memcpy(h.magic, "CU24", 4);
-	h.noteCount = (uint64_t)notes.size();
-	h.hash = chart_records_hash(notes.data(), notes.size());
-	out.reserve(sizeof(h) + notes.size() * sizeof(ChartNote));
-	out.insert(out.end(), reinterpret_cast<const uint8_t*>(&h),
-		reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
-	const uint8_t* raw = reinterpret_cast<const uint8_t*>(notes.data());
-	out.insert(out.end(), raw, raw + notes.size() * sizeof(ChartNote));
+	if (!fvc6::encodeFile(notes.data(), notes.size(), out)) out.clear();
 	return out;
 }
 
-// decode a unit image back into v4 notes (false = corrupt)
-static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
-	if (size < sizeof(ChartUnitImageHeader)) return false;
-	ChartUnitImageHeader h;
-	std::memcpy(&h, data, sizeof(h));
-	if (std::memcmp(h.magic, "CU24", 4) != 0) return false;
-	if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
-	const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
-	if ((uint64_t)n != h.noteCount) return false;
-	const uint8_t* raw = data + sizeof(h);
-	if (chart_records_hash(reinterpret_cast<const ChartNote*>(raw), n) != h.hash) return false;
-	out.resize(n);
-	if (n) std::memcpy(out.data(), raw, n * sizeof(ChartNote));
-	return true;
+// Decode a unit image back into notes (false = corrupt or count mismatch).
+static bool chart_decode_unit_image(const uint8_t* data, size_t size, uint32_t expectCount,
+		std::vector<ChartNote>& out) {
+	fvc6::ParsedFile P;
+	if (!fvc6::parseFile(data, size, P)) return false;
+	if (P.hdr.noteCount != expectCount) return false;
+	out.clear();
+	out.reserve(expectCount);
+	std::vector<ChartNote> tmp;
+	for (uint32_t i = 0; i < P.hdr.shardCount; ++i) {
+		const fvc6::DirEntry& e = P.dir[i];
+		if (!fvc6::decodeShard(data + e.dataOffset, e.compressedBytes, e.noteCount, tmp)) return false;
+		out.insert(out.end(), tmp.begin(), tmp.end());
+	}
+	return out.size() == expectCount;
 }
 
 class ShardedNoteStore {
@@ -2010,9 +1983,10 @@ public:
 	struct Segment {
 		uint64_t startKey = 0;     // router key domain (2^-E units)
 		uint64_t noteCount = 0;
-		bool imageIsFvc5 = false;  // v4.1: image is a raw FVC5 segment image
-		uint32_t segIndex = 0;     // which segment of the loaded FVC5 file
-		std::vector<uint8_t> image; // FVC5-segment / FVC3-legacy / raw-24B image
+		bool imageIsFvc5 = false;  // legacy: raw FVC5 segment image
+		bool fromFile = false;     // FVC6: blob lives in the loaded file
+		uint32_t segIndex = 0;     // FVC6 shard index / FVC5 segment index
+		std::vector<uint8_t> image; // owned FVC6 image (post-edit close)
 	};
 
 private:
@@ -2064,9 +2038,10 @@ private:
 		// segment is ~131K notes, and even the 24 B/note tree would cost
 		// ~3 MB per shard just to read one judgement bit.
 		bool judgeReady = false;
-		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
-		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
-		std::vector<uint8_t> image;
+		bool imageIsFvc5 = false; // legacy: image is a raw FVC5 SEGMENT image
+		bool fromFile = false;    // FVC6: shard blob lives in the loaded file
+		uint32_t segIndex = 0;   // FVC6 shard index / FVC5 segment index
+		std::vector<uint8_t> image;    // owned FVC6 unit image
 		std::vector<ChartNote> warmCache;  // flat decoded notes (CLOSED units only)
 
 		// The leaf capacity rule: a leaf holding more than this splits
@@ -2555,8 +2530,10 @@ private:
 	// notes on first read WITHOUT re-reading disk. warmCount tracks the
 	// warm-budget LRU (independent of the open/tree LRU above).
 	bool haveFile = false;
-	std::vector<uint8_t> fileBytes;      // the whole FVC5 file (moved in)
-	Fvc5Parsed fileParsed;               // parsed view over fileBytes
+	std::vector<uint8_t> fileBytes;      // the loaded chart file (moved in)
+	Fvc5Parsed fileParsed;               // legacy FVC5 view over fileBytes
+	bool haveFile6 = false;
+	fvc6::ParsedFile fileParsed6;        // FVC6 view over fileBytes
 	size_t warmCount = 0;
 	std::vector<size_t> warmLru;
 
@@ -2610,6 +2587,21 @@ private:
 		}
 	}
 
+	// Decode one unit's closed image: an FVC6 shard blob inside the loaded
+	// file, or the owned FVC6 image a close wrote. Legacy FVC5 units take
+	// the separate fvc5_decodeSeg path.
+	bool decodeUnitImage(Unit& u, std::vector<ChartNote>& notes) {
+		if (u.noteCount > 0xFFFFFFFFull) return false;
+		const uint32_t count = (uint32_t)u.noteCount;
+		if (u.fromFile && haveFile6) {
+			if (u.segIndex >= fileParsed6.hdr.shardCount) return false;
+			const fvc6::DirEntry& e = fileParsed6.dir[u.segIndex];
+			if (e.dataOffset + e.compressedBytes > fileBytes.size()) return false;
+			return fvc6::decodeShard(fileBytes.data() + e.dataOffset, e.compressedBytes, count, notes);
+		}
+		return !u.image.empty() && chart_decode_unit_image(u.image.data(), u.image.size(), count, notes);
+	}
+
 	// CLOSED units materialize their flat decode cache here; OPEN units
 	// read the tree directly (getNoteFields) and are never warm. Returns
 	// nullptr only on a corrupt image (caller falls back).
@@ -2622,8 +2614,8 @@ private:
 			return u.warmCache.data();
 		}
 		if (u.imageIsFvc5) {
-			// COLD: decode this unit's own segment image with the file's
-			// shared state — flat, no tree, on the read thread.
+			// legacy FVC5: decode this unit's own segment image with the
+			// file's shared state.
 			std::vector<ChartNote> notes;
 			if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
 				|| notes.size() != u.noteCount)
@@ -2634,10 +2626,9 @@ private:
 			warmTouch(ui);
 			return u.warmCache.data();
 		}
-		// CU24 mirror (post-edit close form): memcpy-speed decode.
+		// FVC6 image (file shard or owned close image): FVC6 decode.
 		std::vector<ChartNote> notes;
-		if (!chart_decode_unit_image(u.image.data(), u.image.size(), notes)
-			|| notes.size() != u.noteCount)
+		if (!decodeUnitImage(u, notes) || notes.size() != u.noteCount)
 			return nullptr;
 		u.warmCache = std::move(notes);
 		u.warm = true;
@@ -2745,8 +2736,7 @@ private:
 					&& notes.size() == u.noteCount;
 			}
 			else {
-				ok = !u.image.empty()
-					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+				ok = decodeUnitImage(u, notes)
 					&& notes.size() == u.noteCount;
 			}
 			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
@@ -2792,10 +2782,12 @@ private:
 		if (u.dirty) {
 			// F18: the leaves export ascending in one pass — the codec
 			// gets the same contiguous array the old flat cache handed it.
+			// The closed image is a complete FVC6 image (the file codec).
 			std::vector<ChartNote> flat;
 			u.quadExport(flat);
 			u.image = chart_encode_unit_image(flat);
 			u.imageIsFvc5 = false;
+			u.fromFile = false;
 			u.noteCount = (uint64_t)u.live();
 		}
 		else if (u.warm && u.imageIsFvc5) {
@@ -3005,6 +2997,8 @@ public:
 		haveFile = false;
 		std::vector<uint8_t>().swap(fileBytes);
 		fileParsed = Fvc5Parsed();
+		haveFile6 = false;
+		fileParsed6 = fvc6::ParsedFile();
 		modifiedBits = BitArray();
 	}
 
@@ -3333,6 +3327,7 @@ public:
 			base += (int64_t)s.noteCount;
 			u.image = std::move(s.image);
 			u.imageIsFvc5 = s.imageIsFvc5;
+			u.fromFile = s.fromFile;
 			u.segIndex = s.segIndex;
 			units.push_back(std::move(u));
 		}
@@ -3367,6 +3362,28 @@ public:
 			if (fvc5_firstNote(fileParsed, u.segIndex, first))
 				u.startKey = chart_keyOfPos(first.pos);
 		}
+	}
+
+	// FVC6 cold adoption: the shard blobs stay inside `bytes`; every unit
+	// references its shard by index and carries the shard's first position
+	// in the directory, so routing needs no decode.
+	void adoptColdFvc6(std::vector<uint8_t>&& bytes, fvc6::ParsedFile& P, std::vector<Segment>&& segs) {
+		adoptSegments(std::move(segs));
+		fileBytes = std::move(bytes);
+		fvc6::ParsedFile fresh;
+		if (!fvc6::parseFile(fileBytes.data(), fileBytes.size(), fresh)) {
+			haveFile6 = false;
+			return;
+		}
+		fileParsed6 = fresh;
+		haveFile6 = true;
+		for (size_t ui = 0; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (!u.fromFile || !haveFile6) continue;
+			if (u.segIndex >= fileParsed6.hdr.shardCount) continue;
+			u.startKey = chart_keyOfPos(fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits));
+		}
+		(void)P;
 	}
 
 	bool writeTo(const char* path) {
