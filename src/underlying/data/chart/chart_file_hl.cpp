@@ -93,7 +93,7 @@ HL_PRIM void HL_NAME(clearJudgements)(_NO_ARG) {
 
 // === getNotesFromRange (persistent result block + custom length) ===
 
-HL_PRIM int HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int index,
+HL_PRIM int64_t HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int index,
     int64_t fromIndex, int64_t toIndex) {
     return core_getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex);
 }
@@ -108,7 +108,7 @@ HL_PRIM void HL_NAME(stageNote)(double position, double duration, int index, int
     core_stageNote(position, duration, index, type, lane);
 }
 
-HL_PRIM int HL_NAME(addNotes)(_NO_ARG) {
+HL_PRIM int64_t HL_NAME(addNotes)(_NO_ARG) {
     return core_addNotes();
 }
 
@@ -116,7 +116,7 @@ HL_PRIM void HL_NAME(stageRemovalRange)(int64_t lo, int64_t hi) {
     core_stageRemovalRange(lo, hi);
 }
 
-HL_PRIM int HL_NAME(removeNotesFromRangeArray)(_NO_ARG) {
+HL_PRIM int64_t HL_NAME(removeNotesFromRangeArray)(_NO_ARG) {
     return core_removeNotesFromRangeArray();
 }
 
@@ -142,7 +142,7 @@ HL_PRIM void HL_NAME(stageMirrorRange)(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
 }
 
-HL_PRIM int HL_NAME(mirrorNotesFromSelectionRanges)(int indexLo, int indexHi) {
+HL_PRIM int64_t HL_NAME(mirrorNotesFromSelectionRanges)(int indexLo, int indexHi) {
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
 
@@ -152,7 +152,7 @@ HL_PRIM void HL_NAME(stageShiftRange)(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
 }
 
-HL_PRIM int HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
+HL_PRIM int64_t HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
     int mania, int strumlineCount) {
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
@@ -187,17 +187,17 @@ DEFINE_PRIM(_BOOL, getHitFlag, _I64)
 DEFINE_PRIM(_VOID, setHitFlag, _I64 _BOOL)
 DEFINE_PRIM(_VOID, setEditorMode, _BOOL)
 DEFINE_PRIM(_VOID, clearJudgements, _NO_ARG)
-DEFINE_PRIM(_I32,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
+DEFINE_PRIM(_I64,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
 DEFINE_PRIM(_I64,  getRangeNoteAt, _I32)
 DEFINE_PRIM(_VOID, stageNote, _I64 _I32 _I32 _I32 _I32)
-DEFINE_PRIM(_I32,  addNotes, _NO_ARG)
+DEFINE_PRIM(_I64,  addNotes, _NO_ARG)
 DEFINE_PRIM(_VOID, stageRemovalRange, _I64 _I64)
-DEFINE_PRIM(_I32,  removeNotesFromRangeArray, _NO_ARG)
+DEFINE_PRIM(_I64,  removeNotesFromRangeArray, _NO_ARG)
 DEFINE_PRIM(_VOID, clearStaged, _NO_ARG)
 DEFINE_PRIM(_I32,  getAddedRangeCount, _NO_ARG)
 DEFINE_PRIM(_I64,  getAddedRangeLo, _I32)
 DEFINE_PRIM(_I64,  getAddedRangeHi, _I32)
 DEFINE_PRIM(_VOID, stageMirrorRange, _I64 _I64)
-DEFINE_PRIM(_I32,  mirrorNotesFromSelectionRanges, _I32 _I32)
+DEFINE_PRIM(_I64,  mirrorNotesFromSelectionRanges, _I32 _I32)
 DEFINE_PRIM(_VOID, stageShiftRange, _I64 _I64)
-DEFINE_PRIM(_I32,  shiftNotesFromSelectionRanges, _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  shiftNotesFromSelectionRanges, _I32 _I32 _I32 _I32)

@@ -59,7 +59,7 @@ void clearJudgements(void);
 // calls, grown geometrically) that tracks its own custom length variable;
 // the return value is that length and getRangeNoteAt() reads entries back
 // with zero allocation. strumlineCount clamps stored lanes like the engine.
-int32_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
+int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
     int64_t fromIndex, int64_t toIndex);
 int64_t getRangeNoteAt(int32_t at);
 
@@ -94,9 +94,9 @@ int32_t getAddedRangeCount(void);
 int64_t getAddedRangeLo(int32_t at);
 int64_t getAddedRangeHi(int32_t at);
 void stageNote(double position, double duration, int index, int type, int lane);
-int32_t addNotes(void);
+int64_t addNotes(void);
 void stageRemovalRange(int64_t lo, int64_t hi);
-int32_t removeNotesFromRangeArray(void);
+int64_t removeNotesFromRangeArray(void);
 void clearStaged(void);
 
 // === Mirror API (v3.7) — in-place column flip, undo = same call again ===
@@ -118,7 +118,7 @@ void clearStaged(void);
 //                  axis pair (e.g. a 4K selection over columns 1..4
 //                  flips 1<->4, 2<->3; pass the full mania for a
 //                  whole-strumline mirror).
-int32_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi);
+int64_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi);
 void stageMirrorRange(int64_t lo, int64_t hi);
 
 // === Shift API (v3.8) — in-place column/lane move (Alt+arrows) ===
@@ -132,7 +132,7 @@ void stageMirrorRange(int64_t lo, int64_t hi);
 // replay the inverse delta (-dIndex, -dLane) on the same ranges.
 //   stageShiftRange: queue one inclusive [lo..hi] id range to shift.
 //   Returns the number of notes shifted.
-int32_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
+int64_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
     int32_t mania, int32_t strumlineCount);
 void stageShiftRange(int64_t lo, int64_t hi);
 
@@ -151,10 +151,10 @@ void stageShiftRange(int64_t lo, int64_t hi);
 //                        added-range block (getAddedRange*).
 //   clipboardCount/Has/Clear: inspect or drop the clipboard.
 void stageClipboardRange(int64_t lo, int64_t hi);
-int32_t clipboardCopy(void);
-int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+int64_t clipboardCopy(void);
+int64_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
     int32_t mania, int32_t strumlineCount);
-int32_t clipboardCount(void);
+int64_t clipboardCount(void);
 bool clipboardHas(void);
 void clipboardClear(void);
 
@@ -172,7 +172,7 @@ void clipboardClear(void);
 //                           the added-range block. Returns the count.
 //   dropRemovalSnapshot:    free a snapshot (the command left history).
 int32_t captureRemovalSnapshot(void);
-int32_t replayRemovalSnapshot(int32_t id);
+int64_t replayRemovalSnapshot(int32_t id);
 void dropRemovalSnapshot(int32_t id);
 
 // === Native slot queries (v4.4) ===
@@ -188,7 +188,7 @@ void dropRemovalSnapshot(int32_t id);
 int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount);
 int64_t editorFindNoteAtSlot(int32_t index, int32_t lane, double position);
 int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
-int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
+int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount);
 
 // === Position bound queries (v4.6) ===
 // The editor's visible-window searches (selection bounds, marquee) and

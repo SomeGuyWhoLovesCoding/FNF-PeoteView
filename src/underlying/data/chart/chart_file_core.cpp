@@ -301,6 +301,9 @@ struct Fvc5Header {
 	char     magic[4];      // "FVC5"
 	uint16_t ver;           // 3 = 24-byte notes, 4 = + shard-header constants
 	uint16_t pad;
+	// ON-DISK width: the count field of the fixed 32-byte file header.
+	// Every IN-MEMORY count is 64-bit; encode() refuses a save whose
+	// count would not fit this field instead of truncating it.
 	uint32_t noteCount;
 	uint32_t segCount;
 	int32_t  scaleExp;      // E: pos = k * 2^-E, k integer per note
@@ -760,7 +763,7 @@ struct Fvc5RowCoder {
 	uint64_t prevDurBits = 0;                        // exact bits of last sustain
 	int32_t prevSrc = -1;
 	bool prevWasHit = false;
-	uint32_t taken = 0, noteCount = 0;
+	uint64_t taken = 0, noteCount = 0;
 	uint64_t runningHash = 0xcbf29ce484222325ull;
 	bool ok = true;
 	int corrCtx = 7;   // starts in the 'other/miss' class
@@ -1163,7 +1166,7 @@ struct Fvc5File {
 	}
 
 	static std::vector<uint8_t> encode(const std::vector<SegIn>& segs,
-		int scaleExp, uint32_t& outNoteCount) {
+		int scaleExp, uint64_t& outNoteCount) {
 		// 1) kind table (full 64-bit words) over the whole chart
 		std::vector<uint64_t> kinds;
 		std::unordered_map<uint64_t, uint32_t> kid;
@@ -1252,13 +1255,13 @@ struct Fvc5File {
 		fvc5_putu(dir, (uint64_t)segs.size());
 		{
 			int64_t prevStart = 0;
-			uint32_t total = 0;
+			uint64_t total = 0;
 			for (size_t si = 0; si < segs.size(); ++si) {
 				const SegIn& s = segs[si];
 				fvc5_puti(dir, s.startK - prevStart);
 				prevStart = s.startK;
 				fvc5_putu(dir, s.notes.size());
-				total += (uint32_t)s.notes.size();
+				total += (uint64_t)s.notes.size();
 				fvc5_putu(dir, images[si].size());
 				// v4 shard-header constants: store each field that never
 				// changes across this segment ONCE, in the directory entry.
@@ -1296,7 +1299,9 @@ struct Fvc5File {
 		Fvc5Header h{};
 		std::memcpy(h.magic, "FVC5", 4);
 		h.ver = 4;
-		h.noteCount = outNoteCount;
+		if (outNoteCount > 0xFFFFFFFFull)
+			return {};   // wider than the format's 32-bit count field
+		h.noteCount = (uint32_t)outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
 		h.dictBytes = (uint32_t)dictBlob.size();
@@ -1369,7 +1374,7 @@ struct Fvc5Decoder {
 	int scaleExp = 0;
 	uint64_t wantHash = 0;
 	uint64_t runningHash = 0xcbf29ce484222325ull;
-	uint32_t noteCount = 0, taken = 0;
+	uint64_t noteCount = 0, taken = 0;
 	bool ok = false;
 	std::vector<ChartNote> pend;
 	size_t pendHead = 0;
@@ -1380,7 +1385,7 @@ struct Fvc5Decoder {
 	// init from an image blob (after the shared header blobs were parsed).
 	bool initImage(const uint8_t* p, const uint8_t* end, int scaleExp_,
 		const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_,
-		uint32_t noteCount_, uint64_t gridG_, int64_t gridR_) {
+		uint64_t noteCount_, uint64_t gridG_, int64_t gridR_) {
 		gridG = gridG_; gridR = gridR_;
 		scaleExp = scaleExp_;
 		kinds = kinds_;
@@ -1769,11 +1774,11 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 	return out.size() == P.hdr.noteCount;
 }
 
-struct ChartSegShard { uint64_t startKey; uint32_t noteCount; bool modified; };
+struct ChartSegShard { uint64_t startKey; uint64_t noteCount; bool modified; };
 struct ChartSegRange {
 	size_t firstShard = 0, lastShard = 0;
 	uint64_t startKey = 0;
-	uint32_t noteCount = 0;
+	uint64_t noteCount = 0;
 	bool dirty = false;
 };
 
@@ -1816,17 +1821,17 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 #pragma pack(push, 1)
 struct ChartUnitImageHeader {
 	char     magic[4];      // "CU24"
-	uint32_t noteCount;
+	uint64_t noteCount;
 	uint64_t hash;          // FNV over the raw records
 };
 #pragma pack(pop)
-static_assert(sizeof(ChartUnitImageHeader) == 16, "unit image header is 16 bytes");
+static_assert(sizeof(ChartUnitImageHeader) == 24, "unit image header is 24 bytes (64-bit count)");
 
 static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
 	ChartUnitImageHeader h{};
 	std::memcpy(h.magic, "CU24", 4);
-	h.noteCount = (uint32_t)notes.size();
+	h.noteCount = (uint64_t)notes.size();
 	uint64_t hv = 0xcbf29ce484222325ull;
 	for (const ChartNote& n : notes) {
 		const uint8_t* b = reinterpret_cast<const uint8_t*>(&n);
@@ -1902,7 +1907,7 @@ public:
 
 	struct Segment {
 		uint64_t startKey = 0;     // router key domain (2^-E units)
-		uint32_t noteCount = 0;
+		uint64_t noteCount = 0;
 		bool imageIsFvc5 = false;  // v4.1: image is a raw FVC5 segment image
 		uint32_t segIndex = 0;     // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image; // FVC5-segment / FVC3-legacy / raw-24B image
@@ -1948,7 +1953,7 @@ private:
 	struct Unit {
 		uint64_t startKey = 0;
 		int64_t  baseId = 0;
-		uint32_t noteCount = 0;
+		uint64_t noteCount = 0;
 		bool open = false;    // quad tree built (structural edits territory)
 		bool dirty = false;
 		bool warm = false;    // flat cache materialized (the read form)
@@ -2689,7 +2694,7 @@ private:
 			u.quadExport(flat);
 			u.image = chart_encode_unit_image(flat);
 			u.imageIsFvc5 = false;
-			u.noteCount = (uint32_t)u.live();
+			u.noteCount = (uint64_t)u.live();
 		}
 		else if (u.warm && u.imageIsFvc5) {
 			// v4.1: closing a CLEAN FVC5 unit — the flat cache is already
@@ -3297,7 +3302,7 @@ public:
 					size_t j = i;
 					while (j < n && chart_keyOf(data[j]) - st < span) ++j;
 					offs.push_back(i);
-					ChartSegShard inf; inf.startKey = st; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
+					ChartSegShard inf; inf.startKey = st; inf.noteCount = (uint64_t)(j - i); inf.modified = false;
 					infos.push_back(inf);
 					i = j;
 				}
@@ -3351,7 +3356,7 @@ public:
 		// scaleExp exactly.
 		for (Fvc5File::SegIn& s : segs)
 			if (!s.notes.empty()) s.startK = (int64_t)chart_keyOf(s.notes.front());
-		uint32_t noteCount = 0;
+		uint64_t noteCount = 0;
 		out = Fvc5File::encode(segs, E, noteCount);
 		return true;
 	}
@@ -3375,7 +3380,7 @@ public:
 		const Unit& u = units.at(si);
 		return u.dirty ? 0 : u.image.size();
 	}
-	uint32_t blobNoteCount(size_t si) const {
+	uint64_t blobNoteCount(size_t si) const {
 		const Unit& u = units.at(si);
 		return (u.dirty || u.image.empty()) ? 0 : u.noteCount;
 	}
@@ -3851,7 +3856,7 @@ private:
 					while (j < collected.size()
 						&& chart_keyOf(collected[j]) - st0 < span) ++j;
 					shardOff.push_back(i);
-					ChartSegShard inf; inf.startKey = st0; inf.noteCount = (uint32_t)(j - i); inf.modified = false;
+					ChartSegShard inf; inf.startKey = st0; inf.noteCount = (uint64_t)(j - i); inf.modified = false;
 					infos.push_back(inf);
 					i = j;
 				}
@@ -3872,7 +3877,7 @@ private:
 				if (v > maxAbs) maxAbs = v;
 			}
 			const int E = fvc5_pick_scale(collected, maxAbs);
-			uint32_t noteCount = 0;
+			uint64_t noteCount = 0;
 			const std::vector<uint8_t> file = Fvc5File::encode(segs, E, noteCount);
 			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
 		}
@@ -4183,7 +4188,7 @@ public:
 	// (the number of valid entries from the LAST call). The host reads
 	// entries back through getRangeNoteAt() — zero allocation per query.
 	std::vector<int64_t> rangeBlock;
-	int32_t rangeBlockLength = 0;
+	int64_t rangeBlockLength = 0;
 
 	// Collects the global indexes inside [fromIndex .. toIndex] whose note
 	// belongs to (lane, index) — the exact member list of an ambient-
@@ -4192,7 +4197,7 @@ public:
 	// way the Haxe side does, so stale 6-bit lane values route correctly.
 	// Results land in the persistent range block (see above); the return
 	// value is the block's custom length.
-	int32_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
+	int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 		int64_t fromIndex, int64_t toIndex) {
 		rangeBlockLength = 0;
 		const int64_t len = (int64_t)store.size();
@@ -4406,7 +4411,7 @@ public:
 	// The added-range block is emitted from the PLANNED ids (the
 	// group's final id = shard baseId + r, final and unshiftable by
 	// the proof), so undo stays 100% index-exact on either path.
-	int32_t addNotes() {
+	int64_t addNotes() {
 		addedRangeCount = 0;
 		addedRanges.clear(); // persistent capacity stays; contents reset
 		if (stagedNotes.empty()) {
@@ -4476,7 +4481,7 @@ public:
 				i = j;
 			}
 			stagedNotes.clear();
-			return (int32_t)addedRangesTotal();
+			return (int64_t)addedRangesTotal();
 		}
 		// --- COMMIT (two threads when provably safe) ---
 		// Split the plan by parity; each half is ascending and writes
@@ -4535,7 +4540,7 @@ public:
 			pushAddedRange(firstId, firstId + (int64_t)g.count - 1);
 		}
 		stagedNotes.clear();
-		return (int32_t)addedRangesTotal();
+		return (int64_t)addedRangesTotal();
 	}
 
 	// Sum of the added-range block's widths — the note count it represents.
@@ -4558,7 +4563,7 @@ public:
 	// keeps every not-yet-removed lower id valid — the same discipline the
 	// Haxe-side batch removal used, minus the per-note FFI boundary.
 	// Returns the number of notes removed.
-	int32_t removeNotesFromRangeArray() {
+	int64_t removeNotesFromRangeArray() {
 		if (stagedRanges.empty()) return 0;
 		// Normalize: sort by lo, then merge touching/overlapping.
 		std::sort(stagedRanges.begin(), stagedRanges.end(),
@@ -4603,7 +4608,7 @@ public:
 			dirty = true;
 			store.postRemoveOpenShards();
 		}
-		return (int32_t)removed;
+		return (int64_t)removed;
 	}
 
 	// === Mirror commit (v3.7) — see chart_file.h for the contract ===
@@ -4618,7 +4623,7 @@ public:
 	// twice = lands back on its original column — harmless), and the
 	// walk order does not matter for the same reason. Returns the number
 	// of notes flipped.
-	int32_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
+	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
 		if (indexLo < 0) indexLo = 0;
 		if (indexHi < indexLo) { const int32_t t = indexLo; indexLo = indexHi; indexHi = t; }
@@ -4639,7 +4644,7 @@ public:
 			}
 		}
 		if (flipped > 0) dirty = true;
-		return (int32_t)flipped;
+		return (int64_t)flipped;
 	}
 
 	// === Shift commit (v3.8) — the Alt+arrow column/lane move ===
@@ -4654,7 +4659,7 @@ public:
 	// the selection survives untouched and UNDO/REDO replay the
 	// mirrored delta (-dIndex, -dLane) on the same ranges — a shift by
 	// its own inverse. Returns the number of notes shifted.
-	int32_t shiftNotes(int32_t dIndex, int32_t dLane, int32_t mania,
+	int64_t shiftNotes(int32_t dIndex, int32_t dLane, int32_t mania,
 	    int32_t strumlineCount) {
 		if (stagedShiftRanges.empty()) return 0;
 		if (mania < 1) mania = 1;
@@ -4674,7 +4679,7 @@ public:
 			}
 		}
 		if (shifted > 0) dirty = true;
-		return (int32_t)shifted;
+		return (int64_t)shifted;
 	}
 
 	// ================================================================
@@ -4709,7 +4714,7 @@ public:
 	// Copies every staged range into the native clipboard, positions
 	// rebased to the earliest copied note (the paste anchor). Returns the
 	// number of notes copied. The staged ranges are consumed.
-	int32_t clipboardCopy() {
+	int64_t clipboardCopy() {
 		clipboard.clear();
 		if (stagedClipRanges.empty()) return 0;
 		std::sort(stagedClipRanges.begin(), stagedClipRanges.end(),
@@ -4746,10 +4751,10 @@ public:
 		}
 		if (!haveBase) return 0;
 		for (ClipNote& cn : clipboard) cn.position -= base;
-		return (int32_t)clipboard.size();
+		return (int64_t)clipboard.size();
 	}
 
-	int32_t clipboardCount() const { return (int32_t)clipboard.size(); }
+	int64_t clipboardCount() const { return (int64_t)clipboard.size(); }
 	bool clipboardHas() const { return !clipboard.empty(); }
 	void clipboardClear() { clipboard.clear(); }
 
@@ -4818,7 +4823,7 @@ public:
 	// Re-adds a captured snapshot at its exact absolute positions with
 	// ONE addNotes commit. Fills the added-range block (the following
 	// redo removes exactly those new ids). Returns the number re-added.
-	int32_t replayRemovalSnapshot(int32_t id) {
+	int64_t replayRemovalSnapshot(int32_t id) {
 		auto it = removalSnapshots.find(id);
 		if (it == removalSnapshots.end() || it->second.empty()) return 0;
 		const std::vector<UndoNote>& snap = it->second;
@@ -4841,7 +4846,7 @@ public:
 	// anchor slot. Occupied slots are skipped exactly like the old Haxe
 	// paste. Returns the number of notes added; the added-range block
 	// holds their final ids.
-	int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+	int64_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
 	    int32_t mania, int32_t strumlineCount) {
 		if (clipboard.empty()) return 0;
 		if (mania < 1) mania = 1;
@@ -4918,7 +4923,7 @@ public:
 
 	// Every note of (index, lane) inside the tolerance window, ascending —
 	// fills the persistent range block (read back with getRangeNoteAt).
-	int32_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+	int64_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 		rangeBlockLength = 0;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
 		const int64_t len = (int64_t)store.size();
@@ -5131,7 +5136,7 @@ void core_clearJudgements() {
 
 // === getNotesFromRange (persistent result block + custom length) ===
 
-int32_t core_getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
+int64_t core_getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 	int64_t fromIndex, int64_t toIndex) {
 	if (!gReader) return 0;
 	return gReader->getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex);
@@ -5150,7 +5155,7 @@ void core_stageNote(double position, double duration, int32_t index, int32_t typ
 		static_cast<uint32_t>(index), static_cast<uint32_t>(type), static_cast<uint32_t>(lane));
 }
 
-int32_t core_addNotes() {
+int64_t core_addNotes() {
 	if (!gReader) {
 		return 0;
 	}
@@ -5162,7 +5167,7 @@ void core_stageRemovalRange(int64_t lo, int64_t hi) {
 	gReader->stageRemovalRange(lo, hi);
 }
 
-int32_t core_removeNotesFromRangeArray() {
+int64_t core_removeNotesFromRangeArray() {
 	if (!gReader) {
 		return 0;
 	}
@@ -5181,7 +5186,7 @@ void core_stageMirrorRange(int64_t lo, int64_t hi) {
 	gReader->stageMirrorRange(lo, hi);
 }
 
-int32_t core_mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
+int64_t core_mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
 	if (!gReader) return 0;
 	return gReader->mirrorNotes(indexLo, indexHi);
 }
@@ -5193,7 +5198,7 @@ void core_stageShiftRange(int64_t lo, int64_t hi) {
 	gReader->stageShiftRange(lo, hi);
 }
 
-int32_t core_shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
+int64_t core_shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
     int32_t mania, int32_t strumlineCount) {
 	if (!gReader) return 0;
 	return gReader->shiftNotes(dIndex, dLane, mania, strumlineCount);
@@ -5221,18 +5226,18 @@ void core_stageClipboardRange(int64_t lo, int64_t hi) {
 	gReader->stageClipboardRange(lo, hi);
 }
 
-int32_t core_clipboardCopy() {
+int64_t core_clipboardCopy() {
 	if (!gReader) return 0;
 	return gReader->clipboardCopy();
 }
 
-int32_t core_clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+int64_t core_clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
     int32_t mania, int32_t strumlineCount) {
 	if (!gReader) return 0;
 	return gReader->clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
 }
 
-int32_t core_clipboardCount() {
+int64_t core_clipboardCount() {
 	if (!gReader) return 0;
 	return gReader->clipboardCount();
 }
@@ -5254,7 +5259,7 @@ int32_t core_captureRemovalSnapshot() {
 	return gReader->captureRemovalSnapshot();
 }
 
-int32_t core_replayRemovalSnapshot(int32_t id) {
+int64_t core_replayRemovalSnapshot(int32_t id) {
 	if (!gReader) return 0;
 	return gReader->replayRemovalSnapshot(id);
 }
@@ -5281,7 +5286,7 @@ int64_t core_findNoteNear(int32_t index, int32_t lane, double position, double t
 	return gReader->findNoteNear(index, lane, position, tolerance, strumlineCount);
 }
 
-int32_t core_findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+int64_t core_findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 	if (!gReader) return 0;
 	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
 }

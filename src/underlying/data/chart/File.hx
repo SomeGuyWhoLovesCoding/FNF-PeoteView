@@ -101,7 +101,7 @@ extern class File {
 	 *   lane:           the strumline the visual note is on
 	 *   index:          the column (receptor index) of the visual note
 	 */
-	@:native("getNotesFromRange") static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int;
+	@:native("getNotesFromRange") static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int64;
 	/** Reads entry `at` of the persistent block filled by the last getNotesFromRange call (-1 when out of range). */
 	@:native("getRangeNoteAt") static function getRangeNoteAt(at:Int):Int64;
 
@@ -129,7 +129,7 @@ extern class File {
 	 * [r .. r+m-1], later groups land strictly above it), so they are the
 	 * 100%-correct removal input for undoing the paste.
 	 */
-	@:native("addNotes") static function addNotes():Int;
+	@:native("addNotes") static function addNotes():Int64;
 	/**
 	 * Stage one inclusive [lo..hi] global id range to remove. Overlapping/
 	 * touching staged ranges are merged at commit — an id staged twice is
@@ -143,7 +143,7 @@ extern class File {
 	 * recorded added-ranges — removing exactly those indexes removes
 	 * every note the paste added and nothing else.
 	 */
-	@:native("removeNotesFromRangeArray") static function removeNotesFromRangeArray():Int;
+	@:native("removeNotesFromRangeArray") static function removeNotesFromRangeArray():Int64;
 	/** Drops everything staged (an aborted gesture — selection changed mid-stage, etc.). */
 	@:native("clearStaged") static function clearStaged():Void;
 	// === Mirror API (v3.7) — in-place column flip, undo = same call again ===
@@ -164,7 +164,7 @@ extern class File {
 		"mirror the notes back", no remove-and-readd. Returns the number
 		of notes flipped.
 	**/
-	@:native("mirrorNotesFromSelectionRanges") static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int;
+	@:native("mirrorNotesFromSelectionRanges") static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int64;
 	// === Shift API (v3.8) — in-place column/lane move (Alt+arrows) ===
 	/**
 		Stage one inclusive [lo..hi] global id range to shift (the
@@ -180,7 +180,7 @@ extern class File {
 		selection survives untouched and UNDO/REDO replay the inverse
 		delta on the same ranges. Returns the number of notes shifted.
 	**/
-	@:native("shiftNotesFromSelectionRanges") static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int;
+	@:native("shiftNotesFromSelectionRanges") static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int64;
 	/** Number of ranges in the persistent added-range block filled by the last addNotes call. */
 	@:native("getAddedRangeCount") static function getAddedRangeCount():Int;
 	/** Range `at`'s inclusive lower id (or -1 when out of range). */
@@ -196,10 +196,10 @@ extern class File {
 	/** Stage one inclusive [lo..hi] global id range to copy. */
 	@:native("stageClipboardRange") static function stageClipboardRange(lo:Int64, hi:Int64):Void;
 	/** Consume the staged ranges into the clipboard (positions rebased to the earliest note). Returns the number copied. */
-	@:native("clipboardCopy") static function clipboardCopy():Int;
+	@:native("clipboardCopy") static function clipboardCopy():Int64;
 	/** Add the clipboard at anchorPos (seconds), wrapping index/lane from the anchor slot; occupied slots are skipped. Fills the added-range block. */
-	@:native("clipboardPaste") static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int;
-	@:native("clipboardCount") static function clipboardCount():Int;
+	@:native("clipboardPaste") static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int64;
+	@:native("clipboardCount") static function clipboardCount():Int64;
 	@:native("clipboardHas") static function clipboardHas():Bool;
 	@:native("clipboardClear") static function clipboardClear():Void;
 
@@ -213,7 +213,7 @@ extern class File {
 	/** Snapshot the currently staged removal ranges. Returns the id, or -1 when empty. */
 	@:native("captureRemovalSnapshot") static function captureRemovalSnapshot():Int;
 	/** Re-add a snapshot at its absolute positions. Returns the count; fills the added-range block. */
-	@:native("replayRemovalSnapshot") static function replayRemovalSnapshot(id:Int):Int;
+	@:native("replayRemovalSnapshot") static function replayRemovalSnapshot(id:Int):Int64;
 	/** Free a snapshot (its command left the undo/redo history). */
 	@:native("dropRemovalSnapshot") static function dropRemovalSnapshot(id:Int):Void;
 
@@ -225,7 +225,7 @@ extern class File {
 	/** Nearest (index, lane) inside position +/- tolerance. */
 	@:native("editorFindNoteNear") static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
 	/** Every (index, lane) inside the tolerance window, ascending in the persistent range block. */
-	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int;
+	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
 
 	// === Position bound queries (v4.6) ===
 	/**
@@ -352,7 +352,7 @@ class File {
 	public static function clearJudgements():Void {}
 
 	@:hlNative("chart_file", "getNotesFromRange")
-	public static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):Int {
+	public static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):hl.I64 {
 		return 0;
 	}
 
@@ -370,7 +370,7 @@ class File {
 	public static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void {}
 
 	@:hlNative("chart_file", "addNotes")
-	public static function addNotes():Int {
+	public static function addNotes():hl.I64 {
 		return 0;
 	}
 
@@ -378,7 +378,7 @@ class File {
 	public static function stageRemovalRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "removeNotesFromRangeArray")
-	public static function removeNotesFromRangeArray():Int {
+	public static function removeNotesFromRangeArray():hl.I64 {
 		return 0;
 	}
 
@@ -391,7 +391,7 @@ class File {
 	public static function stageMirrorRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "mirrorNotesFromSelectionRanges")
-	public static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int {
+	public static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):hl.I64 {
 		return 0;
 	}
 
@@ -401,7 +401,7 @@ class File {
 	public static function stageShiftRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "shiftNotesFromSelectionRanges")
-	public static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int {
+	public static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
 		return 0;
 	}
 
@@ -426,17 +426,17 @@ class File {
 	public static function stageClipboardRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "clipboardCopy")
-	public static function clipboardCopy():Int {
+	public static function clipboardCopy():hl.I64 {
 		return 0;
 	}
 
 	@:hlNative("chart_file", "clipboardPaste")
-	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int {
+	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
 		return 0;
 	}
 
 	@:hlNative("chart_file", "clipboardCount")
-	public static function clipboardCount():Int {
+	public static function clipboardCount():hl.I64 {
 		return 0;
 	}
 
@@ -456,7 +456,7 @@ class File {
 	}
 
 	@:hlNative("chart_file", "replayRemovalSnapshot")
-	public static function replayRemovalSnapshot(id:Int):Int {
+	public static function replayRemovalSnapshot(id:Int):hl.I64 {
 		return 0;
 	}
 
@@ -481,7 +481,7 @@ class File {
 	}
 
 	@:hlNative("chart_file", "editorFindNotesNear")
-	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int {
+	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
 		return 0;
 	}
 

@@ -93,7 +93,7 @@ void clearJudgements(void) {
 
 // === getNotesFromRange (persistent result block + custom length) ===
 
-int32_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
+int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
     int64_t fromIndex, int64_t toIndex) {
     return core_getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex);
 }
@@ -109,7 +109,7 @@ void stageNote(double position, double duration, int index, int type, int lane) 
     core_stageNote(position, duration, index, type, lane);
 }
 
-int32_t addNotes(void) {
+int64_t addNotes(void) {
     return core_addNotes();
 }
 
@@ -117,7 +117,7 @@ void stageRemovalRange(int64_t lo, int64_t hi) {
     core_stageRemovalRange(lo, hi);
 }
 
-int32_t removeNotesFromRangeArray(void) {
+int64_t removeNotesFromRangeArray(void) {
     return core_removeNotesFromRangeArray();
 }
 
@@ -127,7 +127,7 @@ void stageMirrorRange(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
 }
 
-int32_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
+int64_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
 
@@ -137,7 +137,7 @@ void stageShiftRange(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
 }
 
-int32_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
+int64_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
     int32_t mania, int32_t strumlineCount) {
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
@@ -164,16 +164,16 @@ void stageClipboardRange(int64_t lo, int64_t hi) {
     core_stageClipboardRange(lo, hi);
 }
 
-int32_t clipboardCopy(void) {
+int64_t clipboardCopy(void) {
     return core_clipboardCopy();
 }
 
-int32_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
+int64_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
     int32_t mania, int32_t strumlineCount) {
     return core_clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
 }
 
-int32_t clipboardCount(void) {
+int64_t clipboardCount(void) {
     return core_clipboardCount();
 }
 
@@ -191,7 +191,7 @@ int32_t captureRemovalSnapshot(void) {
     return core_captureRemovalSnapshot();
 }
 
-int32_t replayRemovalSnapshot(int32_t id) {
+int64_t replayRemovalSnapshot(int32_t id) {
     return core_replayRemovalSnapshot(id);
 }
 
@@ -218,7 +218,7 @@ int64_t editorFindNoteNear(int32_t index, int32_t lane, double position, double 
     return core_findNoteNear(index, lane, position, tolerance, strumlineCount);
 }
 
-int32_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
+int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
     return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
 
