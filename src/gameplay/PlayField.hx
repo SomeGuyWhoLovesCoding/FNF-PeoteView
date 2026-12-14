@@ -139,6 +139,45 @@ class PlayField {
 		[Math.POSITIVE_INFINITY, 3, 0.5, 50]
 	]; // how this new modifiable system works: you simply just set this array to a new selection of ratings, however you want it.
 
+	// === Flat rating tables (rebuilt only when the rating list changes) ===
+	// The per-note-hit path used to walk the Judgement rows and convert the
+	// accuracy factor to an Int64 (Int64Helper.fromFloat) for every hit.
+	// These parallel arrays hold the same data precomputed: one array read
+	// per hit instead of a row walk, a Float→Int64 conversion and an
+	// Int128 multiply.
+	var ratingThresholds:Array<Float> = [];
+	var ratingIDs:Array<Int> = [];
+	var ratingScores:Array<Int> = [];
+	var ratingAccDeltas:Array<Int64> = [];
+	var ratingRows:Array<Judgement> = null;
+
+	/**
+		Rebuilds the flat rating tables from ratingJudgementList. Cheap to
+		call per hit: it compares the list reference and length and returns
+		immediately unless the list was replaced (the documented way to
+		change the rating set).
+	**/
+	function refreshRatingTables() {
+		var rows = ratingJudgementList;
+		var count = rows == null ? 0 : rows.length;
+		if (rows == ratingRows && count == ratingThresholds.length)
+			return;
+		ratingRows = rows;
+		ratingThresholds.resize(count);
+		ratingIDs.resize(count);
+		ratingScores.resize(count);
+		ratingAccDeltas.resize(count);
+		for (i in 0...count) {
+			var row = rows[i];
+			ratingThresholds[i] = row[0];
+			ratingIDs[i] = Std.int(row[1]);
+			ratingScores[i] = Std.int(row[3]);
+			// Accuracy.earned units: percentage scale (x10000) times the
+			// per-note weight (x10000).
+			ratingAccDeltas[i] = Int64.mul(haxe.Int64Helper.fromFloat(row[2] * 10000), Int64.ofInt(10000));
+		}
+	}
+
 	var score:Int64 = 0;
 	var misses:Int64 = 0;
 	var combo:Int64 = 0;
@@ -883,35 +922,34 @@ class PlayField {
 
 		var absTiming = Math.abs(timing);
 
-		if (absTiming >= ratingJudgementList[ratingJudgementList.length - 1][0]) {
-			var worstJudgement = ratingJudgementList[ratingJudgementList.length - 1];
-			var judgementID = Std.int(worstJudgement[1]);
-			var judgementAcc = haxe.Int64Helper.fromFloat(worstJudgement[2] * 10000);
-			var judgementScore = Std.int(worstJudgement[3]);
-			if (hud != null && preferences.ratingPopup)
-				hud.respondWithRatingID(judgementID);
-			playJudgementHitsound(judgementID);
-			accuracy.increment(judgementAcc, false, 10000);
-			score += judgementScore;
-			postHitNote(notePos, note, timing);
+		// Precomputed rating rows: the first row whose target is above the
+		// timing wins; the last row (a POSITIVE_INFINITY target, a "bad"
+		// bucket) wins when the timing is at or past the second-to-last
+		// target. The `!(absTiming >= ...)` test keeps the old behaviour
+		// for a NaN timing: no row matched, so nothing was scored.
+		refreshRatingTables();
+		var last = ratingThresholds.length - 1;
+		var rating = last;
+		if (absTiming < ratingThresholds[last]) {
+			var i = 0;
+			while (i < last) {
+				if (absTiming < ratingThresholds[i]) {
+					rating = i;
+					break;
+				}
+				++i;
+			}
+		} else if (!(absTiming >= ratingThresholds[last])) {
 			return;
 		}
 
-		for (i in 0...ratingJudgementList.length) {
-			if (absTiming < ratingJudgementList[i][0]) {
-				var judgement = ratingJudgementList[i];
-				var judgementID = Std.int(judgement[1]);
-				var judgementAcc = haxe.Int64Helper.fromFloat(judgement[2] * 10000);
-				var judgementScore = Std.int(judgement[3]);
-				if (hud != null && preferences.ratingPopup)
-					hud.respondWithRatingID(judgementID);
-				playJudgementHitsound(judgementID);
-				accuracy.increment(judgementAcc, false, 10000);
-				score += judgementScore;
-				postHitNote(notePos, note, timing);
-				return;
-			}
-		}
+		var judgementID = ratingIDs[rating];
+		if (hud != null && preferences.ratingPopup)
+			hud.respondWithRatingID(judgementID);
+		playJudgementHitsound(judgementID);
+		accuracy.addScored(ratingAccDeltas[rating], 10000);
+		score += ratingScores[rating];
+		postHitNote(notePos, note, timing);
 	}
 
 	/**
@@ -955,7 +993,7 @@ class PlayField {
 		combo = 0;
 		score -= 50;
 		misses += 1;
-		accuracy.increment(10000, true, 10000);
+		accuracy.addMissed(10000);
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);

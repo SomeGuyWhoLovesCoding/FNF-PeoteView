@@ -85,6 +85,12 @@ class Mixer {
 		trackCount = files.length;
 		length = MiniAudio.getDuration();
 
+		// A fresh pipeline starts every decoder at full volume: forget the
+		// applied cache so the next changeTrackVolume always writes.
+		appliedTrackVolume = [];
+		for (i in 0...trackCount)
+			appliedTrackVolume.push(-1.0);
+
 		// The playback rate is GLOBAL mixer state, not per-song: a fresh
 		// load must not drop it. loadFiles rebuilds the whole pipeline
 		// (loadFiles → destroy → build on the C++ side); the engine-side
@@ -165,8 +171,24 @@ class Mixer {
 		return MiniAudio.stopped();
 	}
 
+	/**
+		The volume last APPLIED per decoder. A note hit writes 1 and a miss
+		writes 0, so a chart hammers the same two values thousands of
+		times: this skips the native call (and the volume-version bump the
+		mixer thread reacts to) while the value did not change. -1 means
+		"unknown" so the first write for a decoder always lands.
+	**/
+	static var appliedTrackVolume:Array<Float> = [];
+
 	static function changeTrackVolume(index:Int, volume:Float):Void {
+		if (index < 0)
+			return;
+		if (index < appliedTrackVolume.length && appliedTrackVolume[index] == volume)
+			return;
 		MiniAudio.amplify_decoder(index, volume);
+		while (appliedTrackVolume.length <= index)
+			appliedTrackVolume.push(-1.0);
+		appliedTrackVolume[index] = volume;
 	}
 
 	static function init(header:Header):Void {

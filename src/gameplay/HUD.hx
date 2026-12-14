@@ -36,8 +36,8 @@ class HUD {
 	var lastScoreText:String = null;
 	var lastScore:Int64 = 0;
 	var lastMisses:Int64 = 0;
-	var lastAccLeft:Int128 = 0;
-	var lastAccRight:Int128 = 0;
+	var lastAccEarned:Int64 = 0;
+	var lastAccTotal:Int64 = 0;
 
 	/** Last formatted time-bar string; rebuilt only when the displayed second changes. */
 	var lastTimeText:String = null;
@@ -330,12 +330,14 @@ class HUD {
 	**/
 	function updateScoreText(deltaTime:Float) {
 		//BOTTLENECK: mid [per-frame string interpolation + accuracy.toString() allocation every frame] | FIX: [cache last score/misses/accuracy and rebuild string only when any changes]
+		// Compare the Int64 counters directly: reading accuracy.left/right
+		// builds an Int128 object, which made this per-frame check allocate.
 		if (lastScoreText == null || parent.score != lastScore || parent.misses != lastMisses
-			|| parent.accuracy.left != lastAccLeft || parent.accuracy.right != lastAccRight) {
+			|| parent.accuracy.earned != lastAccEarned || parent.accuracy.total != lastAccTotal) {
 			lastScore = parent.score;
 			lastMisses = parent.misses;
-			lastAccLeft = parent.accuracy.left;
-			lastAccRight = parent.accuracy.right;
+			lastAccEarned = parent.accuracy.earned;
+			lastAccTotal = parent.accuracy.total;
 			lastScoreText = 'Score: ${parent.score} | Misses: ${parent.misses} | Accuracy: ${parent.accuracy.toString()}';
 		}
 		// The editor replaces this line with its own readout right after

@@ -662,23 +662,18 @@ class NoteSystem {
 		var late = posWithLatency - hitbox;
 		var early = posWithLatency + hitbox;
 
-		// Binary search the first index whose note position is >= `target`
-		// (ms domain — notes convert once at the probe).
-		inline function lowerBoundPos(lo:Int64, hi:Int64, target:Float):Int64 {
-			var l = lo;
-			var h = hi;
-			while (l < h) {
-				var mid:Int64 = Int64.add(l, Int64.div(Int64.sub(h, l), 2));
-				if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(mid)) < target)
-					l = Int64.add(mid, 1);
-				else
-					h = mid;
-			}
-			return l;
-		}
-
-		// Anchor on the first note at or after the playhead.
-		var p = lowerBoundPos(spawner.bottom, spawner.top, posWithLatency);
+		// Anchor on the first note at or after the playhead. The native
+		// bound query runs the search inside the store: ONE FFI crossing.
+		// The old Haxe binary search paid two crossings (kind word +
+		// position getter) per probe — about 21 probes on a 2.35M-note
+		// chart, on every key press.
+		var p = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(posWithLatency));
+		// The native search spans the whole chart; clamp it back onto the
+		// spawner window the old search was bounded to.
+		if (p < spawner.bottom)
+			p = spawner.bottom;
+		if (p > spawner.top)
+			p = spawner.top;
 		// If every note is in the past, anchor the backward scan on the last one.
 		var bi = p;
 		if (bi >= spawner.top)
@@ -687,12 +682,12 @@ class NoteSystem {
 		var bestId:Int64 = -1;
 		var found = false;
 
-		inline function consider(i:Int64) {
-			File.readCmd(i, scanCmd);
-			// Window guard: a loop only breaks on its near side, so check the
-			// far side here (at most the anchor note can be far-future).
-			// (ms domain — one converter per probe.)
-			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
+		// `nPosMs` is converted once by the caller: the window guard used
+		// to read the same note's position through its own FFI pair before
+		// this read the whole note, doubling the crossings per scanned
+		// note. The far-side check lives here because a loop only breaks
+		// on its near side.
+		inline function consider(i:Int64, nPosMs:Float) {
 			if (nPosMs < late || nPosMs > early)
 				return;
 			if (scanCmd.index == index && clampLane(scanCmd.lane, laneCount) == lane && !File.getJudgement(i)) {
@@ -709,18 +704,22 @@ class NoteSystem {
 		// Backward: notes at or just before the playhead (already somewhat late).
 		var i = bi;
 		while (i >= spawner.bottom) {
-			if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(i)) < late)
+			File.readCmd(i, scanCmd);
+			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
+			if (nPosMs < late)
 				break;
-			consider(i);
+			consider(i, nPosMs);
 			i = Int64.sub(i, 1);
 		}
 
 		// Forward: upcoming notes within the hit window.
 		i = Int64.add(p, 1);
 		while (i < spawner.top) {
-			if (MetaNote.metaNotePositionToSongTime(File.getNotePosition(i)) > early)
+			File.readCmd(i, scanCmd);
+			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
+			if (nPosMs > early)
 				break;
-			consider(i);
+			consider(i, nPosMs);
 			i = Int64.add(i, 1);
 		}
 

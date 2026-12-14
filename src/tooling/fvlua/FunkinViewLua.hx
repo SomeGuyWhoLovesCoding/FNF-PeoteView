@@ -180,11 +180,17 @@ class FunkinViewLua {
 					continue;
 				}
 
-				//BOTTLENECK: mid args.toArray() allocates a fresh Array copy on every script dispatch of every callback that receives args (incl. per-frame update calls) | FIX: iterate the Rest directly (Rest IS an Array) and skip the copy
-				var argsArr:Array<Any> = args == null ? NO_ARGS : args.toArray();
-				for (arg in argsArr)
-					Convert.toLua(lua, arg);
-				var status:Int = Lua.pcall(lua, argsArr.length, 1, 0);
+				// Rest IS the argument array — iterate it directly. toArray()
+				// copies it, and a note hit dispatches three callbacks
+				// (hitNote / hitNotePost / postHitNote), so that was three
+				// array copies per script per hit.
+				var argCount = 0;
+				if (args != null) {
+					for (arg in args)
+						Convert.toLua(lua, arg);
+					argCount = args.length;
+				}
+				var status:Int = Lua.pcall(lua, argCount, 1, 0);
 
 				if (status != Lua.LUA_OK) {
 					var errorMessage:String = getErrorMessage(lua, status);
