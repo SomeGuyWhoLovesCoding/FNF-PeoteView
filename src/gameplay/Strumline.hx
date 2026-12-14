@@ -221,14 +221,14 @@ class Strumline {
 				rec.noteToHit_sprite = null;
 			}
 
-			// Mark as hit: missed=false, then judge ONE note per press on
-			// its own flat shard bit inside the chart extern. The visual
-			// overlap folding is render-only (NoteSystem.renderVirtualNotes)
-			// and never touches judging: every note counts on its own
-			// timing, so combo counting stays 100% accurate even inside
-			// dense spam merges.
-			File.setHitFlag(noteIndex, false);
-			File.setJudgement(noteIndex, true);
+			// Mark the WHOLE 0.03 ms run as hit: the head's pooled binding
+			// carries overlapCount from the spawner, so one press resolves
+			// every folded member (no member is left unjudged) and the
+			// scoring callbacks still count all of them through overlap.
+			var head = parent.notePool.peekNote(noteIndex);
+			if (head != null && head.overlap > 0)
+				noteToHit.overlap = head.overlap;
+			File.setJudgedRange(noteIndex, noteIndex + Int64.ofInt(noteToHit.overlap - 1), false);
 
 			var durMs = noteToHit.duration * MetaNote.MS_PER_SECOND;
 			rec.sustainToHold_duration = Std.int(durMs);

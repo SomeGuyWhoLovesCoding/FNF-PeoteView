@@ -383,9 +383,9 @@ class NoteSystem {
 	// head accumulates their alpha as occlusion shading (a missed member
 	// dims with its own miss alpha) and every folded note skips its own
 	// pooled element — the sprite-count win the AO look was built for.
-	// Gameplay is untouched by the folding: each folded note still
-	// judges, hits, misses and counts on its own timing, so combo
-	// counting stays 100% accurate.
+	// The 0.03 ms spawner skip already folds and judges tight runs in
+	// one group; this render pass only folds the remaining visible
+	// notes. addedAlpha/notesInOne carry the group size to the shader.
 	// ==================================================================
 	function renderVirtualNotes(pos:Float) {
 		var downScroll = parent.downScroll;
