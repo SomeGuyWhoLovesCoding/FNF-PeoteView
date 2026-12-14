@@ -234,7 +234,7 @@ class NoteSystem {
 		// emit them even if the playhead did not move.
 		_bufferDirty = true;
 
-		//Sys.println(notesBuf.length);
+		Sys.println('${notesBuf.length}, ${noteSpawner.top}, ${noteSpawner.bottom}');
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
