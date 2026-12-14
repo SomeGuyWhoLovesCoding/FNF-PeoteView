@@ -63,6 +63,11 @@ class NoteSpawner {
 	// same-position notes (a stack or chord) are never dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
 
+	// Index distance above which an editor position move is a JUMP, not a
+	// scroll. Below it the incremental cull walk is the cheaper path;
+	// above it the window is re-derived from the native bound queries.
+	static var FAST_WINDOW_WALK:Int = 1024;
+
 	// Set by the light reset (onChartMutated) so the binary-search edge
 	// recycle runs exactly once per mutation — after the new window is
 	// derived, before the edges take effect (v3.8.7).
@@ -80,11 +85,25 @@ class NoteSpawner {
 		// bottom and top must draw, including ones behind the frozen
 		// playhead (same as the un-paused editor at position 0 on entry).
 		// Gameplay keeps its stored value untouched.
-		if (parent.parent.playfieldEditorMode)
+		var editorMode = parent.parent.playfieldEditorMode;
+		if (editorMode)
 			minBottom = 0;
 
-		cullTop(pos);
-		cullBottom(pos);
+		// A big position move (editor wheel notch, Ctrl+seek, pan, fling)
+		// would make the incremental cull walk EVERY note in between, one
+		// chart read — three FFI crossings — at a time: tens of thousands
+		// on a dense chart, which is the editor scroll freeze. Above the
+		// walk threshold the window is re-derived by native bound query
+		// and the old strip is recycled in one pass instead.
+		//
+		// Editor only: gameplay's window moves with the playhead (a few
+		// notes per frame), and a jump there must not skip a miss.
+		if (editorMode)
+			syncEditorWindow(pos);
+		else {
+			cullTop(pos);
+			cullBottom(pos);
+		}
 
 		if (parent.movingBackward) {
 			for (i in 0...parent.strumlines.length) {
@@ -158,6 +177,55 @@ class NoteSpawner {
 			++i;
 		}
 
+	}
+
+	/**
+	 * Editor window sync: slide the window with the incremental cull when
+	 * the move is short, jump it when the move is long. The two native
+	 * bound queries that make the decision are segment-directed (at most
+	 * one unit decodes) and cost the same as a single note read.
+	 *
+	 * The jump bounds mirror NoteSpawner.resetNotes — the window re-derive
+	 * the editor already uses for seeks and chart edits — so the value
+	 * semantics are unchanged; only the WAY the edges are reached is.
+	**/
+	function syncEditorWindow(pos:Float) {
+		var probeBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(pos - despawnDist));
+		var probeTop = File.upperBoundPos(MetaNote.floatToMetaNotePosition(pos + spawnDist));
+		var db = Int64.toInt(probeBottom) - Int64.toInt(bottom);
+		var dt = Int64.toInt(probeTop) - Int64.toInt(top);
+		if (db < 0)
+			db = -db;
+		if (dt < 0)
+			dt = -dt;
+		if (db + dt <= FAST_WINDOW_WALK) {
+			cullTop(pos);
+			cullBottom(pos);
+		} else {
+			jumpWindow(probeBottom, probeTop);
+		}
+		// Pre-size the sprite buffers for this window: a dense section
+		// otherwise grows them 256 sprites at a time, and every growth
+		// rebuilds the GL buffer (see NotePool.reserveWindow).
+		parent.notePool.reserveWindow(bottom, top);
+	}
+
+	/**
+	 * Moves the window edges onto freshly queried bounds in ONE step. The
+	 * jump skips the per-index despawn that recycles a binding as its note
+	 * leaves the window, so the WHOLE old strip is recycled here instead —
+	 * O(window), the same order as one frame's render pass. This frame's
+	 * processNotes then re-binds the new window from the free stacks, so
+	 * nothing is allocated.
+	**/
+	function jumpWindow(newBottom:Int64, newTop:Int64) {
+		parent.notePool.recycleWindowRange(bottom, top);
+		bottom = newBottom;
+		top = newTop;
+		parent.notePool.compactSlots(bottom, top);
+		var len = File.getLength();
+		curBottomNote = bottom < len ? File.getNote(bottom) : null;
+		curTopNote = top < len ? File.getNote(top) : null;
 	}
 
 	function cullTop(pos:Float) {

@@ -570,23 +570,107 @@ class NotePool {
 		frameOpen = false;
 	}
 
+	// =================================================================
+	//  Element-buffer growth (dense windows)
+	// =================================================================
+
+	/**
+	 * Seeds the growth step of an element buffer so its NEXT growth jumps
+	 * straight at the size a dense window needs.
+	 *
+	 * peote's Buffer.addElement grows by its grow size (256 here), and
+	 * EVERY growth is a full changeBufferSize: a fresh byte block, a NEW
+	 * GLBufferPointer allocation for EVERY element already inside, and a
+	 * delete/create/bufferData on the GL buffer. Reaching a dense editor
+	 * window one 256-slot block at a time therefore costs hundreds of GPU
+	 * buffer rebuilds and millions of pointer allocations — the hitch
+	 * when a dense chart section is scrolled into view.
+	 *
+	 * This allocates NOTHING: it only decides how far the next real
+	 * growth jumps, turning that stack of rebuilds into one.
+	**/
+	static function reserveNoteGrowth(buf:Buffer<Note>, wanted:Int) {
+		if (buf == null || wanted <= 0)
+			return;
+		var used:Int = @:privateAccess buf._maxElements;
+		var capacity:Int = @:privateAccess buf._elements.length;
+		var free = capacity - used;
+		if (free >= wanted)
+			return;
+		@:privateAccess buf._growSize = wanted - free;
+	}
+
+	static function reserveSustainGrowth(buf:Buffer<Sustain>, wanted:Int) {
+		if (buf == null || wanted <= 0)
+			return;
+		var used:Int = @:privateAccess buf._maxElements;
+		var capacity:Int = @:privateAccess buf._elements.length;
+		var free = capacity - used;
+		if (free >= wanted)
+			return;
+		@:privateAccess buf._growSize = wanted - free;
+	}
+
+	/**
+	 * Pre-sizes the element buffers for the window being rendered. The
+	 * window's note count is the worst case for sprite count (ambient-
+	 * occlusion folding only ever draws fewer). The target grows
+	 * geometrically (at most a few times the store already allocated),
+	 * so a jump into a dense section costs a handful of buffer rebuilds
+	 * instead of one per 256 sprites, and no memory is wasted beyond that.
+	**/
+	function reserveWindow(bottom:Int64, top:Int64) {
+		var count = Int64.toInt(Int64.sub(top, bottom));
+		if (count <= 0)
+			return;
+		var ceiling = noteStore.length * 3 + 1024;
+		if (count > ceiling)
+			count = ceiling;
+		reserveNoteGrowth(NoteSystem.notesBuf, count);
+		reserveSustainGrowth(NoteSystem.sustainsBuf, count);
+	}
+
 	/**
 	 * F7: grow headroom below slot 0. A backward scroll can walk the
 	 * window below the current base; the live bindings are shifted UP by
 	 * `padding` and slotBase drops to the new window bottom, so the local
-	 * slot index is never negative. O(live window) once per backward jump.
+	 * slot index is never negative.
+	 *
+	 * ONE pass, O(padding + live): the head is exposed by a single resize
+	 * and the live entries move up with one backward copy. The old code
+	 * inserted the pad one entry at a time (`insert(0, null)` per index),
+	 * and every insert moves the whole array — O(padding x live). In the
+	 * editor that is a backward scroll after a long forward one, where
+	 * the pad can be tens of thousands of indexes against a dense window
+	 * of the same order: the freeze that took up to a minute.
 	 */
 	function rebaseUp(globalBottom:Int) {
 		var padding = slotBase - globalBottom;
 		if (padding <= 0)
 			return;
-		// Insert `padding` dead entries at the head; existing live entries
-		// keep their relative order at a higher local index.
-		for (i in 0...padding)
-			virtualNoteSlots.insert(0, null);
-		for (i in 0...padding)
-			virtualSustainSlots.insert(0, null);
+		padHead(virtualNoteSlots, padding);
+		padHead(virtualSustainSlots, padding);
 		slotBase = globalBottom;
+	}
+
+	/**
+	 * Grows `arr` by `padding` NULL entries at the head, moving the live
+	 * entries up in one backward copy. The copy runs from the END down,
+	 * so a source slot is never overwritten before it is read.
+	 */
+	static function padHead<T>(arr:Array<T>, padding:Int) {
+		var live = arr.length;
+		arr.resize(live + padding);
+		var i = live - 1;
+		while (i >= 0) {
+			arr[i + padding] = arr[i];
+			--i;
+		}
+		var k = 0;
+		while (k < padding) {
+			arr[k] = null;
+			++k;
+		}
 	}
 
 	/**
