@@ -3213,10 +3213,22 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		// The judge/hit bitsets are left alone on purpose: their size no
-		// longer matches live(), so the next open re-inits them (exactly
-		// what a plain add() does). Shifting them here would need the
-		// "ready" invariant that a closed unit does not carry.
+		// The judge/hit bits stay index-aligned with the shard's notes on
+		// an OPEN shard: a plain add() shifts them with its insert, so the
+		// undo/redo insert must do the same. ensureOpen() has already
+		// sized them to live(), so skipping the shift left an open shard
+		// one bit out of step per undo/redo for as long as it stayed open
+		// (a closed shard re-inits its bits on the next open). Bits that
+		// are already out of step are re-inited instead of shifted.
+		if (u.judgeReady) {
+			if (u.judge.size() == u.live() && u.hit.size() == u.live()) {
+				u.judge.insertRun(slot, 1);
+				u.hit.insertRun(slot, 1);
+			} else {
+				u.judge.init(u.live());
+				u.hit.init(u.live());
+			}
+		}
 		u.quadInsertRun(slot, &cn, 1);
 		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
 		u.dirty = true;

@@ -99,6 +99,27 @@ int main() {
         CHECK(!same(before, dump(o)));   // the old path really shifts the order
     }
 
+    // An undo/redo insert must keep an OPEN shard's judge/hit bits aligned
+    // with its notes: a plain add() shifts them, so the exact-id insert has
+    // to shift them too (a closed shard re-inits them on the next open).
+    {
+        ChartFileReader j;
+        j.addNote(1.0, 0.0, 0, 1, 0);   // id 0
+        j.addNote(1.5, 0.0, 0, 1, 0);   // id 1
+        j.addNote(2.0, 0.0, 0, 1, 0);   // id 2
+        j.setJudgement(1, true);
+        CHECK(j.getJudgement(1));
+
+        // Undo of a delete of id 0: remove it, then put it back on id 0.
+        j.removeNote(0);
+        CHECK(j.getLength() == 2);
+        CHECK(j.getJudgement(0));   // the judged note slid down with the id
+        CHECK(j.insertNoteAtId(0, 1.0, 0.0, 0, 1, 0) == 0);
+        CHECK(j.getLength() == 3);
+        // The judged note is on id 1 again, and id 2 is a fresh un-judged bit.
+        CHECK(!j.getJudgement(0) && j.getJudgement(1) && !j.getJudgement(2));
+    }
+
     printf("%s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
