@@ -227,9 +227,52 @@ static void checkKeys(ChartFileReader& r, const char* tag) {
     }
 }
 
+static std::string tempPath(const char* name) {
+    const char* dir = getenv("TEMP");
+    std::string p = dir ? dir : ".";
+    p += "/";
+    p += name;
+    return p;
+}
+
+// The router domain really does move: a chart on a coarse grid has a large
+// gcd, and one off-grid note drops it to 1 on the next save, which multiplies
+// every key. The live shards must be re-keyed with it, or every position
+// query (the note system's whole window) lands on the wrong shard.
+static void gridDomainCheck() {
+    const std::string p = tempPath("fvc_grid_domain.fvc");
+    std::remove(p.c_str());
+    ChartFileReader g;
+    for (int i = 0; i < 40; ++i)
+        g.addNote(0.5 * i, 0.0, (uint32_t)(i % 4), 1, (uint32_t)(i % 2));
+    CHECK(g.saveAs(p.c_str()));
+    const uint64_t gBefore = CHART_GRID_G;
+    CHECK(gBefore > 1);
+    CHECK(g.open(p.c_str()));
+    CHECK(g.testStore()->testRouterKeysOk());
+    const int64_t id = g.addNote(3.0001234, 0.0, 1, 1, 0);
+    CHECK(id >= 0);
+    CHECK(g.save());
+    printf("grid domain: G %llu -> %llu\n", (unsigned long long)gBefore, (unsigned long long)CHART_GRID_G);
+    CHECK(CHART_GRID_G < gBefore);
+    checkKeys(g, "after the grid-changing save");
+    for (int64_t i = 0; i < g.getLength(); ++i) {
+        const double pos = g.getNote_pos(i);
+        int64_t first = i;
+        while (first > 0 && g.getNote_pos(first - 1) == pos) --first;
+        int64_t last = i;
+        while (last + 1 < g.getLength() && g.getNote_pos(last + 1) == pos) ++last;
+        CHECK(g.lowerBoundPos(pos) == first);
+        CHECK(g.upperBoundPos(pos) == last + 1);
+    }
+    std::remove(p.c_str());
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     startTime = std::chrono::steady_clock::now();
+    gridDomainCheck();
+    mark("grid domain checked");
     std::string jsonPath = argc > 1 ? argv[1] : "";
     if (jsonPath.empty()) { printf("usage: test_notesystem_roundtrip <chart.json>\n"); return 2; }
     const std::string fvcPath = replaceExt(jsonPath, ".fvc");
