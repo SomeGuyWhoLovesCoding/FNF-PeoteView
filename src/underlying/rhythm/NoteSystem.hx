@@ -343,6 +343,9 @@ class NoteSystem {
 		}
 		notePool.endFrame();
 
+		// Report the note system's element count (see reportElementCount).
+		reportElementCount();
+
 		// Pooled elements had their @set("properties") fields modified in-place.
 		// Flush all pending CPU→GPU changes so the new positions/alphas/etc.
 		// actually take effect this frame.
@@ -1121,6 +1124,35 @@ class NoteSystem {
 	var _lastRenderPos:Float = 0;
 	var _renderDirty:Bool = true;
 	var _bufferDirty:Bool = true;
+
+	// === Element-count report ===
+	// Printed once per second from renderNotes so a broken chart load or a
+	// dropped render batch is immediately visible in the console:
+	//   notes      — elements in the note buffer (NotesBuf.length)
+	//   active     — note elements drawn this frame (notePool.noteSlot)
+	//   sustains   — elements in the sustain buffer, active this frame
+	//   virtual    — visible notes in the virtual-note buffer this pass
+	//   chartNotes — notes the chart reports loaded (File.getLength())
+	// If chartNotes > 0 but notes stays 0, the spawn/render window is wrong;
+	// if chartNotes is 0, the chart load itself failed.
+	var _lastElementReport:Float = -1e9;
+
+	function reportElementCount() {
+		var now = haxe.Timer.stamp();
+		if (now - _lastElementReport < 1.0)
+			return;
+		_lastElementReport = now;
+		var virtualCount = 0;
+		if (virtualNoteBuffer != null && virtualNoteBuffer.noteLength != null) {
+			for (lane in virtualNoteBuffer.noteLength) {
+				if (lane == null)
+					continue;
+				for (idx in lane)
+					virtualCount += idx;
+			}
+		}
+		Sys.println('[ NoteSystem ] elements: notes=${notesBuf.length} (active=${notePool.noteSlot}), sustains=${sustainsBuf.length} (active=${notePool.sustainSlot}), virtual=${virtualCount}, chartNotes=${File.getLength()}');
+	}
 
 	/** Forces the next editor frame to re-read the chart and redraw. */
 	inline function markRenderDirty() {

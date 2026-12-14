@@ -1478,6 +1478,7 @@ public:
 		if (lo == 0) s.firstPosBits = bitsOf(n.pos);
 		if (lo == oldCount) s.lastPosBits = bitsOf(n.pos);
 		s.count = oldCount + 1;
+		s.runFieldsValid = false;
 		s.dirty = true;
 		addCount(bi, si, +1);
 		touch(s);
@@ -1493,6 +1494,7 @@ public:
 		Shard& s = blocks_[bi].shards[si];
 		s.notes.erase(s.notes.begin() + (long)local);
 		--s.count;
+		s.runFieldsValid = false;
 		s.dirty = true;
 		addCount(bi, si, -1);
 		if (s.count == 0) {
@@ -1597,7 +1599,14 @@ public:
 				&& clampLaneOf(laneOf(m), laneCount) == headLane;
 		};
 		size_t run = 1;
-		if (winEnd > local + 1) {
+		if (!s.runFieldsValid) cacheRunFields(s);
+		const bool allMatch = s.runUniform
+			&& clampLaneOf(s.runLane, laneCount) == headLane && s.runType == headType && s.runDur == headDur;
+		if (allMatch) {
+			// Every note in the shard has the head's fields: the window
+			// end IS the run end (two binary searches, no scan).
+			run = winEnd - local;
+		} else if (!s.runUniform && winEnd > local + 1) {
 			// 2) field boundary: binary search [local+1, winEnd) for the
 			//    first note that differs (a = last matching probe, b = the
 			//    exclusive candidate end).
@@ -1696,6 +1705,15 @@ private:
 		bool open = false;
 		bool dirty = false;
 		uint64_t lastUse = 0;
+		// Cached 0.03 ms run fields: true when every note of the shard
+		// has the same lane, type and duration. Computed lazily by
+		// readRun (invalidated by addNote/removeNote), it lets a uniform
+		// shard answer the skip with the position binary search alone.
+		bool runFieldsValid = false;
+		bool runUniform = false;
+		uint32_t runLane = 0;
+		uint32_t runType = 0;
+		uint64_t runDur = 0;
 		std::vector<uint8_t> blob;
 		// One contiguous 24-byte note block. reserve() is called when the
 		// shard opens, so an edit never reallocates until the 32769th note
@@ -1823,6 +1841,25 @@ private:
 	}
 
 	void touch(Shard& s) { s.lastUse = ++clock_; }
+
+	// One lazily cached pass over the decoded shard; stops at the first
+	// note whose lane, type or duration differs.
+	static void cacheRunFields(Shard& s) {
+		s.runFieldsValid = true;
+		s.runUniform = true;
+		if (s.count == 0) return;
+		const Note& f = s.notes[0];
+		s.runLane = laneOf(f);
+		s.runType = typeOf(f);
+		s.runDur = bitsOf(f.dur);
+		for (size_t i = 1; i < s.count; ++i) {
+			const Note& n = s.notes[i];
+			if (laneOf(n) != s.runLane || typeOf(n) != s.runType || bitsOf(n.dur) != s.runDur) {
+				s.runUniform = false;
+				return;
+			}
+		}
+	}
 
 	void evict(size_t keepBi, size_t keepSi) {
 		while (openBytes_ > openBudget_ || openShards_ > 512) {
