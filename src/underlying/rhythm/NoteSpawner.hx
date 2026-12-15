@@ -59,6 +59,10 @@ class NoteSpawner {
 	var ghostHeadPos:Array<Float> = [];
 	var ghostHeadType:Array<Int> = [];
 	var ghostHeadDur:Array<Float> = [];
+	// notes AO diagnostics: the head's column and global index, so the log
+	// can name the exact leftover overlap (see NoteAOLog).
+	var ghostHeadCol:Array<Int> = [];
+	var ghostHeadNote:Array<Int64> = [];
 
 	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
 	// head note's row, so the render-side ambient-occlusion fold can merge
@@ -108,6 +112,11 @@ class NoteSpawner {
 		//
 		// Editor only: gameplay's window moves with the playhead (a few
 		// notes per frame), and a jump there must not skip a miss.
+		// Warm the shards around the playhead on the native worker thread
+		// so the reads below never decode a cold segment on this thread.
+		// Notes stay compressed in RAM until the worker reaches them.
+		File.prefetchChart(MetaNote.floatToMetaNotePosition(pos), 10.0);
+
 		if (editorMode)
 			syncEditorWindow(pos);
 		else {
@@ -152,11 +161,15 @@ class NoteSpawner {
 			ghostHeadPos.push(-1e9);
 			ghostHeadType.push(-1);
 			ghostHeadDur.push(-1);
+			ghostHeadCol.push(-1);
+			ghostHeadNote.push(-1);
 		}
 		for (l in 0...lanes) {
 			ghostHeadPos[l] = -1e9;
 			ghostHeadType[l] = -1;
 			ghostHeadDur[l] = -1;
+			ghostHeadCol[l] = -1;
+			ghostHeadNote[l] = -1;
 		}
 
 		while (i < top) {
@@ -206,18 +219,30 @@ class NoteSpawner {
 			}
 			cmd.overlapCount = overlap;
 
+			// noteAO.log: the skipper folded a whole 0.05 ms group into
+			// this one note.
+			if (overlap > 1)
+				NoteAOLog.note('AO SKIP lane=$lane index=${cmd.index} pos=${cmd.position} dur=${cmd.duration} type=${cmd.type} overlap=$overlap first=$headIndex last=${m - 1}');
+
 			var hp = ghostHeadPos[lane];
-			if (cmd.position > hp
-				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
-				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
+			var sameRow = cmd.position > hp && cmd.position - hp <= GHOST_WINDOW_SECONDS;
+			if (sameRow && cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
 				// Same lane/type/duration and within 0.1 ms of the head:
 				// render on the head's row. Do NOT move the head, or the
 				// rest of the chain drifts off the head row.
 				cmd.renderPosition = hp;
+				NoteAOLog.note('AO GHOST lane=$lane index=${cmd.index} pos=${cmd.position} head=$hp type=${cmd.type} dur=${cmd.duration} id=$headIndex');
 			} else {
+				// noteAO.log: same strumline, column and row, but type or
+				// duration differs — the fold cannot merge these, so the
+				// overlap stays visible.
+				if (sameRow && cmd.index == ghostHeadCol[lane])
+					NoteAOLog.note('AO KEPT lane=$lane index=${cmd.index} pos=${cmd.position} head=$hp type=${cmd.type}/${ghostHeadType[lane]} dur=${cmd.duration}/${ghostHeadDur[lane]} id=$headIndex headId=${ghostHeadNote[lane]}');
 				ghostHeadPos[lane] = cmd.position;
 				ghostHeadType[lane] = cmd.type;
 				ghostHeadDur[lane] = cmd.duration;
+				ghostHeadCol[lane] = cmd.index;
+				ghostHeadNote[lane] = headIndex;
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
 			// Draw the head only; m is where the skipped group ended.
@@ -225,6 +250,7 @@ class NoteSpawner {
 			i = m;
 		}
 
+		NoteAOLog.flush();
 	}
 
 	/**

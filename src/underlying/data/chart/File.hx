@@ -237,6 +237,16 @@ extern class File {
 	@:native("lowerBoundPos") static function lowerBoundPos(position:Float):Int64;
 	/** First global id whose note position is > `position` (seconds), or getLength(). */
 	@:native("upperBoundPos") static function upperBoundPos(position:Float):Int64;
+
+	// === Background warm-ahead (v4.7) ===
+	/**
+	 * Asks the native worker thread to decode the shards around
+	 * `centerSeconds` (+/- `spanSeconds`) ahead of the read window, so the
+	 * notes stay compressed in RAM until needed and the first read of a
+	 * shard finds a warm cache instead of decoding a cold segment on the
+	 * game thread. Cheap to call every frame.
+	 */
+	@:native("prefetchChart") static function prefetchChart(centerSeconds:Float, spanSeconds:Float):Void;
 }
 #elseif hl
 class File {
@@ -508,5 +518,10 @@ class File {
 	public static function upperBoundPos(position:Float):hl.I64 {
 		return 0;
 	}
+
+	// === Background warm-ahead (v4.7) ===
+
+	@:hlNative("chart_file", "prefetchChart")
+	public static function prefetchChart(centerSeconds:Float, spanSeconds:Float):Void {}
 }
 #end
