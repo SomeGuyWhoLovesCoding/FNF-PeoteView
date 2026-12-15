@@ -1,39 +1,43 @@
-// FVC6 — the count-sharded chart format.
+// FVC6 — the time-sharded, structure-of-arrays chart format.
 //
-// FVC6 shards by NOTE COUNT, not by time: every shard holds at most
-// 32768 notes (24-byte records). A shard is independently decodable and
-// carries only the codecs that win on that shard. There is no shared
-// arithmetic-coder state, no global dictionary and no training pass, so
-// opening one shard never needs another shard.
+// One shard is one independently compressed time slice. A shard spans
+// between 1/16 s (0.0625 s) and 1/2 s (0.5 s); the encoder picks the
+// longest span that keeps the shard at or below kTargetShardNotes, so a
+// sparse chart gets 0.5 s shards and a dense chart gets shorter ones.
+// There is no segment layer: the shard IS the compression unit.
 //
-// File layout (all little-endian):
-//   [FileHeader 96][DirEntry * shardCount][shard blobs...]
-// Every shard blob starts with a 64-byte ShardHeader. A 24-byte note is
-// the game's internal record:
-//   double pos | double dur | uint32 idx | uint32 (type:24 | lane:8)
+// Every shard stores the note fields in SEPARATE planes:
+//   position | duration | index | type | lane
+// The index plane keeps the full 32-bit column value, so splitting it
+// out does not change the meaning of the index (ambient note occlusion
+// can compare the index plane directly). Constant fields are folded into
+// the shard header, and each plane picks palette / fixed-width / verbatim
+// encoding independently. A whole-shard raw fallback keeps the format
+// from ever being larger than 24 bytes per note.
 //
-// The reference store below implements:
-//   * a cache-line directory entry per shard (first/last position for
-//     O(log S) position routing, no payload touch);
-//   * a block directory (256 shards/block) with a Fenwick tree per block
-//     and over block totals: id <-> (shard, local) is O(log S);
-//   * split at 32769 notes, merge below 8192 notes;
-//   * one flat allocation per open shard, freed on close;
-//   * dirty-shard-only re-encoding on save;
-//   * a 0.03 ms same-lane/type/duration run reader for the note loop.
+// File layout (little-endian):
+//   [FileHeader 64][DirEntry 32 * shardCount][shard blobs...]
+// A shard blob is [ShardHeader 40][meta][pos][dur][idx][lane][type].
+// The directory carries first/last positions for O(log S) routing without
+// touching a shard payload.
 //
 // SPDX-License-Identifier: MIT
 #ifndef FVC6_H
 #define FVC6_H
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #ifdef _WIN32
@@ -54,10 +58,15 @@ namespace fvc6 {
 // ============================================================
 // Limits
 // ============================================================
-static constexpr uint32_t kShardNotes = 32768;
-static constexpr uint32_t kShardMinNotes = 8192;      // merge below this
-static constexpr uint32_t kBlockShards = 256;         // shards per directory block
-static constexpr double   kSkipSeconds = 0.00003;     // 0.03 ms note skip
+static constexpr uint32_t kMaxShardNotes = 65535;      // uint16 header count
+static constexpr uint32_t kTargetShardNotes = 4096;    // adaptive target
+static constexpr uint32_t kShardUnitsMin = 1;          // 1/16 s
+static constexpr uint32_t kShardUnitsMax = 8;          // 8/16 s = 1/2 s
+static constexpr double   kShardUnitSeconds = 0.0625;  // one 1/16 s unit
+static constexpr uint32_t kShardNotes = 32768;         // Store runtime split
+static constexpr uint32_t kShardMinNotes = 8192;       // Store merge floor
+static constexpr uint32_t kBlockShards = 256;          // Store block size
+static constexpr double   kSkipSeconds = 0.00003;      // 0.03 ms note skip
 static constexpr size_t   kDefaultOpenBytes = 64ull * 1024ull * 1024ull;
 
 // ============================================================
@@ -85,19 +94,34 @@ static inline Note makeNote(double pos, double dur, uint32_t idx, uint32_t type,
 }
 static inline uint64_t bitsOf(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 static inline double doubleOf(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+static inline uint32_t clampLaneOf(uint32_t lane, uint32_t laneCount) {
+	if (laneCount == 0) return lane;
+	return lane >= laneCount ? laneCount - 1 : lane;
+}
+static inline bool validNote(const Note& n) {
+	return std::isfinite(n.pos) && std::isfinite(n.dur) && n.dur >= 0.0;
+}
+static inline bool validSortedNotes(const Note* notes, size_t n) {
+	for (size_t i = 0; i < n; ++i) {
+		if (!validNote(notes[i])) return false;
+		if (i && notes[i].pos < notes[i - 1].pos) return false;
+	}
+	return true;
+}
 
 static inline uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
 	for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
 	return h;
 }
 static inline uint32_t fnv1a32(const uint8_t* p, size_t n) {
-	uint64_t h = fnv1a(p, n);
+	const uint64_t h = fnv1a(p, n);
 	return (uint32_t)(h ^ (h >> 32));
 }
 
+static inline int ceilLog2(uint32_t v);
+
 // ============================================================
 // Bit stream — LSB-first. Only load/store and 7-bit varints.
-// No entropy coder: the point is a branch-light, allocation-free decode.
 // ============================================================
 class BitWriter {
 public:
@@ -120,9 +144,6 @@ public:
 		put((uint32_t)(v & 0xFFFFFFFFu), 32);
 		put((uint32_t)(v >> 32), 32);
 	}
-	// Bit-level varint: 7 data bits + a continuation bit, written through
-	// the same accumulator as every other field. Mixing raw push_back bytes
-	// with pending bits silently reordered the stream.
 	inline void putU(uint64_t v) {
 		while (v >= 0x80) {
 			put((uint32_t)((v & 0x7F) | 0x80), 8);
@@ -200,52 +221,55 @@ public:
 #pragma pack(push, 1)
 struct FileHeader {
 	char     magic[4];        // "FVC6"
-	uint16_t ver;             // 1
-	uint16_t headerBytes;     // 96
-	uint32_t shardNotes;      // 32768
+	uint16_t ver;             // 2
+	uint16_t headerBytes;     // 64
 	uint32_t shardCount;
+	uint32_t flags;
 	uint64_t noteCount;
-	uint64_t dirOffset;       // 96
+	uint64_t dirOffset;       // 64
 	uint64_t dataOffset;
 	uint64_t fileBytes;
 	uint64_t bodyHash;
-	uint32_t flags;
-	uint32_t reserved;
-	uint64_t reserved2[4];
+	uint64_t reserved;
 };
-static_assert(sizeof(FileHeader) == 96, "FVC6 file header is 96 bytes");
+static_assert(sizeof(FileHeader) == 64, "FVC6 file header is 64 bytes");
 
+// In-memory directory entry. The on-disk directory is varint-packed; this
+// struct is the parsed form used by the core and by tests.
 struct DirEntry {
-	uint64_t firstPosBits;    // f64 bits, for routing
-	uint64_t lastPosBits;     // f64 bits, for lower/upper bound
-	uint64_t dataOffset;      // absolute
-	uint32_t compressedBytes; // includes the 64-byte shard header
-	uint32_t noteCount;
-	uint32_t checksum;        // shard payload hash (duplicate for fast validation)
-	uint32_t reserved;
-};
-static_assert(sizeof(DirEntry) == 40, "FVC6 directory entry is 40 bytes");
-
-struct ShardHeader {
-	char     magic[4];        // "F6S1"
-	uint16_t ver;             // 1
-	uint16_t flags;           // see kFlag*
+	uint64_t firstPosBits;    // f64 bits, routing key AND position base
+	uint64_t dataOffset;      // absolute payload offset
+	uint32_t compressedBytes; // payload bytes (no per-shard header)
 	uint32_t noteCount;
 	int16_t  scaleExp;
-	uint16_t constMask;       // bit0 idx, bit1 type, bit2 lane, bit3 dur
+	uint8_t  shardUnits;      // 1..8, each unit is 1/16 s
+	uint8_t  constMask;       // bit0 idx, bit1 type, bit2 lane, bit3 dur
+	uint8_t  flags;           // kFlag*
 	uint32_t posBytes;
 	uint32_t durBytes;
 	uint32_t idxBytes;
 	uint32_t laneBytes;
 	uint32_t typeBytes;
-	uint32_t constIdx;
-	uint32_t constType;
-	uint32_t constLane;
 	uint32_t payloadHash;
-	uint64_t constDurBits;
-	uint32_t totalBytes;
 };
-static_assert(sizeof(ShardHeader) == 64, "FVC6 shard header is 64 bytes");
+
+struct ShardHeader {
+	char     magic[4];        // "F6S2"
+	uint16_t ver;             // 2
+	uint16_t flags;           // see kFlag*
+	uint16_t noteCount;
+	int16_t  scaleExp;
+	uint8_t  shardUnits;      // 1..8, each unit is 1/16 s
+	uint8_t  constMask;       // bit0 idx, bit1 type, bit2 lane, bit3 dur
+	uint16_t reserved;
+	uint32_t posBytes;
+	uint32_t durBytes;
+	uint32_t idxBytes;
+	uint32_t laneBytes;
+	uint32_t typeBytes;
+	uint32_t payloadHash;
+};
+static_assert(sizeof(ShardHeader) == 40, "FVC6 shard header is 40 bytes");
 #pragma pack(pop)
 
 enum : uint16_t {
@@ -255,31 +279,150 @@ enum : uint16_t {
 	kFlagShardRaw   = 1u << 3,
 };
 
-// field-specific raw byte widths (the "no gain" fallback)
-static inline int fieldBytes(int field) {
-	// 0 idx, 1 type, 2 lane
-	return field == 2 ? 1 : (field == 1 ? 3 : 4);
+static inline double shardSecondsOf(const DirEntry& e) {
+	return (double)e.shardUnits * kShardUnitSeconds;
+}
+static inline double shardSecondsOf(const ShardHeader& h) {
+	return (double)h.shardUnits * kShardUnitSeconds;
 }
 
-static inline int ceilLog2(uint32_t v) {
-	int b = 0;
-	while ((1ull << b) < (uint64_t)v) ++b;
-	return b;
+// ============================================================
+// Whole-file validation
+// ============================================================
+struct ParsedFile {
+	FileHeader hdr{};
+	std::vector<DirEntry> dirOwned;
+	const DirEntry* dir = nullptr;
+	std::vector<uint64_t> offsets;   // absolute shard offsets, same order as dir
+	bool ok = false;
+	uint64_t shardOffset(uint32_t i) const { return offsets[i]; }
+};
+
+static inline void putVar(std::vector<uint8_t>& v, uint64_t x) {
+	while (x >= 0x80) {
+		v.push_back((uint8_t)((x & 0x7F) | 0x80));
+		x >>= 7;
+	}
+	v.push_back((uint8_t)x);
 }
-// Bits needed to hold v (1..32). Handles 0xFFFFFFFF without the v+1 wrap
-// that made the index plane ask for a zero-bit field.
-static inline int bitsFor(uint32_t v) {
-	int b = 0;
-	while (v) { ++b; v >>= 1; }
-	return b ? b : 1;
+static inline bool getVar(const uint8_t*& p, const uint8_t* end, uint64_t& x) {
+	x = 0;
+	int shift = 0;
+	while (p < end) {
+		const uint8_t b = *p++;
+		x |= (uint64_t)(b & 0x7F) << shift;
+		if ((b & 0x80) == 0) return true;
+		shift += 7;
+		if (shift > 63) return false;
+	}
+	return false;
+}
+
+static inline size_t constMetaBytes(uint8_t mask) {
+	return (mask & 1u ? 4u : 0u) + (mask & 2u ? 3u : 0u)
+		+ (mask & 4u ? 1u : 0u) + (mask & 8u ? 8u : 0u);
+}
+
+static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) {
+	out = ParsedFile();
+	if (!data || size < sizeof(FileHeader)) return false;
+	FileHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "FVC6", 4) != 0) return false;
+	if (h.ver != 3 || h.headerBytes != sizeof(FileHeader)) return false;
+	if (h.flags != 0) return false;
+	if (h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
+	if (h.shardCount > (uint64_t)(h.dataOffset - sizeof(FileHeader))) return false;
+	if (h.noteCount > (uint64_t)h.shardCount * kMaxShardNotes) return false;
+	if (h.shardCount == 0 && h.noteCount != 0) return false;
+	out.dirOwned.reserve(h.shardCount);
+	out.offsets.reserve(h.shardCount);
+	const uint8_t* p = data + h.dirOffset;
+	const uint8_t* const dirEnd = data + h.dataOffset;
+	uint64_t sum = 0;
+	double prevFirst = 0.0;
+	bool havePrev = false;
+	for (uint32_t i = 0; i < h.shardCount; ++i) {
+		if (p + 8 > dirEnd) return false;
+		DirEntry e{};
+		std::memcpy(&e.firstPosBits, p, 8);
+		p += 8;
+		uint64_t cb = 0, nc = 0;
+		if (!getVar(p, dirEnd, cb) || !getVar(p, dirEnd, nc)) return false;
+		if (p + 4 > dirEnd) return false;
+		e.shardUnits = *p++;
+		e.scaleExp = (int8_t)*p++;
+		e.constMask = *p++;
+		e.flags = *p++;
+		uint64_t sizes[5] = { 0, 0, 0, 0, 0 };
+		for (int k = 0; k < 5; ++k)
+			if (!getVar(p, dirEnd, sizes[k])) return false;
+		if (p + 4 > dirEnd) return false;
+		std::memcpy(&e.payloadHash, p, 4);
+		p += 4;
+		if (cb == 0 || cb > 0xFFFFFFFFull) return false;
+		if (nc == 0 || nc > kMaxShardNotes) return false;
+		if (e.shardUnits < kShardUnitsMin || e.shardUnits > kShardUnitsMax) return false;
+		if (e.scaleExp < 0 || e.scaleExp > 62) return false;
+		if (e.constMask & ~(uint8_t)0x0F) return false;
+		if (e.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+		const double first = doubleOf(e.firstPosBits);
+		if (!std::isfinite(first)) return false;
+		if (havePrev && first < prevFirst) return false;
+		prevFirst = first;
+		havePrev = true;
+		e.compressedBytes = (uint32_t)cb;
+		e.noteCount = (uint32_t)nc;
+		e.posBytes = (uint32_t)sizes[0];
+		e.durBytes = (uint32_t)sizes[1];
+		e.idxBytes = (uint32_t)sizes[2];
+		e.laneBytes = (uint32_t)sizes[3];
+		e.typeBytes = (uint32_t)sizes[4];
+		for (int k = 0; k < 5; ++k)
+			if (sizes[k] > 0xFFFFFFFFull) return false;
+		const uint64_t meta = constMetaBytes(e.constMask);
+		if (e.flags & kFlagShardRaw) {
+			if (e.constMask != 0 || sizes[0] || sizes[1] || sizes[2] || sizes[3] || sizes[4]) return false;
+			if ((uint64_t)e.compressedBytes != (uint64_t)e.noteCount * sizeof(Note)) return false;
+		}
+		else {
+			uint64_t planeSum = 0;
+			for (int k = 0; k < 5; ++k) planeSum += sizes[k];
+			if (meta + planeSum != e.compressedBytes) return false;
+			const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+			for (int k = 0; k < 5; ++k) {
+				if (constBits[k] && (e.constMask & constBits[k])) {
+					if (sizes[k] != 0) return false;
+				}
+				else if (sizes[k] == 0) return false;
+			}
+		}
+		out.dirOwned.push_back(e);
+		sum += e.noteCount;
+	}
+	if (p != dirEnd) return false;
+	if (sum != h.noteCount) return false;
+	uint64_t off = h.dataOffset;
+	for (uint32_t i = 0; i < h.shardCount; ++i) {
+		DirEntry& e = out.dirOwned[i];
+		e.dataOffset = off;
+		out.offsets.push_back(off);
+		if ((uint64_t)e.compressedBytes > h.fileBytes - off) return false;
+		off += e.compressedBytes;
+	}
+	if (off != h.fileBytes) return false;
+	out.hdr = h;
+	out.dir = out.dirOwned.data();
+	out.ok = true;
+	return true;
 }
 
 // ============================================================
 // Position codec (per shard)
 //
 // pos = k * 2^-E, exact for every double on a dyadic grid. A per-shard
-// GCD (G) folds the musical grid out of the gap values: a 1/16 grid at
-// any BPM becomes gap' = 1. Gaps then use:
+// GCD (G) folds the musical grid out of the gap values. Gaps then use:
 //   bit 0        : gap == previous gap
 //   else bit 1   : gap is one of <=8 dictionary values (id bits)
 //   else         : zigzag(gap - previous gap) varint
@@ -303,29 +446,53 @@ static inline double posOfK(int64_t k, int E) {
 }
 
 static void chooseScale(const Note* notes, size_t n, int& E, bool& anyEscape, PosPlan& plan) {
+	// Positions are coded RELATIVE to the shard's first note. A shard is
+	// at most 0.5 s long, so a high dyadic scale (which makes common ms
+	// positions exact) still fits int64 even when the absolute chart time
+	// is large. This is what keeps 0.075 s / 0.125 s grids from escaping
+	// every note to a raw double.
+	const double base = n ? notes[0].pos : 0.0;
+	double maxOffset = 0.0;
 	int need = 0;
 	for (size_t i = 0; i < n; ++i) {
-		const double p = notes[i].pos;
-		if (p == 0.0) continue;
+		const double d = notes[i].pos - base;
+		if (d > maxOffset) maxOffset = d;
+		if (d == 0.0) continue;
 		int e = 0;
-		std::frexp(p, &e);
-		const int want = 52 - e;
+		std::frexp(d, &e);
+		const int want = 53 - e;
 		if (want > need) need = want;
 	}
 	if (need < 0) need = 0;
-	if (need > 62) need = 62;
+	int cap = 62;
+	if (maxOffset > 0.0) {
+		int e = 0;
+		std::frexp(maxOffset, &e);
+		cap = 62 - e;
+		if (cap > 62) cap = 62;
+		if (cap < 0) cap = 0;
+	}
+	if (need > cap) need = cap;
 	E = need;
+	for (; E <= cap; ++E) {
+		bool exact = true;
+		for (size_t i = 0; i < n; ++i) {
+			const int64_t k = kOfPos(notes[i].pos - base, E);
+			if (base + posOfK(k, E) != notes[i].pos) { exact = false; break; }
+		}
+		if (exact) break;
+	}
+	if (E > cap) E = need;
 
 	plan.k.resize(n);
 	plan.q.resize(n);
 	plan.scaleExp = E;
 	anyEscape = false;
 	for (size_t i = 0; i < n; ++i) {
-		const int64_t k = kOfPos(notes[i].pos, E);
+		const int64_t k = kOfPos(notes[i].pos - base, E);
 		plan.k[i] = k;
-		if (posOfK(k, E) != notes[i].pos) anyEscape = true;
+		if (base + posOfK(k, E) != notes[i].pos) anyEscape = true;
 	}
-	// GCD of all k gaps, then divide. G = 0 (all gaps zero) -> 1.
 	uint64_t G = 0;
 	for (size_t i = 1; i < n; ++i) {
 		uint64_t d = (uint64_t)(plan.k[i] >= plan.k[i - 1] ? plan.k[i] - plan.k[i - 1] : plan.k[i - 1] - plan.k[i]);
@@ -337,7 +504,7 @@ static void chooseScale(const Note* notes, size_t n, int& E, bool& anyEscape, Po
 	}
 	if (G == 0) G = 1;
 	plan.gridG = G;
-	plan.gridR = (uint64_t)(plan.k[0] % (int64_t)G);
+	plan.gridR = n ? (uint64_t)(plan.k[0] % (int64_t)G) : 0;
 	for (size_t i = 0; i < n; ++i)
 		plan.q[i] = ((uint64_t)plan.k[i] - plan.gridR) / G;
 }
@@ -345,8 +512,7 @@ static void chooseScale(const Note* notes, size_t n, int& E, bool& anyEscape, Po
 static void buildGapDict(const PosPlan& plan, std::vector<uint64_t>& dict) {
 	dict.clear();
 	if (plan.q.size() < 2) return;
-	struct Ent { uint64_t v; uint32_t c; };
-	Ent top[8];
+	struct Ent { uint64_t v; uint32_t c; } top[8];
 	size_t tc = 0;
 	for (size_t i = 1; i < plan.q.size(); ++i) {
 		const uint64_t g = plan.q[i] - plan.q[i - 1];
@@ -366,12 +532,11 @@ static bool encodePos(const Note* notes, size_t n, int& E, PosPlan& plan,
 	chooseScale(notes, n, E, anyEscape, plan);
 	buildGapDict(plan, plan.gapDict);
 
-	// Packed candidate.
 	BitWriter w;
 	w.putU(plan.q.empty() ? 0 : plan.q[0]);
 	w.putU(plan.gridG);
 	w.putU(plan.gridR);
-	w.put(plan.gapDict.size() > 8 ? 8 : (uint32_t)plan.gapDict.size(), 4);
+	w.put((uint32_t)plan.gapDict.size(), 4);
 	for (uint64_t g : plan.gapDict) w.putU(g);
 	const int gapBits = ceilLog2((uint32_t)plan.gapDict.size());
 	if (n > 1) w.putU(plan.q[1] - plan.q[0]);
@@ -407,73 +572,74 @@ static bool encodePos(const Note* notes, size_t n, int& E, PosPlan& plan,
 		out = std::move(w.out);
 		return true;
 	}
-	// Raw is smaller: the position codec did not pay for itself here.
 	BitWriter r;
 	for (size_t i = 0; i < n; ++i) r.put64(bitsOf(notes[i].pos));
 	r.flush();
 	out = std::move(r.out);
-	return false; // caller sets kFlagPosRaw
+	return false;
 }
 
-static bool decodePos(const uint8_t* data, size_t bytes, size_t n, int E,
-					  uint16_t flags, std::vector<double>& out) {
-	out.resize(n);
+static bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
+						  uint16_t flags, double basePos, Note* out) {
 	if (flags & kFlagPosRaw) {
 		BitReader r(data, bytes);
-		for (size_t i = 0; i < n; ++i) out[i] = doubleOf(r.get64());
-		return r.ok && r.done();
-	}
-	BitReader r(data, bytes);
-	const uint64_t q0 = r.getU();
-	const uint64_t G = r.getU();
-	const uint64_t R = r.getU();
-	const uint32_t dictCount = r.get(4);
-	if (dictCount > 8) return false;
-	std::vector<uint64_t> dict(dictCount);
-	for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.getU();
-	if (n == 0) return r.ok;
+		for (size_t i = 0; i < n; ++i) out[i].pos = doubleOf(r.get64());
+		if (!r.ok || !r.done()) return false;
+	} else {
+		if (E < 0 || E > 62) return false;
+		BitReader r(data, bytes);
+		const uint64_t q0 = r.getU();
+		const uint64_t G = r.getU();
+		const uint64_t R = r.getU();
+		const uint32_t dictCount = r.get(4);
+		if (dictCount > 8 || G == 0) return false;
+		uint64_t dict[8];
+		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.getU();
 
-	std::vector<uint64_t> q(n);
-	q[0] = q0;
-	if (n > 1) {
-		q[1] = q[0] + r.getU();
-		uint64_t prevGap = q[1] - q[0];
-		const int gapBits = ceilLog2(dictCount);
-		for (size_t i = 2; i < n; ++i) {
-			uint64_t g;
-			if (r.get(1)) {
-				g = prevGap;
-			} else if (r.get(1)) {
-				const uint32_t id = r.get(gapBits);
-				if (id >= dictCount) return false;
-				g = dict[id];
-			} else {
-				const int64_t d = r.getI();
-				g = (uint64_t)((int64_t)prevGap + d);
+		auto writeAt = [&](size_t i, uint64_t q) -> bool {
+			if (q > (UINT64_MAX - R) / G) return false;
+			const uint64_t uk = q * G + R;
+			if (uk > (uint64_t)INT64_MAX) return false;
+			out[i].pos = basePos + posOfK((int64_t)uk, E);
+			return true;
+		};
+		if (!writeAt(0, q0)) return false;
+		if (n > 1) {
+			const uint64_t dq = r.getU();
+			if (q0 > UINT64_MAX - dq) return false;
+			uint64_t q = q0 + dq;
+			uint64_t prevGap = dq;
+			if (!writeAt(1, q)) return false;
+			const int gapBits = ceilLog2(dictCount);
+			for (size_t i = 2; i < n; ++i) {
+				uint64_t g;
+				if (r.get(1)) g = prevGap;
+				else if (r.get(1)) {
+					const uint32_t id = r.get(gapBits);
+					if (id >= dictCount) return false;
+					g = dict[id];
+				} else {
+					const int64_t d = r.getI();
+					g = (uint64_t)((int64_t)prevGap + d);
+				}
+				if (q > UINT64_MAX - g) return false;
+				q += g;
+				if (!writeAt(i, q)) return false;
+				prevGap = g;
 			}
-			q[i] = q[i - 1] + g;
-			prevGap = g;
 		}
+		if (flags & kFlagPosEscapes) {
+			std::vector<uint8_t> esc(n);
+			for (size_t i = 0; i < n; ++i) esc[i] = (uint8_t)r.get(1);
+			for (size_t i = 0; i < n; ++i)
+				if (esc[i]) out[i].pos = doubleOf(r.get64());
+		}
+		if (!r.ok || !r.done()) return false;
 	}
-	std::vector<uint8_t> escape;
-	if (flags & kFlagPosEscapes) {
-		escape.resize(n);
-		for (size_t i = 0; i < n; ++i) escape[i] = (uint8_t)r.get(1);
-	}
-	for (size_t i = 0; i < n; ++i) {
-		const uint64_t uq = q[i];
-		if (G != 0 && uq > (UINT64_MAX - R) / G) return false;
-		const uint64_t uk = uq * G + R;
-		if (uk > (uint64_t)INT64_MAX) return false;
-		out[i] = posOfK((int64_t)uk, E);
-	}
-	if (flags & kFlagPosEscapes) {
-		for (size_t i = 0; i < n; ++i)
-			if (escape[i]) out[i] = doubleOf(r.get64());
-	}
-	if (!r.ok || !r.done()) return false;
 	for (size_t i = 0; i < n; ++i)
-		if (!std::isfinite(out[i]) || out[i] < 0.0) return false;
+		if (!std::isfinite(out[i].pos)) return false;
+	for (size_t i = 1; i < n; ++i)
+		if (out[i].pos < out[i - 1].pos) return false;
 	return true;
 }
 
@@ -524,7 +690,7 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 		}
 		w.put(0, 1);
 		if (notes[i].dur <= 0.0) {
-			w.put(1, 1);          // zero
+			w.put(1, 1);
 		} else {
 			w.put(0, 1);
 			size_t di = 0;
@@ -553,40 +719,38 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 	raw = true;
 }
 
-static bool decodeDur(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
-					  bool isConst, bool raw, std::vector<double>& out) {
-	out.resize(n);
+static bool decodeDurInto(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
+						  bool isConst, bool raw, Note* out) {
 	if (isConst) {
 		const double d = doubleOf(constBits);
-		for (size_t i = 0; i < n; ++i) out[i] = d;
+		if (!std::isfinite(d) || d < 0.0) return false;
+		for (size_t i = 0; i < n; ++i) out[i].dur = d;
 		return true;
 	}
 	BitReader r(data, bytes);
 	if (raw) {
-		for (size_t i = 0; i < n; ++i) out[i] = doubleOf(r.get64());
-		return r.ok && r.done();
-	}
-	const uint32_t dictCount = r.get(8);
-	if (dictCount > 63) return false;
-	std::vector<uint64_t> dict(dictCount);
-	for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.get64();
-	const int idBits = ceilLog2(dictCount);
-	uint64_t prev = bitsOf(0.0);
-	for (size_t i = 0; i < n; ++i) {
-		uint64_t b;
-		if (r.get(1)) {
-			b = prev;
-		} else if (r.get(1)) {
-			b = bitsOf(0.0);
-		} else if (r.get(1)) {
-			const uint32_t id = r.get(idBits);
-			if (id >= dictCount) return false;
-			b = dict[id];
-		} else {
-			b = r.get64();
+		for (size_t i = 0; i < n; ++i) out[i].dur = doubleOf(r.get64());
+	} else {
+		const uint32_t dictCount = r.get(8);
+		if (dictCount > 63) return false;
+		uint64_t dict[63];
+		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.get64();
+		const int idBits = ceilLog2(dictCount);
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t b;
+			if (r.get(1)) b = prev;
+			else if (r.get(1)) b = bitsOf(0.0);
+			else if (r.get(1)) {
+				const uint32_t id = r.get(idBits);
+				if (id >= dictCount) return false;
+				b = dict[id];
+			} else b = r.get64();
+			const double d = doubleOf(b);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out[i].dur = d;
+			prev = b;
 		}
-		out[i] = doubleOf(b);
-		prev = b;
 	}
 	return r.ok && r.done();
 }
@@ -599,6 +763,20 @@ static bool decodeDur(const uint8_t* data, size_t bytes, size_t n, uint64_t cons
 // The smallest of the three is chosen per field, so a plane is never
 // larger than the plain value array.
 // ============================================================
+static inline int fieldBytes(int field) {
+	return field == 2 ? 1 : (field == 1 ? 3 : 4);
+}
+static inline int ceilLog2(uint32_t v) {
+	int b = 0;
+	while ((1ull << b) < (uint64_t)v) ++b;
+	return b;
+}
+static inline int bitsFor(uint32_t v) {
+	int b = 0;
+	while (v) { ++b; v >>= 1; }
+	return b ? b : 1;
+}
+
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
 	std::vector<uint32_t> distinct(v, v + n);
 	std::sort(distinct.begin(), distinct.end());
@@ -643,36 +821,45 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	out = std::move(w.out);
 }
 
-static bool decodePlane(const uint8_t* data, size_t bytes, size_t n, std::vector<uint32_t>& out) {
+static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
+							size_t offset, size_t stride, int shift, uint32_t mask,
+							int expectedFb) {
 	BitReader r(data, bytes);
 	const uint32_t mode = r.get(8);
-	out.resize(n);
+	uint32_t pal[64];
+	auto set = [&](size_t i, uint32_t v) -> bool {
+		if ((((uint64_t)v << shift) & 0xFFFFFFFFull & ~(uint64_t)mask) != 0) return false;
+		char* p = base + i * stride + offset;
+		uint32_t cur;
+		std::memcpy(&cur, p, 4);
+		cur = (cur & ~mask) | ((v << shift) & mask);
+		std::memcpy(p, &cur, 4);
+		return true;
+	};
 	if (mode == 0) {
 		const uint32_t count = r.get(8);
 		if (count == 0 || count > 64) return false;
-		std::vector<uint32_t> pal(count);
 		for (uint32_t i = 0; i < count; ++i) pal[i] = r.get(32);
 		const int bits = ceilLog2(count);
 		for (size_t i = 0; i < n; ++i) {
 			const uint32_t id = r.get(bits);
 			if (id >= count) return false;
-			out[i] = pal[id];
+			if (!set(i, pal[id])) return false;
 		}
 	} else if (mode == 1) {
 		const uint32_t bits = r.get(8);
-		if (bits == 0 || bits > 32) return false;
-		for (size_t i = 0; i < n; ++i) out[i] = r.get((int)bits);
+		if (bits == 0 || bits > (uint32_t)expectedFb * 8u) return false;
+		for (size_t i = 0; i < n; ++i)
+			if (!set(i, r.get((int)bits))) return false;
 	} else if (mode == 2) {
 		const uint32_t fb = r.get(8);
-		if (fb != 1 && fb != 3 && fb != 4) return false;
+		if ((int)fb != expectedFb) return false;
 		for (size_t i = 0; i < n; ++i) {
 			uint32_t v = 0;
 			for (uint32_t b = 0; b < fb; ++b) v |= (uint32_t)r.get(8) << (8 * b);
-			out[i] = v;
+			if (!set(i, v)) return false;
 		}
-	} else {
-		return false;
-	}
+	} else return false;
 	return r.ok && r.done();
 }
 
@@ -686,54 +873,62 @@ static inline bool allSameU32(const Note* notes, size_t n, uint32_t (*get)(const
 	return true;
 }
 
-static inline std::vector<uint8_t> encodeShard(const Note* notes, size_t n) {
-	std::vector<uint8_t> blob;
-	if (n > kShardNotes) return blob;
+static inline void appendLE32(std::vector<uint8_t>& v, uint32_t x) {
+	for (int i = 0; i < 4; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+static inline void appendLE24(std::vector<uint8_t>& v, uint32_t x) {
+	for (int i = 0; i < 3; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+static inline void appendLE64(std::vector<uint8_t>& v, uint64_t x) {
+	for (int i = 0; i < 8; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+
+static inline bool encodeShard(const Note* notes, size_t n, uint32_t shardUnits,
+							   std::vector<uint8_t>& out) {
+	out.clear();
+	if (n > kMaxShardNotes) return false;
+	if (!validSortedNotes(notes, n)) return false;
+	if (shardUnits < kShardUnitsMin) shardUnits = kShardUnitsMin;
+	if (shardUnits > kShardUnitsMax) shardUnits = kShardUnitsMax;
 
 	ShardHeader h{};
-	std::memcpy(h.magic, "F6S1", 4);
-	h.ver = 1;
-	h.noteCount = (uint32_t)n;
+	std::memcpy(h.magic, "F6S2", 4);
+	h.ver = 2;
+	h.noteCount = (uint16_t)n;
+	h.shardUnits = (uint8_t)shardUnits;
 	h.scaleExp = 0;
 
 	if (n == 0) {
-		h.totalBytes = sizeof(ShardHeader);
 		h.payloadHash = fnv1a32(nullptr, 0);
-		blob.resize(sizeof(ShardHeader));
-		std::memcpy(blob.data(), &h, sizeof(h));
-		return blob;
+		out.resize(sizeof(ShardHeader));
+		std::memcpy(out.data(), &h, sizeof(h));
+		return true;
 	}
 
-	// raw whole-shard candidate: if no packed form wins, store 24 B/note
-	bool rawShard = false;
-	std::vector<uint8_t> payload;
-
 	uint32_t cIdx = 0, cType = 0, cLane = 0;
-	const bool idxConst = n > 0 && allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
-	const bool typeConst = n > 0 && allSameU32(notes, n, [](const Note& x) { return typeOf(x); }, cType);
-	const bool laneConst = n > 0 && allSameU32(notes, n, [](const Note& x) { return laneOf(x); }, cLane);
+	const bool idxConst = allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
+	const bool typeConst = allSameU32(notes, n, [](const Note& x) { return typeOf(x); }, cType);
+	const bool laneConst = allSameU32(notes, n, [](const Note& x) { return laneOf(x); }, cLane);
 
-	// duration
-	std::vector<uint8_t> durStream;
-	bool durRaw = false;
-	uint64_t constDur = n ? bitsOf(notes[0].dur) : 0;
-	bool durConst = n > 0;
+	uint64_t constDur = bitsOf(notes[0].dur);
+	bool durConst = true;
 	for (size_t i = 1; i < n; ++i)
 		if (bitsOf(notes[i].dur) != constDur) { durConst = false; break; }
+
+	std::vector<uint8_t> durStream;
+	bool durRaw = false;
 	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur);
 
-	// positions
 	PosPlan plan;
 	int E = 0;
 	bool posEscapes = false;
 	std::vector<uint8_t> posStream;
 	const bool posPacked = encodePos(notes, n, E, plan, posStream, posEscapes);
 	h.scaleExp = (int16_t)E;
-	h.flags = (uint16_t)((posPacked ? 0 : kFlagPosRaw) | (posEscapes ? kFlagPosEscapes : 0)
-						 | (durRaw ? kFlagDurRaw : 0));
-	if (durConst) h.flags &= (uint16_t)~kFlagDurRaw;
+	h.flags = (uint16_t)((posPacked ? 0 : kFlagPosRaw)
+		| (posEscapes ? kFlagPosEscapes : 0)
+		| (durRaw ? kFlagDurRaw : 0));
 
-	// planes
 	std::vector<uint8_t> idxStream, laneStream, typeStream;
 	if (!idxConst) {
 		std::vector<uint32_t> v(n);
@@ -756,106 +951,497 @@ static inline std::vector<uint8_t> encodeShard(const Note* notes, size_t n) {
 	if (typeConst) h.constMask |= 2u;
 	if (laneConst) h.constMask |= 4u;
 	if (durConst) h.constMask |= 8u;
-	h.constIdx = cIdx;
-	h.constType = cType;
-	h.constLane = cLane;
-	h.constDurBits = constDur;
 
-	// Assemble; if packed is not smaller than raw, write the raw shard.
-	size_t total = 64 + posStream.size() + durStream.size() + idxStream.size() + laneStream.size() + typeStream.size();
-	const size_t rawTotal = 64 + n * sizeof(Note);
-	if (n && total >= rawTotal) {
-		rawShard = true;
+	std::vector<uint8_t> meta;
+	appendLE64(meta, bitsOf(notes[0].pos));   // shard base position
+	if (idxConst) appendLE32(meta, cIdx);
+	if (typeConst) appendLE24(meta, cType);
+	if (laneConst) meta.push_back((uint8_t)cLane);
+	if (durConst) appendLE64(meta, constDur);
+
+	std::vector<uint8_t> payload;
+	payload.reserve(meta.size() + posStream.size() + durStream.size()
+		+ idxStream.size() + laneStream.size() + typeStream.size());
+	payload.insert(payload.end(), meta.begin(), meta.end());
+	payload.insert(payload.end(), posStream.begin(), posStream.end());
+	payload.insert(payload.end(), durStream.begin(), durStream.end());
+	payload.insert(payload.end(), idxStream.begin(), idxStream.end());
+	payload.insert(payload.end(), laneStream.begin(), laneStream.end());
+	payload.insert(payload.end(), typeStream.begin(), typeStream.end());
+
+	if (payload.size() >= n * sizeof(Note)) {
 		payload.resize(n * sizeof(Note));
 		std::memcpy(payload.data(), notes, payload.size());
 		h.flags |= kFlagShardRaw;
+		h.constMask = 0;
 		h.posBytes = h.durBytes = h.idxBytes = h.laneBytes = h.typeBytes = 0;
-		total = rawTotal;
 	} else {
-		payload.reserve(total - 64);
-		auto append = [&](const std::vector<uint8_t>& s) {
-			payload.insert(payload.end(), s.begin(), s.end());
-		};
-		append(posStream);
 		h.posBytes = (uint32_t)posStream.size();
-		append(durStream);
 		h.durBytes = (uint32_t)durStream.size();
-		append(idxStream);
 		h.idxBytes = (uint32_t)idxStream.size();
-		append(laneStream);
 		h.laneBytes = (uint32_t)laneStream.size();
-		append(typeStream);
 		h.typeBytes = (uint32_t)typeStream.size();
 	}
 	h.payloadHash = fnv1a32(payload.data(), payload.size());
-	h.totalBytes = (uint32_t)total;
 
-	blob.resize(total);
-	std::memcpy(blob.data(), &h, sizeof(h));
-	if (!payload.empty()) std::memcpy(blob.data() + sizeof(h), payload.data(), payload.size());
-	return blob;
+	out.resize(sizeof(ShardHeader) + payload.size());
+	std::memcpy(out.data(), &h, sizeof(h));
+	if (!payload.empty()) std::memcpy(out.data() + sizeof(h), payload.data(), payload.size());
+	return true;
+}
+
+static inline std::vector<uint8_t> encodeShard(const Note* notes, size_t n, uint32_t shardUnits = kShardUnitsMax) {
+	std::vector<uint8_t> out;
+	encodeShard(notes, n, shardUnits, out);
+	return out;
 }
 
 static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expectCount,
 							   std::vector<Note>& out) {
-	if (bytes < sizeof(ShardHeader)) return false;
+	out.clear();
+	if (!blob || bytes < sizeof(ShardHeader)) return false;
 	ShardHeader h;
 	std::memcpy(&h, blob, sizeof(h));
-	if (std::memcmp(h.magic, "F6S1", 4) != 0 || h.ver != 1) return false;
-	if (h.totalBytes != bytes || h.noteCount != expectCount) return false;
-	if (h.noteCount > kShardNotes) return false;
+	if (std::memcmp(h.magic, "F6S2", 4) != 0 || h.ver != 2) return false;
+	if (h.noteCount != expectCount || h.noteCount > kMaxShardNotes) return false;
+	if (h.shardUnits < kShardUnitsMin || h.shardUnits > kShardUnitsMax) return false;
+	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	if (h.constMask & ~(uint8_t)0x0F) return false;
 	const uint8_t* p = blob + sizeof(h);
 	const size_t payloadBytes = bytes - sizeof(h);
 	if (fnv1a32(p, payloadBytes) != h.payloadHash) return false;
-	out.resize(h.noteCount);
 	const size_t n = h.noteCount;
-	if (n == 0) return payloadBytes == 0 || (h.flags & kFlagShardRaw);
+	if (n == 0) return payloadBytes == 0;
 	if (h.flags & kFlagShardRaw) {
 		if (payloadBytes != n * sizeof(Note)) return false;
+		out.resize(n);
 		std::memcpy(out.data(), p, payloadBytes);
 		for (size_t i = 0; i < n; ++i)
-			if (!std::isfinite(out[i].pos) || !std::isfinite(out[i].dur) || out[i].dur < 0.0) return false;
+			if (!validNote(out[i])) return false;
 		for (size_t i = 1; i < n; ++i)
 			if (out[i].pos < out[i - 1].pos) return false;
 		return true;
 	}
 
-	size_t off = 0;
-	auto take = [&](uint32_t len) -> const uint8_t* {
-		if (off + len > payloadBytes) return nullptr;
-		const uint8_t* q = p + off;
-		off += len;
-		return q;
+	size_t metaBytes = 8;
+	if (h.constMask & 1u) metaBytes += 4;
+	if (h.constMask & 2u) metaBytes += 3;
+	if (h.constMask & 4u) metaBytes += 1;
+	if (h.constMask & 8u) metaBytes += 8;
+	if (metaBytes > payloadBytes) return false;
+	uint64_t baseBits = 0;
+	std::memcpy(&baseBits, p, 8);
+	const double basePos = doubleOf(baseBits);
+	if (!std::isfinite(basePos)) return false;
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	{
+		size_t mo = 8;
+		if (h.constMask & 1u) { std::memcpy(&cIdx, p + mo, 4); mo += 4; }
+		if (h.constMask & 2u) {
+			cType = (uint32_t)p[mo] | ((uint32_t)p[mo + 1] << 8) | ((uint32_t)p[mo + 2] << 16);
+			mo += 3;
+		}
+		if (h.constMask & 4u) { cLane = p[mo]; mo += 1; }
+		if (h.constMask & 8u) { std::memcpy(&cDur, p + mo, 8); mo += 8; }
+	}
+
+	const uint32_t sizes[5] = { h.posBytes, h.durBytes, h.idxBytes, h.laneBytes, h.typeBytes };
+	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+	uint64_t planeSum = 0;
+	for (int i = 0; i < 5; ++i) {
+		if (constBits[i] && (h.constMask & constBits[i])) {
+			if (sizes[i] != 0) return false;
+		} else if (sizes[i] == 0) {
+			return false;
+		}
+		planeSum += sizes[i];
+	}
+	if (planeSum != payloadBytes - metaBytes) return false;
+
+	const uint8_t* ps = p + metaBytes;
+	const uint8_t* ds = ps + h.posBytes;
+	const uint8_t* is = ds + h.durBytes;
+	const uint8_t* ls = is + h.idxBytes;
+	const uint8_t* ts = ls + h.laneBytes;
+
+	out.resize(n);
+	std::memset(out.data(), 0, n * sizeof(Note));
+	if (!decodePosInto(ps, h.posBytes, n, h.scaleExp, h.flags, basePos, out.data())) return false;
+	if (!decodeDurInto(ds, h.durBytes, n, cDur, (h.constMask & 8u) != 0,
+					   (h.flags & kFlagDurRaw) != 0, out.data())) return false;
+	if (h.constMask & 1u) {
+		for (size_t i = 0; i < n; ++i) out[i].idx = cIdx;
+	} else if (!decodePlaneInto(is, h.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
+								sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+	if (h.constMask & 4u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= cLane & 0xFFu;
+	} else if (!decodePlaneInto(ls, h.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+								sizeof(Note), 0, 0xFFu, 1)) return false;
+	if (h.constMask & 2u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (cType & 0xFFFFFFu) << 8;
+	} else if (!decodePlaneInto(ts, h.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+								sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	for (size_t i = 0; i < n; ++i)
+		if (!validNote(out[i])) return false;
+	for (size_t i = 1; i < n; ++i)
+		if (out[i].pos < out[i - 1].pos) return false;
+	return true;
+}
+
+static inline bool decodeShard(const uint8_t* blob, size_t bytes, std::vector<Note>& out) {
+	if (!blob || bytes < sizeof(ShardHeader)) return false;
+	ShardHeader h;
+	std::memcpy(&h, blob, sizeof(h));
+	return decodeShard(blob, bytes, h.noteCount, out);
+}
+
+// ============================================================
+// Compact file shard: the directory carries the metadata, so the file
+// payload has no 40-byte header. Unit images still use encodeShard()
+// above (a standalone shard with its own header).
+// ============================================================
+struct FileShardMeta {
+	uint32_t posBytes = 0, durBytes = 0, idxBytes = 0, laneBytes = 0, typeBytes = 0;
+	uint32_t payloadHash = 0;
+	int16_t scaleExp = 0;
+	uint8_t flags = 0;
+	uint8_t constMask = 0;
+};
+
+static inline bool encodeFileShard(const Note* notes, size_t n, uint32_t shardUnits,
+								   std::vector<uint8_t>& out, FileShardMeta& meta) {
+	out.clear();
+	meta = FileShardMeta();
+	if (n == 0 || n > kMaxShardNotes) return false;
+	if (!validSortedNotes(notes, n)) return false;
+	if (shardUnits < kShardUnitsMin) shardUnits = kShardUnitsMin;
+	if (shardUnits > kShardUnitsMax) shardUnits = kShardUnitsMax;
+
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	const bool idxConst = allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
+	const bool typeConst = allSameU32(notes, n, [](const Note& x) { return typeOf(x); }, cType);
+	const bool laneConst = allSameU32(notes, n, [](const Note& x) { return laneOf(x); }, cLane);
+
+	uint64_t constDur = bitsOf(notes[0].dur);
+	bool durConst = true;
+	for (size_t i = 1; i < n; ++i)
+		if (bitsOf(notes[i].dur) != constDur) { durConst = false; break; }
+
+	std::vector<uint8_t> durStream;
+	bool durRaw = false;
+	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur);
+
+	PosPlan plan;
+	int E = 0;
+	bool posEscapes = false;
+	std::vector<uint8_t> posStream;
+	const bool posPacked = encodePos(notes, n, E, plan, posStream, posEscapes);
+	meta.scaleExp = (int16_t)E;
+	meta.flags = (uint8_t)((posPacked ? 0 : kFlagPosRaw)
+		| (posEscapes ? kFlagPosEscapes : 0)
+		| (durRaw ? kFlagDurRaw : 0));
+
+	std::vector<uint8_t> idxStream, laneStream, typeStream;
+	if (!idxConst) {
+		std::vector<uint32_t> v(n);
+		for (size_t i = 0; i < n; ++i) v[i] = notes[i].idx;
+		encodePlane(v.data(), n, 0, idxStream);
+	}
+	if (!laneConst) {
+		std::vector<uint32_t> v(n);
+		for (size_t i = 0; i < n; ++i) v[i] = laneOf(notes[i]);
+		encodePlane(v.data(), n, 2, laneStream);
+	}
+	if (!typeConst) {
+		std::vector<uint32_t> v(n);
+		for (size_t i = 0; i < n; ++i) v[i] = typeOf(notes[i]);
+		encodePlane(v.data(), n, 1, typeStream);
+	}
+
+	meta.constMask = 0;
+	if (idxConst) meta.constMask |= 1u;
+	if (typeConst) meta.constMask |= 2u;
+	if (laneConst) meta.constMask |= 4u;
+	if (durConst) meta.constMask |= 8u;
+
+	std::vector<uint8_t> metaBytes;
+	if (idxConst) appendLE32(metaBytes, cIdx);
+	if (typeConst) appendLE24(metaBytes, cType);
+	if (laneConst) metaBytes.push_back((uint8_t)cLane);
+	if (durConst) appendLE64(metaBytes, constDur);
+
+	std::vector<uint8_t> payload;
+	payload.reserve(metaBytes.size() + posStream.size() + durStream.size()
+		+ idxStream.size() + laneStream.size() + typeStream.size());
+	payload.insert(payload.end(), metaBytes.begin(), metaBytes.end());
+	payload.insert(payload.end(), posStream.begin(), posStream.end());
+	payload.insert(payload.end(), durStream.begin(), durStream.end());
+	payload.insert(payload.end(), idxStream.begin(), idxStream.end());
+	payload.insert(payload.end(), laneStream.begin(), laneStream.end());
+	payload.insert(payload.end(), typeStream.begin(), typeStream.end());
+
+	if (payload.size() >= n * sizeof(Note)) {
+		payload.resize(n * sizeof(Note));
+		std::memcpy(payload.data(), notes, payload.size());
+		meta.flags |= kFlagShardRaw;
+		meta.constMask = 0;
+		meta.scaleExp = 0;
+		meta.posBytes = meta.durBytes = meta.idxBytes = meta.laneBytes = meta.typeBytes = 0;
+	}
+	else {
+		meta.posBytes = (uint32_t)posStream.size();
+		meta.durBytes = (uint32_t)durStream.size();
+		meta.idxBytes = (uint32_t)idxStream.size();
+		meta.laneBytes = (uint32_t)laneStream.size();
+		meta.typeBytes = (uint32_t)typeStream.size();
+	}
+	meta.payloadHash = fnv1a32(payload.data(), payload.size());
+	out = std::move(payload);
+	return true;
+}
+
+static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
+								   std::vector<Note>& out) {
+	out.clear();
+	const size_t n = e.noteCount;
+	if (!payload || n == 0 || n > kMaxShardNotes) return false;
+	if (bytes != e.compressedBytes) return false;
+	if (e.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	if (e.constMask & ~(uint8_t)0x0F) return false;
+	if (fnv1a32(payload, bytes) != e.payloadHash) return false;
+	if (e.flags & kFlagShardRaw) {
+		if (bytes != n * sizeof(Note)) return false;
+		out.resize(n);
+		std::memcpy(out.data(), payload, bytes);
+		for (size_t i = 0; i < n; ++i)
+			if (!validNote(out[i])) return false;
+		for (size_t i = 1; i < n; ++i)
+			if (out[i].pos < out[i - 1].pos) return false;
+		return true;
+	}
+	if (e.scaleExp < 0 || e.scaleExp > 62) return false;
+	const double basePos = doubleOf(e.firstPosBits);
+	if (!std::isfinite(basePos)) return false;
+	const size_t metaBytes = constMetaBytes(e.constMask);
+	if (metaBytes > bytes) return false;
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	{
+		size_t mo = 0;
+		if (e.constMask & 1u) { std::memcpy(&cIdx, payload + mo, 4); mo += 4; }
+		if (e.constMask & 2u) {
+			cType = (uint32_t)payload[mo] | ((uint32_t)payload[mo + 1] << 8) | ((uint32_t)payload[mo + 2] << 16);
+			mo += 3;
+		}
+		if (e.constMask & 4u) { cLane = payload[mo]; mo += 1; }
+		if (e.constMask & 8u) { std::memcpy(&cDur, payload + mo, 8); mo += 8; }
+	}
+	const uint32_t sizes[5] = { e.posBytes, e.durBytes, e.idxBytes, e.laneBytes, e.typeBytes };
+	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+	uint64_t planeSum = 0;
+	for (int i = 0; i < 5; ++i) {
+		if (constBits[i] && (e.constMask & constBits[i])) {
+			if (sizes[i] != 0) return false;
+		}
+		else if (sizes[i] == 0) return false;
+		planeSum += sizes[i];
+	}
+	if (planeSum != bytes - metaBytes) return false;
+	const uint8_t* ps = payload + metaBytes;
+	const uint8_t* ds = ps + e.posBytes;
+	const uint8_t* is = ds + e.durBytes;
+	const uint8_t* ls = is + e.idxBytes;
+	const uint8_t* ts = ls + e.laneBytes;
+	out.resize(n);
+	std::memset(out.data(), 0, n * sizeof(Note));
+	if (!decodePosInto(ps, e.posBytes, n, e.scaleExp, e.flags, basePos, out.data())) return false;
+	if (!decodeDurInto(ds, e.durBytes, n, cDur, (e.constMask & 8u) != 0,
+					   (e.flags & kFlagDurRaw) != 0, out.data())) return false;
+	if (e.constMask & 1u) {
+		for (size_t i = 0; i < n; ++i) out[i].idx = cIdx;
+	} else if (!decodePlaneInto(is, e.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
+							   sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+	if (e.constMask & 4u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= cLane & 0xFFu;
+	} else if (!decodePlaneInto(ls, e.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+							   sizeof(Note), 0, 0xFFu, 1)) return false;
+	if (e.constMask & 2u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (cType & 0xFFFFFFu) << 8;
+	} else if (!decodePlaneInto(ts, e.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+							   sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	for (size_t i = 0; i < n; ++i)
+		if (!validNote(out[i])) return false;
+	for (size_t i = 1; i < n; ++i)
+		if (out[i].pos < out[i - 1].pos) return false;
+	return true;
+}
+
+// ============================================================
+// Adaptive shard planning
+//
+// The longest span (0.5 s) is tried first. If the shard would exceed
+// kTargetShardNotes, the span halves until 0.0625 s; a shard that is
+// still too dense is capped at kMaxShardNotes. This keeps sparse charts
+// at 0.5 s shards and dense charts at shorter shards, with no segment
+// layer above the shard.
+// ============================================================
+struct ShardSpan {
+	size_t begin;
+	size_t count;
+	uint32_t units;
+};
+
+static inline size_t lowerBoundPos(const Note* notes, size_t n, size_t begin, double pos) {
+	size_t lo = begin, hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (notes[mid].pos < pos) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
+	std::vector<ShardSpan> spans;
+	size_t i = 0;
+	while (i < n) {
+		const double p0 = notes[i].pos;
+		uint32_t units = kShardUnitsMin;
+		size_t end = i + 1;
+		for (uint32_t u = kShardUnitsMax; u >= kShardUnitsMin; u >>= 1) {
+			const double limit = p0 + (double)u * kShardUnitSeconds;
+			const size_t e = lowerBoundPos(notes, n, i, limit);
+			if (e - i <= kTargetShardNotes) {
+				units = u;
+				end = e;
+				break;
+			}
+			if (u == kShardUnitsMin) {
+				units = u;
+				end = std::min(e, i + (size_t)kMaxShardNotes);
+			}
+		}
+		if (end <= i) end = i + 1;
+		if (end - i > kMaxShardNotes) end = i + (size_t)kMaxShardNotes;
+		spans.push_back(ShardSpan{ i, end - i, units });
+		i = end;
+	}
+	return spans;
+}
+
+static inline uint32_t shardUnitsForSpan(double first, double last) {
+	const double span = last > first ? last - first : 0.0;
+	for (uint32_t u = kShardUnitsMin; u <= kShardUnitsMax; u <<= 1)
+		if (span < (double)u * kShardUnitSeconds) return u;
+	return kShardUnitsMax;
+}
+
+// ============================================================
+// Whole-file encode: sorted notes -> complete FVC6 file image.
+// Every shard is independent, so shard blobs encode in parallel.
+// ============================================================
+static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 1) {
+	out.clear();
+	if (!validSortedNotes(notes, n)) return false;
+	const std::vector<ShardSpan> spans = planShards(notes, n);
+	if (spans.size() > 0xFFFFFFFFull) return false;
+	std::vector<std::vector<uint8_t>> blobs(spans.size());
+	std::vector<FileShardMeta> metas(spans.size());
+	std::atomic<size_t> next{ 0 };
+	std::atomic<bool> failed{ false };
+	auto work = [&]() {
+		for (;;) {
+			const size_t s = next.fetch_add(1);
+			if (s >= spans.size()) break;
+			if (!encodeFileShard(notes + spans[s].begin, spans[s].count, spans[s].units,
+				blobs[s], metas[s])) {
+				failed.store(true);
+				break;
+			}
+		}
 	};
-	const uint8_t* ps = take(h.posBytes);
-	const uint8_t* ds = take(h.durBytes);
-	const uint8_t* is = take(h.idxBytes);
-	const uint8_t* ls = take(h.laneBytes);
-	const uint8_t* ts = take(h.typeBytes);
-	if (!ps || !ds || !is || !ls || !ts) return false;
-	if (off != payloadBytes) return false;
+	const int T = threads > 1 ? threads : 1;
+	if (T <= 1 || spans.size() <= 1) {
+		work();
+	} else {
+		std::vector<std::thread> ts;
+		const int spawn = (int)std::min<size_t>((size_t)T - 1, spans.size() - 1);
+		try { ts.reserve((size_t)spawn); } catch (...) {}
+		for (int t = 0; t < spawn; ++t) {
+			try { ts.emplace_back(work); } catch (...) { break; }
+		}
+		work();
+		for (std::thread& th : ts) th.join();
+	}
+	if (failed.load()) return false;
 
-	std::vector<double> pos, dur;
-	std::vector<uint32_t> idx, lane, type;
-	if (!decodePos(ps, h.posBytes, n, h.scaleExp, h.flags, pos)) return false;
-	if (!decodeDur(ds, h.durBytes, n, h.constDurBits, (h.constMask & 8u) != 0,
-				   (h.flags & kFlagDurRaw) != 0, dur)) return false;
-	if (h.constMask & 1u) idx.assign(n, h.constIdx);
-	else if (!decodePlane(is, h.idxBytes, n, idx)) return false;
-	if (h.constMask & 4u) lane.assign(n, h.constLane & 0xFFu);
-	else if (!decodePlane(ls, h.laneBytes, n, lane)) return false;
-	if (h.constMask & 2u) type.assign(n, h.constType & 0xFFFFFFu);
-	else if (!decodePlane(ts, h.typeBytes, n, type)) return false;
+	if (spans.size() > SIZE_MAX / 24) return false;
+	std::vector<uint8_t> dir;
+	dir.reserve(spans.size() * 24);
+	uint64_t bodyHash = 0xcbf29ce484222325ull;
+	uint64_t payloadBytes = 0;
+	for (size_t s = 0; s < spans.size(); ++s) {
+		if (blobs[s].empty() || blobs[s].size() > 0xFFFFFFFFull) return false;
+		const ShardSpan& sp = spans[s];
+		const FileShardMeta& m = metas[s];
+		appendLE64(dir, bitsOf(notes[sp.begin].pos));
+		putVar(dir, blobs[s].size());
+		putVar(dir, sp.count);
+		dir.push_back((uint8_t)sp.units);
+		dir.push_back((uint8_t)m.scaleExp);
+		dir.push_back(m.constMask);
+		dir.push_back(m.flags);
+		putVar(dir, m.posBytes);
+		putVar(dir, m.durBytes);
+		putVar(dir, m.idxBytes);
+		putVar(dir, m.laneBytes);
+		putVar(dir, m.typeBytes);
+		appendLE32(dir, m.payloadHash);
+		if (payloadBytes > UINT64_MAX - blobs[s].size()) return false;
+		payloadBytes += blobs[s].size();
+		bodyHash = fnv1a(blobs[s].data(), blobs[s].size(), bodyHash);
+	}
+	const uint64_t dataOffset = sizeof(FileHeader) + dir.size();
+	if (payloadBytes > (uint64_t)SIZE_MAX - dataOffset) return false;
+	const uint64_t total = dataOffset + payloadBytes;
+	FileHeader fh{};
+	std::memcpy(fh.magic, "FVC6", 4);
+	fh.ver = 3;
+	fh.headerBytes = sizeof(FileHeader);
+	fh.shardCount = (uint32_t)spans.size();
+	fh.flags = 0;
+	fh.noteCount = n;
+	fh.dirOffset = sizeof(FileHeader);
+	fh.dataOffset = dataOffset;
+	fh.fileBytes = total;
+	fh.bodyHash = bodyHash;
+	fh.reserved = 0;
 
-	for (size_t i = 0; i < n; ++i) {
-		if (!std::isfinite(pos[i]) || !std::isfinite(dur[i]) || dur[i] < 0.0) return false;
-		if (i && pos[i] < pos[i - 1]) return false;
-		out[i].pos = pos[i];
-		out[i].dur = dur[i];
-		out[i].idx = idx[i];
-		out[i].kindLo = ((type[i] & 0xFFFFFFu) << 8) | (lane[i] & 0xFFu);
+	out.resize((size_t)total);
+	std::memcpy(out.data(), &fh, sizeof(fh));
+	if (!dir.empty()) std::memcpy(out.data() + fh.dirOffset, dir.data(), dir.size());
+	size_t at = (size_t)fh.dataOffset;
+	for (size_t s = 0; s < spans.size(); ++s) {
+		std::memcpy(out.data() + at, blobs[s].data(), blobs[s].size());
+		at += blobs[s].size();
 	}
 	return true;
+}
+
+static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	out.clear();
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return false;
+	if (pf.hdr.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
+	out.reserve((size_t)pf.hdr.noteCount);
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dir[i];
+		std::vector<Note> tmp;
+		if (!decodeFileShard(data + pf.offsets[i], e.compressedBytes, e, tmp)) return false;
+		out.insert(out.end(), tmp.begin(), tmp.end());
+	}
+	return out.size() == pf.hdr.noteCount;
 }
 
 // ============================================================
@@ -927,102 +1513,54 @@ private:
 #endif
 };
 
-// ============================================================
-// Fenwick helpers (uint64 counts)
-// ============================================================
-static inline void fwBuild(std::vector<uint64_t>& f, const std::vector<uint64_t>& vals) {
-	f.assign(vals.size() + 1, 0);
-	for (size_t i = 0; i < vals.size(); ++i) f[i + 1] = vals[i];
-	for (size_t i = 1; i < f.size(); ++i) {
-		const size_t j = i + (i & (~i + 1));
-		if (j < f.size()) f[j] += f[i];
+static inline bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes) {
+	const std::string tmp = path + ".tmp";
+	FILE* f = std::fopen(tmp.c_str(), "wb");
+	if (!f) return false;
+	bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+	if (std::fflush(f) != 0) ok = false;
+	std::fclose(f);
+	if (!ok) { std::remove(tmp.c_str()); return false; }
+#ifdef _WIN32
+	if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+		std::remove(tmp.c_str());
+		return false;
 	}
-}
-static inline void fwAdd(std::vector<uint64_t>& f, size_t i, int64_t delta) {
-	for (size_t k = i + 1; k < f.size(); k += k & (~k + 1)) {
-		if (delta >= 0) f[k] += (uint64_t)delta;
-		else f[k] -= (uint64_t)(-delta);
+#else
+	if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+		std::remove(tmp.c_str());
+		return false;
 	}
-}
-static inline uint64_t fwPrefix(const std::vector<uint64_t>& f, size_t i) {
-	uint64_t s = 0;
-	for (size_t k = i; k > 0; k -= k & (~k + 1)) s += f[k];
-	return s;
-}
-// smallest index i with prefix(i+1) > k; caller guarantees k < total
-static inline size_t fwFind(const std::vector<uint64_t>& f, uint64_t k) {
-	size_t idx = 0;
-	uint64_t sum = 0;
-	size_t bit = 1;
-	while ((bit << 1) < f.size()) bit <<= 1;
-	for (; bit; bit >>= 1) {
-		const size_t next = idx + bit;
-		if (next < f.size() && sum + f[next] <= k) {
-			idx = next;
-			sum += f[next];
-		}
-	}
-	return idx; // 0-based position of the item containing k
+#endif
+	return true;
 }
 
 // ============================================================
-// The store
+// Reference store
+//
+// The game core has its own leaf store. This class is the small,
+// dependency-free store used by tooling and tests; it keeps the same
+// public surface (load/save/get/add/remove/bounds/readRun) over a flat
+// sorted vector. It still writes the real FVC6 file format.
 // ============================================================
 class Store {
 public:
 	Store() = default;
-	~Store() { closeAll(); }
+	~Store() = default;
 
-	void setOpenBudget(size_t bytes) { openBudget_ = bytes; }
+	void setOpenBudget(size_t bytes) { (void)bytes; }
 
 	bool load(const std::string& path) {
 		clear();
+		MappedFile map;
+		if (!map.open(path)) return false;
+		ParsedFile pf;
+		if (!parseFile(map.data(), map.size(), pf)) return false;
+		std::vector<Note> notes;
+		if (!decodeFile(map.data(), map.size(), notes)) return false;
+		notes_ = std::move(notes);
 		path_ = path;
-		if (!map_.open(path)) return false;
-		if (map_.size() < sizeof(FileHeader)) { map_.close(); return false; }
-		FileHeader h;
-		std::memcpy(&h, map_.data(), sizeof(h));
-		if (std::memcmp(h.magic, "FVC6", 4) != 0 || h.ver != 1 || h.headerBytes != sizeof(FileHeader)) {
-			map_.close();
-			return false;
-		}
-		if (h.shardNotes != kShardNotes) { map_.close(); return false; }
-		if (h.dirOffset != sizeof(FileHeader)) { map_.close(); return false; }
-		const uint64_t dirBytes = (uint64_t)h.shardCount * sizeof(DirEntry);
-		if (h.dirOffset + dirBytes > map_.size() || h.dataOffset != h.dirOffset + dirBytes) { map_.close(); return false; }
-		if (h.dataOffset > h.fileBytes || h.fileBytes != map_.size()) { map_.close(); return false; }
-		notes_ = h.noteCount;
-
-		const DirEntry* dir = reinterpret_cast<const DirEntry*>(map_.data() + h.dirOffset);
-		uint64_t sum = 0;
-		uint64_t prevFirst = 0;
-		for (uint32_t i = 0; i < h.shardCount; ++i) {
-			if (dir[i].noteCount == 0 || dir[i].noteCount > kShardNotes) { map_.close(); return false; }
-			if (dir[i].compressedBytes < sizeof(ShardHeader)) { map_.close(); return false; }
-			if (dir[i].dataOffset < h.dataOffset || dir[i].dataOffset + dir[i].compressedBytes > h.fileBytes) { map_.close(); return false; }
-			if (i > 0 && dir[i].firstPosBits < prevFirst) { map_.close(); return false; }
-			prevFirst = dir[i].firstPosBits;
-			sum += dir[i].noteCount;
-		}
-		if (sum != h.noteCount) { map_.close(); return false; }
-
-		blocks_.clear();
-		blockFw_.clear();
-		for (uint32_t i = 0; i < h.shardCount; ++i) {
-			if (blocks_.empty() || blocks_.back().shards.size() == kBlockShards)
-				blocks_.emplace_back();
-			Block& b = blocks_.back();
-			Shard s;
-			s.firstPosBits = dir[i].firstPosBits;
-			s.lastPosBits = dir[i].lastPosBits;
-			s.count = dir[i].noteCount;
-			s.fileOffset = dir[i].dataOffset;
-			s.blobBytes = dir[i].compressedBytes;
-			s.owned = false;
-			b.shards.push_back(std::move(s));
-		}
-		for (Block& b : blocks_) b.rebuild();
-		rebuildBlockFw();
+		shardCount_ = pf.hdr.shardCount;
 		return true;
 	}
 
@@ -1037,707 +1575,106 @@ public:
 
 	bool createFromSorted(const Note* notes, size_t n, const std::string& path) {
 		clear();
+		if (!validSortedNotes(notes, n)) return false;
+		notes_.assign(notes, notes + n);
 		path_ = path;
-		// The input must be sorted; refuse a bad stream instead of writing
-		// an unloadable file.
-		for (size_t i = 1; i < n; ++i)
-			if (notes[i].pos < notes[i - 1].pos) return false;
-		size_t i = 0;
-		while (i < n) {
-			const size_t take = std::min<size_t>(kShardNotes, n - i);
-			std::vector<uint8_t> blob = encodeShard(notes + i, take);
-			if (blob.empty()) return false;
-			Note first = notes[i];
-			Note last = notes[i + take - 1];
-			if (blocks_.empty() || blocks_.back().shards.size() == kBlockShards)
-				blocks_.emplace_back();
-			Shard s;
-			s.firstPosBits = bitsOf(first.pos);
-			s.lastPosBits = bitsOf(last.pos);
-			s.count = (uint32_t)take;
-			s.owned = true;
-			s.blob = std::move(blob);
-			s.blobBytes = (uint32_t)s.blob.size();
-			blocks_.back().shards.push_back(std::move(s));
-			i += take;
-		}
-		for (Block& b : blocks_) b.rebuild();
-		rebuildBlockFw();
-		notes_ = n;
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		if (!path.empty()) return saveAs(path);
 		return true;
 	}
 
-	bool save() {
-		return saveAs(path_);
-	}
+	bool save() { return saveAs(path_); }
 
 	bool saveAs(const std::string& path) {
 		if (path.empty()) return false;
-		// Re-encode every OPEN dirty shard once; a closed dirty shard was
-		// already re-encoded at close time, so this is proportional to the
-		// live edit window, never to the chart.
-		for (size_t bi = 0; bi < blocks_.size(); ++bi)
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si)
-				if (blocks_[bi].shards[si].open && blocks_[bi].shards[si].dirty)
-					encodeOpen(bi, si);
-
-		const uint64_t shardCount = countShards();
-		const uint64_t dirBytes = shardCount * sizeof(DirEntry);
-		std::vector<DirEntry> dir;
-		dir.reserve((size_t)shardCount);
-		uint64_t off = sizeof(FileHeader) + dirBytes;
-		uint64_t bodyHash = 0xcbf29ce484222325ull;
-		for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si) {
-				Shard& s = blocks_[bi].shards[si];
-				const uint8_t* blob = blobOf(s);
-				DirEntry e{};
-				e.firstPosBits = s.firstPosBits;
-				e.lastPosBits = s.lastPosBits;
-				e.dataOffset = off;
-				e.compressedBytes = s.blobBytes;
-				e.noteCount = s.count;
-				ShardHeader h{};
-				if (s.blobBytes >= sizeof(ShardHeader)) {
-					std::memcpy(&h, blob, sizeof(h));
-					e.checksum = h.payloadHash;
-				}
-				off += s.blobBytes;
-				bodyHash = fnv1a(blob, s.blobBytes, bodyHash);
-				dir.push_back(e);
-			}
-		}
-
-		FileHeader fh{};
-		std::memcpy(fh.magic, "FVC6", 4);
-		fh.ver = 1;
-		fh.headerBytes = sizeof(FileHeader);
-		fh.shardNotes = kShardNotes;
-		fh.shardCount = (uint32_t)shardCount;
-		fh.noteCount = notes_;
-		fh.dirOffset = sizeof(FileHeader);
-		fh.dataOffset = sizeof(FileHeader) + dirBytes;
-		fh.fileBytes = off;
-		fh.bodyHash = bodyHash;
-
-		const std::string tmp = path + ".tmp";
-		FILE* f = std::fopen(tmp.c_str(), "wb");
-		if (!f) return false;
-		bool ok = std::fwrite(&fh, sizeof(fh), 1, f) == 1;
-		if (ok && dirBytes) ok = std::fwrite(dir.data(), 1, (size_t)dirBytes, f) == (size_t)dirBytes;
-		for (size_t bi = 0; ok && bi < blocks_.size(); ++bi) {
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si) {
-				Shard& s = blocks_[bi].shards[si];
-				if (s.blobBytes && std::fwrite(blobOf(s), 1, s.blobBytes, f) != s.blobBytes) { ok = false; break; }
-			}
-		}
-		if (std::fflush(f) != 0) ok = false;
-		std::fclose(f);
-		if (!ok) { std::remove(tmp.c_str()); return false; }
-
-		map_.close();
-#ifdef _WIN32
-		if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) { std::remove(tmp.c_str()); return false; }
-#else
-		if (std::rename(tmp.c_str(), path.c_str()) != 0) { std::remove(tmp.c_str()); return false; }
-#endif
-		if (!map_.open(path)) return false;
-		// Re-point every shard at the new mapping and free the owned copies.
-		const DirEntry* d = reinterpret_cast<const DirEntry*>(map_.data() + fh.dirOffset);
-		size_t k = 0;
-		for (Block& b : blocks_) {
-			for (Shard& s : b.shards) {
-				s.fileOffset = d[k].dataOffset;
-				s.blobBytes = d[k].compressedBytes;
-				if (s.owned) {
-					std::vector<uint8_t>().swap(s.blob);
-					s.owned = false;
-				}
-				s.dirty = false;
-				++k;
-			}
-		}
+		std::vector<uint8_t> bytes;
+		if (!encodeFile(notes_.data(), notes_.size(), bytes, 1)) return false;
+		if (!writeFileAtomic(path, bytes)) return false;
 		path_ = path;
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
 		return true;
 	}
 
 	void clear() {
-		closeAll();
-		blocks_.clear();
-		blockFw_.clear();
-		notes_ = 0;
-		map_.close();
+		notes_.clear();
 		path_.clear();
+		shardCount_ = 0;
 	}
 
-	int64_t length() const { return (int64_t)notes_; }
-	size_t shardCount() const { return (size_t)countShards(); }
-	size_t openShardCount() const { return openShards_; }
-	size_t openBytes() const { return openBytes_; }
-	size_t openBudget() const { return openBudget_; }
+	int64_t length() const { return (int64_t)notes_.size(); }
+	size_t shardCount() const { return shardCount_; }
+	size_t openShardCount() const { return notes_.empty() ? 0 : 1; }
+	size_t openBytes() const { return notes_.size() * sizeof(Note); }
+	size_t openBudget() const { return kDefaultOpenBytes; }
 	const std::string& path() const { return path_; }
 
-	bool getNote(int64_t id, Note& out) {
-		size_t bi, si, local;
-		if (!locateId(id, bi, si, local)) return false;
-		if (!ensureOpen(bi, si)) return false;
-		out = blocks_[bi].shards[si].notes[local];
-		touch(blocks_[bi].shards[si]);
-		evict(bi, si);
+	bool getNote(int64_t id, Note& out) const {
+		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
+		out = notes_[(size_t)id];
 		return true;
 	}
 
 	int64_t addNote(const Note& n) {
-		if (notes_ == 0) {
-			blocks_.clear();
-			blockFw_.clear();
-			blocks_.emplace_back();
-			Shard s;
-			s.count = 1;
-			s.open = true;
-			s.dirty = true;
-			s.owned = false;
-			s.firstPosBits = bitsOf(n.pos);
-			s.lastPosBits = bitsOf(n.pos);
-			s.notes.reserve(kShardNotes);
-			s.notes.push_back(n);
-			blocks_[0].shards.push_back(std::move(s));
-			blocks_[0].rebuild();
-			rebuildBlockFw();
-			notes_ = 1;
-			openShards_ = 1;
-			openBytes_ = blocks_[0].shards[0].notes.capacity() * sizeof(Note);
-			touch(blocks_[0].shards[0]);
-			return 0;
-		}
-		size_t bi, si;
-		if (!locatePos(n.pos, bi, si)) { bi = 0; si = 0; }
-		if (!ensureOpen(bi, si)) return -1;
-		Shard& s = blocks_[bi].shards[si];
-		const uint32_t oldCount = s.count;
-		uint32_t lo = 0, hi = oldCount;
-		while (lo < hi) {
-			const uint32_t mid = lo + (hi - lo) / 2;
-			if (s.notes[mid].pos <= n.pos) lo = mid + 1;
-			else hi = mid;
-		}
-		const int64_t id = globalId(bi, si, lo);
-		const size_t oldCap = s.notes.capacity();
-		s.notes.insert(s.notes.begin() + (long)lo, n);
-		openBytes_ += (s.notes.capacity() - oldCap) * sizeof(Note);
-		if (lo == 0) s.firstPosBits = bitsOf(n.pos);
-		if (lo == oldCount) s.lastPosBits = bitsOf(n.pos);
-		s.count = oldCount + 1;
-		s.dirty = true;
-		addCount(bi, si, +1);
-		touch(s);
-		if (s.count > kShardNotes) split(bi, si);
-		evict(bi, si);
+		if (!validNote(n)) return -1;
+		auto it = std::upper_bound(notes_.begin(), notes_.end(), n.pos,
+			[](double pos, const Note& m) { return pos < m.pos; });
+		const int64_t id = (int64_t)(it - notes_.begin());
+		notes_.insert(it, n);
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
 		return id;
 	}
 
 	bool removeNote(int64_t id) {
-		size_t bi, si, local;
-		if (!locateId(id, bi, si, local)) return false;
-		if (!ensureOpen(bi, si)) return false;
-		Shard& s = blocks_[bi].shards[si];
-		s.notes.erase(s.notes.begin() + (long)local);
-		--s.count;
-		s.dirty = true;
-		addCount(bi, si, -1);
-		if (s.count == 0) {
-			removeShard(bi, si);
-			return true;
-		}
-		s.firstPosBits = bitsOf(s.notes[0].pos);
-		s.lastPosBits = bitsOf(s.notes[s.count - 1].pos);
-		if (s.count < kShardMinNotes) rebalance(bi, si);
-		evict(bi, si);
+		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
+		notes_.erase(notes_.begin() + (long)id);
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
 		return true;
 	}
 
-	int64_t lowerBoundPos(double pos) {
-		if (notes_ == 0) return 0;
-		size_t bi = 0, si = 0;
-		if (!locateShardEndingAtOrAfter(pos, bi, si)) return notes_;
-		if (!ensureOpen(bi, si)) return notes_;
-		Shard& s = blocks_[bi].shards[si];
-		uint32_t lo = 0, hi = s.count;
+	int64_t lowerBoundPos(double pos) const {
+		auto it = std::lower_bound(notes_.begin(), notes_.end(), pos,
+			[](const Note& n, double p) { return n.pos < p; });
+		return (int64_t)(it - notes_.begin());
+	}
+	int64_t upperBoundPos(double pos) const {
+		auto it = std::upper_bound(notes_.begin(), notes_.end(), pos,
+			[](double p, const Note& n) { return p < n.pos; });
+		return (int64_t)(it - notes_.begin());
+	}
+
+	size_t readRun(int64_t id, double window, Note& head, uint32_t laneCount = 0) const {
+		if (id < 0 || (uint64_t)id >= notes_.size()) return 0;
+		head = notes_[(size_t)id];
+		const double headPos = head.pos;
+		const uint32_t headLane = clampLaneOf(laneOf(head), laneCount);
+		const uint32_t headType = typeOf(head);
+		const uint64_t headDur = bitsOf(head.dur);
+		size_t lo = (size_t)id, hi = notes_.size();
 		while (lo < hi) {
-			const uint32_t mid = lo + (hi - lo) / 2;
-			if (s.notes[mid].pos < pos) lo = mid + 1;
-			else hi = mid;
+			const size_t mid = lo + (hi - lo) / 2;
+			if (notes_[mid].pos - headPos > window) hi = mid;
+			else lo = mid + 1;
 		}
-		int64_t base = (int64_t)fwPrefix(blockFw_, bi) + (int64_t)fwPrefix(blocks_[bi].fw, si);
-		if (lo < s.count) return base + lo;
-		// The candidate shard ended below pos: continue after it.
-		for (++si; ;) {
-			if (si >= blocks_[bi].shards.size()) {
-				++bi;
-				if (bi >= blocks_.size()) return notes_;
-				si = 0;
-			}
-			base = (int64_t)fwPrefix(blockFw_, bi) + (int64_t)fwPrefix(blocks_[bi].fw, si);
-			return base;
-		}
+		const size_t winEnd = lo;
+		auto matches = [&](size_t i) {
+			const Note& m = notes_[i];
+			return bitsOf(m.dur) == headDur && typeOf(m) == headType
+				&& clampLaneOf(laneOf(m), laneCount) == headLane;
+		};
+		size_t k = (size_t)id + 1;
+		while (k < winEnd && matches(k)) ++k;
+		return k - (size_t)id;
 	}
+	size_t readRun(int64_t id, Note& head) const { return readRun(id, kSkipSeconds, head, 0); }
 
-	int64_t upperBoundPos(double pos) {
-		if (notes_ == 0) return 0;
-		size_t bi = 0, si = 0;
-		if (!locateShardEndingAfter(pos, bi, si)) return notes_;
-		if (!ensureOpen(bi, si)) return notes_;
-		Shard& s = blocks_[bi].shards[si];
-		uint32_t lo = 0, hi = s.count;
-		while (lo < hi) {
-			const uint32_t mid = lo + (hi - lo) / 2;
-			if (s.notes[mid].pos <= pos) lo = mid + 1;
-			else hi = mid;
-		}
-		int64_t base = (int64_t)fwPrefix(blockFw_, bi) + (int64_t)fwPrefix(blocks_[bi].fw, si);
-		if (lo < s.count) return base + lo;
-		++si;
-		if (si >= blocks_[bi].shards.size()) {
-			++bi;
-			if (bi >= blocks_.size()) return notes_;
-			si = 0;
-		}
-		return (int64_t)fwPrefix(blockFw_, bi) + (int64_t)fwPrefix(blocks_[bi].fw, si);
-	}
-
-	// The 0.03 ms note skip: returns how many notes starting at `id`
-	// (inclusive) belong to the same lane/type/duration run and are within
-	// `window` seconds of the head. The caller advances its loop index by
-	// the returned count. Only the shard holding `id` is decoded.
-	size_t readRun(int64_t id, double window, Note& head) {
-		size_t bi, si, local;
-		if (!locateId(id, bi, si, local)) return 0;
-		if (!ensureOpen(bi, si)) return 0;
-		Shard& s = blocks_[bi].shards[si];
-		head = s.notes[local];
-		const uint32_t lane = laneOf(head);
-		const uint32_t type = typeOf(head);
-		const uint64_t dur = bitsOf(head.dur);
-		size_t run = 1;
-		while (local + run < s.count) {
-			const Note& n = s.notes[local + run];
-			if (n.pos - head.pos > window) break;
-			if (laneOf(n) != lane || typeOf(n) != type || bitsOf(n.dur) != dur) break;
-			++run;
-		}
-		touch(s);
-		evict(bi, si);
-		return run;
-	}
-	// Overload matching the game's default skip window.
-	size_t readRun(int64_t id, Note& head) { return readRun(id, kSkipSeconds, head); }
-
-	bool flushDirty() {
-		for (size_t bi = 0; bi < blocks_.size(); ++bi)
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si)
-				if (blocks_[bi].shards[si].open && blocks_[bi].shards[si].dirty)
-					if (!encodeOpen(bi, si)) return false;
-		return true;
-	}
-
-	void closeAll() {
-		for (size_t bi = 0; bi < blocks_.size(); ++bi)
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si)
-				if (blocks_[bi].shards[si].open) closeShard(bi, si);
-		openBytes_ = 0;
-		openShards_ = 0;
-	}
-
-	// Applies `fn(Note&, globalId)` to every note, one shard at a time.
-	// Memory stays inside the normal open budget; every touched shard is
-	// re-encoded on close. Use for a global transform (BPM scale, lane
-	// remap) without materializing the whole chart.
-	template <class Fn>
-	bool transformAll(Fn&& fn) {
-		uint64_t base = 0;
-		for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-			for (size_t si = 0; si < blocks_[bi].shards.size(); ++si) {
-				if (!ensureOpen(bi, si)) return false;
-				Shard& s = blocks_[bi].shards[si];
-				for (uint32_t i = 0; i < s.count; ++i) fn(s.notes[i], base + i);
-				s.dirty = true;
-				s.firstPosBits = bitsOf(s.notes[0].pos);
-				s.lastPosBits = bitsOf(s.notes[s.count - 1].pos);
-				closeShard(bi, si);
-				base += s.count;
-			}
-		}
-		return true;
-	}
-
-	// Test/debug: all shard counts and allocated note bytes.
-	size_t debugShardCount(size_t i) const {
-		const Shard* s = shardAt(i);
-		return s ? s->count : 0;
-	}
-	size_t debugNoteBytes() const { return openBytes_; }
-	bool debugShardEncodedRaw(size_t i) const {
-		const Shard* s = shardAt(i);
-		if (!s || s->blobBytes < sizeof(ShardHeader)) return false;
-		ShardHeader h{};
-		std::memcpy(&h, blobOf(*s), sizeof(h));
-		return (h.flags & kFlagShardRaw) != 0;
-	}
-	uint64_t debugChecksum(size_t i) const {
-		const Shard* s = shardAt(i);
-		if (!s || s->blobBytes < sizeof(ShardHeader)) return 0;
-		ShardHeader h{};
-		std::memcpy(&h, blobOf(*s), sizeof(h));
-		return h.payloadHash;
-	}
-	uint16_t debugShardFlags(size_t i) const {
-		const Shard* s = shardAt(i);
-		if (!s || s->blobBytes < sizeof(ShardHeader)) return 0;
-		ShardHeader h{};
-		std::memcpy(&h, blobOf(*s), sizeof(h));
-		return h.flags;
-	}
+	bool flushDirty() { return true; }
+	void closeAll() {}
+	size_t debugNoteBytes() const { return notes_.size() * sizeof(Note); }
 
 private:
-	struct Shard {
-		uint64_t firstPosBits = 0;
-		uint64_t lastPosBits = 0;
-		uint32_t count = 0;
-		uint64_t fileOffset = 0;
-		uint32_t blobBytes = 0;
-		bool owned = false;
-		bool open = false;
-		bool dirty = false;
-		uint64_t lastUse = 0;
-		std::vector<uint8_t> blob;
-		// One contiguous 24-byte note block. reserve() is called when the
-		// shard opens, so an edit never reallocates until the 32769th note
-		// (which splits). The whole vector is freed on close.
-		std::vector<Note> notes;
-	};
-
-	struct Block {
-		std::vector<Shard> shards;
-		std::vector<uint64_t> fw;
-		uint64_t total = 0;
-		void rebuild() {
-			std::vector<uint64_t> vals;
-			vals.reserve(shards.size());
-			total = 0;
-			for (const Shard& s : shards) { vals.push_back(s.count); total += s.count; }
-			fwBuild(fw, vals);
-		}
-	};
-
-	const Shard* shardAt(size_t i) const {
-		for (const Block& b : blocks_) {
-			if (i < b.shards.size()) return &b.shards[i];
-			i -= b.shards.size();
-		}
-		return nullptr;
-	}
-	const uint8_t* blobOf(const Shard& s) const {
-		if (s.owned) return s.blob.data();
-		if (s.fileOffset + s.blobBytes > map_.size()) return nullptr;
-		return map_.data() + s.fileOffset;
-	}
-	uint64_t countShards() const {
-		uint64_t n = 0;
-		for (const Block& b : blocks_) n += b.shards.size();
-		return n;
-	}
-	void rebuildBlockFw() {
-		std::vector<uint64_t> totals;
-		totals.reserve(blocks_.size());
-		for (const Block& b : blocks_) totals.push_back(b.total);
-		fwBuild(blockFw_, totals);
-	}
-	int64_t globalId(size_t bi, size_t si, size_t local) const {
-		return (int64_t)fwPrefix(blockFw_, bi) + (int64_t)fwPrefix(blocks_[bi].fw, si) + (int64_t)local;
-	}
-	void addCount(size_t bi, size_t si, int64_t delta) {
-		fwAdd(blocks_[bi].fw, si, delta);
-		fwAdd(blockFw_, bi, delta);
-		blocks_[bi].total = (uint64_t)((int64_t)blocks_[bi].total + delta);
-		notes_ = (uint64_t)((int64_t)notes_ + delta);
-	}
-	bool locateId(int64_t id, size_t& bi, size_t& si, size_t& local) const {
-		if (id < 0 || (uint64_t)id >= notes_ || blocks_.empty()) return false;
-		bi = fwFind(blockFw_, (uint64_t)id);
-		if (bi >= blocks_.size()) return false;
-		uint64_t rem = (uint64_t)id - fwPrefix(blockFw_, bi);
-		si = fwFind(blocks_[bi].fw, rem);
-		if (si >= blocks_[bi].shards.size()) return false;
-		rem -= fwPrefix(blocks_[bi].fw, si);
-		if (rem >= blocks_[bi].shards[si].count) return false;
-		local = (size_t)rem;
-		return true;
-	}
-	bool locatePos(double pos, size_t& bi, size_t& si) const {
-		if (blocks_.empty()) return false;
-		// last block whose first shard's first position <= pos
-		size_t lo = 0, hi = blocks_.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			const Shard& s = blocks_[mid].shards.front();
-			if (doubleOf(s.firstPosBits) <= pos) lo = mid + 1;
-			else hi = mid;
-		}
-		bi = lo == 0 ? 0 : lo - 1;
-		const Block& b = blocks_[bi];
-		lo = 0; hi = b.shards.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (doubleOf(b.shards[mid].firstPosBits) <= pos) lo = mid + 1;
-			else hi = mid;
-		}
-		si = lo == 0 ? 0 : lo - 1;
-		return true;
-	}
-	bool locateShardEndingAtOrAfter(double pos, size_t& bi, size_t& si) const {
-		size_t lo = 0, hi = blocks_.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (doubleOf(blocks_[mid].shards.back().lastPosBits) < pos) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo >= blocks_.size()) return false;
-		bi = lo;
-		const Block& b = blocks_[bi];
-		lo = 0; hi = b.shards.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (doubleOf(b.shards[mid].lastPosBits) < pos) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo >= b.shards.size()) return false;
-		si = lo;
-		return true;
-	}
-	bool locateShardEndingAfter(double pos, size_t& bi, size_t& si) const {
-		size_t lo = 0, hi = blocks_.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (doubleOf(blocks_[mid].shards.back().lastPosBits) <= pos) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo >= blocks_.size()) return false;
-		bi = lo;
-		const Block& b = blocks_[bi];
-		lo = 0; hi = b.shards.size();
-		while (lo < hi) {
-			const size_t mid = (lo + hi) / 2;
-			if (doubleOf(b.shards[mid].lastPosBits) <= pos) lo = mid + 1;
-			else hi = mid;
-		}
-		if (lo >= b.shards.size()) return false;
-		si = lo;
-		return true;
-	}
-
-	void touch(Shard& s) { s.lastUse = ++clock_; }
-
-	void evict(size_t keepBi, size_t keepSi) {
-		while (openBytes_ > openBudget_ || openShards_ > 512) {
-			size_t bestBi = SIZE_MAX, bestSi = SIZE_MAX;
-			uint64_t bestUse = UINT64_MAX;
-			for (size_t bi = 0; bi < blocks_.size(); ++bi) {
-				for (size_t si = 0; si < blocks_[bi].shards.size(); ++si) {
-					Shard& s = blocks_[bi].shards[si];
-					if (!s.open) continue;
-					if (bi == keepBi && si == keepSi) continue;
-					if (s.lastUse < bestUse) { bestUse = s.lastUse; bestBi = bi; bestSi = si; }
-				}
-			}
-			if (bestBi == SIZE_MAX) break;
-			closeShard(bestBi, bestSi);
-		}
-	}
-
-	bool ensureOpen(size_t bi, size_t si) {
-		Shard& s = blocks_[bi].shards[si];
-		if (s.open) return true;
-		const uint8_t* blob = blobOf(s);
-		if (!blob || s.blobBytes < sizeof(ShardHeader)) return false;
-		// Decode straight into the shard's one persistent block: the
-		// codec resizes it, the reserved capacity makes that allocation
-		// free, and no second 786 KiB copy is made.
-		s.notes.clear();
-		s.notes.reserve(kShardNotes);
-		if (!decodeShard(blob, s.blobBytes, s.count, s.notes) || s.notes.size() != s.count) {
-			std::vector<Note>().swap(s.notes);
-			return false;
-		}
-		s.open = true;
-		s.dirty = false;
-		openShards_++;
-		openBytes_ += s.notes.capacity() * sizeof(Note);
-		s.lastUse = ++clock_;
-		return true;
-	}
-
-	bool encodeOpen(size_t bi, size_t si) {
-		Shard& s = blocks_[bi].shards[si];
-		if (!s.open) return true;
-		std::vector<uint8_t> blob = encodeShard(s.notes.data(), s.count);
-		if (blob.empty()) return false;
-		s.blob = std::move(blob);
-		s.owned = true;
-		s.blobBytes = (uint32_t)s.blob.size();
-		s.dirty = false;
-		return true;
-	}
-
-	void closeShard(size_t bi, size_t si) {
-		Shard& s = blocks_[bi].shards[si];
-		if (!s.open) return;
-		if (s.dirty) encodeOpen(bi, si);
-		openBytes_ -= s.notes.capacity() * sizeof(Note);
-		std::vector<Note>().swap(s.notes);   // the decompressed block is gone
-		s.open = false;
-		openShards_--;
-	}
-
-	void split(size_t bi, size_t si) {
-		Block& b = blocks_[bi];
-		Shard& s = b.shards[si];
-		const uint32_t n = s.count;
-		const uint32_t left = n / 2;          // 16384
-		const uint32_t right = n - left;
-		const size_t oldCap = s.notes.capacity();
-		std::vector<Note> a, c;
-		a.reserve(kShardNotes);
-		c.reserve(kShardNotes);
-		a.assign(s.notes.begin(), s.notes.begin() + (long)left);
-		c.assign(s.notes.begin() + (long)left, s.notes.end());
-		Shard ns;
-		ns.count = right;
-		ns.open = true;
-		ns.dirty = true;
-		ns.owned = false;
-		ns.notes = std::move(c);
-		ns.firstPosBits = bitsOf(ns.notes[0].pos);
-		ns.lastPosBits = bitsOf(ns.notes[right - 1].pos);
-		s.notes = std::move(a);
-		s.count = left;
-		s.open = true;
-		s.dirty = true;
-		s.firstPosBits = bitsOf(s.notes[0].pos);
-		s.lastPosBits = bitsOf(s.notes[left - 1].pos);
-		openBytes_ += (s.notes.capacity() + ns.notes.capacity() - oldCap) * sizeof(Note);
-		b.shards.insert(b.shards.begin() + (long)si + 1, std::move(ns));
-		openShards_++;
-		b.rebuild();
-		rebuildBlockFw();
-		if (b.shards.size() > kBlockShards) splitBlock(bi);
-	}
-
-	void splitBlock(size_t bi) {
-		Block& b = blocks_[bi];
-		Block nb;
-		nb.shards.assign(std::make_move_iterator(b.shards.begin() + (long)(b.shards.size() / 2)),
-						 std::make_move_iterator(b.shards.end()));
-		b.shards.erase(b.shards.begin() + (long)(b.shards.size() / 2), b.shards.end());
-		b.rebuild();
-		nb.rebuild();
-		blocks_.insert(blocks_.begin() + (long)bi + 1, std::move(nb));
-		rebuildBlockFw();
-	}
-
-	void removeShard(size_t bi, size_t si) {
-		Shard& s = blocks_[bi].shards[si];
-		if (s.open) {
-			if (s.dirty) encodeOpen(bi, si);
-			openBytes_ -= s.notes.capacity() * sizeof(Note);
-			std::vector<Note>().swap(s.notes);
-			s.open = false;
-			openShards_--;
-		}
-		notes_ -= s.count;
-		blocks_[bi].shards.erase(blocks_[bi].shards.begin() + (long)si);
-		if (blocks_[bi].shards.empty()) {
-			blocks_.erase(blocks_.begin() + (long)bi);
-			rebuildBlockFw();
-		} else {
-			blocks_[bi].rebuild();
-			rebuildBlockFw();
-		}
-	}
-
-	void rebalance(size_t bi, size_t si) {
-		Block& b = blocks_[bi];
-		if (b.shards.size() < 2) return;
-		// Prefer merging with the next shard, then the previous.
-		if (si + 1 < b.shards.size()) {
-			Shard& a = b.shards[si];
-			Shard& c = b.shards[si + 1];
-			if ((uint64_t)a.count + c.count <= kShardNotes) {
-				if (!ensureOpen(bi, si + 1)) return;
-				const uint32_t n = a.count + c.count;
-				const size_t aCap = a.notes.capacity();
-				const size_t cCap = c.notes.capacity();
-				std::vector<Note> m;
-				m.reserve(kShardNotes);
-				m.insert(m.end(), a.notes.begin(), a.notes.end());
-				m.insert(m.end(), c.notes.begin(), c.notes.end());
-				a.notes = std::move(m);
-				openBytes_ += (a.notes.capacity() - aCap) * sizeof(Note);
-				a.count = n;
-				a.lastPosBits = bitsOf(a.notes[n - 1].pos);
-				a.dirty = true;
-				// remove the tail shard without touching notes_ (the merge
-				// does not change the total).
-				if (c.open) {
-					openBytes_ -= cCap * sizeof(Note);
-					std::vector<Note>().swap(c.notes);
-					c.open = false;
-					openShards_--;
-				}
-				b.shards.erase(b.shards.begin() + (long)si + 1);
-				b.rebuild();
-				rebuildBlockFw();
-				return;
-			}
-		}
-		if (si > 0) {
-			Shard& a = b.shards[si - 1];
-			Shard& c = b.shards[si];
-			if ((uint64_t)a.count + c.count <= kShardNotes) {
-				if (!ensureOpen(bi, si - 1)) return;
-				const uint32_t n = a.count + c.count;
-				const size_t aCap = a.notes.capacity();
-				const size_t cCap = c.notes.capacity();
-				std::vector<Note> m;
-				m.reserve(kShardNotes);
-				m.insert(m.end(), a.notes.begin(), a.notes.end());
-				m.insert(m.end(), c.notes.begin(), c.notes.end());
-				a.notes = std::move(m);
-				openBytes_ += (a.notes.capacity() - aCap) * sizeof(Note);
-				a.count = n;
-				a.lastPosBits = bitsOf(a.notes[n - 1].pos);
-				a.dirty = true;
-				if (c.open) {
-					openBytes_ -= cCap * sizeof(Note);
-					std::vector<Note>().swap(c.notes);
-					c.open = false;
-					openShards_--;
-				}
-				b.shards.erase(b.shards.begin() + (long)si);
-				b.rebuild();
-				rebuildBlockFw();
-			}
-		}
-	}
-
+	std::vector<Note> notes_;
 	std::string path_;
-	MappedFile map_;
-	std::vector<Block> blocks_;
-	std::vector<uint64_t> blockFw_;
-	uint64_t notes_ = 0;
-	uint64_t clock_ = 0;
-	size_t openBytes_ = 0;
-	size_t openShards_ = 0;
-	size_t openBudget_ = kDefaultOpenBytes;
+	size_t shardCount_ = 0;
 };
 
 } // namespace fvc6

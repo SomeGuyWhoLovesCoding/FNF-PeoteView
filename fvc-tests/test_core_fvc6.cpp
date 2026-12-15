@@ -1,0 +1,284 @@
+// Core API tests for the FVC6 chart format. The core is included directly
+// so the tests exercise the real store, save/load path, AO range scan,
+// bulk edits, undo snapshots and legacy FVC5 reads.
+#define CHART_FILE_TEST
+#define CHART_FILE_NO_TRANSPILER
+#include "../src/underlying/data/chart/chart_file_core.cpp"
+
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+static int gFailures = 0;
+static int gChecks = 0;
+
+#define CHECK(cond) do { \
+	++gChecks; \
+	if (!(cond)) { \
+		std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+		++gFailures; \
+	} \
+} while (0)
+
+static bool readFile(const std::string& path, std::vector<uint8_t>& out) {
+	std::ifstream in(path, std::ios::binary | std::ios::ate);
+	if (!in) return false;
+	const std::streamsize n = in.tellg();
+	if (n < 0) return false;
+	in.seekg(0, std::ios::beg);
+	out.resize((size_t)n);
+	if (n) in.read(reinterpret_cast<char*>(out.data()), n);
+	return in.good() || in.eof();
+}
+
+static void writeFile(const std::string& path, const std::vector<uint8_t>& bytes) {
+	std::ofstream out(path, std::ios::binary | std::ios::trunc);
+	out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+}
+
+static uint64_t kindOf(uint32_t idx, uint32_t type, uint32_t lane) {
+	return ((uint64_t)idx << 32) | ((uint64_t)(type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+}
+
+static void testCreateSaveLoad() {
+	const std::string path = "core_fvc6_test.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	CHECK(core_getLength() == 0);
+
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> notes;
+	for (int i = 0; i < 400; ++i) {
+		N n;
+		n.pos = (double)i * 0.0125;
+		n.dur = (i % 7 == 0) ? 0.25 : 0.0;
+		n.idx = (uint32_t)(i % 4);
+		n.lane = (uint32_t)((i / 4) % 2);
+		n.type = n.lane;
+		notes.push_back(n);
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+	}
+	// A full-width int32 index, to prove the index plane keeps all 32 bits.
+	CHECK(core_addNote(5.0, 0.0, 0x7FFFFFFF, 0xABCDEF, 1) >= 0);
+	CHECK(core_getLength() == (int64_t)notes.size() + 1);
+	CHECK(core_saveChart());
+
+	std::vector<uint8_t> bytes;
+	CHECK(readFile(path, bytes));
+	CHECK(bytes.size() > 64);
+	CHECK(std::memcmp(bytes.data(), "FVC6", 4) == 0);
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.noteCount == (uint64_t)notes.size() + 1);
+	CHECK(pf.hdr.shardCount > 0);
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		CHECK(pf.dir[i].shardUnits >= fvc6::kShardUnitsMin);
+		CHECK(pf.dir[i].shardUnits <= fvc6::kShardUnitsMax);
+		std::vector<fvc6::Note> one;
+		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
+			pf.dir[i].compressedBytes, pf.dir[i], one));
+		CHECK(!one.empty());
+		CHECK(one.back().pos - one.front().pos <= fvc6::shardSecondsOf(pf.dir[i]) + 1e-12);
+	}
+
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)notes.size() + 1);
+	for (size_t i = 0; i < notes.size(); ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		CHECK(core_getNoteFields((int64_t)i, p, d, k));
+		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[i].pos));
+		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf(notes[i].dur));
+		CHECK(k == kindOf(notes[i].idx, notes[i].type, notes[i].lane));
+	}
+	double p = 0.0, d = 0.0;
+	uint64_t k = 0;
+	CHECK(core_getNoteFields((int64_t)notes.size(), p, d, k));
+	CHECK(p == 5.0 && d == 0.0);
+	CHECK(k == kindOf(0x7FFFFFFFu, 0xABCDEFu, 1u));
+
+	// Position bounds.
+	CHECK(core_lowerBoundPos(0.0) == 0);
+	CHECK(core_lowerBoundPos(0.0125) == 1);
+	CHECK(core_upperBoundPos(0.0125) == 2);
+	CHECK(core_lowerBoundPos(-1.0) == 0);
+	CHECK(core_upperBoundPos(100.0) == core_getLength());
+
+	// Exact slot and near queries.
+	CHECK(core_findNoteAt(1, 0, 0.0125, 2) == 1);
+	CHECK(core_findNoteAtSlot(1, 0, 0.0125) == 1);
+	CHECK(core_findNoteAt(1, 0, 0.0126, 2) == -1);
+	CHECK(core_findNoteNear(1, 0, 0.0125, 0.001, 2) == 1);
+	CHECK(core_findNotesNear(1, 0, 0.0125, 0.001, 2) == 1);
+	CHECK(core_getRangeNoteAt(0) == 1);
+
+	// Ambient-occlusion range scan: compare against a brute-force walk.
+	for (int lane = 0; lane < 2; ++lane) {
+		for (int idx = 0; idx < 4; ++idx) {
+			const int64_t got = core_getNotesFromRange(2, lane, idx, 0, core_getLength() - 1);
+			std::vector<int64_t> expect;
+			for (int64_t i = 0; i < core_getLength(); ++i) {
+				double pp = 0.0, dd = 0.0;
+				uint64_t kk = 0;
+				CHECK(core_getNoteFields(i, pp, dd, kk));
+				const uint32_t el = (uint32_t)(kk & 0xFFu);
+				const uint32_t ei = (uint32_t)(kk >> 32);
+				if ((int32_t)el == lane && (int32_t)ei == idx) expect.push_back(i);
+			}
+			CHECK(got == (int64_t)expect.size());
+			for (int64_t j = 0; j < got; ++j)
+				CHECK(core_getRangeNoteAt((int32_t)j) == expect[(size_t)j]);
+		}
+	}
+	// strumlineCount == 1 clamps every lane to 0.
+	CHECK(core_getNotesFromRange(1, 0, 0, 0, core_getLength() - 1) > 0);
+	CHECK(core_getNotesFromRange(2, 1, 0, 0, core_getLength() - 1) > 0);
+	CHECK(core_getNotesFromRange(2, -1, 0, 0, core_getLength() - 1) == 0);
+	CHECK(core_getNotesFromRange(2, 0, -1, 0, core_getLength() - 1) == 0);
+	CHECK(core_getNotesFromRange(2, 0, 0, 10, 5) == 0);
+
+	// Warm-then-edit: reading a closed unit must not lose its leaves when
+	// the next edit opens it.
+	const int64_t beforeEdit = core_getLength();
+	CHECK(core_addNote(6.0, 0.0, 0, 0, 0) == beforeEdit);
+	CHECK(core_getLength() == beforeEdit + 1);
+	CHECK(core_getNoteFields(0, p, d, k));
+	CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[0].pos));
+	CHECK(k == kindOf(notes[0].idx, notes[0].type, notes[0].lane));
+	core_removeNote(beforeEdit);
+	CHECK(core_getLength() == beforeEdit);
+
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testEditsAndPersistence() {
+	const std::string path = "core_fvc6_edits.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	for (int i = 0; i < 100; ++i)
+		CHECK(core_addNote((double)i * 0.05, 0.0, i % 4, i % 2, i % 2) >= 0);
+	CHECK(core_saveChart());
+
+	// Bulk add.
+	core_stageNote(10.0, 0.5, 0, 0, 0);
+	core_stageNote(10.0, 0.5, 1, 0, 0);
+	core_stageNote(10.0, 0.5, 2, 0, 0);
+	CHECK(core_addNotes() == 3);
+	CHECK(core_getAddedRangeCount() == 1);
+	CHECK(core_getAddedRangeLo(0) == 100);
+	CHECK(core_getAddedRangeHi(0) == 102);
+
+	// Mirror and shift.
+	core_stageMirrorRange(0, 3);
+	CHECK(core_mirrorNotesFromSelectionRanges(0, 3) == 4);
+	core_stageShiftRange(0, 3);
+	CHECK(core_shiftNotesFromSelectionRanges(1, 1, 4, 2) == 4);
+
+	// Clipboard copy/paste.
+	core_stageClipboardRange(0, 3);
+	CHECK(core_clipboardCopy() == 4);
+	CHECK(core_clipboardHas());
+	CHECK(core_clipboardPaste(20.0, 0, 0, 4, 2) == 4);
+	core_clipboardClear();
+	CHECK(!core_clipboardHas());
+
+	// Removal snapshot + replay.
+	core_stageRemovalRange(0, 2);
+	const int32_t snap = core_captureRemovalSnapshot();
+	CHECK(snap > 0);
+	CHECK(core_removeNotesFromRangeArray() == 3);
+	CHECK(core_replayRemovalSnapshot(snap) == 3);
+	core_dropRemovalSnapshot(snap);
+
+	CHECK(core_saveChart());
+	const int64_t len = core_getLength();
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == len);
+	// The chart is still sorted and every note is readable.
+	for (int64_t i = 0; i < core_getLength(); ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		CHECK(core_getNoteFields(i, p, d, k));
+		CHECK(std::isfinite(p) && p >= 0.0);
+		CHECK(std::isfinite(d) && d >= 0.0);
+		if (i) {
+			double pp = 0.0, dd = 0.0;
+			uint64_t kk = 0;
+			CHECK(core_getNoteFields(i - 1, pp, dd, kk));
+			CHECK(pp <= p);
+		}
+	}
+	CHECK(core_getNotesFromRange(2, 0, 0, 0, core_getLength() - 1) >= 0);
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testLegacyFvc5Load() {
+	// Build a small FVC5 file with the legacy encoder still present in the
+	// core, then load it through the normal chart API.
+	const std::string path = "core_fvc5_legacy.fvc";
+	std::remove(path.c_str());
+	const int E = 49;
+	const double scale = std::ldexp(1.0, E);
+	std::vector<Fvc5File::SegIn> segs;
+	Fvc5File::SegIn seg;
+	for (int i = 0; i < 64; ++i) {
+		const double pos = (double)i * 0.125;
+		seg.notes.push_back(packNote(pos, (i % 5 == 0) ? 0.25 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
+	}
+	seg.startK = fvc5_kof(seg.notes.front().pos, scale);
+	segs.push_back(std::move(seg));
+	uint64_t noteCount = 0;
+	std::vector<uint8_t> bytes = Fvc5File::encode(segs, E, noteCount);
+	CHECK(noteCount == 64);
+	CHECK(bytes.size() > 4 && std::memcmp(bytes.data(), "FVC5", 4) == 0);
+	writeFile(path, bytes);
+
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == 64);
+	for (int i = 0; i < 64; ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		CHECK(core_getNoteFields(i, p, d, k));
+		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf((double)i * 0.125));
+		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf((i % 5 == 0) ? 0.25 : 0.0));
+		CHECK(k == kindOf((uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
+	}
+	CHECK(core_getNotesFromRange(2, 0, 0, 0, 63) > 0);
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testEmptyChart() {
+	const std::string path = "core_fvc6_empty.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	CHECK(core_saveChart());
+	std::vector<uint8_t> bytes;
+	CHECK(readFile(path, bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.noteCount == 0 && pf.hdr.shardCount == 0);
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == 0);
+	CHECK(core_getNotesFromRange(2, 0, 0, 0, 0) == 0);
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+int main() {
+	testCreateSaveLoad();
+	testEditsAndPersistence();
+	testLegacyFvc5Load();
+	testEmptyChart();
+	if (gFailures) {
+		std::printf("%d/%d checks failed\n", gFailures, gChecks);
+		return 1;
+	}
+	std::printf("all %d checks passed\n", gChecks);
+	return 0;
+}

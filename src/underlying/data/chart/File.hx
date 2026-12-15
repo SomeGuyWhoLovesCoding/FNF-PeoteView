@@ -60,7 +60,7 @@ extern class File {
 	 *             the note draws/judges on this strumline; placement
 	 *             passes the hovered strumline, the transpiler the source
 	 *             chart's side
-	 * The C++ side locates the note's 2.5-second shard and its sorted slot
+	 * The C++ side locates the note's 0.5-second shard and its sorted slot
 	 * from the position. Returns the new note's global chart index — pass
 	 * it to removeNote() later.
 	 */
