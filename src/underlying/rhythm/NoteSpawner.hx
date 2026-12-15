@@ -63,6 +63,8 @@ class NoteSpawner {
 	// can name the exact leftover overlap (see NoteAOLog).
 	var ghostHeadCol:Array<Int> = [];
 	var ghostHeadNote:Array<Int64> = [];
+	// noteAO.log: one banner per spawner session.
+	var aoLogStarted:Bool = false;
 
 	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
 	// head note's row, so the render-side ambient-occlusion fold can merge
@@ -88,6 +90,10 @@ class NoteSpawner {
 	var notePoolNeedsEdgeRecycle:Bool = false;
 
 	function update(pos:Float) {
+		if (!aoLogStarted) {
+			aoLogStarted = true;
+			NoteAOLog.begin('note AO session start');
+		}
 		_lastbottom = bottom;
 		_lasttop = top;
 
