@@ -22,11 +22,6 @@ class MetaNoteCmd {
 	var type:Int;
 	var lane:Int;
 
-	// How many chart notes this one virtual note stands for. The spawner
-	// AO skipper sets it from one 0.05 ms binary search; the render turns
-	// it into the sprite's addedAlpha. Always at least 1.
-	var overlapCount:Int;
-
 	inline function new() {
 		position = 0;
 		renderPosition = 0;
@@ -35,7 +30,6 @@ class MetaNoteCmd {
 		index = 0;
 		type = 0;
 		lane = 0;
-		overlapCount = 1;
 	}
 
 	inline function setFields(pos:Float, dur:Float, k:Int64) {
@@ -46,6 +40,5 @@ class MetaNoteCmd {
 		index = MetaNote.kindIndex(k);
 		type = MetaNote.kindType(k);
 		lane = MetaNote.kindLane(k);
-		overlapCount = 1;
 	}
 }

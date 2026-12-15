@@ -156,8 +156,6 @@ class NotePool {
 		obj.initialAlpha = Note.defaultAlpha;
 		obj.addedAlpha = 0;
 		obj.notesInOne = 1;
-		// The spawner AO skipper's group size for THIS note (1 = no folds).
-		obj.overlapCount = cmd.overlapCount < 1 ? 1 : cmd.overlapCount;
 		// Stable per-slot MetaNote: allocate only the first time this
 		// pooled object takes a slot, then refill in place. The spawner's
 		// one MetaNoteCmd is a flat feed, not a retained reference.
