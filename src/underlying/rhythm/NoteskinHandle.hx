@@ -521,9 +521,20 @@ class NoteskinHandle {
 			{
 				vec4 tex = getTextureColor(textureID, vTexCoord);
 				if (tex.a == 0.0) return tex;
-				// The overlap illusion: color.alpha is the base and each
-				// extra folded note adds one more base layer.
-				float newA = clamp(tex.a * colorAlpha * (1.0 + addedAlpha), 0.0, 1.0);
+				// Alpha of one copy: texel alpha times the colour alpha.
+				float a = clamp(tex.a * colorAlpha, 0.0, 1.0);
+				if (a <= 0.0) return vec4(tex.rgb, 0.0);
+				// Copy count: the head (1) plus every folded note.
+				// The old form was color.alpha * (1.0 + addedAlpha). That is
+				// linear in the count, so it reached 1.0 after a couple of
+				// notes and every later note changed nothing: the occlusion
+				// look stopped instead of deepening. Stacking the same note
+				// n times under "over" blending gives A = 1 - (1 - a)^n:
+				// 0.5 becomes 0.75 at n=2, 0.999 at n=10, and it stays at 1
+				// for any larger count without ever passing it.
+				float n = 1.0 + addedAlpha;
+				if (n < 1.0) n = 1.0;
+				float newA = 1.0 - pow(1.0 - a, n);
 				return vec4(tex.rgb * (newA / tex.a), newA);
 			}
 		');
