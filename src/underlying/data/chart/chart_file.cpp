@@ -226,11 +226,6 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
     return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
 
-// === Background warm-ahead (v4.7) — see chart_file.h ===
-void prefetchChart(double centerSeconds, double spanSeconds) {
-    core_prefetchChart(centerSeconds, spanSeconds);
-}
-
 // === Position bound queries (v4.6) — see chart_file.h ===
 int64_t lowerBoundPos(double position) {
     return core_lowerBoundPos(position);

@@ -204,15 +204,4 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 // Both return getLength() when no note qualifies.
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
-
-// === Background warm-ahead (v4.7) ===
-// A read on a shard that is still COLD (its notes live only in the
-// compressed segment image) decodes that whole shard on the reading
-// thread — milliseconds per shard. prefetchChart asks a worker thread to
-// decode the shards around `centerSeconds` (+/- spanSeconds) ahead of
-// the read window, so the notes stay compressed in RAM until needed and
-// the first real read finds a warm cache. Call it once per frame; it is
-// cheap when there is nothing cold nearby, and installing a finished
-// decode is one short exclusive lock.
-void prefetchChart(double centerSeconds, double spanSeconds);
 #endif /* CHART_FILE_H */

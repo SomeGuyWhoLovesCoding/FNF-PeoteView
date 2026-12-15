@@ -161,12 +161,6 @@ HL_PRIM int64_t HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
 
-// === Background warm-ahead (v4.7) — see chart_file.h ===
-
-HL_PRIM void HL_NAME(prefetchChart)(double centerSeconds, double spanSeconds) {
-    core_prefetchChart(centerSeconds, spanSeconds);
-}
-
 // === Position bound queries (v4.6) — see chart_file.h ===
 
 HL_PRIM int64_t HL_NAME(lowerBoundPos)(double position) {
@@ -181,7 +175,6 @@ HL_PRIM int64_t HL_NAME(upperBoundPos)(double position) {
 // Haxe bindings
 // ============================================================================
 DEFINE_PRIM(_VOID, loadChart, _STRING)
-DEFINE_PRIM(_VOID, prefetchChart, _F64 _F64)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
 DEFINE_PRIM(_I64,  upperBoundPos, _F64)
 DEFINE_PRIM(_I64,  getNote_first8, _I64)

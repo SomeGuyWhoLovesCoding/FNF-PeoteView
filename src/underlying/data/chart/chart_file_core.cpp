@@ -803,26 +803,6 @@ struct Fvc5RowCoder {
 		return it != durId.end() ? it->second : FVC5_DUR_ESC;
 	}
 
-	// Decode-side setup (see Fvc5Decoder::initImage). Same dynamic state
-	// reset as beginEncode, but the model tables are NOT initialized here
-	// — Fvc5Models::restore fills them from the file's state block — and
-	// the encode-only duration-id map is not built. Doing both twice per
-	// cold shard was the fixed tax every first read paid.
-	void beginDecode(const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_) {
-		kinds = kinds_;
-		durDict = durDict_;
-		durId.clear();
-		rowGap.clear(); rowCnt.clear(); rowOff.clear(); rowKinds.clear(); rowDurs.clear();
-		rowOff.push_back(0);
-		matchTable.assign(MATCH_ROWS, -1);
-		prevGap = 0; prevCount = 1; pos = 0; corrCtx = 7;
-		prevKind = prevKind2 = 0;
-		sinceSustain = 7; prevDurId = 0; prevDurBits = 0; prevSrc = -1; prevWasHit = false;
-		taken = 0; noteCount = 0;
-		runningHash = 0xcbf29ce484222325ull;
-		ok = true;
-	}
-
 	void beginEncode(const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_) {
 		kinds = kinds_;
 		durDict = durDict_;
@@ -1470,10 +1450,6 @@ struct Fvc5Decoder {
 	bool ok = false;
 	std::vector<ChartNote> pend;
 	size_t pendHead = 0;
-	// Row scratch, reused across rows: a row-per-note segment used to
-	// allocate two vectors per note (the biggest part of a cold decode).
-	std::vector<uint32_t> decIds;
-	std::vector<uint64_t> decDurBits;
 	int64_t pos = 0;   // grid coords k'
 	uint64_t gridG = 1;
 	int64_t gridR = 0;
@@ -1491,7 +1467,7 @@ struct Fvc5Decoder {
 		noteCount = noteCount_;
 		taken = 0;
 		pend.clear(); pendHead = 0;
-		c.beginDecode(kinds_, durDict_);   // resets dynamic state only (restore fills M)
+		c.beginEncode(kinds_, durDict_);   // resets dynamic state + M (cold probs replaced by restore)
 		int64_t firstK = 0;
 		p = fvc5_geti(p, end, firstK);
 		if (!p) return false;
@@ -1610,8 +1586,8 @@ struct Fvc5Decoder {
 			count = (uint32_t)cnt;
 		}
 		pend.clear(); pendHead = 0;
-		decIds.resize(count);
-		decDurBits.resize(count);
+		std::vector<uint32_t> decIds(count);
+		std::vector<uint64_t> decDurBits(count);
 		for (uint32_t m = 0; m < count; ++m) {
 			uint32_t id = 0;
 			if (c.M.kindCount > 1) {
@@ -2932,68 +2908,6 @@ public:
 	/** The editor keeps more decoded segments warm (hover-heavy reads). */
 	void setEditorBudget(bool on) { editorBudget = on; }
 
-	// === background warm-ahead (see ChartFileReader's warmer) ===
-	// A read on a COLD unit decodes that unit's whole segment (ensureWarm)
-	// on the calling thread. These three calls let a worker thread do that
-	// decode ahead of the read window, so the notes stay compressed in RAM
-	// until they are needed and the first real read finds a warm cache.
-	struct ColdJob {
-		size_t ui;
-		uint32_t segIndex;
-		uint64_t noteCount;
-	};
-
-	// Cold units whose time span touches [fromSec .. toSec], at most
-	// maxJobs. Never decodes anything.
-	size_t collectColdJobs(double fromSec, double toSec, size_t maxJobs,
-		std::vector<ColdJob>& out) const {
-		out.clear();
-		if (units.empty() || !haveFile) return 0;
-		const uint64_t loKey = chart_keyOfPos(fromSec);
-		const uint64_t hiKey = chart_keyOfPos(toSec);
-		size_t ui = findUnitByPos(loKey);
-		if (ui >= units.size()) ui = units.size() - 1;
-		for (; ui < units.size(); ++ui) {
-			if (out.size() >= maxJobs) break;
-			const Unit& u = units[ui];
-			if (u.startKey > hiKey) break;
-			if (u.open || u.warm || !u.imageIsFvc5 || u.dirty) continue;
-			if (u.noteCount == 0) continue;
-			ColdJob j;
-			j.ui = ui;
-			j.segIndex = u.segIndex;
-			j.noteCount = u.noteCount;
-			out.push_back(j);
-		}
-		return out.size();
-	}
-
-	// Decode one segment WITHOUT touching the store (worker thread). The
-	// loaded file image (fileBytes / fileParsed) is immutable for the
-	// reader's lifetime, so this needs no lock.
-	bool warmDecode(uint32_t segIndex, uint64_t expectNotes,
-		std::vector<ChartNote>& out) const {
-		if (!haveFile) return false;
-		if (!fvc5_decodeSeg(fileParsed, (size_t)segIndex, out)) return false;
-		return out.size() == expectNotes;
-	}
-
-	// Install a worker-decoded shard (game thread, exclusive lock held).
-	// Dropped when the unit moved, was opened/warmed, or is a different
-	// segment than the one the job named.
-	void installWarm(size_t ui, uint32_t segIndex, uint64_t expectNotes,
-		std::vector<ChartNote>&& notes) {
-		if (ui >= units.size()) return;
-		Unit& u = units[ui];
-		if (u.open || u.warm || u.dirty || !u.imageIsFvc5) return;
-		if (u.segIndex != segIndex || u.noteCount != expectNotes) return;
-		if (notes.size() != u.noteCount) return;
-		u.warmCache = std::move(notes);
-		u.warm = true;
-		++warmCount;
-		warmTouch(ui);
-	}
-
 	// ================================================================
 	// POSITION BOUND SEARCHES — segment directed
 	//
@@ -3844,71 +3758,6 @@ private:
 	bool applyingNotes = false;
 	mutable std::shared_mutex dataMutex;   // v4.1: reads share, writes exclude
 
-	// === background shard warmer ===
-	// A read on a COLD unit decodes that unit's whole segment on the
-	// calling thread (ensureWarm — milliseconds per shard). The warmer
-	// decodes the shards around the playhead on a worker thread, ahead of
-	// the read window: notes stay compressed in RAM until needed, and the
-	// game thread's first read finds a warm cache instead of paying the
-	// decode. Jobs carry the unit index; a finished decode is installed
-	// only if that unit is still the same cold segment (installWarm).
-	struct WarmJob {
-		size_t ui;
-		uint32_t segIndex;
-		uint64_t noteCount;
-	};
-	struct WarmDone {
-		size_t ui;
-		uint32_t segIndex;
-		uint64_t noteCount;
-		std::vector<ChartNote> notes;
-	};
-	std::mutex warmMutex;
-	std::condition_variable warmCv;
-	std::thread warmThread;
-	bool warmStarted = false;
-	bool warmStop = false;
-	bool warmBusy = false;
-	std::vector<WarmJob> warmJobs;
-	std::vector<WarmDone> warmDone;
-
-	void warmMain() {
-		for (;;) {
-			WarmJob job{ 0, 0, 0 };
-			{
-				std::unique_lock<std::mutex> lk(warmMutex);
-				warmCv.wait(lk, [this] { return warmStop || !warmJobs.empty(); });
-				if (warmStop) return;
-				job = warmJobs.front();
-				warmJobs.erase(warmJobs.begin());
-				warmBusy = true;
-			}
-			WarmDone done;
-			done.ui = job.ui;
-			done.segIndex = job.segIndex;
-			done.noteCount = job.noteCount;
-			// Only the immutable loaded file image is read here — no store
-			// lock is held, so no frame ever waits on this decode.
-			const bool ok = store.warmDecode(job.segIndex, job.noteCount, done.notes);
-			{
-				std::lock_guard<std::mutex> lk(warmMutex);
-				warmBusy = false;
-				if (ok) warmDone.push_back(std::move(done));
-			}
-			warmCv.notify_all();
-		}
-	}
-
-	void stopWarm() {
-		{
-			std::lock_guard<std::mutex> lk(warmMutex);
-			warmStop = true;
-		}
-		warmCv.notify_all();
-		if (warmStarted && warmThread.joinable()) warmThread.join();
-		warmStarted = false;
-	}
-
 
 #ifndef CHART_FILE_NO_TRANSPILER
 	void writeHeaderFile(const std::string& songDir, const rapidjson::Document& doc, int totalColumns) {
@@ -4406,7 +4255,6 @@ public:
 public:
 	ChartFileReader() = default;
 	~ChartFileReader() {
-		stopWarm();   // the worker reads store.fileParsed; stop it first
 		// v3.8.3: the destructor NEVER encodes and never blocks:
 		// unsaved edits are snapshot to bytes and queued; the writer
 		// thread lands them on disk while the game thread is already
@@ -4428,56 +4276,6 @@ public:
 		store.setEditorBudget(enabled);
 	}
 	void setApplyingNotes(bool enabled) { applyingNotes = enabled; }
-
-	// Warm the shards around `centerSec` (seconds). One call per frame is
-	// enough: it installs finished decodes and queues at most a few cold
-	// shards inside [center - spanSec, center + spanSec].
-	void prefetch(double centerSec, double spanSec) {
-		if (!loadedFromDisk || filename.empty()) return;
-		if (!warmStarted) {
-			warmStop = false;
-			warmThread = std::thread([this] { warmMain(); });
-			warmStarted = true;
-		}
-		// 1. install finished decodes (exclusive: warmTouch may evict)
-		std::vector<WarmDone> ready;
-		{
-			std::lock_guard<std::mutex> lk(warmMutex);
-			ready.swap(warmDone);
-		}
-		if (!ready.empty()) {
-			std::unique_lock<std::shared_mutex> lk(dataMutex);
-			for (WarmDone& d : ready)
-				store.installWarm(d.ui, d.segIndex, d.noteCount, std::move(d.notes));
-		}
-		// 2. queue cold shards around the playhead (at most 3 in flight)
-		{
-			std::lock_guard<std::mutex> lk(warmMutex);
-			if (warmBusy || warmJobs.size() >= 3) return;
-		}
-		std::vector<ShardedNoteStore::ColdJob> jobs;
-		{
-			std::shared_lock<std::shared_mutex> lk(dataMutex);
-			store.collectColdJobs(centerSec - spanSec, centerSec + spanSec, 3, jobs);
-		}
-		if (jobs.empty()) return;
-		{
-			std::lock_guard<std::mutex> lk(warmMutex);
-			for (const ShardedNoteStore::ColdJob& j : jobs) {
-				if (warmJobs.size() >= 3) break;
-				bool dup = false;
-				for (const WarmJob& w : warmJobs)
-					if (w.ui == j.ui) { dup = true; break; }
-				if (dup) continue;
-				WarmJob wj;
-				wj.ui = j.ui;
-				wj.segIndex = j.segIndex;
-				wj.noteCount = j.noteCount;
-				warmJobs.push_back(wj);
-			}
-		}
-		warmCv.notify_all();
-	}
 
 	ShardedNoteStore* testStore() { return &store; }
 
@@ -5712,12 +5510,6 @@ int64_t core_findNoteNear(int32_t index, int32_t lane, double position, double t
 int64_t core_findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 	if (!gReader) return 0;
 	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
-}
-
-// === Background warm-ahead (v4.7) — see chart_file.h ===
-void core_prefetchChart(double centerSeconds, double spanSeconds) {
-	if (!gReader) return;
-	gReader->prefetch(centerSeconds, spanSeconds);
 }
 
 // === Position bound queries — see chart_file.h ===

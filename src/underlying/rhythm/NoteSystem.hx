@@ -450,7 +450,6 @@ class NoteSystem {
 						&& Std.int(headNote.clipWidth * headNote.scale) == headW
 						&& Std.int(headNote.clipHeight * headNote.scale) == headH
 						&& headNote.r == headRot) {
-						NoteAOLog.note('AO RENDER FOLD strumline=$i index=$j id=${virtualNote.globalIndex} type=$type overlap=${virtualNote.overlapCount} x=${virtualNote.Sx} y=${virtualNote.Sy}');
 						headNote.addedAlpha += virtualNote.overlapCount;
 						// A folded note can still be the receptor's noteToHit
 						// (the earliest un-judged note) — its visual IS the
@@ -508,8 +507,6 @@ class NoteSystem {
 				receptor.noteToHit_spriteGen = (hitSprite != null) ? notePool.noteGeneration : -1;
 			}
 		}
-
-		NoteAOLog.flush();
 	}
 
 	function renderVirtualSustains(pos:Float) {
@@ -564,10 +561,8 @@ class NoteSystem {
 						&& virtualSustain.Sy == headY
 						&& virtualSustain.w == headW
 						&& virtualSustain.length == headH
-						&& baseRot == headRot) {
-						NoteAOLog.note('AO SUSTAIN FOLD strumline=$i index=$j type=$type x=${virtualSustain.Sx} y=${virtualSustain.Sy} len=${virtualSustain.length}');
+						&& baseRot == headRot)
 						continue;
-					}
 
 					var handle = typeToHandle[type];
 					var sustain = notePool.acquireSustain();
@@ -601,8 +596,6 @@ class NoteSystem {
 				}
 			}
 		}
-
-		NoteAOLog.flush();
 	}
 
 	/**
