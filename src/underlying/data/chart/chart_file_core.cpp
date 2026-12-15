@@ -36,11 +36,6 @@
 #include "./include/rapidjson/error/en.h"
 #endif
 
-// FVC6: time-sharded, structure-of-arrays chart format. The core keeps
-// the same 24-byte ChartNote record and public API; only the on-disk
-// codec and the closed-unit image change.
-#include "./fvc6/fvc6.h"
-
 template <class MainFn, class WorkerFn>
 static void chart_dual_run(MainFn&& mainFn, WorkerFn&& workerFn) {
 	std::exception_ptr workerErr;
@@ -181,18 +176,30 @@ public:
 // is three 64-bit words (pos | dur | kind), an AVX-256 load, and
 // the codec encodes/decodes whole segments on 2/4 threads.
 // ============================================================
-using ChartNote = fvc6::Note;
+#pragma pack(push, 1)
+struct ChartNote {
+	double   pos;      // seconds — exact source double
+	double   dur;      // seconds — exact double, 0 = tap
+	uint32_t idx;      // column index, full 32 bits
+	uint32_t kindLo;   // (type:24 << 8) | lane:8
+};
+#pragma pack(pop)
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
 static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
 
 static inline uint64_t chart_kindOf(const ChartNote& n) {
 	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
 }
-static inline uint32_t chart_typeOf(const ChartNote& n) { return fvc6::typeOf(n); }
-static inline uint32_t chart_laneOf(const ChartNote& n) { return fvc6::laneOf(n); }
+static inline uint32_t chart_typeOf(const ChartNote& n) { return (n.kindLo >> 8) & 0xFFFFFFu; }
+static inline uint32_t chart_laneOf(const ChartNote& n) { return n.kindLo & 0xFFu; }
 static inline ChartNote packNote(double position, double duration, uint32_t index,
 	uint32_t type, uint32_t lane) {
-	return fvc6::makeNote(position, duration, index, type, lane);
+	ChartNote n;
+	n.pos = position;
+	n.dur = duration > 0.0 ? duration : 0.0;   // negatives clamp to 0
+	n.idx = index;
+	n.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+	return n;
 }
 
 // ---- the ROUTER scale: an integer key domain for ordering/sharding ----
@@ -233,10 +240,9 @@ static inline void chart_router_reset() {
 	CHART_GRID_G = 1;
 }
 static inline uint64_t chart_shardSpan() {
-	// 0.5 s worth of router keys: the maximum FVC6 shard span. The
-	// encoder shortens a shard when it is dense; the store's edit-time
-	// shard creation never exceeds this maximum.
-	const double scaled = 0.5 * std::ldexp(1.0, CHART_E);
+	// 2.5 s worth of router keys (the LRU shard span), clamped like the
+	// note key so a high-E loaded file cannot overflow the span.
+	const double scaled = 2.5 * std::ldexp(1.0, CHART_E);
 	uint64_t s = scaled >= 9223372036854775807.0
 		? (uint64_t)INT64_MAX
 		: (uint64_t)std::llround(scaled);
@@ -284,7 +290,21 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 // v6: NO training pass (stateBytes=0, cold adaptive models per segment
 // — the v5 train pass cost 57% of encode time and ~22 B/note of save-RAM
 // for +2.7% size), NO FNV hash trailer / running fold (another 30% of
-// encode and 25% of decode for 0.15% of file bytes). Per-segment images encode/decode on a 2/4-thread pool
+// encode and 25% of decode for 0.15% of file bytes).
+// v7: SHARDS ARE THE SEGMENTS. The directory carries each shard's
+// startNote (the chart-note index of its first note) so id routing needs
+// no decode; shards are packed adaptively (note budget / span cap / gap)
+// instead of grouping 2.5s shards into up-to-32-shard segments — the
+// editor's LRU now re-decodes ~4K notes on churn, not ~240K.
+// v8: STRUCTURE-OF-ARRAYS. NoteColumns keeps pos/dur/idx/type/lane as
+// SEPARATE arrays with a const mask; the RAM mirror is CU16 — columnar
+// and const-folded (8 B/note when kind+dur are const, 16 B/note when
+// only dur varies, ~17 for typical charts vs CU24's flat 24). Shard
+// sizing is TIME-BASED and adaptive: target span = budget / local
+// density clamped to [0.0625 s, 0.5 s]; the note budget stays a hard
+// cap; a >0.5 s gap splits. The compressed stream already coded the
+// field families through separate models — v8 makes the WHOLE chain
+// (mirror, exchange, leaves, save pipeline) columnar end to end. Per-segment images encode/decode on a 2/4-thread pool
 // (chart_threads(): 2 on mobile, 4 elsewhere) — the 24-byte record is
 // three 64-bit lanes, so a segment of notes is SIMD-friendly bulk work.
 // Positions are dyadic ints (pos = k*2^-E) — bit-exact doubles both
@@ -316,7 +336,8 @@ static_assert(sizeof(Fvc5Header) == 32, "Fvc5Header must be exactly 32 bytes!");
 #pragma pack(push, 1)
 struct Fvc5Header5 {
 	char     magic[4];      // "FVC5"
-	uint16_t ver;           // 5 = 64-bit note count in the header
+	uint16_t ver;           // 5 = 64-bit count, 6 = +no train/hash,
+	                        // 7 = +dir startNote (shard=segment)
 	uint16_t pad;
 	uint64_t noteCount;
 	uint32_t segCount;
@@ -345,7 +366,7 @@ static inline const uint8_t* fvc5_getu(const uint8_t* p, const uint8_t* end, uin
     return nullptr;
 }
 static inline void fvc5_puti(std::vector<uint8_t>& o, int64_t v) {
-    fvc5_putu(o, (uint64_t)((v << 1) ^ (v >> 63)));
+    fvc5_putu(o, ((uint64_t)v << 1) ^ (uint64_t)(v >> 63));   // UB-free zigzag
 }
 static inline const uint8_t* fvc5_geti(const uint8_t* p, const uint8_t* end, int64_t& v) {
     uint64_t u;
@@ -367,7 +388,7 @@ static inline int fvc5_scale_exp(const std::vector<ChartNote>& notes, double max
         if (d == 0.0) continue;
         int e;
         std::frexp(d, &e);
-        const int exactNeed = 52 - e;
+        const int exactNeed = 53 - e;   // mantissa + implicit bit
         if (exactNeed > need) need = exactNeed;
     }
     double m = maxAbsPos > 0 ? maxAbsPos : 1.0;
@@ -933,7 +954,7 @@ struct Fvc5RowCoder {
 // own zero-bit + 8-bit tree. Low planes see the rhythm jitter; high planes
 // are near-always zero.
 static inline void fvc5_putPlanes(Fvc5Ac& rc, Fvc5Models& M, int64_t dg) {
-	const uint64_t zz = (uint64_t)((dg << 1) ^ (dg >> 63));
+	const uint64_t zz = ((uint64_t)dg << 1) ^ (uint64_t)(dg >> 63);   // UB-free zigzag
 	for (int j = 0; j < 8; ++j) {
 		const uint32_t b = (uint32_t)((zz >> (8 * j)) & 0xFF);
 		if (b == 0) rc.bit(M.planeZero[j], 0);
@@ -1268,11 +1289,14 @@ struct Fvc5File {
 		{
 			int64_t prevStart = 0;
 			uint64_t total = 0;
+			uint64_t startNote = 0;
 			for (size_t si = 0; si < segs.size(); ++si) {
 				const SegIn& s = segs[si];
 				fvc5_puti(dir, s.startK - prevStart);
 				prevStart = s.startK;
 				fvc5_putu(dir, s.notes.size());
+				fvc5_putu(dir, startNote);   // v7: shard's first chart-note index
+				startNote += (uint64_t)s.notes.size();
 				total += (uint64_t)s.notes.size();
 				fvc5_putu(dir, images[si].size());
 				// v4 shard-header constants: store each field that never
@@ -1310,7 +1334,7 @@ struct Fvc5File {
 
 		Fvc5Header5 h{};
 		std::memcpy(h.magic, "FVC5", 4);
-		h.ver = 6;   // 64-bit count + no train state + no hash trailer
+		h.ver = 7;   // dir startNote, shard=segment   // 64-bit count + no train state + no hash trailer
 		h.noteCount = outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
@@ -1438,16 +1462,22 @@ struct Fvc5File {
 		// finalize: sort segments by startK (JSON file order is arbitrary),
 		// then header + kinds + dict + grid + (empty state) + dir + images
 		std::vector<uint8_t> finish() {
+			// v7: the finish sort re-orders segments by startK; startNote
+			// is the prefix sum AFTER the sort, so it is written here
+			// rather than at encodeSegment time.
 			std::sort(dir.begin(), dir.end(), [](const Entry& a, const Entry& b) {
 				return a.startK < b.startK;
 			});
 			std::vector<uint8_t> dirBlob;
 			fvc5_putu(dirBlob, (uint64_t)dir.size());
 			int64_t prevStart = 0;
+			uint64_t startNote = 0;
 			for (const Entry& e : dir) {
 				fvc5_puti(dirBlob, e.startK - prevStart);
 				prevStart = e.startK;
 				fvc5_putu(dirBlob, e.notes);
+				fvc5_putu(dirBlob, startNote);   // v7: routing list
+				startNote += e.notes;
 				fvc5_putu(dirBlob, e.bytes);
 				fvc5_putu(dirBlob, e.constMask);
 				if (e.constMask & 1u) fvc5_putu(dirBlob, e.constIdx);
@@ -1475,7 +1505,7 @@ struct Fvc5File {
 			fvc5_puti(gridBlob, gridR);
 			Fvc5Header5 h{};
 			std::memcpy(h.magic, "FVC5", 4);
-			h.ver = 6;
+			h.ver = 7;   // dir startNote, shard=segment
 			h.noteCount = noteCount;
 			h.segCount = (uint32_t)dir.size();
 			h.scaleExp = scaleExp;
@@ -1522,7 +1552,7 @@ static inline int fvc5_pick_scale_collected(const std::vector<Fvc5File::SegIn>& 
 		if (d == 0.0) continue;
 		int e;
 		std::frexp(d, &e);
-		const int exactNeed = 52 - e;
+		const int exactNeed = 53 - e;   // mantissa + implicit bit
 		if (exactNeed > need) need = exactNeed;
 	}
 	double m = maxAbsPos > 0 ? maxAbsPos : 1.0;
@@ -1761,6 +1791,9 @@ struct Fvc5Parsed {
 	std::vector<uint8_t> state;
 	struct Dir {
 		int64_t startK; uint64_t notes; uint32_t bytes;
+		uint64_t startNote = 0;   // v7: chart-note index of the first note
+		                          // (v3-v6 files DERIVE it: prefix sum of
+		                          // notes — the identical value)
 		// v4 shard-header constants: bit0 idx, bit1 type, bit2 lane, bit3 dur.
 		uint8_t constMask = 0;
 		uint32_t constIdx = 0;
@@ -1779,7 +1812,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (size < sizeof(Fvc5Header)) return false;
 	std::memcpy(&P.hdr, data, sizeof(P.hdr));
 	if (std::memcmp(P.hdr.magic, "FVC5", 4) != 0) return false;
-	if (P.hdr.ver < 3 || P.hdr.ver > 6) return false;
+	if (P.hdr.ver < 3 || P.hdr.ver > 7) return false;
 	P.ver = P.hdr.ver;
 	const uint8_t* p = nullptr;
 	if (P.hdr.ver >= 5) {   // v5/v6: the total count is 64-bit. Same fields,
@@ -1855,17 +1888,36 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 		if (!dp || nseg != P.hdr.segCount) return false;
 		P.dir.reserve((size_t)nseg);
 		int64_t prevStart = 0;
+		uint64_t prevNoteSum = 0;
 		for (uint64_t i = 0; i < nseg; ++i) {
 			int64_t dStart = 0;
-			uint64_t notes = 0, bytes = 0;
+			uint64_t notes = 0;
 			dp = fvc5_geti(dp, dend, dStart);
 			dp = fvc5_getu(dp, dend, notes);
+			if (!dp) return false;
+			uint64_t startNote = 0;
+			if (P.ver >= 7) {
+				// v7: the shard's first CHART-NOTE index — the router
+				// list. Field order matches the writers: startK, notes,
+				// startNote, bytes.
+				dp = fvc5_getu(dp, dend, startNote);
+				if (!dp) return false;
+			}
+			else {
+				// v3-v6: writers packed segments in directory order, so the
+				// prefix sum of notes IS the value v7 would have stored.
+				startNote = prevNoteSum;
+			}
+			uint64_t bytes = 0;
 			dp = fvc5_getu(dp, dend, bytes);
 			if (!dp) return false;
 			Fvc5Parsed::Dir d;
 			d.startK = prevStart + dStart;
 			prevStart = d.startK;
 			d.notes = notes;
+			if (startNote != prevNoteSum) return false;   // integrity
+			d.startNote = startNote;
+			prevNoteSum += notes;
 			d.bytes = (uint32_t)bytes;
 			if (P.ver >= 4) {
 				if (dp >= dend) return false;
@@ -1982,62 +2034,112 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 	return out.size() == P.noteCount;
 }
 
-struct ChartSegShard { uint64_t startKey; uint64_t noteCount; bool modified; };
-struct ChartSegRange {
-	size_t firstShard = 0, lastShard = 0;
-	uint64_t startKey = 0;
-	uint64_t noteCount = 0;
-	bool dirty = false;
+// (v7: ChartSegShard/ChartSegRange and the two-level chart_plan_segments
+// planner are GONE — shards are packed directly by the rules in
+// ShardedNoteStore: note budget, span cap, gap split.)
+
+// ---- v8 STRUCTURE-OF-ARRAYS note set ----
+// index, type and lane live in SEPARATE arrays (the user-facing ask),
+// with the same per-set constant folding the shards already had: a
+// const column costs nothing per note. pos is always present.
+struct NoteColumns {
+	std::vector<double> pos;      // 8 B/note, always present
+	std::vector<double> dur;      // 8 B/note, only when !durConst
+	std::vector<uint32_t> idx;    // 4 B/note, only when !idxConst
+	std::vector<uint32_t> type;   // 4 B/note, only when !typeConst
+	std::vector<uint8_t> lane;   // 1 B/note, only when !laneConst
+	// per-set constants (bit0 idx, bit1 type, bit2 lane, bit3 dur)
+	uint8_t constMask = 0;
+	uint32_t constIdx = 0;
+	uint32_t constType = 0;
+	uint32_t constLane = 0;
+	double constDur = 0.0;
+
+	bool idxConst() const { return (constMask & 1u) != 0; }
+	bool typeConst() const { return (constMask & 2u) != 0; }
+	bool laneConst() const { return (constMask & 4u) != 0; }
+	bool durConst() const { return (constMask & 8u) != 0; }
+
+	size_t size() const { return pos.size(); }
+	void clear() {
+		pos.clear(); dur.clear(); idx.clear(); type.clear(); lane.clear();
+		constMask = 0; constIdx = constType = constLane = 0; constDur = 0.0;
+	}
+	void reserve(size_t n) {
+		pos.reserve(n);
+		if (!durConst()) dur.reserve(n);
+		if (!idxConst()) idx.reserve(n);
+		if (!typeConst()) type.reserve(n);
+		if (!laneConst()) lane.reserve(n);
+	}
+	// materialize note i for the codec (the compressed stream's input)
+	ChartNote note(size_t i) const {
+		ChartNote cn;
+		cn.pos = pos[i];
+		cn.dur = durConst() ? constDur : dur[i];
+		cn.idx = idxConst() ? constIdx : idx[i];
+		const uint32_t ty = typeConst() ? constType : type[i];
+		const uint32_t ln = laneConst() ? constLane : lane[i];
+		cn.kindLo = ((ty & 0xFFFFFFu) << 8) | (ln & 0xFFu);
+		return cn;
+	}
+	// adopt an interleaved run (FVC5 decode output) into columns,
+	// computing the constants the same way quadLoadSorted did.
+	void loadInterleaved(const ChartNote* data, size_t count) {
+		clear();
+		pos.resize(count);
+		for (size_t i = 0; i < count; ++i) pos[i] = data[i].pos;
+		// constants: same rule as Unit::computeConstants
+		bool ic = true, tc = true, lc = true, dc = true;
+		if (count) {
+			constIdx = data[0].idx;
+			constType = chart_typeOf(data[0]);
+			constLane = chart_laneOf(data[0]);
+			constDur = data[0].dur;
+			for (size_t i = 1; i < count && (ic || tc || lc || dc); ++i) {
+				if (ic && data[i].idx != constIdx) ic = false;
+				if (tc && chart_typeOf(data[i]) != constType) tc = false;
+				if (lc && chart_laneOf(data[i]) != constLane) lc = false;
+				if (dc && fvc5_dbits(data[i].dur) != fvc5_dbits(constDur)) dc = false;
+			}
+		}
+		constMask = (uint8_t)((ic ? 1u : 0u) | (tc ? 2u : 0u)
+			| (lc ? 4u : 0u) | (dc ? 8u : 0u));
+		if (!dc) { dur.resize(count); for (size_t i = 0; i < count; ++i) dur[i] = data[i].dur; }
+		if (!ic) { idx.resize(count); for (size_t i = 0; i < count; ++i) idx[i] = data[i].idx; }
+		if (!tc) { type.resize(count); for (size_t i = 0; i < count; ++i) type[i] = chart_typeOf(data[i]); }
+		if (!lc) { lane.resize(count); for (size_t i = 0; i < count; ++i) lane[i] = chart_laneOf(data[i]); }
+	}
 };
 
-static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSegShard>& sh,
-	uint64_t shardTicks, size_t minShards, size_t maxShards, uint32_t noteBudget) {
-	std::vector<ChartSegRange> plan;
-	for (size_t si = 0; si < sh.size(); ++si) {
-		bool startNew = plan.empty();
-		if (!startNew) {
-			const ChartSegRange& b = plan.back();
-			const size_t cnt = b.lastShard - b.firstShard + 1;
-			const uint64_t gapTicks = sh[si].startKey - sh[si - 1].startKey;
-			const bool gapped = gapTicks > shardTicks * (uint64_t)maxShards;
-			startNew = (cnt >= maxShards)
-				|| (cnt >= minShards && b.noteCount >= noteBudget)
-				|| gapped;
-			if (startNew && !gapped && si + 1 == sh.size() && cnt < maxShards)
-				startNew = false;
-		}
-		if (startNew) {
-			ChartSegRange r;
-			r.firstShard = si;
-			r.lastShard = si;
-			r.startKey = sh[si].startKey;
-			plan.push_back(r);
-		}
-		else {
-			plan.back().lastShard = si;
-		}
-		plan.back().noteCount += sh[si].noteCount;
-		if (sh[si].modified) plan.back().dirty = true;
-	}
-	return plan;
-}
-
-// ---- unit image: the 24-byte records verbatim + 8-byte count/hash ----
-// LRU close/reopen is the hot path (a shard scrolls out of the render
-// window and back): a raw mirror round-trips at memcpy speed with zero
-// model math, and the whole-file FVC5 compression happens at save time.
+// ---- unit image: COLUMNAR CU16 (v8) with the old CU24 kept decodable ----
+// LRU evict/reopen is the hot path: a columnar mirror round-trips at
+// memcpy speed with zero model math, and const-folded columns shrink
+// the per-note core — 8 B (pos only), 16 B (pos+dur), ~17 B for a
+// typical tap chart (pos+idx+type+lane), vs CU24's flat 24 B record.
+// CU16 images live in RAM only (re-encoded at save), so a stale CU24
+// image from the same process still decodes.
 #pragma pack(push, 1)
-struct ChartUnitImageHeader {
+struct ChartUnitImageHeader {   // legacy v4-v7 mirror
 	char     magic[4];      // "CU24"
 	uint64_t noteCount;
 	uint64_t hash;          // FNV over the raw records
 };
+struct ChartColumnsHeader {     // v8 mirror
+	char     magic[4];      // "CU16"
+	uint64_t noteCount;
+	uint64_t hash;          // FNV over the column bytes
+	uint8_t  constMask;
+	uint32_t constIdx;
+	uint32_t constType;
+	uint32_t constLane;
+	double   constDur;
+};
 #pragma pack(pop)
 static_assert(sizeof(ChartUnitImageHeader) == 20, "unit image header is 20 bytes (64-bit count)");
+static_assert(sizeof(ChartColumnsHeader) == 41, "CU16 header is 41 bytes (packed)");
 
-// FNV over the 24-byte records, one 64-bit word per mix. CU24 images live in
-// RAM only (they are re-encoded on close), so the formula is free to change;
-// encode and decode share it.
+// FNV over the 24-byte records (CU24, kept for decode compat).
 static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (size_t i = 0; i < count; ++i) {
@@ -2048,44 +2150,121 @@ static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
 	return h;
 }
 
-static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
+// FNV over a byte range (CU16 columns).
+static inline uint64_t chart_bytes_hash(const uint8_t* p, size_t n) {
+	uint64_t h = 0xcbf29ce484222325ull;
+	for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+	return h;
+}
+
+// v8: encode a columnar mirror. Column order: pos, dur?, idx?, type?,
+// lane? — presence implied by constMask, sizes implied by noteCount.
+static std::vector<uint8_t> chart_encode_unit_columns(const NoteColumns& c) {
 	std::vector<uint8_t> out;
-	if (notes.size() <= fvc6::kMaxShardNotes) {
-		const uint32_t units = notes.empty()
-			? fvc6::kShardUnitsMax
-			: fvc6::shardUnitsForSpan(notes.front().pos, notes.back().pos);
-		fvc6::encodeShard(notes.data(), notes.size(), units, out);
+	const size_t cn = c.size();
+	size_t body = cn * 8;
+	if (!c.durConst()) body += cn * 8;
+	if (!c.idxConst()) body += cn * 4;
+	if (!c.typeConst()) body += cn * 4;
+	if (!c.laneConst()) body += cn * 1;
+	out.reserve(sizeof(ChartColumnsHeader) + body);
+	ChartColumnsHeader h{};
+	std::memcpy(h.magic, "CU16", 4);
+	h.noteCount = (uint64_t)cn;
+	h.constMask = c.constMask;
+	h.constIdx = c.constIdx;
+	h.constType = c.constType;
+	h.constLane = c.constLane;
+	h.constDur = c.constDur;
+	h.hash = 0xcbf29ce484222325ull;
+	{
+		// hash the header constants + every present column
+		uint64_t hh = chart_bytes_hash(reinterpret_cast<const uint8_t*>(&h.constMask),
+			sizeof(h.constMask) + sizeof(h.constIdx) + sizeof(h.constType)
+			+ sizeof(h.constLane) + sizeof(h.constDur));
+		h.hash = hh;
+		const auto col = [&](const void* p, size_t bytes) {
+			h.hash ^= chart_bytes_hash(reinterpret_cast<const uint8_t*>(p), bytes);
+			h.hash *= 0x100000001b3ull;
+		};
+		if (cn) {
+			col(c.pos.data(), cn * 8);
+			if (!c.durConst()) col(c.dur.data(), cn * 8);
+			if (!c.idxConst()) col(c.idx.data(), cn * 4);
+			if (!c.typeConst()) col(c.type.data(), cn * 4);
+			if (!c.laneConst()) col(c.lane.data(), cn * 1);
+		}
 	}
-	else {
-		fvc6::encodeFile(notes.data(), notes.size(), out, chart_threads());
+	out.insert(out.end(), reinterpret_cast<const uint8_t*>(&h),
+		reinterpret_cast<const uint8_t*>(&h) + sizeof(h));
+	const auto put = [&](const void* p, size_t bytes) {
+		const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+		out.insert(out.end(), b, b + bytes);
+	};
+	if (cn) {
+		put(c.pos.data(), cn * 8);
+		if (!c.durConst()) put(c.dur.data(), cn * 8);
+		if (!c.idxConst()) put(c.idx.data(), cn * 4);
+		if (!c.typeConst()) put(c.type.data(), cn * 4);
+		if (!c.laneConst()) put(c.lane.data(), cn * 1);
 	}
 	return out;
 }
 
-// decode a unit image back into notes (false = corrupt). New images are
-// one FVC6 shard (or a small FVC6 file when a unit grew past 65,535
-// notes); the old CU24 raw mirror is still accepted for in-RAM images
-// written by an older build.
-static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
-	if (!data || size < 4) return false;
-	if (std::memcmp(data, "FVC6", 4) == 0)
-		return fvc6::decodeFile(data, size, out);
-	if (std::memcmp(data, "F6S2", 4) == 0)
-		return fvc6::decodeShard(data, size, out);
-	if (std::memcmp(data, "CU24", 4) == 0) {
-		if (size < sizeof(ChartUnitImageHeader)) return false;
-		ChartUnitImageHeader h;
-		std::memcpy(&h, data, sizeof(h));
-		if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
-		const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
-		if ((uint64_t)n != h.noteCount) return false;
-		const uint8_t* raw = data + sizeof(h);
-		if (chart_records_hash(reinterpret_cast<const ChartNote*>(raw), n) != h.hash) return false;
-		out.resize(n);
-		if (n) std::memcpy(out.data(), raw, n * sizeof(ChartNote));
+// v8: decode a columnar mirror back into columns (false = corrupt).
+static bool chart_decode_unit_columns(const uint8_t* data, size_t size, NoteColumns& out) {
+	if (size < sizeof(ChartColumnsHeader)) return false;
+	ChartColumnsHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "CU16", 4) != 0) return false;
+	const size_t cn = (size_t)h.noteCount;
+	size_t body = sizeof(h) + cn * 8;
+	if (!(h.constMask & 8u)) body += cn * 8;
+	if (!(h.constMask & 1u)) body += cn * 4;
+	if (!(h.constMask & 2u)) body += cn * 4;
+	if (!(h.constMask & 4u)) body += cn * 1;
+	if (size != body) return false;
+	uint64_t hh = chart_bytes_hash(reinterpret_cast<const uint8_t*>(&h.constMask),
+		sizeof(h.constMask) + sizeof(h.constIdx) + sizeof(h.constType)
+		+ sizeof(h.constLane) + sizeof(h.constDur));
+	const uint8_t* p = data + sizeof(h);
+	const auto col = [&](void* dst, size_t bytes) -> bool {
+		hh ^= chart_bytes_hash(p, bytes);
+		hh *= 0x100000001b3ull;
+		std::memcpy(dst, p, bytes);
+		p += bytes;
 		return true;
-	}
-	return false;
+	};
+	out.clear();
+	out.constMask = h.constMask;
+	out.constIdx = h.constIdx;
+	out.constType = h.constType;
+	out.constLane = h.constLane;
+	out.constDur = h.constDur;
+	if (!cn) return hh == h.hash ? true : (out.clear(), false);
+	out.pos.resize(cn);
+	if (!col(out.pos.data(), cn * 8)) return false;
+	if (!(h.constMask & 8u)) { out.dur.resize(cn); if (!col(out.dur.data(), cn * 8)) return false; }
+	if (!(h.constMask & 1u)) { out.idx.resize(cn); if (!col(out.idx.data(), cn * 4)) return false; }
+	if (!(h.constMask & 2u)) { out.type.resize(cn); if (!col(out.type.data(), cn * 4)) return false; }
+	if (!(h.constMask & 4u)) { out.lane.resize(cn); if (!col(out.lane.data(), cn * 1)) return false; }
+	return hh == h.hash;
+}
+
+// decode a legacy CU24 mirror back into v4 notes (false = corrupt)
+static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
+	if (size < sizeof(ChartUnitImageHeader)) return false;
+	ChartUnitImageHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "CU24", 4) != 0) return false;
+	if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
+	const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
+	if ((uint64_t)n != h.noteCount) return false;
+	const uint8_t* raw = data + sizeof(h);
+	if (chart_records_hash(reinterpret_cast<const ChartNote*>(raw), n) != h.hash) return false;
+	out.resize(n);
+	if (n) std::memcpy(out.data(), raw, n * sizeof(ChartNote));
+	return true;
 }
 
 // v6 leaf-direct: decode ONE segment straight into a store unit's
@@ -2097,11 +2276,21 @@ static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u);
 
 class ShardedNoteStore {
 public:
-	// The shard span is dynamic now (router keys at the current scale);
-	// SHARD_SPAN_SECONDS is the maximum FVC6 shard span (0.5 s).
-	static constexpr double SHARD_SPAN_SECONDS = 0.5;
+	// v8: shard sizing is TIME-based (see the v8 SHARD SIZING block);
+	// SHARD_SPAN_SECONDS/SHARD_TICKS stay as the legacy router-key span
+	// helpers for the pre-v8 load path (they only set startKey anchors).
+	static constexpr double SHARD_SPAN_SECONDS = 2.5;
 	static inline uint64_t SHARD_TICKS() { return chart_shardSpan(); }
-	static constexpr size_t OPEN_SHARD_BUDGET = 256;
+	// v7 HOT-20: ONE LRU keeps the 20 most recently used shards decoded
+	// (the editor's working set: playhead ± hover/scroll window). A shard
+	// stays hot until 20 OTHER shards are used — the "next segments come
+	// in" case the editor wants. Shards are the segments now (~4K notes),
+	// so eviction re-decode cost is ~100 us, not the old multi-ms segment.
+	static constexpr size_t HOT_SHARD_BUDGET = 20;
+	// safety net for pre-v7 files whose shards are legacy fat segments
+	// (up to ~261K notes): 512K hot notes ~= 6 MB of leaves worst case.
+	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
+	static constexpr size_t LEGACY_OPEN_SHARD_BUDGET = 256;
 	// F17: the LRU used to bound ONLY the number of open shards. Segment
 	// packing is density-driven (the planner's note budget is an early-
 	// close hint, not a cap), so a chart like the 2.36M-note/90s fvc —
@@ -2109,21 +2298,30 @@ public:
 	// nothing ever closed and the WHOLE chart materialized in RAM (147 MB
 	// steady-state for a 1.96s render window). A note-count budget bounds
 	// memory by notes regardless of how the on-disk segments were packed.
-	// The v4 record is 24 B and the HLQT leaf stores exactly that record:
-	// no 16 B key/tie copy and no second 24 B flat cache for open units.
-	// 512K notes ~= 12 MB worst case (the old keyed+flat form was ~64 B).
-	// It must hold MORE THAN ONE unit of a dense chart: the 2.36M-note
-	// spam chart packs ~131K notes per segment, and the ~1.6 s render
-	// window can span a segment boundary. A 256K cap held only one such
-	// segment, so every judgement read alternated units and re-decoded
-	// a 131K-note segment — the notes stalled and jumped. 512K holds
-	// 3-4 of those segments while still halving the old worst case.
-	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
-	// Editor budget: the editor HOVERS notes constantly, so the segments
-	// around the playhead must stay decoded while the cursor moves. A
-	// segment of a dense chart is up to ~261K notes; 2M notes ~= 48 MB at
-	// 24 B/note and holds the whole visible window of even a spam chart.
-	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
+	// (v7: the old dual open/warm budgets are replaced by the HOT-20 LRU
+	// above; OPEN_NOTE_BUDGET stays as the safety net for legacy fat
+	// segments from pre-v7 files.)
+	// ---- v8 SHARD SIZING: adaptive, TIME-based ----
+	// Shards are compressed units now, so the sizing unit is TIME, not
+	// key spans. A window closes when ANY rule fires:
+	//   * BUDGET: 4096 notes (the hard cap — bounds decode-on-churn and
+	//     hot-leaf RAM whatever the density does);
+	//   * TARGET SPAN: the window covers more than targetSec seconds,
+	//     where targetSec = clamp(SHARD_NOTE_BUDGET / localDensity,
+	//     0.0625, 0.5). Dense charts (spam: 40 n/s) sit near the
+	//     0.0625-0.1 s floor; sparse charts ride the 0.5 s ceiling;
+	//     mid-density charts get ~4096 notes per shard either way.
+	//   * GAP: the next note is > 0.5 s beyond the window top — empty
+	//     timeline splits shards; big jumps never glue regions.
+	static constexpr uint32_t SHARD_NOTE_BUDGET = 4096;
+	static constexpr double   SHARD_SEC_MIN = 0.0625;
+	static constexpr double   SHARD_SEC_MAX = 0.5;
+	// localDensity is measured over a small probe of the stream (the
+	// notes already in hand); this many notes/sec and above means the
+	// window is "dense" (floor applies).
+	static constexpr double   SHARD_DENSE_NPS = 4096.0 / SHARD_SEC_MAX;
+	// legacy aliases (open-unit note budget; pre-v7 files may still carry
+	// fat multi-shard segments until their next re-save)
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -2137,10 +2335,10 @@ public:
 	struct Segment {
 		uint64_t startKey = 0;     // router key domain (2^-E units)
 		uint64_t noteCount = 0;
-		bool imageIsFvc5 = false;  // v4.1: image is a raw FVC5 segment image
-		bool fromFile = false;     // FVC6: shard lives in the loaded file
-		uint32_t segIndex = 0;     // which segment/shard of the loaded file
-		std::vector<uint8_t> image; // FVC5-segment / FVC6-shard / raw-24B image
+		uint64_t startNote = 0;    // v7: chart-note index of the first note
+		bool imageIsFvc5 = false;  // image is a raw FVC5 shard image (v7)
+		uint32_t segIndex = 0;     // which shard of the loaded FVC5 file
+		std::vector<uint8_t> image; // FVC5-shard / FVC3-legacy / raw-24B image
 	};
 
 private:
@@ -2184,6 +2382,7 @@ private:
 		uint64_t startKey = 0;
 		int64_t  baseId = 0;
 		uint64_t noteCount = 0;
+		uint64_t startNote = 0;   // v7: chart-note index at last encode
 		bool open = false;    // quad tree built (structural edits territory)
 		bool dirty = false;
 		bool warm = false;    // v6: compact-LEAF cache materialized (read form)
@@ -2193,8 +2392,7 @@ private:
 		// ~3 MB per shard just to read one judgement bit.
 		bool judgeReady = false;
 		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
-		bool fromFile = false;    // FVC6: shard lives in the loaded file
-		uint32_t segIndex = 0;   // which segment/shard of the loaded file
+		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image;
 		// v6: a WARM closed unit keeps its notes in the SAME compact-leaf
 		// form an open unit reads (12.13 B/note on the spam chart vs the
@@ -2503,6 +2701,60 @@ private:
 			hlqtRebuildPrefix();
 		}
 
+		// v8: load straight from COLUMNS — the constants travel with the
+		// NoteColumns (CU16 mirror / export side), the leaves copy only
+		// the non-const arrays. No interleaved transient at all.
+		void quadLoadColumns(const NoteColumns& c) {
+			hlqtInit();
+			const size_t n = c.size();
+			if (n == 0) return;
+			constMask = c.constMask;
+			constIdx = c.constIdx;
+			constType = c.constType;
+			constLane = c.constLane;
+			constDur = c.constDur;
+			liveCount = n;
+			for (size_t beg = 0; beg < n; ) {
+				const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
+				Leaf lf;
+				leafReserve(lf, take);
+				for (size_t k = 0; k < take; ++k)
+					leafPush(lf, c.note(beg + k));
+				leaves.push_back(std::move(lf));
+				beg += take;
+			}
+			hlqtRebuildPrefix();
+		}
+
+		// v8: columnar export — whole-leaf memcpy per present column,
+		// carrying the unit's constant fields in the NoteColumns header.
+		// This replaces the flat vector<ChartNote> export on evict/save.
+		void quadExportColumns(NoteColumns& out) const {
+			out.clear();
+			const size_t n = liveCount;
+			out.constMask = constMask;
+			out.constIdx = constIdx;
+			out.constType = constType;
+			out.constLane = constLane;
+			out.constDur = constDur;
+			out.pos.resize(n);
+			if (!durConst()) out.dur.resize(n);
+			if (!idxConst()) out.idx.resize(n);
+			if (!typeConst()) out.type.resize(n);
+			if (!laneConst()) out.lane.resize(n);
+			size_t off = 0;
+			for (const Leaf& lf : leaves) {
+				const size_t cnt = leafCount(lf);
+				if (!cnt) continue;
+				std::memcpy(&out.pos[off], lf.pos.data(), cnt * 8);
+				if (!durConst()) std::memcpy(&out.dur[off], lf.dur.data(), cnt * 8);
+				if (!idxConst()) std::memcpy(&out.idx[off], lf.idx.data(), cnt * 4);
+				if (!typeConst()) std::memcpy(&out.type[off], lf.type.data(), cnt * 4);
+				if (!laneConst()) std::memcpy(&out.lane[off], lf.lane.data(), cnt * 1);
+				off += cnt;
+			}
+		}
+
 		// v6 LEAF-DIRECT: build the same compact leaves from a PULL
 		// source (the FVC5 decoder) without ever materializing a flat
 		// vector<ChartNote>. Constancy uses the editor path's own
@@ -2695,34 +2947,6 @@ private:
 			return prefix[s] + lo;
 		}
 
-		// Ambient-note occlusion scan: walk ONLY the lane/index planes of
-		// the requested rank range. Position and duration arrays are never
-		// touched, and constant fields are read once from the header.
-		void collectLaneIndex(int32_t strumlineCount, int32_t lane, int32_t index,
-				size_t loRank, size_t hiRank, int64_t baseId,
-				std::vector<int64_t>& out) const {
-			if (loRank > hiRank || leaves.empty()) return;
-			if (prefixDirty) hlqtRebuildPrefix();
-			for (size_t li = 0; li < leaves.size(); ++li) {
-				const size_t start = prefix[li];
-				const size_t end = prefix[li + 1];
-				if (end <= loRank) continue;
-				if (start > hiRank) break;
-				const size_t a = loRank > start ? loRank - start : 0;
-				const size_t b = hiRank < end - 1 ? hiRank - start + 1 : end - start;
-				const Leaf& lf = leaves[li];
-				for (size_t i = a; i < b; ++i) {
-					uint32_t eff = laneConst() ? constLane : (uint32_t)lf.lane[i];
-					if (strumlineCount <= 1) eff = 0;
-					else if ((int32_t)eff >= strumlineCount) eff = (uint32_t)(strumlineCount - 1);
-					if ((int32_t)eff != lane) continue;
-					const uint32_t idx = idxConst() ? constIdx : lf.idx[i];
-					if ((int32_t)idx != index) continue;
-					out.push_back(baseId + (int64_t)(start + i));
-				}
-			}
-		}
-
 		void freeBlock() {
 			for (Leaf& lf : leaves) leafClear(lf);
 			std::vector<Leaf>().swap(leaves);
@@ -2765,88 +2989,80 @@ private:
 	std::vector<Unit> units;
 	int64_t totalNotes = 0;
 	mutable size_t lastUnit = 0;
-	size_t openCount = 0;
-	std::vector<size_t> lru;
+	size_t hotCount = 0;   // units with leaves built (hot), open or warm
+	std::vector<size_t> hotLru;   // MRU-first; size() <= HOT_SHARD_BUDGET
 	BitArray modifiedBits;
 
-	// v4.1 WARM/COLD: the loaded FVC5 file stays referenced so a COLD
-	// unit (only its 0.107 B/note segment image in RAM) can decode its
-	// notes on first read WITHOUT re-reading disk. warmCount tracks the
-	// warm-budget LRU (independent of the open/tree LRU above).
+	// v7: the loaded FVC5 file stays referenced so a COLD unit (only its
+	// ~0.02 B/note shard image in RAM) can decode its notes on first read
+	// without re-reading disk. ONE hot LRU tracks every unit with leaves
+	// built — warm (read-only leaves) and open (editable + judge bits)
+	// both count against the same HOT_SHARD_BUDGET.
 	bool haveFile = false;
-	std::vector<uint8_t> fileBytes;      // the whole FVC5/FVC6 file (moved in)
-	Fvc5Parsed fileParsed;               // parsed view over fileBytes (FVC5)
-	bool haveFile6 = false;
-	fvc6::ParsedFile fileParsed6;        // parsed view over fileBytes (FVC6)
-	size_t warmCount = 0;
-	std::vector<size_t> warmLru;
+	std::vector<uint8_t> fileBytes;      // the whole FVC5 file (moved in)
+	Fvc5Parsed fileParsed;               // parsed view over fileBytes
 
-	// Set by the editor entry (ChartFileReader::setEditorMode): hover
-	// queries then keep more decoded segments warm (see the budget above).
-	bool editorBudget = false;
-	size_t warmBudgetNotes() const {
-		return editorBudget ? EDITOR_WARM_NOTE_BUDGET : OPEN_NOTE_BUDGET;
-	}
-
-	void warmTouch(size_t ui) {
-		if (!warmLru.empty() && warmLru.front() == ui) return;
-		for (size_t k = 0; k < warmLru.size(); ++k) {
-			if (warmLru[k] == ui) {
+	// v7: the ONE hot touch. MRU-first; inserts at the front and evicts
+	// from the back until both budgets hold. Eviction policy by state:
+	//   open+dirty -> CU16-encode the leaves (columnar), then drop them
+	//                 (the image becomes the CU16 mirror; a save
+	//                 re-compresses it);
+	//   open clean -> drop leaves + judge bits (image authoritative);
+	//   warm       -> drop leaves + judge bits (image authoritative).
+	// The caller's unit is never evicted (a fat legacy shard over budget
+	// stays hot — safer than returning an emptied unit).
+	void hotTouch(size_t ui) {
+		if (!hotLru.empty() && hotLru.front() == ui) return;
+		for (size_t k = 0; k < hotLru.size(); ++k) {
+			if (hotLru[k] == ui) {
 				if (k != 0)
-					std::rotate(warmLru.begin(), warmLru.begin() + (long)k, warmLru.begin() + (long)k + 1);
+					std::rotate(hotLru.begin(), hotLru.begin() + (long)k, hotLru.begin() + (long)k + 1);
 				return;
 			}
 		}
-		warmLru.insert(warmLru.begin(), ui);
-		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > warmBudgetNotes()) {
-			// Never free the unit the caller is about to read. A single
-			// shard larger than the budget must stay warm — over-budget
-			// is safer than returning an emptied vector.
-			if (warmLru.back() == ui) break;
-			Unit& u = units[warmLru.back()];
-			if (u.open) break;   // never evict a shard under live edit state
-			u.freeWarm();
-			u.freeBits();   // cold again = un-judged, same as a closed shard
-			--warmCount;
-			warmLru.pop_back();
+		hotLru.insert(hotLru.begin(), ui);
+		// HOT-20 (+ the legacy fat-shard note safety net)
+		while (hotLru.size() > HOT_SHARD_BUDGET || hotNoteCount() > OPEN_NOTE_BUDGET) {
+			if (hotLru.back() == ui) break;   // never evict the caller's unit
+			Unit& u = units[hotLru.back()];
+			coolUnit(u);   // dirty -> CU24; clean -> drop leaves
+			hotLru.pop_back();
+			--hotCount;
 		}
 	}
 
-	size_t warmNoteCount() const {
+	// O(hotLru) — never O(units): the spam chart re-planned has ~244K
+	// shards and this runs inside every eviction decision. Exact by the
+	// invariant (open || warm) <=> present in hotLru.
+	size_t hotNoteCount() const {
 		size_t n = 0;
-		for (const Unit& u : units)
-			if (u.warm) n += u.live();   // v6: leaf counts
+		for (size_t k = 0; k < hotLru.size(); ++k)
+			n += units[hotLru[k]].live();
 		return n;
 	}
 
-	// Drop a unit's warm-LRU entry when the unit stops being warm (opened
-	// for edit). Without this a later warm eviction would decrement the
-	// warm census for an already-open unit and break the eviction loop.
-	void warmForget(size_t ui) {
-		for (size_t k = 0; k < warmLru.size(); ++k) {
-			if (warmLru[k] == ui) {
-				warmLru.erase(warmLru.begin() + (long)k);
-				return;
-			}
+	// coolUnit: the ONE eviction path (replaces closeUnit for LRU
+	// eviction). The unit leaves the hot set but KEEPS its identity:
+	// startKey/noteCount/baseId/dirty survive so ids and routing are
+	// unchanged; only the decoded leaves (and judge bits, re-derivable)
+	// go. Returns true if the unit is now cold.
+	bool coolUnit(Unit& u) {
+		if (!u.open && !u.warm) return true;
+		if (u.open && u.dirty) {
+			// v8: columnar evict — leaves -> NoteColumns -> CU16 mirror.
+			// 8 B/note when kind+dur are const, 16 B when only dur varies,
+			// ~17 B for a typical tap chart (CU24 was a flat 24 B record).
+			NoteColumns cols;
+			u.quadExportColumns(cols);
+			u.image = chart_encode_unit_columns(cols);
+			u.imageIsFvc5 = false;
+			u.noteCount = (uint64_t)u.live();
+			u.dirty = false;
 		}
-	}
-
-	// Decode a closed unit's image. FVC6 units either reference their
-	// shard in the loaded file (zero-copy) or own a single-shard image
-	// (a unit that grew past 65,535 notes owns a small FVC6 file). The
-	// legacy FVC5 path is handled by the caller.
-	bool decodeUnitImage(size_t ui, std::vector<ChartNote>& notes) {
-		Unit& u = units[ui];
-		if (u.fromFile && haveFile6) {
-			if (u.segIndex >= fileParsed6.hdr.shardCount) return false;
-			const fvc6::DirEntry& d = fileParsed6.dir[u.segIndex];
-			return fvc6::decodeFileShard(fileBytes.data() + fileParsed6.offsets[u.segIndex],
-				d.compressedBytes, d, notes)
-				&& notes.size() == u.noteCount;
-		}
-		if (u.image.empty()) return false;
-		return chart_decode_unit_image(u.image.data(), u.image.size(), notes)
-			&& notes.size() == u.noteCount;
+		u.freeWarm();   // drops leaves (warm=false); freeBlock path
+		u.freeBits();
+		u.open = false;
+		return true;
 	}
 
 	// CLOSED units materialize their flat decode cache here; OPEN units
@@ -2856,73 +3072,71 @@ private:
 	// unit reads): 12.13 B/note on the spam chart vs 24 B/note flat, and
 	// the decode never materializes the flat vector either (peak = final
 	// leaves + one in-flight leaf). Readers call u.note(slot).
+	// v7: the ONE warm path — build this unit's leaves (from its shard
+	// image or CU24 mirror) and put it in the hot LRU. Readers use
+	// u.note() directly; editors then call ensureOpen for judge bits.
 	bool ensureWarm(size_t ui) {
 		Unit& u = units[ui];
 		if (u.warm) {
-			warmTouch(ui);
+			hotTouch(ui);
+			return true;
+		}
+		if (u.open) {   // open implies leaves exist; just refresh recency
+			hotTouch(ui);
 			return true;
 		}
 		if (u.imageIsFvc5) {
-			// COLD FVC5: decode this unit's own segment image straight
+			// COLD FVC5: decode this unit's own shard image straight
 			// into its leaves.
 			if (!fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)) {
 				u.freeBlock();   // partial build on a corrupt image
 				return false;
 			}
 			u.warm = true;
-			++warmCount;
-			warmTouch(ui);
+			++hotCount;
+			hotTouch(ui);
 			return true;
 		}
-		// FVC6 shard (loaded file or post-edit close form): decode, then
-		// load leaves.
-		std::vector<ChartNote> notes;
-		if (!decodeUnitImage(ui, notes)) return false;
-		u.quadLoadSorted(notes.data(), notes.size());
-		std::vector<ChartNote>().swap(notes);
+		// CU16 mirror (evicted-dirty form): columns straight to leaves —
+		// no interleaved transient. A legacy CU24 mirror (pre-v8 image in
+		// the same session) decodes to notes then folds into columns.
+		if (!u.image.empty() && u.image.size() >= sizeof(ChartColumnsHeader)
+			&& std::memcmp(u.image.data(), "CU16", 4) == 0) {
+			NoteColumns cols;
+			if (!chart_decode_unit_columns(u.image.data(), u.image.size(), cols)
+				|| cols.size() != u.noteCount)
+				return false;
+			u.quadLoadColumns(cols);
+		}
+		else {
+			std::vector<ChartNote> notes;
+			if (!chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+				|| notes.size() != u.noteCount)
+				return false;
+			NoteColumns cols;
+			cols.loadInterleaved(notes.data(), notes.size());
+			u.quadLoadColumns(cols);
+		}
 		u.warm = true;
-		++warmCount;
-		warmTouch(ui);
+		++hotCount;
+		hotTouch(ui);
 		return true;
 	}
 
 	void touch(size_t ui) {
-		// MRU fast path: the sequential read pattern (processNotes, render
-		// walks, judge/getNote loops) hits the SAME shard hundreds of times
-		// in a row — it is already the most-recently-used entry, so the old
-		// linear LRU scan + rotate per single note read was pure waste.
-		if (!lru.empty() && lru.front() == ui)
-			return;
-		for (size_t k = 0; k < lru.size(); ++k) {
-			if (lru[k] == ui) {
-				if (k != 0)
-					std::rotate(lru.begin(), lru.begin() + (long)k, lru.begin() + (long)k + 1);
-				return;
-			}
-		}
-		lru.insert(lru.begin(), ui);
-		// F17: evict to BOTH budgets — shard count AND live note count
-		// (dense charts never hit the shard budget; see OPEN_NOTE_BUDGET).
-		// Always evict from the LRU tail (least recently used), never the
-		// shard just touched. Re-scan the tail after every close: closing
-		// one shard may not be enough, and the LRU entry must be popped
-		// before its unit index is considered again.
-		while (lru.size() > OPEN_SHARD_BUDGET || openNoteCount() > OPEN_NOTE_BUDGET) {
-			// Never close the unit being opened/used: a single shard over
-			// the note budget stays open until another unit is touched.
-			if (lru.back() == ui) break;
-			closeUnit(units[lru.back()]);
-			lru.pop_back();
-		}
+		// v7: touch IS hotTouch — one LRU, one budget set. The MRU fast
+		// path stays: sequential reads (processNotes, judge loops) hit the
+		// same shard hundreds of times in a row.
+		hotTouch(ui);
 	}
 
 	// F17: total live notes across OPEN shards (the eviction metric).
 	// Closed shards report noteCount (their encoded census) — only open
 	// shards hold real memory, so only their live() counts.
-	size_t openNoteCount() const {
+	size_t openNoteCount() const {   // v7: hot census (open or warm)
 		size_t n = 0;
 		for (const Unit& u : units)
-			if (u.open) n += u.live();
+			if (u.open || u.warm) n += u.live();
 		return n;
 	}
 
@@ -2959,52 +3173,46 @@ private:
 			// Already open: only bump the LRU when this shard is not already
 			// the most-recently-used one (the common case after the MRU fast
 			// path in touch()) — zero work for repeated sequential reads.
-			if (lru.empty() || lru.front() != ui)
+			if (hotLru.empty() || hotLru.front() != ui)
 				touch(ui);
 			return;
 		}
-		if (u.warm) {
-			// A warm unit already holds the compact leaves. Do NOT call
-			// hlqtInit() here: that would clear the tree we are adopting.
-			u.open = true;
-			u.dirty = false;
-			u.warm = false;
-			--warmCount;
-			warmForget(ui);
-			if (!u.fromFile && !u.imageIsFvc5 && !u.image.empty()) {
-				// The owned FVC6 image is replaced by the tree; free it and
-				// force a re-encode on close.
-				std::vector<uint8_t>().swap(u.image);
-				u.dirty = true;
-			}
-			if (!u.judgeReady || u.judge.size() != u.live()) {
-				u.judge.init(u.live());
-				u.hit.init(u.live());
-				u.judgeReady = true;
-			}
-			++openCount;
-			touch(ui);
-			return;
-		}
 		{
-			u.hlqtInit();
-			// F20: STREAMING open — the unit image is decoded into v4
-			// notes and loaded straight into the compact leaves. v4.1
-			// knows TWO cold forms: the CU24 raw mirror (post-edit
-			// close) and the FVC5 SEGMENT image (a loaded, untouched
-			// file — decoded through the file context). Validation
-			// (payload bounds, hash, exact consumption) still refuses
-			// a corrupt image.
+			// v7: the LEAVES are shared state between warm and open — a
+			// warm unit opens with ZERO decode (its leaves are already
+			// built; hlqtInit would DESTROY them, so it only runs cold).
+			// Judge bits are the only open-only extra.
+			if (!u.warm) u.hlqtInit();
 			std::vector<ChartNote> notes;
 			bool ok = false;
-			if (u.imageIsFvc5 && haveFile) {
+			if (u.warm) {
+				// v6/v7: the warm unit IS leaf-built — tree ready, no copy.
+				ok = u.live() == u.noteCount;
+			}
+			else if (u.imageIsFvc5 && haveFile) {
 				ok = fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)
 					&& u.live() == u.noteCount;
+				if (ok) ++hotCount;   // newly hot
+			}
+			else if (!u.image.empty() && u.image.size() >= sizeof(ChartColumnsHeader)
+				&& std::memcmp(u.image.data(), "CU16", 4) == 0) {
+				// v8 columnar mirror: columns straight to leaves
+				NoteColumns cols;
+				ok = chart_decode_unit_columns(u.image.data(), u.image.size(), cols)
+					&& cols.size() == u.noteCount;
+				if (ok) { u.quadLoadColumns(cols); ++hotCount; }
 			}
 			else {
-				ok = decodeUnitImage(ui, notes);
+				ok = !u.image.empty()
+					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+					&& notes.size() == u.noteCount;
+				if (ok) {
+					NoteColumns cols;
+					cols.loadInterleaved(notes.data(), notes.size());
+					u.quadLoadColumns(cols);
+					++hotCount;
+				}
 			}
-			if (ok && !notes.empty()) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				u.freeBlock();
 				std::vector<uint8_t>().swap(u.image);
@@ -3014,16 +3222,19 @@ private:
 				u.judge.init(0);
 				u.hit.init(0);
 				u.judgeReady = true;
-				++openCount;
+				++hotCount;
+				u.warm = false;   // open with empty leaves counts as hot
 				rebuildTotals();
 				touch(ui);
 				return;
 			}
+			// v7: opening a WARM unit keeps its leaves (no freeWarm, no
+			// re-decode); open just adds judge bits + edit rights.
 			u.open = true;
-			u.dirty = false;
-			if (!u.fromFile && !u.imageIsFvc5 && !u.image.empty()) {
-				// The owned FVC6 image is replaced by the tree; free it and
-				// force a re-encode on close.
+			u.warm = false;   // open supersedes warm in the hot census
+			if (!u.imageIsFvc5 && !u.image.empty()) {
+				// CU16/CU24 is a RAM mirror; the tree replaces it.
+				// Free it and force a re-encode on close.
 				std::vector<uint8_t>().swap(u.image);
 				u.dirty = true;
 			}
@@ -3032,56 +3243,47 @@ private:
 				u.hit.init(u.live());
 				u.judgeReady = true;
 			}
-			++openCount;
 		}
 		touch(ui);
 	}
 
+	// v7: closeUnit is the EXPLICIT close (forceClose/erase) — it must
+	// also drop the unit from the hot LRU so the census stays exact.
 	void closeUnit(Unit& u) {
-		if (!u.open) return;
-		if (u.dirty) {
-			// F18: the leaves export ascending in one pass — the codec
-			// gets the same contiguous array the old flat cache handed it.
-			std::vector<ChartNote> flat;
-			u.quadExport(flat);
-			u.image = chart_encode_unit_image(flat);
+		if (!u.open && !u.warm) return;
+		// find the unit in the hot LRU (only hot units are in it)
+		for (size_t k = 0; k < hotLru.size(); ++k) {
+			if (&units[hotLru[k]] == &u) { hotLru.erase(hotLru.begin() + (long)k); break; }
+		}
+		if (u.open && u.dirty) {
+			// v8: columnar close — leaves -> NoteColumns -> CU16 mirror.
+			NoteColumns cols;
+			u.quadExportColumns(cols);
+			u.image = chart_encode_unit_columns(cols);
 			u.imageIsFvc5 = false;
-			u.fromFile = false;
-			u.segIndex = 0;
 			u.noteCount = (uint64_t)u.live();
-			if (!flat.empty()) u.startKey = chart_keyOf(flat.front());
 		}
-		else if (u.warm && u.imageIsFvc5) {
-			// v4.1: closing a CLEAN FVC5 unit — the flat cache is already
-			// materialized; the segment image stays authoritative and the
-			// warm cache drops below with the tree.
-		}
-		if (u.warm) { u.freeWarm(); --warmCount; }
-		u.freeBlock();
 		// F16: move-assign (not copy) so the destination's backing buffer
 		// is actually freed — BitArray has no user-declared special members,
 		// so `= BitArray()` binds the COPY-assignment operator, which
 		// reuses the destination's vector storage and retains capacity.
+		u.freeWarm();          // drops leaves (and warm flag)
+		u.freeBlock();
 		u.judge = std::move(BitArray());
 		u.hit = std::move(BitArray());
 		u.judgeReady = false;
 		u.open = false;
 		u.dirty = false;
-		--openCount;
+		--hotCount;
 	}
 
 	void closeAll() {
 		for (Unit& u : units) {
-			if (u.open) closeUnit(u);
-			else {
-				// Judge-only warm units are not open; drop their flat cache
-				// and bits too so closeAll really closes everything.
-				if (u.warm) { u.freeWarm(); --warmCount; }
-				u.freeBits();
-			}
+			if (u.open || u.warm) closeUnit(u);
+			else u.freeBits();
 		}
-		lru.clear();
-		warmLru.clear();
+		hotLru.clear();
+		hotCount = 0;
 	}
 
 	void rebuildTotals() {
@@ -3156,10 +3358,12 @@ public:
 	int64_t size() const { return totalNotes; }
 	bool empty() const { return totalNotes == 0; }
 	size_t shardCount() const { return units.size(); }
-	size_t openShardCount() const { return openCount; }
+	size_t openShardCount() const { return hotCount; }
 
 	/** The editor keeps more decoded segments warm (hover-heavy reads). */
-	void setEditorBudget(bool on) { editorBudget = on; }
+	void setEditorBudget(bool) {   // v7: the HOT-20 LRU serves both modes;
+		                         // the old warm-budget toggle is retired.
+	}
 
 	// ================================================================
 	// POSITION BOUND SEARCHES — segment directed
@@ -3251,15 +3455,11 @@ public:
 		units.shrink_to_fit();
 		totalNotes = 0;
 		lastUnit = 0;
-		openCount = 0;
-		lru.clear();
-		warmCount = 0;
-		warmLru.clear();
+		hotCount = 0;
+		hotLru.clear();
 		haveFile = false;
-		haveFile6 = false;
 		std::vector<uint8_t>().swap(fileBytes);
 		fileParsed = Fvc5Parsed();
-		fileParsed6 = fvc6::ParsedFile();
 		modifiedBits = BitArray();
 	}
 
@@ -3310,37 +3510,6 @@ public:
 		dur = n.dur;
 		kind = chart_kindOf(n);
 		return true;
-	}
-
-	// Ambient-note occlusion: every global id in [fromId, toId] whose
-	// (clamped lane, index) matches. The scan uses the SOA lane/index
-	// planes directly; no ChartNote is built and no position/duration
-	// plane is read. The index stays the full 32-bit column value.
-	void collectRangeMatches(int32_t strumlineCount, int32_t lane, int32_t index,
-			int64_t fromId, int64_t toId, std::vector<int64_t>& out, int64_t& outLen) {
-		out.clear();
-		outLen = 0;
-		if (totalNotes <= 0 || lane < 0 || index < 0) return;
-		if (fromId < 0) fromId = 0;
-		if (toId >= totalNotes) toId = totalNotes - 1;
-		if (fromId > toId) return;
-		size_t ui = unitById(fromId);
-		for (; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
-			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
-			if (end <= fromId) continue;
-			if (base > toId) break;
-			if (!u.open && !u.warm) {
-				if (!ensureWarm(ui)) continue;
-			}
-			const int64_t lo = std::max(fromId, base);
-			const int64_t hi = std::min(toId, end - 1);
-			if (lo > hi) continue;
-			u.collectLaneIndex(strumlineCount, lane, index,
-				(size_t)(lo - base), (size_t)(hi - base), base, out);
-		}
-		outLen = (int64_t)out.size();
 	}
 
 	// Gameplay judgement: bits only. No note decode and no tree build —
@@ -3437,10 +3606,9 @@ public:
 			u.judge.init(0);
 			u.hit.init(0);
 			units.insert(units.begin(), std::move(u));
-			for (size_t& idx : lru) ++idx;
-			for (size_t& idx : warmLru) ++idx;
+			for (size_t& idx : hotLru) ++idx;
 			modifiedBits.insert(0, true);
-			++openCount;
+			++hotCount;
 			rebuildTotals();
 			lastUnit = 0;
 			ui = 0;
@@ -3450,7 +3618,11 @@ public:
 			ensureOpen(ui);
 			if (ui + 1 == units.size() && units[ui].live() != 0) {
 				const uint64_t maxPos = chart_keyOf(units[ui].note(units[ui].live() - 1));
-				if (pos > maxPos && pos - units[ui].startKey >= SHARD_TICKS()) {
+				if (pos > maxPos && pos >= units[ui].startKey
+					+ (uint64_t)std::llround(0.5 * std::ldexp(1.0, CHART_E))) {
+					// v8: >0.5 s beyond the shard anchor — new shard (the
+					// editor's bulk-append stream, still budget-capped by
+					// the save-time re-plan)
 					Unit nu;
 					nu.startKey = pos - (pos % SHARD_TICKS());
 					nu.baseId = units[ui].baseId + (int64_t)units[ui].size();
@@ -3461,7 +3633,7 @@ public:
 					nu.hit.init(0);
 					units.push_back(std::move(nu));
 					modifiedBits.insert(units.size() - 1, true);
-					++openCount;
+					++hotCount;
 					ui = units.size() - 1;
 					lastUnit = ui;
 					touch(ui);
@@ -3579,22 +3751,17 @@ public:
 		--totalNotes;
 		const bool gone = (u.live() == 0);
 		if (gone) {
-			for (size_t k = 0; k < lru.size(); ) {
-				if (lru[k] == ui) { lru.erase(lru.begin() + (long)k); continue; }
-				if (lru[k] > ui) --lru[k];
+			for (size_t k = 0; k < hotLru.size(); ) {
+				if (hotLru[k] == ui) { hotLru.erase(hotLru.begin() + (long)k); continue; }
+				if (hotLru[k] > ui) --hotLru[k];
 				++k;
 			}
-			for (size_t k = 0; k < warmLru.size(); ) {
-				if (warmLru[k] == ui) { warmLru.erase(warmLru.begin() + (long)k); continue; }
-				if (warmLru[k] > ui) --warmLru[k];
-				++k;
-			}
-			if (u.warm) { u.freeWarm(); --warmCount; }
+			if (u.warm || u.open) --hotCount;
 			u.freeBlock();
 			// F16: move-assign frees the buffers (see closeUnit).
 			u.judge = std::move(BitArray());
 			u.hit = std::move(BitArray());
-			if (u.open) { u.open = false; --openCount; }
+			if (u.open) { u.open = false; --hotCount; }
 			u.dirty = false;
 			units.erase(units.begin() + ui);
 			modifiedBits.erase(ui);
@@ -3611,11 +3778,11 @@ public:
 			Unit u;
 			u.startKey = s.startKey;
 			u.noteCount = s.noteCount;
-			u.baseId = base;
+			u.baseId = base;                 // == s.startNote for a fresh load
 			base += (int64_t)s.noteCount;
+			u.startNote = s.startNote;
 			u.image = std::move(s.image);
 			u.imageIsFvc5 = s.imageIsFvc5;
-			u.fromFile = s.fromFile;
 			u.segIndex = s.segIndex;
 			units.push_back(std::move(u));
 		}
@@ -3652,27 +3819,6 @@ public:
 		}
 	}
 
-	// FVC6 cold adoption: every unit references one independently
-	// compressed time shard in the loaded file. The parsed view is rebuilt
-	// over OUR buffer (the caller's P views the buffer being moved).
-	void adoptColdFvc6(std::vector<uint8_t>&& bytes, fvc6::ParsedFile& P, std::vector<Segment>&& segs) {
-		(void)P;
-		adoptSegments(std::move(segs));
-		fileBytes = std::move(bytes);
-		fvc6::ParsedFile fresh;
-		if (!fvc6::parseFile(fileBytes.data(), fileBytes.size(), fresh)) {
-			haveFile6 = false;
-			return;
-		}
-		fileParsed6 = std::move(fresh);
-		haveFile6 = true;
-		for (size_t ui = 0; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
-			if (!u.fromFile || u.segIndex >= fileParsed6.hdr.shardCount) continue;
-			u.startKey = chart_keyOfPos(fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits));
-		}
-	}
-
 	bool writeTo(const char* path) {
 		std::vector<uint8_t> out;
 		if (!snapshotTo(out)) return false;
@@ -3690,61 +3836,211 @@ public:
 	// images are irrelevant here — FVC5's file layout is global (one
 	// trained state, one dictionary), so every note is re-encoded
 	// whenever a save fires (the deferred writer does this off-thread).
+	// v7: adoption is a clean, whole-store API — public for tests/tooling.
+public:
+	void adoptSegmentsPublic(std::vector<Segment>&& segs) { adoptSegments(std::move(segs)); }
+
 	bool snapshotTo(std::vector<uint8_t>& out) {
-		// v4: the whole chart to a fresh FVC5 byte image. One serial
-		// training pass warms the codec models; per-segment images then
-		// encode on the thread pool. (The deferred writer runs this off
-		// the game thread; writeTo/save() just hand it the bytes.)
-		std::vector<ChartNote> exportBuf;
-		std::vector<ChartNote> all;
-		// First note of each unit inside `all` (SIZE_MAX: the unit
-		// contributes nothing). Used to re-key the units below.
-		std::vector<size_t> unitFirst(units.size(), SIZE_MAX);
-		{
-			for (size_t ui = 0; ui < units.size(); ++ui) {
-				Unit& u = units[ui];
-				const size_t before = all.size();
-				if (u.open && u.live() > 0) {
-					// v6: open AND warm units both read the leaves
-					u.quadExport(exportBuf);
-					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
+		// v7 STREAMING SAVE: three passes over the units (census -> grid
+		// gcd -> encode), ONE unit's notes in RAM at a time. The old save
+		// materialized the whole chart flat (24 GB at 1e9 notes); this
+		// holds a per-unit transient (~5.8 MB worst case), a ~4K-note
+		// encode window (~96 KB), and the compressed images (~0.02
+		// B/note). Units, ids and hot state are untouched by the save —
+		// the new file becomes the store only at the next load, exactly
+		// like v6. (The deferred writer runs this off the game thread.)
+		// ONE unit's notes in RAM at a time, both census and encode pull
+		// through this. Ascending per unit; units are in position order,
+		// so the pulled stream is globally ascending (the old flat `all`
+		// stream, never materialized).
+		std::vector<ChartNote> pullBuf;
+		auto pullUnit = [&](size_t ui, std::vector<ChartNote>& notes) -> bool {
+			Unit& u = units[ui];
+			notes.clear();
+			if ((u.open || u.warm) && u.live() > 0) {
+				u.quadExport(notes);   // the leaves ARE the export
+				return true;
+			}
+			if (u.imageIsFvc5 && haveFile) {
+				return fvc5_decodeSeg(fileParsed, u.segIndex, notes)
+					&& notes.size() == u.noteCount;
+			}
+			if (!u.image.empty() && u.noteCount > 0) {
+				// v8: columnar mirror first; CU24 legacy decodes flat
+				if (u.image.size() >= sizeof(ChartColumnsHeader)
+					&& std::memcmp(u.image.data(), "CU16", 4) == 0) {
+					NoteColumns cols;
+					if (!chart_decode_unit_columns(u.image.data(), u.image.size(), cols)
+						|| cols.size() != u.noteCount)
+						return false;
+					notes.resize(cols.size());
+					for (size_t i = 0; i < cols.size(); ++i)
+						notes[i] = cols.note(i);
+					return true;
 				}
-				else if (u.warm) {
-					u.quadExport(exportBuf);
-					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
+				return chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+					&& notes.size() == u.noteCount;
+			}
+			return true;   // empty unit contributes nothing
+		};
+		// PASS 1 — census: kinds table, duration dictionary frequencies,
+		// maxAbs, per-note dyadic scale need, total count.
+		std::unordered_map<uint64_t, uint32_t> kindFreq;
+		std::unordered_map<uint64_t, uint32_t> durFreq;
+		double maxAbs = 0.0;
+		int scaleNeed = 0;
+		uint64_t totalNotes = 0;
+		ChartNote firstNote{};
+		bool anyNote = false;
+		for (size_t ui = 0; ui < units.size(); ++ui) {
+			if (!pullUnit(ui, pullBuf)) return false;
+			for (const ChartNote& n : pullBuf) {
+				const double a = std::fabs(n.pos);
+				if (a > maxAbs) maxAbs = a;
+				if (n.pos != 0.0) {
+					int e;
+					std::frexp(n.pos, &e);
+					const int need = 53 - e;   // mantissa + implicit bit
+					if (need > scaleNeed) scaleNeed = need;
 				}
-				else if (u.imageIsFvc5 && haveFile) {
-					// v4.1: cold FVC5 unit — decode its segment on demand
-					std::vector<ChartNote> notes;
-					if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
-						|| notes.size() != u.noteCount) return false;
-					all.insert(all.end(), notes.begin(), notes.end());
-				}
-				else if (u.noteCount > 0) {
-					// closed FVC6 shard: decode its own image (loaded-file
-					// reference or owned post-edit image).
-					std::vector<ChartNote> notes;
-					if (!decodeUnitImage(ui, notes)) return false;
-					all.insert(all.end(), notes.begin(), notes.end());
-				}
-				if (all.size() != before) unitFirst[ui] = before;
+				++kindFreq[chart_kindOf(n)];
+				if (n.dur > 0.0) ++durFreq[fvc5_dbits(n.dur)];
+				if (!anyNote) { firstNote = n; anyNote = true; }
+				++totalNotes;
 			}
 		}
-		// FVC6: reset the router to its default domain, re-key every unit
-		// from its first note, and encode the whole chart as adaptive time
-		// shards. There is no global scale/dictionary/segment pass.
-		chart_router_reset();
+		if (!anyNote) { out.clear(); return true; }   // empty chart, empty file
+		// E — same rule as fvc5_pick_scale (need capped by 62-log2 maxAbs)
+		int E = scaleNeed;
+		{
+			double m = maxAbs > 0 ? maxAbs : 1.0;
+			int c = 0;
+			std::frexp(m, &c);
+			const int safe = 62 - c;
+			if (E > safe) E = safe;
+			if (E < 0) E = 0;
+		}
+		const double scaleE = std::ldexp(1.0, E);
+		// PASS 2 — grid gcd over consecutive k (carried ACROSS units, the
+		// same contiguous stream the old `all` walk saw)
+		uint64_t gridG = 0;
+		{
+			auto gcd = [](uint64_t a, uint64_t b) { while (b) { const uint64_t t = a % b; a = b; b = t; } return a; };
+			int64_t prev = 0;
+			bool first = true;
+			for (size_t ui = 0; ui < units.size(); ++ui) {
+				if (!pullUnit(ui, pullBuf)) return false;
+				for (const ChartNote& n : pullBuf) {
+					const int64_t k = fvc5_kof(n.pos, scaleE);
+					if (first) { prev = k; first = false; continue; }
+					const uint64_t d = (uint64_t)(k > prev ? k - prev : prev - k);
+					if (d) gridG = gridG ? gcd(gridG, d) : d;
+					prev = k;
+				}
+			}
+			if (gridG == 0) gridG = 1;
+		}
+		const int64_t gridR = fvc5_kof(firstNote.pos, scaleE) % (int64_t)gridG;
+		CHART_E = E;
+		CHART_GRID_G = gridG;
+		CHART_GRID_R = gridR;
+		// kinds table + duration dictionary (frequency-ordered, same
+		// rules as Fvc5File::buildDurDict)
+		std::vector<uint64_t> kinds;
+		kinds.reserve(kindFreq.size());
+		for (auto& kv : kindFreq) kinds.push_back(kv.first);
+		std::sort(kinds.begin(), kinds.end());
+		std::vector<std::pair<uint32_t, uint64_t>> dv;
+		dv.reserve(durFreq.size());
+		for (auto& kv : durFreq) dv.emplace_back(kv.second, kv.first);
+		std::sort(dv.begin(), dv.end(), [](const auto& a, const auto& b) {
+			if (a.first != b.first) return a.first > b.first;
+			return a.second < b.second;
+		});
+		std::vector<double> durDict;
+		durDict.reserve(std::min(dv.size(), (size_t)FVC5_DICT_MAX));
+		for (size_t i = 0; i < dv.size() && i < FVC5_DICT_MAX; ++i)
+			durDict.push_back(fvc5_dbits(dv[i].second));
+		Fvc5File::StreamEncoder enc;
+		enc.init(std::move(kinds), std::move(durDict), E, gridG, gridR);
+		// first router key of each unit in the NEW domain (UINT64_MAX:
+		// the unit contributes nothing) — captured during PASS 3
+		std::vector<uint64_t> unitFirst(units.size(), UINT64_MAX);
+		{
+			// PASS 3 — pull each unit's notes and pack SHARDS on the v8
+			// TIME-BASED rules: target span = budget / localDensity
+			// clamped to [0.0625, 0.5] s, hard 4096-note cap, >0.5 s
+			// gap splits. Notes leave a unit already ascending; the
+			// window absorbs cross-unit runs so shards may span unit
+			// boundaries exactly like the old whole-chart packer. The
+			// window is the ONLY note buffer; images accumulate
+			// compressed. Positions are compared in SECONDS — the rules
+			// hold at any router scale E.
+			std::vector<ChartNote> win;
+			bool winOpen = false;
+			uint64_t winNotes = 0;
+			double winMin = 0.0, winMax = 0.0;   // seconds
+			double targetSec = SHARD_SEC_MAX;   // until measured
+			auto flushWin = [&]() {
+				if (win.empty()) return;
+				radix_sort_notes_inplace(win.data(), win.size());
+				enc.encodeSegment(win.data(), win.size(),
+					fvc5_kof(win.front().pos, scaleE));
+				win.clear();
+				winOpen = false;
+				winNotes = 0;
+			};
+			auto pushNote = [&](const ChartNote& cn) {
+				if (!winOpen) {
+					winOpen = true;
+					winMin = winMax = cn.pos;
+					winNotes = 0;
+					targetSec = SHARD_SEC_MAX;
+				}
+				else {
+					const double fwdGap = cn.pos > winMax ? cn.pos - winMax : 0.0;
+					if (cn.pos < winMin) winMin = cn.pos;
+					if (cn.pos > winMax) winMax = cn.pos;
+					// adaptive target: the notes in hand estimate the
+					// local density; the floor keeps dense shards small,
+					// the ceiling keeps sparse shards from sprawling.
+					const double spanSec = winMax - winMin;
+					const double density = spanSec > 1e-9
+						? (double)(winNotes + 1) / spanSec
+						: (double)SHARD_DENSE_NPS * 4.0;
+					double target = SHARD_NOTE_BUDGET / (density > 1e-9 ? density : 1.0);
+					if (target < SHARD_SEC_MIN) target = SHARD_SEC_MIN;
+					if (target > SHARD_SEC_MAX) target = SHARD_SEC_MAX;
+					targetSec = target;
+					const bool gapped = fwdGap > SHARD_SEC_MAX;
+					const bool spanned = spanSec > targetSec;
+					if (gapped || spanned || winNotes >= SHARD_NOTE_BUDGET)
+						flushWin();
+				}
+				win.push_back(cn);
+				++winNotes;
+			};
+			for (size_t ui = 0; ui < units.size(); ++ui) {
+				if (!pullUnit(ui, pullBuf)) return false;
+				// first note of the unit (new-domain key) for the re-key
+				if (!pullBuf.empty() && unitFirst[ui] == UINT64_MAX)
+					unitFirst[ui] = chart_keyOf(pullBuf.front());
+				for (const ChartNote& n : pullBuf) pushNote(n);
+			}
+			flushWin();   // final shard
+		}
+		// Re-key the live units into the NEW domain (CHART_E/G/R describe
+		// the file just written): a position query must land on the right
+		// shard after the save, exactly as the next load's directory will.
+		// Keys stay monotonic: chart_keyOf is monotone in position and the
+		// units are in position order.
 		for (size_t ui = 0; ui < units.size(); ++ui) {
-			if (unitFirst[ui] == SIZE_MAX) continue;
-			units[ui].startKey = chart_keyOf(all[unitFirst[ui]]);
+			if (unitFirst[ui] == UINT64_MAX) continue;
+			units[ui].startKey = unitFirst[ui];
 		}
 		lastUnit = 0;
-		if (!std::is_sorted(all.begin(), all.end(),
-			[](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; })) {
-			std::stable_sort(all.begin(), all.end(),
-				[](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
-		}
-		return fvc6::encodeFile(all.data(), all.size(), out, chart_threads());
+		out = enc.finish();
+		return true;
 	}
 
 	bool isSorted() const {
@@ -3764,20 +4060,19 @@ public:
 	bool shardIsOpen(size_t si) const { return units.at(si).open; }
 	size_t blobBytes(size_t si) const {
 		const Unit& u = units.at(si);
-		if (u.fromFile && haveFile6 && u.segIndex < fileParsed6.hdr.shardCount)
-			return fileParsed6.dir[u.segIndex].compressedBytes;
 		return u.dirty ? 0 : u.image.size();
 	}
 	uint64_t blobNoteCount(size_t si) const {
 		const Unit& u = units.at(si);
-		if (u.fromFile && haveFile6) return u.noteCount;
 		return (u.dirty || u.image.empty()) ? 0 : u.noteCount;
 	}
 	void forceCloseShard(size_t si) { closeUnit(units.at(si)); }
 	void forceCloseAll() { closeAll(); }
-	size_t openShardCountPublic() const { return openCount; }
+	size_t openShardCountPublic() const { return hotCount; }
 	bool modifiedBit(size_t si) const { return modifiedBits.get(si); }
 	size_t segmentCount() const { return units.size(); }
+	// v7 test hook: the id of shard si's first note (the startNote list).
+	int64_t testShardBase(size_t si) const { return units.at(si).baseId; }
 	void testMarkModified(size_t si) {
 		ensureOpen(si);
 		units[si].dirty = true;
@@ -3786,6 +4081,8 @@ public:
 
 	// debug/test introspection for the warm/cold state
 	struct WarmInfo { bool haveFile; size_t units, warm, open; size_t u0Count; bool u0Warm, u0IsFvc5; size_t u0ImageBytes; };
+	// v7: warm/open here report the single hot set — `warm` = hot units
+	// that are NOT open, `open` = hot units that are. Total hot = both.
 	// v4.2 benchmark probe: raw tree timings on the REAL Unit.
 	bool testProbeTree(size_t ui, size_t& live, double& buildMs,
 		double& exportMs, double& insMs, double& eraMs) {
@@ -3816,8 +4113,16 @@ public:
 		WarmInfo w{};
 		w.haveFile = haveFile;
 		w.units = units.size();
-		w.warm = warmCount;
-		w.open = openCount;
+		{   // v7: one hot set — warm = hot-but-not-open, open = hot+open
+			size_t warm = 0, open = 0;
+			for (const Unit& u : units) {
+				if (u.open) ++open;
+				else if (u.warm) ++warm;
+			}
+			w.warm = warm;
+			w.open = open;
+			(void)hotCount;
+		}
 		if (!units.empty()) {
 			w.u0Count = units[0].noteCount;
 			w.u0Warm = units[0].warm;
@@ -3840,9 +4145,6 @@ public:
 			if (u.size() == 0) continue;
 			double p = 0.0;
 			if (u.open) p = u.note(0).pos;
-			else if (u.fromFile && haveFile6 && u.segIndex < fileParsed6.hdr.shardCount) {
-				p = fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits);
-			}
 			else if (u.imageIsFvc5 && haveFile) {
 				// Cheap first-note read: no full segment decode (the path
 				// adoptCold uses to re-key after a load).
@@ -4442,7 +4744,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 				if (cn.pos != 0.0) {
 					int e;
 					std::frexp(cn.pos, &e);
-					const int exactNeed = 52 - e;
+					const int exactNeed = 53 - e;   // mantissa + implicit bit
 					if (exactNeed > c->scaleNeed) c->scaleNeed = exactNeed;
 				}
 			}
@@ -4542,69 +4844,63 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 				gridR = fvc5_kof(gp.firstPos, std::ldexp(1.0, E)) % (int64_t)gridG;
 		}
 
-		// ---- PASS 3: stream-encode segment by segment ----
-		// The window buffers ONE planner segment (shard-span buckets; the
-		// same close rules as chart_plan_segments), sorts it with the same
-		// radix the old whole-chart path used, hands it to the streaming
-		// encoder, and drops it. Peak RAM = one window (~240K notes worst
-		// case, 5.8 MB flat) + the compressed images (~0.02 B/note).
+		// ---- PASS 3: stream-encode SHARD by SHARD (v7) ----
+		// The window buffers ONE shard (note budget / span cap / gap rules
+		// — the same rules snapshotTo packs with), sorts it with the same
+		// radix the whole-chart path used, hands it to the streaming
+		// encoder, and drops it. Peak RAM = one ~4K-note shard (~96 KB
+		// flat) + the compressed images (~0.02 B/note).
 		struct StreamWindow {
 			PassCtx ctx;
-			std::vector<ChartNote>* all = nullptr;
-			uint64_t span = 1;
+			Fvc5File::StreamEncoder* enc = nullptr;
 			double scale = 1.0;
-			std::vector<ChartNote> notes;      // the ONE resident segment
-			uint64_t winBase = UINT64_MAX;     // LOWEST bucket in the window
-			uint64_t minBase = 0, maxBase = 0; // window edges (order-robust)
-			size_t shards = 0;                 // span-buckets covered
+			std::vector<ChartNote> notes;      // the resident buffer
 			uint64_t winNotes = 0;
 
+			// flush: sort the absorbed notes, then emit them as 0.5s/
+			// target-sized POSITION-DISJOINT pieces. Every piece is a
+			// contiguous run of the sorted list, so no two pieces share
+			// the timeline — routing (findUnitByPos) stays exact whatever
+			// order the JSON arrived in.
 			void flush() {
 				if (notes.empty()) return;
 				radix_sort_notes_inplace(notes.data(), notes.size());
-				all->insert(all->end(), notes.begin(), notes.end());
+				const size_t n = notes.size();
+				// local density over the whole window picks the target
+				// span (the same rule PASS 3 applies live)
+				const double spanSec = n ? notes[n - 1].pos - notes[0].pos : 0.0;
+				double target = ShardedNoteStore::SHARD_SEC_MAX;
+				if (spanSec > 1e-9) {
+					const double density = (double)n / spanSec;
+					target = ShardedNoteStore::SHARD_NOTE_BUDGET / density;
+					if (target < ShardedNoteStore::SHARD_SEC_MIN) target = ShardedNoteStore::SHARD_SEC_MIN;
+					if (target > ShardedNoteStore::SHARD_SEC_MAX) target = ShardedNoteStore::SHARD_SEC_MAX;
+				}
+				size_t beg = 0;
+				while (beg < n) {
+					size_t end = beg + 1;
+					while (end < n) {
+						if (notes[end].pos - notes[beg].pos > target) break;
+						if (end - beg >= ShardedNoteStore::SHARD_NOTE_BUDGET) break;
+						++end;
+					}
+					enc->encodeSegment(notes.data() + beg, end - beg,
+						fvc5_kof(notes[beg].pos, scale));
+					beg = end;
+				}
 				notes.clear();
-				winBase = UINT64_MAX;
-				minBase = maxBase = 0;
-				shards = 0;
 				winNotes = 0;
 			}
 			void add(const ChartNote& cn) {
 				notes.push_back(cn);
 				++winNotes;
-				const uint64_t k = chart_keyOf(cn);
-				const uint64_t base = k - (k % span);
-				if (winBase == UINT64_MAX) {
-					winBase = base;
-					minBase = base;
-					maxBase = base;
-					shards = 1;
-					return;
-				}
-				if (base < minBase) minBase = base;
-				if (base > maxBase) maxBase = base;
-				// span-buckets covered so far (by window edges)
-				shards = (size_t)((maxBase - minBase) / span) + 1;
-				// close ONLY on a FORWARD gap (planner "gapped" rule): the
-				// new bucket is > maxShards spans above the window top.
-				// Backward arrivals (shuffled JSON order) are absorbed —
-				// the flush sort and the finish sort keep every image and
-				// the directory exact.
-				const size_t minShards = ShardedNoteStore::SEGMENT_MIN_SHARDS;
-				const size_t maxShards = ShardedNoteStore::SEGMENT_MAX_SHARDS;
-				const uint32_t budget = ShardedNoteStore::SEGMENT_NOTE_BUDGET;
-				const uint64_t fwdOff = base > maxBase ? base - maxBase : 0;
-				const bool gapped = (fwdOff / span) > (uint64_t)maxShards;
-				if (gapped || shards >= maxShards
-					|| (shards >= minShards && winNotes >= budget)) {
-					flush();
-					winBase = base;
-					minBase = maxBase = base;
-					shards = 1;
-				}
-				else {
-					winBase = minBase;   // directory anchor = lowest bucket
-				}
+				// ABSORB only: shuffled arrivals (overlapping Psych
+				// sections, VSlice difficulties re-walking the timeline)
+				// must never close a window mid-region — the flush split
+				// applies the sizing rules on the sorted notes instead.
+				// the absorb cap (64K notes) bounds RAM; the flush split
+				// keeps shards position-disjoint (shuffle-safe)
+				if (winNotes >= 64 * 1024) flush();
 			}
 			static void note(void* ud, double t, int lane, double sus, bool mustHit) {
 				StreamWindow* w = (StreamWindow*)ud;
@@ -4620,29 +4916,20 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 		};
 		Fvc5File::StreamEncoder enc;
 		enc.init(std::move(kinds), std::move(durDict), E, gridG, gridR);
-		std::vector<ChartNote> collected;
 		{
 			StreamWindow win;
 			win.ctx.self = this;
 			win.ctx.totalColumns = totalColumns;
 			win.ctx.isVSlice = isVSlice;
 			win.ctx.isPsychV1 = isPsychV1;
-			win.all = &collected;
-			win.span = chart_shardSpan();
+			win.enc = &enc;
+			// v8: no key span — the window rules are seconds-based
 			win.scale = std::ldexp(1.0, E);
 			JsonNoteWalk w = makeWalk(&win, &StreamWindow::note, isPsych);
 			runSax(w);
 			win.flush();   // final segment
 		}
-		std::stable_sort(collected.begin(), collected.end(),
-			[](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
-		chart_router_reset();
-		std::vector<uint8_t> file;
-		if (!fvc6::encodeFile(collected.data(), collected.size(), file, chart_threads())) {
-			out.close();
-			std::remove(fvcPath.c_str());
-			return;
-		}
+		const std::vector<uint8_t> file = enc.finish();
 		out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
 		out.close();
 
@@ -4683,30 +4970,6 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			in.seekg(0, std::ios::beg);
 		}
 
-		// ---- FVC6: adaptive time shards, SOA planes ----
-		if (std::memcmp(magic, "FVC6", 4) == 0) {
-			std::vector<uint8_t> fileBytes((size_t)fileSize);
-			in.read(reinterpret_cast<char*>(fileBytes.data()), fileSize);
-			if (in.gcount() != fileSize) return false;
-			in.close();
-			fvc6::ParsedFile P;
-			if (!fvc6::parseFile(fileBytes.data(), fileBytes.size(), P)) return false;
-			chart_router_reset();
-			std::vector<ShardedNoteStore::Segment> loadedSegments;
-			loadedSegments.reserve(P.hdr.shardCount);
-			for (uint32_t i = 0; i < P.hdr.shardCount; ++i) {
-				ShardedNoteStore::Segment seg;
-				seg.startKey = chart_keyOfPos(fvc6::doubleOf(P.dir[i].firstPosBits));
-				seg.noteCount = P.dir[i].noteCount;
-				seg.fromFile = true;
-				seg.segIndex = i;
-				loadedSegments.push_back(std::move(seg));
-			}
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
-			store.adoptColdFvc6(std::move(fileBytes), P, std::move(loadedSegments));
-			return true;
-		}
-
 		// ---- FVC5 (v4 era): 24-byte records, trained-state codec ----
 		if (std::memcmp(magic, "FVC5", 4) == 0) {
 			std::vector<uint8_t> fileBytes((size_t)fileSize);
@@ -4733,8 +4996,9 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 					ShardedNoteStore::Segment seg;
 					seg.startKey = (uint64_t)(d.startK * (int64_t)P.gridG + P.gridR);
 					seg.noteCount = d.notes;
+					seg.startNote = d.startNote;   // v7 routing list
 					seg.image.assign(ip, ip + d.bytes);
-					seg.imageIsFvc5 = true;   // v4.1: raw segment image
+					seg.imageIsFvc5 = true;   // raw shard image (v7: shard=segment)
 					seg.segIndex = (uint32_t)(&d - P.dir.data());
 					loadedSegments.push_back(std::move(seg));
 					ip += d.bytes;
@@ -4826,8 +5090,7 @@ public:
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
 					char magic[4] = { 0, 0, 0, 0 };
 					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4)
-						fvcIsCurrent = (std::memcmp(magic, "FVC5", 4) == 0)
-							|| (std::memcmp(magic, "FVC6", 4) == 0);
+						fvcIsCurrent = (std::memcmp(magic, "FVC5", 4) == 0);
 					fvcHead.close();
 				}
 				if (fvcIsCurrent) {
@@ -5006,8 +5269,26 @@ public:
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0 || lane < 0 || index < 0) return 0;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
-		store.collectRangeMatches(strumlineCount, lane, index, fromIndex, toIndex,
-			rangeBlock, rangeBlockLength);
+		if (fromIndex < 0) fromIndex = 0;
+		if (toIndex >= len) toIndex = len - 1;
+		for (int64_t i = fromIndex; i <= toIndex; ++i) {
+			const uint64_t kind = store.getNote_kind(i);
+			uint32_t effLane = (uint32_t)(kind & 0xFFu);
+			if (strumlineCount <= 1) {
+				effLane = 0;
+			} else if ((int32_t)effLane >= strumlineCount) {
+				effLane = (uint32_t)(strumlineCount - 1);
+			}
+			if ((int32_t)effLane == lane && (int32_t)(kind >> 32) == index) {
+				if ((size_t)rangeBlockLength >= rangeBlock.size()) {
+					// Geometric growth of the persistent block — the common
+					// dense-spam group reuses yesterday's capacity untouched.
+					size_t newCap = rangeBlock.size() > 0 ? rangeBlock.size() * 2 : 16;
+					rangeBlock.resize(newCap);
+				}
+				rangeBlock[(size_t)rangeBlockLength++] = i;
+			}
+		}
 		return rangeBlockLength;
 	}
 
