@@ -58,7 +58,6 @@ class NoteSpawner {
 	var skipCmd = new MetaNoteCmd();
 	var ghostHeadPos:Array<Float> = [];
 	var ghostHeadType:Array<Int> = [];
-	var ghostHeadIndex:Array<Int> = [];
 	var ghostHeadDur:Array<Float> = [];
 
 	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
@@ -152,13 +151,11 @@ class NoteSpawner {
 		while (ghostHeadPos.length < lanes) {
 			ghostHeadPos.push(-1e9);
 			ghostHeadType.push(-1);
-			ghostHeadIndex.push(-1);
 			ghostHeadDur.push(-1);
 		}
 		for (l in 0...lanes) {
 			ghostHeadPos[l] = -1e9;
 			ghostHeadType[l] = -1;
-			ghostHeadIndex[l] = -1;
 			ghostHeadDur[l] = -1;
 		}
 
@@ -212,7 +209,7 @@ class NoteSpawner {
 			var hp = ghostHeadPos[lane];
 			if (cmd.position > hp
 				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
-				&& cmd.type == ghostHeadType[lane] && cmd.index == ghostHeadIndex[lane] && cmd.duration == ghostHeadDur[lane]) {
+				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
 				// Same lane/type/duration and within 0.1 ms of the head:
 				// render on the head's row. Do NOT move the head, or the
 				// rest of the chain drifts off the head row.
@@ -220,7 +217,6 @@ class NoteSpawner {
 			} else {
 				ghostHeadPos[lane] = cmd.position;
 				ghostHeadType[lane] = cmd.type;
-				ghostHeadIndex[lane] = cmd.index;
 				ghostHeadDur[lane] = cmd.duration;
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
