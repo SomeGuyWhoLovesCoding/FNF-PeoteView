@@ -53,9 +53,6 @@ class NoteSpawner {
 	// One ghost head per lane, reset each frame. A separate cmd for the
 	// cull probes so they do not allocate a MetaNote per note.
 	var cullCmd = new MetaNoteCmd();
-	// Separate record for the AO skipper's forward reads, so a skip probe
-	// never overwrites the note being drawn.
-	var skipCmd = new MetaNoteCmd();
 	var ghostHeadPos:Array<Float> = [];
 	var ghostHeadType:Array<Int> = [];
 	var ghostHeadDur:Array<Float> = [];
@@ -65,13 +62,6 @@ class NoteSpawner {
 	// their sprites. Every note still draws and judges on its own index;
 	// same-position notes (a stack or chord) are never dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
-
-	// AO skipper window (0.05 ms, seconds). One note is drawn per group:
-	// a native binary search finds the end of the window, the notes in it
-	// that share lane/type/duration are counted, and that count rides on
-	// the drawn note as its overlap value. So a 0.05 ms burst of a thousand
-	// notes costs ONE draw instead of a thousand.
-	static var AO_SKIP_SECONDS:Float = 0.00005;
 
 	// Index distance above which an editor position move is a JUMP, not a
 	// scroll. Below it the incremental cull walk is the cheaper path;
@@ -180,32 +170,6 @@ class NoteSpawner {
 				lane = 0;
 			else if (lane >= lanes)
 				lane = lanes - 1;
-
-			// === AO SKIPPER (0.05 ms, one binary search per group) ===
-			// The binary search gives the end of the time window; the short
-			// forward walk only checks that the notes in it are the SAME
-			// visible note (same lane, type and duration). Every match is
-			// skipped: it is not drawn and not judged on its own. The head
-			// ships the group size as overlapCount, and the render turns
-			// that into the sprite's addedAlpha.
-			var headIndex = i;
-			var overlap = 1;
-			var limit = cmd.position + AO_SKIP_SECONDS;
-			var hi = File.upperBoundPos(limit); // first index ABOVE the window
-			if (hi > top)
-				hi = top;
-			var m = Int64.add(i, 1);
-			while (m < hi) {
-				File.readCmd(m, skipCmd);
-				if (skipCmd.position > limit)
-					break;
-				if (skipCmd.lane != cmd.lane || skipCmd.type != cmd.type || skipCmd.duration != cmd.duration)
-					break;
-				overlap++;
-				m = Int64.add(m, 1);
-			}
-			cmd.overlapCount = overlap;
-
 			var hp = ghostHeadPos[lane];
 			if (cmd.position > hp
 				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
@@ -220,9 +184,8 @@ class NoteSpawner {
 				ghostHeadDur[lane] = cmd.duration;
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
-			// Draw the head only; m is where the skipped group ended.
-			parent.drawNote(pos, cmd, diff, headIndex);
-			i = m;
+			parent.drawNote(pos, cmd, diff, i);
+			++i;
 		}
 
 	}
