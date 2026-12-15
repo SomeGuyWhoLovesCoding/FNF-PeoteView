@@ -53,11 +53,11 @@ int main() {
 	CHECK(pf.hdr.noteCount == (uint64_t)n);
 	CHECK(pf.hdr.ver == fvc6::kFileVersion);
 	CHECK(pf.hdr.shardCount > 0);
-	CHECK(!pf.seekShards.empty());
+	CHECK(!pf.seekOffsets.empty());
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		CHECK(pf.dir[i].shardUnits >= fvc6::kShardUnitsMin);
-		CHECK(pf.dir[i].shardUnits <= fvc6::kShardUnitsMax);
-		CHECK(fvc6::shardSecondsOf(pf.dir[i]) <= 2.0);
+		CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
+		CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
 	}
 
 	// Reload the generated .fvc directly.
@@ -119,7 +119,7 @@ int main() {
 		CHECK(readFile((dir / "custom.fvc").string(), customBytes));
 		fvc6::ParsedFile cpf;
 		CHECK(fvc6::parseFile(customBytes.data(), customBytes.size(), cpf));
-		CHECK(!cpf.seekShards.empty());
+		CHECK(!cpf.seekOffsets.empty());
 		CHECK(cpf.hdr.shardCount >= 2);
 	}
 	fs::remove_all(dir, ec);

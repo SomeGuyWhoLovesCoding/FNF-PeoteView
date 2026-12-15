@@ -1,28 +1,26 @@
-// FVC6 — the time-sharded, structure-of-arrays chart format.
+// FVC6 — constant 1-second sharded, structure-of-arrays chart format.
 //
-// One shard is one independently compressed time slice. A shard spans
-// between 1/16 s (0.0625 s) and 2 s; the encoder picks the longest span
-// that keeps the shard at or below kTargetShardNotes, so a sparse chart
-// gets 2 s shards and a dense chart gets shorter ones. There is no
-// segment layer: the shard IS the compression unit.
+// One shard is one literal 1-second bucket: shard b holds every note with
+// floor(pos) == b. There is no adaptive sizing and no segment layer.
 //
 // Every shard stores the note fields in SEPARATE planes:
 //   position | duration | index | type | lane
 // The index plane keeps the full 32-bit column value, so splitting it
 // out does not change the meaning of the index (ambient note occlusion
 // can compare the index plane directly). Constant fields are folded into
-// the shard header, and each plane picks palette / fixed-width / verbatim
-// encoding independently. A whole-shard raw fallback keeps the format
-// from ever being larger than 24 bytes per note.
+// compact record metadata, and each plane picks palette / fixed-width /
+// verbatim encoding independently. A whole-shard raw fallback keeps the
+// format from ever being larger than 24 bytes per note.
 //
 // File layout (little-endian):
-//   [FileHeader 64][DirEntry...][file seek table][shard blobs...]
-// The file seek table is one uint32 shard index per 1 s bucket. A v4
-// shard payload is [seek table][meta][pos][dur][idx][lane][type]; the
-// per-shard seek table has one checkpoint every kSeekStride notes so a
-// reader can decode any note range without decoding the whole shard.
-// The directory carries first/last positions for O(log S) routing without
-// touching a shard payload.
+//   [FileHeader 64][seek table][global duration dictionary][shard records...]
+// The seek table has one uint32 per 1-second bucket from the first note's
+// second: the LITERAL absolute file byte offset of that bucket's shard
+// record (0 = empty second). Each shard record embeds its own metadata, so
+// a reader can look up the literal offset and decode the record directly
+// from the file bytes with no directory scan and no per-shard checkpoints.
+// The tiny global duration dictionary ("FGD1" block) de-duplicates common
+// sustain values across all 1-second shards.
 //
 // SPDX-License-Identifier: MIT
 #ifndef FVC6_H
@@ -61,15 +59,16 @@ namespace fvc6 {
 // ============================================================
 // Limits
 // ============================================================
-static constexpr uint32_t kMaxShardNotes = 65535;      // uint16 header count
-static constexpr uint32_t kTargetShardNotes = 4096;    // adaptive target
-static constexpr uint32_t kShardUnitsMin = 1;          // 1/16 s
-static constexpr uint32_t kShardUnitsMax = 32;         // 32/16 s = 2 s
+static constexpr uint32_t kMaxShardNotes = 65535;      // standalone uint16 count
+static constexpr uint32_t kMaxFileShardNotes = 1u << 24; // 1 s file shard limit
+static constexpr uint32_t kShardUnits = 16;            // literally 1 s per shard
+static constexpr uint32_t kShardUnitsMin = kShardUnits;
+static constexpr uint32_t kShardUnitsMax = kShardUnits;
 static constexpr double   kShardUnitSeconds = 0.0625;  // one 1/16 s unit
-static constexpr uint32_t kSeekStride = 64;            // notes per shard checkpoint
-static constexpr double   kSeekIntervalSeconds = 1.0;  // file seek bucket width
-static constexpr uint16_t kFileVersion = 4;            // v4: seek tables
-static constexpr uint16_t kLegacyFileVersion = 3;
+static constexpr double   kShardSeconds = 1.0;         // constant shard width
+static constexpr double   kSeekIntervalSeconds = 1.0;  // seek bucket width
+static constexpr uint16_t kFileVersion = 5;            // v5: literal offsets, 1 s shards
+static constexpr double   kMaxSeekSecond = 9007199254740992.0; // 2^53
 static constexpr uint32_t kShardNotes = 32768;         // Store runtime split
 static constexpr uint32_t kShardMinNotes = 8192;       // Store merge floor
 static constexpr uint32_t kBlockShards = 256;          // Store block size
@@ -101,6 +100,13 @@ static inline Note makeNote(double pos, double dur, uint32_t idx, uint32_t type,
 }
 static inline uint64_t bitsOf(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
 static inline double doubleOf(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+static inline bool secondOfPos(double pos, int64_t& second) {
+	if (!std::isfinite(pos)) return false;
+	const double f = std::floor(pos);
+	if (f < -kMaxSeekSecond || f > kMaxSeekSecond) return false;
+	second = (int64_t)f;
+	return true;
+}
 static inline uint32_t clampLaneOf(uint32_t lane, uint32_t laneCount) {
 	if (laneCount == 0) return lane;
 	return lane >= laneCount ? laneCount - 1 : lane;
@@ -123,6 +129,19 @@ static inline uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 0xcbf29ce4
 static inline uint32_t fnv1a32(const uint8_t* p, size_t n) {
 	const uint64_t h = fnv1a(p, n);
 	return (uint32_t)(h ^ (h >> 32));
+}
+
+// CRC-16/CCITT-FALSE: detects every single-byte corruption burst (<=16 bits).
+static inline uint16_t crc16Update(uint16_t crc, const uint8_t* p, size_t n) {
+	for (size_t i = 0; i < n; ++i) {
+		crc ^= (uint16_t)p[i] << 8;
+		for (int b = 0; b < 8; ++b)
+			crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+	}
+	return crc;
+}
+static inline uint16_t crc16ccitt(const uint8_t* p, size_t n) {
+	return crc16Update(0xFFFFu, p, n);
 }
 
 static inline int ceilLog2(uint32_t v);
@@ -228,37 +247,41 @@ public:
 #pragma pack(push, 1)
 struct FileHeader {
 	char     magic[4];        // "FVC6"
-	uint16_t ver;             // 3 legacy / 4 with seek tables
+	uint16_t ver;             // 5: literal seek offsets + constant 1 s shards
 	uint16_t headerBytes;     // 64
 	uint32_t shardCount;
 	uint32_t flags;
 	uint64_t noteCount;
-	uint64_t dirOffset;       // 64
-	uint64_t dataOffset;
+	uint64_t dirOffset;       // 64 = offset of the literal seek table
+	uint64_t dataOffset;      // end of seek table (start of metadata block)
 	uint64_t fileBytes;
 	uint64_t bodyHash;
-	uint64_t reserved;
+	uint64_t reserved;        // v5: first seek-table second as signed int64 bits
 };
 static_assert(sizeof(FileHeader) == 64, "FVC6 file header is 64 bytes");
 
-// In-memory directory entry. The on-disk directory is varint-packed; this
-// struct is the parsed form used by the core and by tests.
+// In-memory view of one shard record. The record's compact metadata is
+// embedded in the file at dataOffset; this struct is the parsed form used
+// by the core and by tests. firstPosBits is the 1-second bucket base (the
+// position decoder's base) — not necessarily the first note's position.
 struct DirEntry {
-	uint64_t firstPosBits;    // f64 bits, routing key AND position base
-	uint64_t dataOffset;      // absolute payload offset
-	uint32_t compressedBytes; // payload bytes (no per-shard header)
+	uint64_t firstPosBits;    // f64 bits of the 1 s bucket base
+	uint64_t dataOffset;      // absolute file offset of the shard record
+	uint32_t compressedBytes; // total record bytes (header + body)
 	uint32_t noteCount;
 	int16_t  scaleExp;
-	uint8_t  shardUnits;      // 1..32, each unit is 1/16 s
+	uint8_t  shardUnits;      // always kShardUnits (16 units = 1 s)
 	uint8_t  constMask;       // bit0 idx, bit1 type, bit2 lane, bit3 dur
 	uint8_t  flags;           // kFlag*
-	uint32_t seekBytes;       // v4: checkpoint table prefix of the payload
 	uint32_t posBytes;
 	uint32_t durBytes;
 	uint32_t idxBytes;
 	uint32_t laneBytes;
 	uint32_t typeBytes;
 	uint32_t payloadHash;
+	// RAM-only view of the file-level duration dictionary (positive double bits).
+	const uint64_t* globalDurBits = nullptr;
+	uint32_t globalDurCount = 0;
 };
 
 struct ShardHeader {
@@ -301,24 +324,34 @@ struct ParsedFile {
 	FileHeader hdr{};
 	std::vector<DirEntry> dirOwned;
 	const DirEntry* dir = nullptr;
-	std::vector<uint64_t> offsets;   // absolute shard offsets, same order as dir
-	std::vector<uint32_t> seekShards; // file seek table: shard per 1 s bucket
+	std::vector<uint64_t> offsets;    // absolute shard record offsets, same order as dir
+	std::vector<uint32_t> seekOffsets; // literal absolute file offset per 1 s bucket (0 = empty)
+	std::vector<uint64_t> globalDurBits; // file-level positive-duration dictionary
+	int64_t seekBaseSecond = 0;       // bucket of seekOffsets[0]
 	bool ok = false;
 	uint64_t shardOffset(uint32_t i) const { return offsets[i]; }
-	// First shard whose position range can contain `pos` (or the last shard
-	// when `pos` is beyond the chart). Uses the file seek table when present:
-	// O(1) bucket lookup plus at most a couple of refinement steps.
+
+	// Literal file byte offset of the shard record for pos's 1-second bucket.
+	uint32_t seekOffsetForPosition(double pos) const {
+		if (seekOffsets.empty()) return 0;
+		int64_t sec = 0;
+		if (!secondOfPos(pos, sec)) return 0;
+		if (sec < seekBaseSecond) return 0;
+		const uint64_t b = (uint64_t)(sec - seekBaseSecond);
+		if (b >= seekOffsets.size()) return 0;
+		return seekOffsets[(size_t)b];
+	}
+
+	// Shard index for routing. A non-empty 1 s bucket is resolved through
+	// the literal seek offset (then matched against the parsed offsets);
+	// empty gaps and out-of-range positions fall back to binary search.
 	uint32_t shardForPosition(double pos) const {
 		if (hdr.shardCount == 0) return 0;
-		uint32_t s = 0;
-		if (!seekShards.empty()) {
-			uint64_t b = 0;
-			if (pos > 0.0) b = (uint64_t)std::floor(pos / kSeekIntervalSeconds);
-			if (b >= seekShards.size()) b = (uint64_t)seekShards.size() - 1;
-			s = seekShards[(size_t)b];
-			if (s >= hdr.shardCount) s = hdr.shardCount - 1;
-			while (s + 1 < hdr.shardCount && doubleOf(dir[s + 1].firstPosBits) <= pos) ++s;
-			return s;
+		const uint32_t literal = seekOffsetForPosition(pos);
+		if (literal != 0) {
+			auto it = std::lower_bound(offsets.begin(), offsets.end(), (uint64_t)literal);
+			if (it != offsets.end() && *it == literal)
+				return (uint32_t)(it - offsets.begin());
 		}
 		uint32_t lo = 0, hi = hdr.shardCount;
 		while (lo < hi) {
@@ -355,119 +388,207 @@ static inline size_t constMetaBytes(uint8_t mask) {
 		+ (mask & 4u ? 1u : 0u) + (mask & 8u ? 8u : 0u);
 }
 
+static inline uint32_t readLE32(const uint8_t* p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint16_t readLE16(const uint8_t* p) {
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+struct FileShardMeta {
+	uint32_t posBytes = 0, durBytes = 0, idxBytes = 0, laneBytes = 0, typeBytes = 0;
+	uint32_t recordBytes = 0;
+	uint32_t payloadHash = 0;
+	int16_t scaleExp = 0;
+	uint8_t flags = 0;
+	uint8_t constMask = 0;
+};
+
+struct ParsedFileShardRecord {
+	FileShardMeta meta;
+	uint32_t noteCount = 0;
+	const uint8_t* body = nullptr;
+	uint32_t bodyBytes = 0;
+};
+
+// Self-contained shard record layout (file v5):
+//   u8 kind = constMask | (flags << 4)
+//   u8 scaleExp
+//   varint noteCount
+//   non-raw only: varint sizes for pos, and for each non-constant plane
+//   u16 payloadCRC (CRC-16/CCITT over header prefix + body)
+//   body: [const meta bytes][planes...]  (raw = noteCount * 24 bytes)
+// Global duration dictionary block (after the seek table, before shard
+// records): "FGD1" + varint count + count * 8-byte double bits (ascending)
+// + u16 CRC-16 of all preceding block bytes.
+static inline bool parseGlobalDurBlock(const uint8_t* data, size_t size, const FileHeader& h,
+		std::vector<uint64_t>& out, uint64_t& blockBytes) {
+	out.clear();
+	blockBytes = 0;
+	if (!data || h.dataOffset > size || (uint64_t)h.dataOffset + 6 > size) return false;
+	const uint8_t* const base = data + (size_t)h.dataOffset;
+	const uint8_t* p = base;
+	const uint8_t* const end = data + size;
+	if (std::memcmp(p, "FGD1", 4) != 0) return false;
+	p += 4;
+	uint64_t count = 0;
+	if (!getVar(p, end, count) || count > 0xFFFFFFFFull) return false;
+	if (count > (uint64_t)(end - p) / sizeof(uint64_t)) return false;
+	if ((uint64_t)(end - p) < count * sizeof(uint64_t) + 2u) return false;
+	out.resize((size_t)count);
+	for (size_t i = 0; i < (size_t)count; ++i) {
+		uint64_t bits = 0;
+		std::memcpy(&bits, p + i * 8u, 8);
+		const double d = doubleOf(bits);
+		if (!std::isfinite(d) || !(d > 0.0)) return false;
+		if (i && bits <= out[i - 1]) return false;
+		out[i] = bits;
+	}
+	const uint8_t* const crcAt = p + (size_t)count * 8u;
+	const uint16_t stored = readLE16(crcAt);
+	const uint16_t calc = crc16Update(0xFFFFu, base, (size_t)(crcAt - base));
+	if (stored != calc) return false;
+	blockBytes = (uint64_t)(crcAt - base) + 2u;
+	return true;
+}
+
+static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, ParsedFileShardRecord& out) {
+	out = ParsedFileShardRecord();
+	if (!rec || avail < 2) return false;
+	const uint8_t* p = rec;
+	const uint8_t* const end = rec + avail;
+	const uint8_t kind = *p++;
+	const uint8_t scale = *p++;
+	out.meta.constMask = (uint8_t)(kind & 0x0Fu);
+	out.meta.flags = (uint8_t)((kind >> 4) & 0x0Fu);
+	if (out.meta.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	uint64_t nc = 0;
+	if (!getVar(p, end, nc) || nc == 0 || nc > kMaxFileShardNotes) return false;
+	out.noteCount = (uint32_t)nc;
+	uint64_t sizes[5] = { 0, 0, 0, 0, 0 };
+	const bool raw = (out.meta.flags & kFlagShardRaw) != 0;
+	if (raw) {
+		if (out.meta.constMask != 0 || out.meta.flags != kFlagShardRaw || scale != 0) return false;
+	}
+	else {
+		if (scale > 62) return false;
+		out.meta.scaleExp = (int16_t)scale;
+		if (!getVar(p, end, sizes[0]) || sizes[0] == 0 || sizes[0] > 0xFFFFFFFFull) return false;
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		for (int k = 1; k < 5; ++k) {
+			if (out.meta.constMask & constBits[k]) { sizes[k] = 0; continue; }
+			if (!getVar(p, end, sizes[k]) || sizes[k] == 0 || sizes[k] > 0xFFFFFFFFull) return false;
+		}
+	}
+	if (p + 2 > end) return false;
+	const size_t prefixLen = (size_t)(p - rec);
+	out.meta.payloadHash = readLE16(p);
+	p += 2;
+	const uint64_t headerLen = (uint64_t)(p - rec);
+	uint64_t bodyBytes = 0;
+	if (raw) {
+		bodyBytes = (uint64_t)out.noteCount * sizeof(Note);
+	}
+	else {
+		uint64_t planeSum = 0;
+		for (int k = 0; k < 5; ++k) planeSum += sizes[k];
+		if (planeSum > UINT32_MAX) return false;
+		bodyBytes = constMetaBytes(out.meta.constMask) + planeSum;
+	}
+	if (bodyBytes > 0xFFFFFFFFull || headerLen > 0xFFFFFFFFull) return false;
+	if (headerLen > UINT64_MAX - bodyBytes) return false;
+	if (headerLen + bodyBytes > avail) return false;
+	out.meta.recordBytes = (uint32_t)(headerLen + bodyBytes);
+	out.meta.posBytes = (uint32_t)sizes[0];
+	out.meta.durBytes = (uint32_t)sizes[1];
+	out.meta.idxBytes = (uint32_t)sizes[2];
+	out.meta.laneBytes = (uint32_t)sizes[3];
+	out.meta.typeBytes = (uint32_t)sizes[4];
+	out.body = rec + (size_t)headerLen;
+	out.bodyBytes = (uint32_t)bodyBytes;
+	uint16_t crc = crc16Update(0xFFFFu, rec, prefixLen);
+	crc = crc16Update(crc, out.body, out.bodyBytes);
+	if (crc != (uint16_t)out.meta.payloadHash) return false;
+	return true;
+}
+
 static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) {
 	out = ParsedFile();
 	if (!data || size < sizeof(FileHeader)) return false;
 	FileHeader h;
 	std::memcpy(&h, data, sizeof(h));
 	if (std::memcmp(h.magic, "FVC6", 4) != 0) return false;
-	if ((h.ver != kLegacyFileVersion && h.ver != kFileVersion)
-		|| h.headerBytes != sizeof(FileHeader)) return false;
-	if (h.flags != 0) return false;
-	if (h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.ver != kFileVersion || h.headerBytes != sizeof(FileHeader)) return false;
+	if (h.flags != 0 || h.dirOffset != sizeof(FileHeader)) return false;
 	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
-	if (h.shardCount > (uint64_t)(h.dataOffset - sizeof(FileHeader))) return false;
-	if (h.noteCount > (uint64_t)h.shardCount * kMaxShardNotes) return false;
-	if (h.shardCount == 0 && h.noteCount != 0) return false;
+	if (h.fileBytes > 0xFFFFFFFFull) return false;
+	if (((h.dataOffset - sizeof(FileHeader)) % 4u) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 4u;
+	if (seekCount > 0xFFFFFFFFull) return false;
+	int64_t baseSecond = 0;
+	std::memcpy(&baseSecond, &h.reserved, 8);
+	if (fnv1a(data + sizeof(FileHeader), size - sizeof(FileHeader)) != h.bodyHash) return false;
+	if (h.shardCount == 0) {
+		if (h.noteCount != 0 || seekCount != 0 || h.dataOffset != sizeof(FileHeader)
+			|| h.fileBytes != sizeof(FileHeader) || baseSecond != 0) return false;
+		out.hdr = h;
+		out.ok = true;
+		return true;
+	}
+	if (seekCount == 0 || (uint64_t)h.shardCount > seekCount) return false;
+	if (h.noteCount > (uint64_t)h.shardCount * kMaxFileShardNotes) return false;
+	const int64_t kMaxSecond = (int64_t)9007199254740992LL;
+	if (baseSecond < -kMaxSecond || baseSecond > kMaxSecond) return false;
+	if (seekCount - 1 > (uint64_t)(kMaxSecond - baseSecond)) return false;
+	out.seekBaseSecond = baseSecond;
+	out.seekOffsets.resize((size_t)seekCount);
+	for (size_t b = 0; b < (size_t)seekCount; ++b)
+		out.seekOffsets[b] = readLE32(data + sizeof(FileHeader) + b * 4u);
+	if (out.seekOffsets.front() == 0 || out.seekOffsets.back() == 0) return false;
+	uint64_t globalBytes = 0;
+	if (!parseGlobalDurBlock(data, size, h, out.globalDurBits, globalBytes)) return false;
+	if (globalBytes == 0 || h.dataOffset + globalBytes >= h.fileBytes) return false;
+
 	out.dirOwned.reserve(h.shardCount);
 	out.offsets.reserve(h.shardCount);
-	const uint8_t* p = data + h.dirOffset;
-	const uint8_t* const dirEnd = data + h.dataOffset;
+	uint64_t cursor = h.dataOffset + globalBytes;
 	uint64_t sum = 0;
-	double prevFirst = 0.0;
-	bool havePrev = false;
-	for (uint32_t i = 0; i < h.shardCount; ++i) {
-		if (p + 8 > dirEnd) return false;
+	uint32_t count = 0;
+	for (size_t b = 0; b < (size_t)seekCount; ++b) {
+		const uint32_t off = out.seekOffsets[b];
+		if (off == 0) continue;
+		if ((uint64_t)off != cursor || off < h.dataOffset || off >= size) return false;
+		const uint8_t* rec = data + off;
+		ParsedFileShardRecord parsed;
+		if (!parseFileShardRecord(rec, size - (size_t)off, parsed)) return false;
 		DirEntry e{};
-		std::memcpy(&e.firstPosBits, p, 8);
-		p += 8;
-		uint64_t cb = 0, nc = 0;
-		if (!getVar(p, dirEnd, cb) || !getVar(p, dirEnd, nc)) return false;
-		if (p + 4 > dirEnd) return false;
-		e.shardUnits = *p++;
-		e.scaleExp = (int8_t)*p++;
-		e.constMask = *p++;
-		e.flags = *p++;
-		uint64_t sizes[5] = { 0, 0, 0, 0, 0 };
-		for (int k = 0; k < 5; ++k)
-			if (!getVar(p, dirEnd, sizes[k])) return false;
-		uint64_t seekBytes = 0;
-		if (h.ver >= kFileVersion) {
-			if (!getVar(p, dirEnd, seekBytes)) return false;
-			if (seekBytes > 0xFFFFFFFFull || seekBytes > cb) return false;
-		}
-		if (p + 4 > dirEnd) return false;
-		std::memcpy(&e.payloadHash, p, 4);
-		p += 4;
-		if (cb == 0 || cb > 0xFFFFFFFFull) return false;
-		if (nc == 0 || nc > kMaxShardNotes) return false;
-		if (e.shardUnits < kShardUnitsMin || e.shardUnits > kShardUnitsMax) return false;
-		if (e.scaleExp < 0 || e.scaleExp > 62) return false;
-		if (e.constMask & ~(uint8_t)0x0F) return false;
-		if (e.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
-		const double first = doubleOf(e.firstPosBits);
-		if (!std::isfinite(first)) return false;
-		if (havePrev && first < prevFirst) return false;
-		prevFirst = first;
-		havePrev = true;
-		e.compressedBytes = (uint32_t)cb;
-		e.noteCount = (uint32_t)nc;
-		e.seekBytes = (uint32_t)seekBytes;
-		e.posBytes = (uint32_t)sizes[0];
-		e.durBytes = (uint32_t)sizes[1];
-		e.idxBytes = (uint32_t)sizes[2];
-		e.laneBytes = (uint32_t)sizes[3];
-		e.typeBytes = (uint32_t)sizes[4];
-		for (int k = 0; k < 5; ++k)
-			if (sizes[k] > 0xFFFFFFFFull) return false;
-		const uint64_t meta = constMetaBytes(e.constMask);
-		if (e.flags & kFlagShardRaw) {
-			if (e.constMask != 0 || e.seekBytes != 0 || sizes[0] || sizes[1] || sizes[2] || sizes[3] || sizes[4]) return false;
-			if ((uint64_t)e.compressedBytes != (uint64_t)e.noteCount * sizeof(Note)) return false;
-		}
-		else {
-			uint64_t planeSum = 0;
-			for (int k = 0; k < 5; ++k) planeSum += sizes[k];
-			if (meta + planeSum + e.seekBytes != e.compressedBytes) return false;
-			const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
-			for (int k = 0; k < 5; ++k) {
-				if (constBits[k] && (e.constMask & constBits[k])) {
-					if (sizes[k] != 0) return false;
-				}
-				else if (sizes[k] == 0) return false;
-			}
+		const int64_t sec = baseSecond + (int64_t)b;
+		e.firstPosBits = bitsOf((double)sec);
+		e.dataOffset = off;
+		e.compressedBytes = parsed.meta.recordBytes;
+		e.noteCount = parsed.noteCount;
+		e.scaleExp = parsed.meta.scaleExp;
+		e.shardUnits = (uint8_t)kShardUnits;
+		e.constMask = parsed.meta.constMask;
+		e.flags = parsed.meta.flags;
+		e.posBytes = parsed.meta.posBytes;
+		e.durBytes = parsed.meta.durBytes;
+		e.idxBytes = parsed.meta.idxBytes;
+		e.laneBytes = parsed.meta.laneBytes;
+		e.typeBytes = parsed.meta.typeBytes;
+		e.payloadHash = parsed.meta.payloadHash;
+		if (!out.globalDurBits.empty()) {
+			e.globalDurBits = out.globalDurBits.data();
+			e.globalDurCount = (uint32_t)out.globalDurBits.size();
 		}
 		out.dirOwned.push_back(e);
-		sum += e.noteCount;
-	}
-	if (h.ver >= kFileVersion) {
-		const size_t seekRem = (size_t)(dirEnd - p);
-		if (seekRem % 4 != 0) return false;
-		const size_t seekCount = seekRem / 4;
-		if (h.shardCount == 0 && seekCount != 0) return false;
-		out.seekShards.resize(seekCount);
-		uint32_t prevShard = 0;
-		for (size_t k = 0; k < seekCount; ++k) {
-			uint32_t s = 0;
-			std::memcpy(&s, p + k * 4, 4);
-			if (s >= h.shardCount) return false;
-			if (k && s < prevShard) return false;
-			out.seekShards[k] = s;
-			prevShard = s;
-		}
-		p = dirEnd;
-	}
-	if (p != dirEnd) return false;
-	if (sum != h.noteCount) return false;
-	uint64_t off = h.dataOffset;
-	for (uint32_t i = 0; i < h.shardCount; ++i) {
-		DirEntry& e = out.dirOwned[i];
-		e.dataOffset = off;
 		out.offsets.push_back(off);
-		if ((uint64_t)e.compressedBytes > h.fileBytes - off) return false;
-		off += e.compressedBytes;
+		cursor += parsed.meta.recordBytes;
+		if (cursor > size) return false;
+		sum += parsed.noteCount;
+		++count;
 	}
-	if (off != h.fileBytes) return false;
+	if (count != h.shardCount || sum != h.noteCount || cursor != h.fileBytes) return false;
 	out.hdr = h;
 	out.dir = out.dirOwned.data();
 	out.ok = true;
@@ -501,13 +622,13 @@ static inline double posOfK(int64_t k, int E) {
 	return (double)k * std::ldexp(1.0, -E);
 }
 
-static void chooseScale(const Note* notes, size_t n, int& E, bool& anyEscape, PosPlan& plan) {
-	// Positions are coded RELATIVE to the shard's first note. A shard is
-	// at most 2 s long, so a high dyadic scale (which makes common ms
+static void chooseScale(const Note* notes, size_t n, double basePos, int& E, bool& anyEscape, PosPlan& plan) {
+	// Positions are coded RELATIVE to the shard's 1 s bucket base. A shard
+	// is at most 1 s long, so a high dyadic scale (which makes common ms
 	// positions exact) still fits int64 even when the absolute chart time
 	// is large. This is what keeps 0.075 s / 0.125 s grids from escaping
 	// every note to a raw double.
-	const double base = n ? notes[0].pos : 0.0;
+	const double base = basePos;
 	double maxOffset = 0.0;
 	int need = 0;
 	for (size_t i = 0; i < n; ++i) {
@@ -515,8 +636,13 @@ static void chooseScale(const Note* notes, size_t n, int& E, bool& anyEscape, Po
 		if (d > maxOffset) maxOffset = d;
 		if (d == 0.0) continue;
 		int e = 0;
-		std::frexp(d, &e);
-		const int want = 53 - e;
+		const double frac = std::frexp(d, &e);
+		uint64_t mant = (uint64_t)std::llround(std::ldexp(frac, 53));
+		if (mant == 0) continue;
+		int tz = 0;
+		while ((mant & 1u) == 0) { mant >>= 1; ++tz; }
+		int want = 53 - e - tz;
+		if (want < 0) want = 0;
 		if (want > need) need = want;
 	}
 	if (need < 0) need = 0;
@@ -583,51 +709,23 @@ static void buildGapDict(const PosPlan& plan, std::vector<uint64_t>& dict) {
 	for (size_t i = 0; i < tc; ++i) dict.push_back(top[i].v);
 }
 
-struct PosSeekSample {
-	size_t note = 0;
-	uint64_t bit = 0;
-	uint64_t qPrev = 0;
-	uint64_t prevGap = 0;
-};
-struct DurSeekSample {
-	size_t note = 0;
-	uint64_t bit = 0;
-	uint64_t prevBits = 0;
-};
-struct SeekPoint {
-	uint32_t note = 0;
-	uint64_t posBit = 0;
-	uint64_t durBit = 0;
-	uint64_t qPrev = 0;
-	uint64_t prevGap = 0;
-	uint64_t durPrev = 0;
-};
-
-static bool encodePos(const Note* notes, size_t n, int& E, PosPlan& plan,
-					  std::vector<uint8_t>& out, bool& anyEscape,
-					  std::vector<PosSeekSample>* seekOut = nullptr) {
-	if (seekOut) seekOut->clear();
-	chooseScale(notes, n, E, anyEscape, plan);
+static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPlan& plan,
+					  std::vector<uint8_t>& out, bool& anyEscape) {
+	chooseScale(notes, n, basePos, E, anyEscape, plan);
 	buildGapDict(plan, plan.gapDict);
 
 	BitWriter w;
 	w.putU(plan.q.empty() ? 0 : plan.q[0]);
 	w.putU(plan.gridG);
 	w.putU(plan.gridR);
+	const uint64_t firstGap = n > 1 ? plan.q[1] - plan.q[0] : 0;
+	if (n > 1) w.putU(firstGap);
 	w.put((uint32_t)plan.gapDict.size(), 4);
-	for (uint64_t g : plan.gapDict) w.putU(g);
+	for (uint64_t g : plan.gapDict)
+		w.putI((int64_t)g - (int64_t)firstGap);
 	const int gapBits = ceilLog2((uint32_t)plan.gapDict.size());
-	if (n > 1) w.putU(plan.q[1] - plan.q[0]);
-	uint64_t prev = n > 1 ? plan.q[1] - plan.q[0] : 0;
+	uint64_t prev = firstGap;
 	for (size_t i = 2; i < n; ++i) {
-		if (seekOut && i >= kSeekStride && (i % kSeekStride) == 0) {
-			PosSeekSample s;
-			s.note = i;
-			s.bit = (uint64_t)w.out.size() * 8u + (uint64_t)w.bits;
-			s.qPrev = plan.q[i - 1];
-			s.prevGap = plan.q[i - 1] - plan.q[i - 2];
-			seekOut->push_back(s);
-		}
 		const uint64_t g = plan.q[i] - plan.q[i - 1];
 		if (g == prev) {
 			w.put(1, 1);
@@ -677,10 +775,20 @@ static bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
 		const uint64_t q0 = r.getU();
 		const uint64_t G = r.getU();
 		const uint64_t R = r.getU();
+		uint64_t firstGap = 0;
+		if (n > 1) firstGap = r.getU();
+		if (firstGap > (uint64_t)INT64_MAX) return false;
 		const uint32_t dictCount = r.get(4);
 		if (dictCount > 8 || G == 0) return false;
 		uint64_t dict[8];
-		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.getU();
+		const int64_t fg = (int64_t)firstGap;
+		for (uint32_t i = 0; i < dictCount; ++i) {
+			const int64_t d = r.getI();
+			if ((d > 0 && fg > INT64_MAX - d) || (d < 0 && fg < INT64_MIN - d)) return false;
+			const int64_t v = fg + d;
+			if (v < 0) return false;
+			dict[i] = (uint64_t)v;
+		}
 
 		auto writeAt = [&](size_t i, uint64_t q) -> bool {
 			if (q > (UINT64_MAX - R) / G) return false;
@@ -691,10 +799,9 @@ static bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
 		};
 		if (!writeAt(0, q0)) return false;
 		if (n > 1) {
-			const uint64_t dq = r.getU();
-			if (q0 > UINT64_MAX - dq) return false;
-			uint64_t q = q0 + dq;
-			uint64_t prevGap = dq;
+			if (q0 > UINT64_MAX - firstGap) return false;
+			uint64_t q = q0 + firstGap;
+			uint64_t prevGap = firstGap;
 			if (!writeAt(1, q)) return false;
 			const int gapBits = ceilLog2(dictCount);
 			for (size_t i = 2; i < n; ++i) {
@@ -754,15 +861,94 @@ static void buildDurDict(const Note* notes, size_t n, std::vector<uint64_t>& dic
 	for (size_t i = 0; i < v.size() && i < 63; ++i) dict.push_back(v[i].second);
 }
 
+static inline bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
+							size_t offset, size_t stride, int shift, uint32_t mask,
+							int expectedFb);
+static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out);
+
+// Compact dyadic duration plane: marker 0x80|E, varint G, then a 32-bit
+// plane of q = dur / (G * 2^-E). Eligible only when every duration maps
+// back exactly to a 32-bit integer grid; otherwise the dictionary path
+// below is used. Common musical durations (0.125, 0.25, 0.375, 0.5...) fit.
+static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	int bestE = -1;
+	for (int E = 0; E <= 62; ++E) {
+		const double scale = std::ldexp(1.0, E);
+		bool ok = true;
+		for (size_t i = 0; i < n; ++i) {
+			const double d = notes[i].dur;
+			if (d == 0.0) continue;
+			const double scaled = d * scale;
+			if (!(scaled > 0.0) || scaled > 4294967295.0 || !std::isfinite(scaled)) { ok = false; break; }
+			const int64_t k = std::llround(scaled);
+			if (k <= 0 || k > (int64_t)UINT32_MAX || posOfK(k, E) != d) { ok = false; break; }
+		}
+		if (ok) { bestE = E; break; }
+	}
+	if (bestE < 0) return false;
+	std::vector<uint32_t> k(n, 0);
+	uint32_t G = 0;
+	for (size_t i = 0; i < n; ++i) {
+		if (notes[i].dur == 0.0) continue;
+		const uint32_t v = (uint32_t)std::llround(notes[i].dur * std::ldexp(1.0, bestE));
+		k[i] = v;
+		uint32_t g = G, x = v;
+		while (x) { const uint32_t t = g % x; g = x; x = t; }
+		G = g;
+	}
+	if (G == 0) return false;
+	std::vector<uint32_t> q(n);
+	for (size_t i = 0; i < n; ++i) q[i] = k[i] / G;
+	std::vector<uint8_t> plane;
+	encodePlane(q.data(), n, 0, plane);
+	out.clear();
+	out.push_back((uint8_t)(0x80u | (uint32_t)bestE));
+	putVar(out, G);
+	out.insert(out.end(), plane.begin(), plane.end());
+	return true;
+}
+
 static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bool& raw, uint64_t& constBits,
-		std::vector<DurSeekSample>* seekOut = nullptr) {
-	if (seekOut) seekOut->clear();
+		const uint64_t* globalDur, size_t globalDurCount) {
 	constBits = n ? bitsOf(notes[0].dur) : 0;
 	bool allSame = true;
 	for (size_t i = 1; i < n; ++i)
 		if (bitsOf(notes[i].dur) != constBits) { allSame = false; break; }
 	if (allSame && n) { out.clear(); raw = false; return; }
 
+	std::vector<uint8_t> dyadic;
+	const bool haveDyadic = tryEncodeDurDyadic(notes, n, dyadic);
+	std::vector<uint8_t> globalStream;
+	bool haveGlobal = false;
+	if (globalDur && globalDurCount > 0 && globalDurCount <= 0xFFFFFFFFull) {
+		const uint32_t gcount = (uint32_t)globalDurCount;
+		const int gidBits = ceilLog2(gcount);
+		BitWriter gw;
+		gw.put(0x40u, 8);
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			const uint64_t b = bitsOf(notes[i].dur);
+			if (b == prev) { gw.put(1, 1); continue; }
+			gw.put(0, 1);
+			if (notes[i].dur <= 0.0) {
+				gw.put(1, 1);
+			} else {
+				gw.put(0, 1);
+				const uint64_t* it = std::lower_bound(globalDur, globalDur + globalDurCount, b);
+				if (it != globalDur + globalDurCount && *it == b) {
+					gw.put(1, 1);
+					gw.put((uint32_t)(it - globalDur), gidBits);
+				} else {
+					gw.put(0, 1);
+					gw.put64(b);
+				}
+			}
+			prev = b;
+		}
+		gw.flush();
+		globalStream = std::move(gw.out);
+		haveGlobal = true;
+	}
 	std::vector<uint64_t> dict;
 	buildDurDict(notes, n, dict);
 	BitWriter w;
@@ -771,13 +957,6 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 	const int idBits = ceilLog2((uint32_t)dict.size());
 	uint64_t prev = bitsOf(0.0);
 	for (size_t i = 0; i < n; ++i) {
-		if (seekOut && i >= kSeekStride && (i % kSeekStride) == 0) {
-			DurSeekSample s;
-			s.note = i;
-			s.bit = (uint64_t)w.out.size() * 8u + (uint64_t)w.bits;
-			s.prevBits = prev;
-			seekOut->push_back(s);
-		}
 		const uint64_t b = bitsOf(notes[i].dur);
 		if (b == prev) {
 			w.put(1, 1);
@@ -802,8 +981,12 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 	}
 	w.flush();
 
-	if (w.out.size() < n * 8) {
-		out = std::move(w.out);
+	std::vector<uint8_t> best;
+	if (haveDyadic) best = std::move(dyadic);
+	if (best.empty() || w.out.size() < best.size()) best = std::move(w.out);
+	if (haveGlobal && (best.empty() || globalStream.size() < best.size())) best = std::move(globalStream);
+	if (!best.empty() && best.size() < n * 8) {
+		out = std::move(best);
 		raw = false;
 		return;
 	}
@@ -815,11 +998,59 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 }
 
 static bool decodeDurInto(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
-						  bool isConst, bool raw, Note* out) {
+						  bool isConst, bool raw, const uint64_t* globalDur, size_t globalDurCount,
+						  Note* out) {
 	if (isConst) {
 		const double d = doubleOf(constBits);
 		if (!std::isfinite(d) || d < 0.0) return false;
 		for (size_t i = 0; i < n; ++i) out[i].dur = d;
+		return true;
+	}
+	if (!raw && data && bytes > 0 && data[0] == 0x40u) {
+		if (!globalDur || globalDurCount == 0 || globalDurCount > 0xFFFFFFFFull) return false;
+		BitReader r(data, bytes);
+		if (r.get(8) != 0x40u) return false;
+		const uint32_t gcount = (uint32_t)globalDurCount;
+		const int idBits = ceilLog2(gcount);
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t b;
+			if (r.get(1)) b = prev;
+			else if (r.get(1)) b = bitsOf(0.0);
+			else if (r.get(1)) {
+				const uint32_t id = r.get(idBits);
+				if (!r.ok || id >= gcount) return false;
+				b = globalDur[id];
+			} else b = r.get64();
+			const double d = doubleOf(b);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out[i].dur = d;
+			prev = b;
+		}
+		return r.ok && r.done();
+	}
+	if (!raw && data && bytes > 0 && (data[0] & 0x80u)) {
+		const int E = (int)(data[0] & 0x7Fu);
+		if (E > 62) return false;
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		uint64_t G64 = 0;
+		if (!getVar(p, end, G64) || G64 == 0 || G64 > 0xFFFFFFFFull) return false;
+		const uint32_t G = (uint32_t)G64;
+		const size_t planeBytes = (size_t)(end - p);
+		if (planeBytes == 0) return false;
+		std::vector<Note> tmp(n);
+		std::memset(tmp.data(), 0, n * sizeof(Note));
+		if (!decodePlaneInto(p, planeBytes, n, (char*)tmp.data(), offsetof(Note, idx),
+							 sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+		for (size_t i = 0; i < n; ++i) {
+			const uint64_t q = tmp[i].idx;
+			if (q > (uint64_t)INT64_MAX / G) return false;
+			const uint64_t k = q * G;
+			const double d = posOfK((int64_t)k, E);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out[i].dur = d;
+		}
 		return true;
 	}
 	BitReader r(data, bytes);
@@ -881,8 +1112,12 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	const int rawBits = bitsFor(maxV);
 	const int fb = fieldBytes(field);
 
+	// One-byte plane header:
+	//   0x80..0xBF: palette, count = (b & 0x3F) + 1, then 32-bit entries + ids
+	//   0x40..0x5F: fixed width, bits = (b & 0x3F) + 1, then values
+	//   0x20      : verbatim, expected field width bytes (implied by field)
 	auto bitSize = [&](int bits) { return (size_t)((n * (uint64_t)bits + 7) / 8); };
-	const size_t paletteBytes = 2 + distinct.size() * 4 + bitSize(ceilLog2((uint32_t)distinct.size()));
+	const size_t paletteBytes = 1 + distinct.size() * 4 + bitSize(ceilLog2((uint32_t)distinct.size()));
 	const size_t fixedBytes = 1 + bitSize(rawBits);
 	const size_t rawBytes = 1 + n * (size_t)fb;
 
@@ -895,9 +1130,8 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 		mode = 2;
 
 	BitWriter w;
-	w.put(mode, 8);
 	if (mode == 0) {
-		w.put((uint32_t)distinct.size(), 8);
+		w.put((uint32_t)(0x80u | (distinct.size() - 1)), 8);
 		for (uint32_t d : distinct) w.put(d, 32);
 		const int bits = ceilLog2((uint32_t)distinct.size());
 		for (size_t i = 0; i < n; ++i) {
@@ -905,10 +1139,10 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 			w.put(id, bits);
 		}
 	} else if (mode == 1) {
-		w.put((uint32_t)rawBits, 8);
+		w.put((uint32_t)(0x40u | (rawBits - 1)), 8);
 		for (size_t i = 0; i < n; ++i) w.put(v[i], rawBits);
 	} else {
-		w.put((uint32_t)fb, 8);
+		w.put(0x20u, 8);
 		for (size_t i = 0; i < n; ++i)
 			for (int b = 0; b < fb; ++b) w.put((v[i] >> (8 * b)) & 0xFFu, 8);
 	}
@@ -931,8 +1165,9 @@ static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* b
 		std::memcpy(p, &cur, 4);
 		return true;
 	};
-	if (mode == 0) {
-		const uint32_t count = r.get(8);
+	if (mode & 0x80u) {
+		if (mode & 0x40u) return false;
+		const uint32_t count = (mode & 0x3Fu) + 1u;
 		if (count == 0 || count > 64) return false;
 		for (uint32_t i = 0; i < count; ++i) pal[i] = r.get(32);
 		const int bits = ceilLog2(count);
@@ -941,14 +1176,13 @@ static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* b
 			if (id >= count) return false;
 			if (!set(i, pal[id])) return false;
 		}
-	} else if (mode == 1) {
-		const uint32_t bits = r.get(8);
+	} else if (mode & 0x40u) {
+		const uint32_t bits = (mode & 0x3Fu) + 1u;
 		if (bits == 0 || bits > (uint32_t)expectedFb * 8u) return false;
 		for (size_t i = 0; i < n; ++i)
 			if (!set(i, r.get((int)bits))) return false;
-	} else if (mode == 2) {
-		const uint32_t fb = r.get(8);
-		if ((int)fb != expectedFb) return false;
+	} else if (mode == 0x20u) {
+		const uint32_t fb = (uint32_t)expectedFb;
 		for (size_t i = 0; i < n; ++i) {
 			uint32_t v = 0;
 			for (uint32_t b = 0; b < fb; ++b) v |= (uint32_t)r.get(8) << (8 * b);
@@ -971,6 +1205,10 @@ static inline bool allSameU32(const Note* notes, size_t n, uint32_t (*get)(const
 static inline void appendLE32(std::vector<uint8_t>& v, uint32_t x) {
 	for (int i = 0; i < 4; ++i) v.push_back((uint8_t)(x >> (8 * i)));
 }
+static inline void appendLE16(std::vector<uint8_t>& v, uint16_t x) {
+	v.push_back((uint8_t)(x & 0xFFu));
+	v.push_back((uint8_t)((x >> 8) & 0xFFu));
+}
 static inline void appendLE24(std::vector<uint8_t>& v, uint32_t x) {
 	for (int i = 0; i < 3; ++i) v.push_back((uint8_t)(x >> (8 * i)));
 }
@@ -983,8 +1221,8 @@ static inline bool encodeShard(const Note* notes, size_t n, uint32_t shardUnits,
 	out.clear();
 	if (n > kMaxShardNotes) return false;
 	if (!validSortedNotes(notes, n)) return false;
-	if (shardUnits < kShardUnitsMin) shardUnits = kShardUnitsMin;
-	if (shardUnits > kShardUnitsMax) shardUnits = kShardUnitsMax;
+	(void)shardUnits;
+	shardUnits = kShardUnits;
 
 	ShardHeader h{};
 	std::memcpy(h.magic, "F6S2", 4);
@@ -1012,13 +1250,13 @@ static inline bool encodeShard(const Note* notes, size_t n, uint32_t shardUnits,
 
 	std::vector<uint8_t> durStream;
 	bool durRaw = false;
-	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur);
+	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur, nullptr, 0);
 
 	PosPlan plan;
 	int E = 0;
 	bool posEscapes = false;
 	std::vector<uint8_t> posStream;
-	const bool posPacked = encodePos(notes, n, E, plan, posStream, posEscapes);
+	const bool posPacked = encodePos(notes, n, notes[0].pos, E, plan, posStream, posEscapes);
 	h.scaleExp = (int16_t)E;
 	h.flags = (uint16_t)((posPacked ? 0 : kFlagPosRaw)
 		| (posEscapes ? kFlagPosEscapes : 0)
@@ -1099,7 +1337,7 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 	std::memcpy(&h, blob, sizeof(h));
 	if (std::memcmp(h.magic, "F6S2", 4) != 0 || h.ver != 2) return false;
 	if (h.noteCount != expectCount || h.noteCount > kMaxShardNotes) return false;
-	if (h.shardUnits < kShardUnitsMin || h.shardUnits > kShardUnitsMax) return false;
+	if (h.shardUnits == 0 || h.shardUnits > 32) return false;
 	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
 	if (h.constMask & ~(uint8_t)0x0F) return false;
 	const uint8_t* p = blob + sizeof(h);
@@ -1163,8 +1401,8 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 	out.resize(n);
 	std::memset(out.data(), 0, n * sizeof(Note));
 	if (!decodePosInto(ps, h.posBytes, n, h.scaleExp, h.flags, basePos, out.data())) return false;
-	if (!decodeDurInto(ds, h.durBytes, n, cDur, (h.constMask & 8u) != 0,
-					   (h.flags & kFlagDurRaw) != 0, out.data())) return false;
+		if (!decodeDurInto(ds, h.durBytes, n, cDur, (h.constMask & 8u) != 0,
+						   (h.flags & kFlagDurRaw) != 0, nullptr, 0, out.data())) return false;
 	if (h.constMask & 1u) {
 		for (size_t i = 0; i < n; ++i) out[i].idx = cIdx;
 	} else if (!decodePlaneInto(is, h.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
@@ -1192,85 +1430,20 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, std::vector<No
 }
 
 // ============================================================
-// Compact file shard: the directory carries the metadata, so the file
-// payload has no 40-byte header. Unit images still use encodeShard()
-// above (a standalone shard with its own header).
+// Self-contained file shard records (v5). The record carries its own
+// metadata; the seek table carries the literal file position and the
+// 1-second bucket base is implicit in the seek-table index. Unit images
+// still use encodeShard() above (standalone F6S2 with its own header).
 // ============================================================
-struct FileShardMeta {
-	uint32_t posBytes = 0, durBytes = 0, idxBytes = 0, laneBytes = 0, typeBytes = 0;
-	uint32_t seekBytes = 0;
-	uint32_t payloadHash = 0;
-	int16_t scaleExp = 0;
-	uint8_t flags = 0;
-	uint8_t constMask = 0;
-};
 
-static inline void buildSeekTable(size_t n, bool posPacked, bool posEscapes,
-		bool durConst, bool durRaw,
-		const std::vector<PosSeekSample>& posSamples,
-		const std::vector<DurSeekSample>& durSamples,
-		std::vector<uint8_t>& out) {
-	out.clear();
-	if (posEscapes || n <= kSeekStride) return;
-	const bool usePos = posPacked;
-	const bool useDur = !durConst && !durRaw;
-	if (!usePos && !useDur) return;
-	const size_t count = (n - 1) / kSeekStride;
-	if ((usePos && posSamples.size() != count) || (useDur && durSamples.size() != count)) return;
-	uint64_t prevPosBit = 0, prevDurBit = 0;
-	for (size_t k = 0; k < count; ++k) {
-		const uint64_t posBit = usePos ? posSamples[k].bit : 0;
-		const uint64_t durBit = useDur ? durSamples[k].bit : 0;
-		if (posBit < prevPosBit || durBit < prevDurBit) { out.clear(); return; }
-		putVar(out, posBit - prevPosBit);
-		putVar(out, durBit - prevDurBit);
-		putVar(out, usePos ? posSamples[k].qPrev : 0);
-		putVar(out, usePos ? posSamples[k].prevGap : 0);
-		appendLE64(out, useDur ? durSamples[k].prevBits : 0);
-		prevPosBit = posBit;
-		prevDurBit = durBit;
-	}
-}
-
-static inline bool parseSeekTable(const uint8_t* data, size_t bytes, size_t n,
-		std::vector<SeekPoint>& out) {
-	out.clear();
-	const size_t count = n > kSeekStride ? (n - 1) / kSeekStride : 0;
-	if (count == 0) return bytes == 0;
-	if (!data || bytes == 0) return false;
-	const uint8_t* p = data;
-	const uint8_t* const end = data + bytes;
-	out.reserve(count);
-	uint64_t posBit = 0, durBit = 0;
-	for (size_t k = 0; k < count; ++k) {
-		SeekPoint s{};
-		s.note = (uint32_t)((k + 1) * kSeekStride);
-		uint64_t d = 0;
-		if (!getVar(p, end, d)) return false;
-		if (d > UINT64_MAX - posBit) return false;
-		posBit += d;
-		s.posBit = posBit;
-		if (!getVar(p, end, d)) return false;
-		if (d > UINT64_MAX - durBit) return false;
-		durBit += d;
-		s.durBit = durBit;
-		if (!getVar(p, end, s.qPrev) || !getVar(p, end, s.prevGap)) return false;
-		if (p + 8 > end) return false;
-		std::memcpy(&s.durPrev, p, 8);
-		p += 8;
-		out.push_back(s);
-	}
-	return p == end;
-}
-
-static inline bool encodeFileShard(const Note* notes, size_t n, uint32_t shardUnits,
+static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
+								   const uint64_t* globalDur, size_t globalDurCount,
 								   std::vector<uint8_t>& out, FileShardMeta& meta) {
 	out.clear();
 	meta = FileShardMeta();
-	if (n == 0 || n > kMaxShardNotes) return false;
+	if (n == 0 || n > kMaxFileShardNotes) return false;
 	if (!validSortedNotes(notes, n)) return false;
-	if (shardUnits < kShardUnitsMin) shardUnits = kShardUnitsMin;
-	if (shardUnits > kShardUnitsMax) shardUnits = kShardUnitsMax;
+	if (!std::isfinite(basePos)) return false;
 
 	uint32_t cIdx = 0, cType = 0, cLane = 0;
 	const bool idxConst = allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
@@ -1283,17 +1456,14 @@ static inline bool encodeFileShard(const Note* notes, size_t n, uint32_t shardUn
 		if (bitsOf(notes[i].dur) != constDur) { durConst = false; break; }
 
 	std::vector<uint8_t> durStream;
-	std::vector<DurSeekSample> durSeek;
 	bool durRaw = false;
-	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur, &durSeek);
+	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur, globalDur, globalDurCount);
 
 	PosPlan plan;
 	int E = 0;
 	bool posEscapes = false;
-	std::vector<PosSeekSample> posSeek;
 	std::vector<uint8_t> posStream;
-	const bool posPacked = encodePos(notes, n, E, plan, posStream, posEscapes, &posSeek);
-	meta.scaleExp = (int16_t)E;
+	const bool posPacked = encodePos(notes, n, basePos, E, plan, posStream, posEscapes);
 	meta.flags = (uint8_t)((posPacked ? 0 : kFlagPosRaw)
 		| (posEscapes ? kFlagPosEscapes : 0)
 		| (durRaw ? kFlagDurRaw : 0));
@@ -1327,117 +1497,121 @@ static inline bool encodeFileShard(const Note* notes, size_t n, uint32_t shardUn
 	if (laneConst) metaBytes.push_back((uint8_t)cLane);
 	if (durConst) appendLE64(metaBytes, constDur);
 
-	std::vector<uint8_t> seekTable;
-	buildSeekTable(n, posPacked, posEscapes, durConst, durRaw, posSeek, durSeek, seekTable);
-
-	std::vector<uint8_t> payload;
-	payload.reserve(seekTable.size() + metaBytes.size() + posStream.size() + durStream.size()
+	std::vector<uint8_t> body;
+	body.reserve(metaBytes.size() + posStream.size() + durStream.size()
 		+ idxStream.size() + laneStream.size() + typeStream.size());
-	payload.insert(payload.end(), seekTable.begin(), seekTable.end());
-	payload.insert(payload.end(), metaBytes.begin(), metaBytes.end());
-	payload.insert(payload.end(), posStream.begin(), posStream.end());
-	payload.insert(payload.end(), durStream.begin(), durStream.end());
-	payload.insert(payload.end(), idxStream.begin(), idxStream.end());
-	payload.insert(payload.end(), laneStream.begin(), laneStream.end());
-	payload.insert(payload.end(), typeStream.begin(), typeStream.end());
+	body.insert(body.end(), metaBytes.begin(), metaBytes.end());
+	body.insert(body.end(), posStream.begin(), posStream.end());
+	body.insert(body.end(), durStream.begin(), durStream.end());
+	body.insert(body.end(), idxStream.begin(), idxStream.end());
+	body.insert(body.end(), laneStream.begin(), laneStream.end());
+	body.insert(body.end(), typeStream.begin(), typeStream.end());
 
-	if (payload.size() >= n * sizeof(Note)) {
-		payload.resize(n * sizeof(Note));
-		std::memcpy(payload.data(), notes, payload.size());
-		meta.flags |= kFlagShardRaw;
+	const bool raw = body.size() >= n * sizeof(Note);
+	if (raw) {
+		body.resize(n * sizeof(Note));
+		std::memcpy(body.data(), notes, body.size());
+		meta.flags = kFlagShardRaw;
 		meta.constMask = 0;
 		meta.scaleExp = 0;
-		meta.seekBytes = 0;
 		meta.posBytes = meta.durBytes = meta.idxBytes = meta.laneBytes = meta.typeBytes = 0;
 	}
 	else {
-		meta.seekBytes = (uint32_t)seekTable.size();
+		meta.scaleExp = (int16_t)E;
 		meta.posBytes = (uint32_t)posStream.size();
 		meta.durBytes = (uint32_t)durStream.size();
 		meta.idxBytes = (uint32_t)idxStream.size();
 		meta.laneBytes = (uint32_t)laneStream.size();
 		meta.typeBytes = (uint32_t)typeStream.size();
 	}
-	meta.payloadHash = fnv1a32(payload.data(), payload.size());
-	out = std::move(payload);
+	out.reserve(18 + body.size());
+	out.push_back((uint8_t)((meta.constMask & 0x0Fu) | ((meta.flags & 0x0Fu) << 4)));
+	out.push_back((uint8_t)(meta.scaleExp & 0xFF));
+	putVar(out, n);
+	if (!raw) {
+		putVar(out, meta.posBytes);
+		if (!(meta.constMask & 8u)) putVar(out, meta.durBytes);
+		if (!(meta.constMask & 1u)) putVar(out, meta.idxBytes);
+		if (!(meta.constMask & 4u)) putVar(out, meta.laneBytes);
+		if (!(meta.constMask & 2u)) putVar(out, meta.typeBytes);
+	}
+	uint16_t recCrc = crc16Update(0xFFFFu, out.data(), out.size());
+	recCrc = crc16Update(recCrc, body.data(), body.size());
+	meta.payloadHash = recCrc;
+	appendLE16(out, recCrc);
+	out.insert(out.end(), body.begin(), body.end());
+	meta.recordBytes = (uint32_t)out.size();
 	return true;
 }
 
-static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
+static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double basePos,
+								   const uint64_t* globalDur, size_t globalDurCount,
 								   std::vector<Note>& out) {
 	out.clear();
-	const size_t n = e.noteCount;
-	if (!payload || n == 0 || n > kMaxShardNotes) return false;
-	if (bytes != e.compressedBytes) return false;
-	if (e.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
-	if (e.constMask & ~(uint8_t)0x0F) return false;
-	if (fnv1a32(payload, bytes) != e.payloadHash) return false;
-	if (e.flags & kFlagShardRaw) {
-		if (bytes != n * sizeof(Note) || e.seekBytes != 0) return false;
+	const size_t n = r.noteCount;
+	if (n == 0 || n > kMaxFileShardNotes) return false;
+	const FileShardMeta& m = r.meta;
+	if (m.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	if (m.constMask & ~(uint8_t)0x0F) return false;
+	if (m.flags & kFlagShardRaw) {
+		if (m.constMask != 0 || r.bodyBytes != n * sizeof(Note)) return false;
 		out.resize(n);
-		std::memcpy(out.data(), payload, bytes);
+		std::memcpy(out.data(), r.body, r.bodyBytes);
 		for (size_t i = 0; i < n; ++i)
 			if (!validNote(out[i])) return false;
 		for (size_t i = 1; i < n; ++i)
 			if (out[i].pos < out[i - 1].pos) return false;
 		return true;
 	}
-	if (e.scaleExp < 0 || e.scaleExp > 62) return false;
-	const double basePos = doubleOf(e.firstPosBits);
-	if (!std::isfinite(basePos)) return false;
-	const size_t seekBytes = e.seekBytes;
-	if (seekBytes > bytes) return false;
-	if (seekBytes > 0) {
-		std::vector<SeekPoint> seek;
-		if (!parseSeekTable(payload, seekBytes, n, seek)) return false;
-	}
-	const uint8_t* const body = payload + seekBytes;
-	const size_t metaBytes = constMetaBytes(e.constMask);
-	if (metaBytes > bytes - seekBytes) return false;
+	if (!std::isfinite(basePos) || m.scaleExp < 0 || m.scaleExp > 62) return false;
+	const uint8_t* const body = r.body;
+	const size_t bytes = r.bodyBytes;
+	const size_t metaBytes = constMetaBytes(m.constMask);
+	if (metaBytes > bytes) return false;
 	uint32_t cIdx = 0, cType = 0, cLane = 0;
 	uint64_t cDur = 0;
 	{
 		size_t mo = 0;
-		if (e.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
-		if (e.constMask & 2u) {
+		if (m.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
+		if (m.constMask & 2u) {
 			cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8) | ((uint32_t)body[mo + 2] << 16);
 			mo += 3;
 		}
-		if (e.constMask & 4u) { cLane = body[mo]; mo += 1; }
-		if (e.constMask & 8u) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
+		if (m.constMask & 4u) { cLane = body[mo]; mo += 1; }
+		if (m.constMask & 8u) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
 	}
-	const uint32_t sizes[5] = { e.posBytes, e.durBytes, e.idxBytes, e.laneBytes, e.typeBytes };
+	const uint32_t sizes[5] = { m.posBytes, m.durBytes, m.idxBytes, m.laneBytes, m.typeBytes };
 	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
 	uint64_t planeSum = 0;
 	for (int i = 0; i < 5; ++i) {
-		if (constBits[i] && (e.constMask & constBits[i])) {
+		if (constBits[i] && (m.constMask & constBits[i])) {
 			if (sizes[i] != 0) return false;
 		}
 		else if (sizes[i] == 0) return false;
 		planeSum += sizes[i];
 	}
-	if (planeSum != bytes - seekBytes - metaBytes) return false;
+	if (planeSum != bytes - metaBytes) return false;
 	const uint8_t* ps = body + metaBytes;
-	const uint8_t* ds = ps + e.posBytes;
-	const uint8_t* is = ds + e.durBytes;
-	const uint8_t* ls = is + e.idxBytes;
-	const uint8_t* ts = ls + e.laneBytes;
+	const uint8_t* ds = ps + m.posBytes;
+	const uint8_t* is = ds + m.durBytes;
+	const uint8_t* ls = is + m.idxBytes;
+	const uint8_t* ts = ls + m.laneBytes;
 	out.resize(n);
 	std::memset(out.data(), 0, n * sizeof(Note));
-	if (!decodePosInto(ps, e.posBytes, n, e.scaleExp, e.flags, basePos, out.data())) return false;
-	if (!decodeDurInto(ds, e.durBytes, n, cDur, (e.constMask & 8u) != 0,
-					   (e.flags & kFlagDurRaw) != 0, out.data())) return false;
-	if (e.constMask & 1u) {
+	if (!decodePosInto(ps, m.posBytes, n, m.scaleExp, m.flags, basePos, out.data())) return false;
+	if (!decodeDurInto(ds, m.durBytes, n, cDur, (m.constMask & 8u) != 0,
+					   (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, out.data())) return false;
+	if (m.constMask & 1u) {
 		for (size_t i = 0; i < n; ++i) out[i].idx = cIdx;
-	} else if (!decodePlaneInto(is, e.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
+	} else if (!decodePlaneInto(is, m.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
 							   sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
-	if (e.constMask & 4u) {
+	if (m.constMask & 4u) {
 		for (size_t i = 0; i < n; ++i) out[i].kindLo |= cLane & 0xFFu;
-	} else if (!decodePlaneInto(ls, e.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+	} else if (!decodePlaneInto(ls, m.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
 							   sizeof(Note), 0, 0xFFu, 1)) return false;
-	if (e.constMask & 2u) {
+	if (m.constMask & 2u) {
 		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (cType & 0xFFFFFFu) << 8;
-	} else if (!decodePlaneInto(ts, e.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+	} else if (!decodePlaneInto(ts, m.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
 							   sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
 	for (size_t i = 0; i < n; ++i)
 		if (!validNote(out[i])) return false;
@@ -1446,328 +1620,124 @@ static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const D
 	return true;
 }
 
-// ============================================================
-// Partial shard decode using the per-shard seek table
-// ============================================================
-static inline bool decodePosRangeInto(const uint8_t* data, size_t bytes, size_t n, int E,
-		uint16_t flags, double basePos, const std::vector<SeekPoint>& seek,
-		size_t start, size_t count, Note* out) {
-	if (flags & kFlagPosRaw) {
-		if (!data || start > UINT64_MAX / 64u) return false;
-		BitReader r(data, bytes);
-		r.bit = (uint64_t)start * 64u;
-		for (size_t j = 0; j < count; ++j) out[j].pos = doubleOf(r.get64());
-		if (!r.ok) return false;
-	}
-	else {
-		if (E < 0 || E > 62) return false;
-		if (count > 0 && (!data || bytes == 0)) return false;
-		BitReader r(data, bytes);
-		const uint64_t q0 = r.getU();
-		const uint64_t G = r.getU();
-		const uint64_t R = r.getU();
-		const uint32_t dictCount = r.get(4);
-		if (dictCount > 8 || G == 0) return false;
-		uint64_t dict[8];
-		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.getU();
-		auto writeAt = [&](size_t j, uint64_t q) -> bool {
-			if (q > (UINT64_MAX - R) / G) return false;
-			const uint64_t uk = q * G + R;
-			if (uk > (uint64_t)INT64_MAX) return false;
-			out[j].pos = basePos + posOfK((int64_t)uk, E);
-			return true;
-		};
-		const size_t end = start + count;
-		const size_t boundary = start >= kSeekStride ? (start / kSeekStride) * kSeekStride : 0;
-		if (boundary > 0 && !seek.empty()) {
-			const size_t ci = boundary / kSeekStride - 1;
-			if (ci >= seek.size() || seek[ci].note != boundary) return false;
-			if (seek[ci].posBit > (uint64_t)bytes * 8u) return false;
-			r.bit = seek[ci].posBit;
-			uint64_t q = seek[ci].qPrev;
-			uint64_t prevGap = seek[ci].prevGap;
-			const int gapBits = ceilLog2(dictCount);
-			for (size_t i = boundary; i < end; ++i) {
-				uint64_t g;
-				if (r.get(1)) g = prevGap;
-				else if (r.get(1)) {
-					const uint32_t id = r.get(gapBits);
-					if (id >= dictCount) return false;
-					g = dict[id];
-				} else {
-					const int64_t d = r.getI();
-					g = (uint64_t)((int64_t)prevGap + d);
-				}
-				if (!r.ok) return false;
-				if (q > UINT64_MAX - g) return false;
-				q += g;
-				if (i >= start && !writeAt(i - start, q)) return false;
-				prevGap = g;
-			}
-		}
-		else {
-			if (start == 0 && !writeAt(0, q0)) return false;
-			if (n > 1) {
-				const uint64_t dq = r.getU();
-				if (!r.ok) return false;
-				if (q0 > UINT64_MAX - dq) return false;
-				uint64_t q = q0 + dq;
-				uint64_t prevGap = dq;
-				if (start <= 1 && 1 < end && !writeAt(1 - start, q)) return false;
-				const int gapBits = ceilLog2(dictCount);
-				for (size_t i = 2; i < end; ++i) {
-					uint64_t g;
-					if (r.get(1)) g = prevGap;
-					else if (r.get(1)) {
-						const uint32_t id = r.get(gapBits);
-						if (id >= dictCount) return false;
-						g = dict[id];
-					} else {
-						const int64_t d = r.getI();
-						g = (uint64_t)((int64_t)prevGap + d);
-					}
-					if (!r.ok) return false;
-					if (q > UINT64_MAX - g) return false;
-					q += g;
-					if (i >= start && !writeAt(i - start, q)) return false;
-					prevGap = g;
-				}
-			}
-		}
-		if (!r.ok) return false;
-	}
-	for (size_t j = 0; j < count; ++j) {
-		if (!std::isfinite(out[j].pos)) return false;
-		if (j && out[j].pos < out[j - 1].pos) return false;
+static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
+								   std::vector<Note>& out) {
+	out.clear();
+	if (!payload || bytes != e.compressedBytes) return false;
+	ParsedFileShardRecord rec;
+	if (!parseFileShardRecord(payload, bytes, rec)) return false;
+	if (rec.meta.recordBytes != bytes) return false;
+	if (rec.noteCount != e.noteCount || rec.meta.flags != e.flags
+		|| rec.meta.constMask != e.constMask || rec.meta.scaleExp != e.scaleExp
+		|| rec.meta.posBytes != e.posBytes || rec.meta.durBytes != e.durBytes
+		|| rec.meta.idxBytes != e.idxBytes || rec.meta.laneBytes != e.laneBytes
+		|| rec.meta.typeBytes != e.typeBytes || rec.meta.payloadHash != e.payloadHash) return false;
+	return decodeFileShardBody(rec, doubleOf(e.firstPosBits), e.globalDurBits, e.globalDurCount, out);
+}
+
+// Decode a shard record directly at its literal absolute file offset. The
+// caller supplies the 1-second bucket base (the record does not repeat it).
+// The small global duration block is read from the header's dataOffset.
+static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint32_t offset,
+								 double basePos, std::vector<Note>& out, DirEntry* info = nullptr) {
+	out.clear();
+	if (!data || offset >= size || size < sizeof(FileHeader)) return false;
+	FileHeader fh;
+	std::memcpy(&fh, data, sizeof(fh));
+	if (std::memcmp(fh.magic, "FVC6", 4) != 0 || fh.ver != kFileVersion
+		|| fh.headerBytes != sizeof(FileHeader) || fh.flags != 0
+		|| fh.dirOffset != sizeof(FileHeader) || fh.dataOffset < sizeof(FileHeader)
+		|| fh.dataOffset > fh.fileBytes || fh.fileBytes != size) return false;
+	std::vector<uint64_t> gdur;
+	uint64_t gbytes = 0;
+	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
+	ParsedFileShardRecord rec;
+	if (!parseFileShardRecord(data + offset, size - (size_t)offset, rec)) return false;
+	if (!decodeFileShardBody(rec, basePos, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
+	if (info) {
+		DirEntry e{};
+		e.firstPosBits = bitsOf(basePos);
+		e.dataOffset = offset;
+		e.compressedBytes = rec.meta.recordBytes;
+		e.noteCount = rec.noteCount;
+		e.scaleExp = rec.meta.scaleExp;
+		e.shardUnits = (uint8_t)kShardUnits;
+		e.constMask = rec.meta.constMask;
+		e.flags = rec.meta.flags;
+		e.posBytes = rec.meta.posBytes;
+		e.durBytes = rec.meta.durBytes;
+		e.idxBytes = rec.meta.idxBytes;
+		e.laneBytes = rec.meta.laneBytes;
+		e.typeBytes = rec.meta.typeBytes;
+		e.payloadHash = rec.meta.payloadHash;
+		*info = e;
 	}
 	return true;
 }
 
-static inline bool decodeDurRangeInto(const uint8_t* data, size_t bytes,
-		uint64_t constBits, bool isConst, bool raw, const std::vector<SeekPoint>& seek,
-		size_t start, size_t count, Note* out) {
-	if (isConst) {
-		const double d = doubleOf(constBits);
-		if (!std::isfinite(d) || d < 0.0) return false;
-		for (size_t j = 0; j < count; ++j) out[j].dur = d;
-		return true;
-	}
-	if (!data || bytes == 0) return false;
-	const size_t end = start + count;
-	if (raw) {
-		if (start > UINT64_MAX / 64u) return false;
-		BitReader r(data, bytes);
-		r.bit = (uint64_t)start * 64u;
-		for (size_t j = 0; j < count; ++j) {
-			const double d = doubleOf(r.get64());
-			if (!std::isfinite(d) || d < 0.0) return false;
-			out[j].dur = d;
-		}
-		return r.ok;
-	}
-	BitReader r(data, bytes);
-	const uint32_t dictCount = r.get(8);
-	if (dictCount > 63) return false;
-	uint64_t dict[63];
-	for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.get64();
-	if (!r.ok) return false;
-	const int idBits = ceilLog2(dictCount);
-	uint64_t prev = bitsOf(0.0);
-	size_t i = 0;
-	const size_t boundary = start >= kSeekStride ? (start / kSeekStride) * kSeekStride : 0;
-	if (boundary > 0 && !seek.empty()) {
-		const size_t ci = boundary / kSeekStride - 1;
-		if (ci >= seek.size() || seek[ci].note != boundary) return false;
-		if (seek[ci].durBit > (uint64_t)bytes * 8u) return false;
-		r.bit = seek[ci].durBit;
-		prev = seek[ci].durPrev;
-		i = boundary;
-	}
-	for (; i < end; ++i) {
-		uint64_t b;
-		if (r.get(1)) b = prev;
-		else if (r.get(1)) b = bitsOf(0.0);
-		else if (r.get(1)) {
-			const uint32_t id = r.get(idBits);
-			if (id >= dictCount) return false;
-			b = dict[id];
-		} else b = r.get64();
-		if (!r.ok) return false;
-		const double d = doubleOf(b);
-		if (!std::isfinite(d) || d < 0.0) return false;
-		if (i >= start) out[i - start].dur = d;
-		prev = b;
-	}
-	return r.ok;
+// Fast seek: read the literal file offset from the binary seek table for
+// pos's 1-second bucket. No directory parse is needed. Returns false only
+// when the header is invalid or the second is outside the table; a valid
+// empty second returns true with outOffset = 0.
+static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, double pos, uint32_t& outOffset) {
+	outOffset = 0;
+	if (!data || size < sizeof(FileHeader)) return false;
+	FileHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "FVC6", 4) != 0 || h.ver != kFileVersion
+		|| h.headerBytes != sizeof(FileHeader) || h.flags != 0
+		|| h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes
+		|| h.fileBytes != size || h.fileBytes > 0xFFFFFFFFull) return false;
+	if (((h.dataOffset - sizeof(FileHeader)) % 4u) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 4u;
+	if (seekCount == 0) return false;
+	int64_t baseSecond = 0;
+	std::memcpy(&baseSecond, &h.reserved, 8);
+	int64_t sec = 0;
+	if (!secondOfPos(pos, sec) || sec < baseSecond) return false;
+	const uint64_t b = (uint64_t)(sec - baseSecond);
+	if (b >= seekCount) return false;
+	const uint32_t off = readLE32(data + sizeof(FileHeader) + (size_t)b * 4u);
+	if (off != 0 && (off < h.dataOffset || off >= size)) return false;
+	outOffset = off;
+	return true;
 }
 
-static inline bool decodePlaneRangeInto(const uint8_t* data, size_t bytes,
-		int field, size_t start, size_t count, Note* out) {
-	if (!data || bytes == 0) return false;
-	BitReader r(data, bytes);
-	const uint32_t mode = r.get(8);
-	auto set = [&](size_t j, uint32_t v) -> bool {
-		if (field == 0) {
-			out[j].idx = v;
-			return true;
-		}
-		if (field == 2) {
-			if (v > 0xFFu) return false;
-			out[j].kindLo = (out[j].kindLo & ~0xFFu) | v;
-			return true;
-		}
-		if (v > 0xFFFFFFu) return false;
-		out[j].kindLo = (out[j].kindLo & 0xFFu) | (v << 8);
-		return true;
-	};
-	if (mode == 0) {
-		const uint32_t palCount = r.get(8);
-		if (palCount == 0 || palCount > 64) return false;
-		uint32_t pal[64];
-		for (uint32_t i = 0; i < palCount; ++i) pal[i] = r.get(32);
-		if (!r.ok) return false;
-		const uint32_t bits = ceilLog2(palCount);
-		const uint64_t headerBit = r.bit;
-		if (bits && start > (UINT64_MAX - headerBit) / bits) return false;
-		r.bit = headerBit + (uint64_t)start * bits;
-		if (r.bit > (uint64_t)bytes * 8u) return false;
-		for (size_t j = 0; j < count; ++j) {
-			const uint32_t id = r.get((int)bits);
-			if (!r.ok || id >= palCount) return false;
-			if (!set(j, pal[id])) return false;
-		}
-	}
-	else if (mode == 1) {
-		const uint32_t bits = r.get(8);
-		const uint32_t maxBits = (uint32_t)fieldBytes(field) * 8u;
-		if (bits == 0 || bits > maxBits) return false;
-		const uint64_t headerBit = r.bit;
-		if (start > (UINT64_MAX - headerBit) / bits) return false;
-		r.bit = headerBit + (uint64_t)start * bits;
-		if (r.bit > (uint64_t)bytes * 8u) return false;
-		for (size_t j = 0; j < count; ++j) {
-			if (!set(j, r.get((int)bits))) return false;
-			if (!r.ok) return false;
-		}
-	}
-	else if (mode == 2) {
-		const uint32_t fb = r.get(8);
-		if ((int)fb != fieldBytes(field)) return false;
-		const uint64_t headerBit = r.bit;
-		if (start > (UINT64_MAX - headerBit) / ((uint64_t)fb * 8u)) return false;
-		r.bit = headerBit + (uint64_t)start * fb * 8u;
-		if (r.bit > (uint64_t)bytes * 8u) return false;
-		for (size_t j = 0; j < count; ++j) {
-			uint32_t v = 0;
-			for (uint32_t b = 0; b < fb; ++b) v |= (uint32_t)r.get(8) << (8 * b);
-			if (!r.ok || !set(j, v)) return false;
-		}
-	}
-	else return false;
-	return r.ok;
+static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, double pos,
+									std::vector<Note>& out) {
+	out.clear();
+	uint32_t off = 0;
+	if (!findSeekOffsetForTime(data, size, pos, off)) return false;
+	if (off == 0) return true;
+	int64_t sec = 0;
+	if (!secondOfPos(pos, sec)) return false;
+	if (!decodeFileShardAt(data, size, off, (double)sec, out)) return false;
+	for (const Note& n : out)
+		if (std::floor(n.pos) != (double)sec) return false;
+	return true;
 }
 
+// ============================================================
+// Range decode compatibility (no per-shard checkpoint tables on disk)
+// ============================================================
 static inline bool decodeFileShardRange(const uint8_t* payload, size_t bytes, const DirEntry& e,
 		uint32_t firstNote, uint32_t count, std::vector<Note>& out) {
 	out.clear();
-	const size_t n = e.noteCount;
-	if (!payload || n == 0 || n > kMaxShardNotes) return false;
-	if (bytes != e.compressedBytes) return false;
+	std::vector<Note> all;
+	if (!decodeFileShard(payload, bytes, e, all)) return false;
+	const size_t n = all.size();
 	if (firstNote > n || count > n - firstNote) return false;
-	if (e.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
-	if (e.constMask & ~(uint8_t)0x0F) return false;
-	if (fnv1a32(payload, bytes) != e.payloadHash) return false;
 	if (count == 0) return true;
-	const size_t start = firstNote;
-	if (e.flags & kFlagShardRaw) {
-		if (bytes != n * sizeof(Note) || e.seekBytes != 0) return false;
-		out.resize(count);
-		std::memcpy(out.data(), payload + start * sizeof(Note), count * sizeof(Note));
-		for (size_t i = 0; i < count; ++i) {
-			if (!validNote(out[i])) return false;
-			if (i && out[i].pos < out[i - 1].pos) return false;
-		}
-		return true;
-	}
-	if (e.scaleExp < 0 || e.scaleExp > 62) return false;
-	const double basePos = doubleOf(e.firstPosBits);
-	if (!std::isfinite(basePos)) return false;
-	if (e.flags & kFlagPosEscapes) {
-		std::vector<Note> all;
-		if (!decodeFileShard(payload, bytes, e, all)) return false;
-		out.assign(all.begin() + (ptrdiff_t)start, all.begin() + (ptrdiff_t)(start + count));
-		return true;
-	}
-	const size_t seekBytes = e.seekBytes;
-	if (seekBytes > bytes) return false;
-	const size_t metaBytes = constMetaBytes(e.constMask);
-	if (metaBytes > bytes - seekBytes) return false;
-	const uint8_t* const body = payload + seekBytes;
-	uint32_t cIdx = 0, cType = 0, cLane = 0;
-	uint64_t cDur = 0;
-	{
-		size_t mo = 0;
-		if (e.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
-		if (e.constMask & 2u) {
-			cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8) | ((uint32_t)body[mo + 2] << 16);
-			mo += 3;
-		}
-		if (e.constMask & 4u) { cLane = body[mo]; mo += 1; }
-		if (e.constMask & 8u) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
-	}
-	const uint32_t sizes[5] = { e.posBytes, e.durBytes, e.idxBytes, e.laneBytes, e.typeBytes };
-	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
-	uint64_t planeSum = 0;
-	for (int i = 0; i < 5; ++i) {
-		if (constBits[i] && (e.constMask & constBits[i])) {
-			if (sizes[i] != 0) return false;
-		}
-		else if (sizes[i] == 0) return false;
-		planeSum += sizes[i];
-	}
-	if (planeSum != bytes - seekBytes - metaBytes) return false;
-	std::vector<SeekPoint> seek;
-	if (seekBytes > 0) {
-		if (!parseSeekTable(payload, seekBytes, n, seek)) return false;
-	}
-	const uint8_t* ps = body + metaBytes;
-	const uint8_t* ds = ps + e.posBytes;
-	const uint8_t* is = ds + e.durBytes;
-	const uint8_t* ls = is + e.idxBytes;
-	const uint8_t* ts = ls + e.laneBytes;
-	out.resize(count);
-	std::memset(out.data(), 0, count * sizeof(Note));
-	if (!decodePosRangeInto(ps, e.posBytes, n, e.scaleExp, e.flags, basePos, seek, start, count, out.data()))
-		return false;
-	if (!decodeDurRangeInto(ds, e.durBytes, cDur, (e.constMask & 8u) != 0,
-			(e.flags & kFlagDurRaw) != 0, seek, start, count, out.data())) return false;
-	if (e.constMask & 1u) {
-		for (size_t j = 0; j < count; ++j) out[j].idx = cIdx;
-	}
-	else if (!decodePlaneRangeInto(is, e.idxBytes, 0, start, count, out.data())) return false;
-	if (e.constMask & 4u) {
-		for (size_t j = 0; j < count; ++j) out[j].kindLo |= cLane & 0xFFu;
-	}
-	else if (!decodePlaneRangeInto(ls, e.laneBytes, 2, start, count, out.data())) return false;
-	if (e.constMask & 2u) {
-		for (size_t j = 0; j < count; ++j) out[j].kindLo |= (cType & 0xFFFFFFu) << 8;
-	}
-	else if (!decodePlaneRangeInto(ts, e.typeBytes, 1, start, count, out.data())) return false;
-	for (size_t j = 0; j < count; ++j) {
-		if (!validNote(out[j])) return false;
-		if (j && out[j].pos < out[j - 1].pos) return false;
-	}
+	out.assign(all.begin() + (ptrdiff_t)firstNote, all.begin() + (ptrdiff_t)(firstNote + count));
 	return true;
 }
 
 // ============================================================
-// Adaptive shard planning
+// Literal constant 1-second shard planning
 //
-// The longest span (2 s) is tried first. If the shard would exceed
-// kTargetShardNotes, the span halves until 0.0625 s; a shard that is
-// still too dense is capped at kMaxShardNotes. This keeps sparse charts
-// at 2 s shards and dense charts at shorter shards, with no segment
-// layer above the shard.
+// Shard b is exactly the bucket floor(pos) == b. A bucket is one shard;
+// kMaxFileShardNotes is only a defensive ceiling far above real charts.
 // ============================================================
 struct ShardSpan {
 	size_t begin;
@@ -1789,46 +1759,62 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 	std::vector<ShardSpan> spans;
 	size_t i = 0;
 	while (i < n) {
-		const double p0 = notes[i].pos;
-		uint32_t units = kShardUnitsMin;
-		size_t end = i + 1;
-		for (uint32_t u = kShardUnitsMax; u >= kShardUnitsMin; u >>= 1) {
-			const double limit = p0 + (double)u * kShardUnitSeconds;
-			const size_t e = lowerBoundPos(notes, n, i, limit);
-			if (e - i <= kTargetShardNotes) {
-				units = u;
-				end = e;
-				break;
-			}
-			if (u == kShardUnitsMin) {
-				units = u;
-				end = std::min(e, i + (size_t)kMaxShardNotes);
-			}
-		}
+		const double base = std::floor(notes[i].pos);
+		const double limit = base + kShardSeconds;
+		size_t end = lowerBoundPos(notes, n, i, limit);
 		if (end <= i) end = i + 1;
-		if (end - i > kMaxShardNotes) end = i + (size_t)kMaxShardNotes;
-		spans.push_back(ShardSpan{ i, end - i, units });
+		if (end - i > kMaxFileShardNotes) end = i + (size_t)kMaxFileShardNotes;
+		spans.push_back(ShardSpan{ i, end - i, kShardUnits });
 		i = end;
 	}
 	return spans;
 }
 
 static inline uint32_t shardUnitsForSpan(double first, double last) {
-	const double span = last > first ? last - first : 0.0;
-	for (uint32_t u = kShardUnitsMin; u <= kShardUnitsMax; u <<= 1)
-		if (span < (double)u * kShardUnitSeconds) return u;
-	return kShardUnitsMax;
+	(void)first;
+	(void)last;
+	return kShardUnits;
 }
 
 // ============================================================
 // Whole-file encode: sorted notes -> complete FVC6 file image.
-// Every shard is independent, so shard blobs encode in parallel.
+// Shard records encode in parallel; the literal seek table is patched with
+// each record's final absolute file offset once sizes are known.
 // ============================================================
 static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 1) {
 	out.clear();
 	if (!validSortedNotes(notes, n)) return false;
+	int64_t baseSecond = 0, lastSecond = 0;
+	uint64_t seekCount = 0;
+	if (n > 0) {
+		if (!secondOfPos(notes[0].pos, baseSecond) || !secondOfPos(notes[n - 1].pos, lastSecond)) return false;
+		if (lastSecond < baseSecond) return false;
+		seekCount = (uint64_t)(lastSecond - baseSecond) + 1;
+	}
+	if (seekCount > (0xFFFFFFFFull - sizeof(FileHeader)) / 4ull) return false;
+	const uint64_t seekTableBytes = seekCount * 4ull;
+	const uint64_t dataOffset = sizeof(FileHeader) + seekTableBytes;
+	if (dataOffset > 0xFFFFFFFFull) return false;
+
 	const std::vector<ShardSpan> spans = planShards(notes, n);
 	if (spans.size() > 0xFFFFFFFFull) return false;
+	std::vector<uint64_t> globalDur;
+	if (n > 0) {
+		globalDur.reserve(std::min<size_t>(n, 1024));
+		for (size_t i = 0; i < n; ++i)
+			if (notes[i].dur > 0.0) globalDur.push_back(bitsOf(notes[i].dur));
+		std::sort(globalDur.begin(), globalDur.end());
+		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
+	}
+	if (globalDur.size() > 0xFFFFFFFFull) return false;
+	std::vector<uint8_t> globalBlock;
+	if (n > 0) {
+		globalBlock.insert(globalBlock.end(), { 'F', 'G', 'D', '1' });
+		putVar(globalBlock, globalDur.size());
+		for (uint64_t b : globalDur) appendLE64(globalBlock, b);
+		appendLE16(globalBlock, crc16ccitt(globalBlock.data(), globalBlock.size()));
+	}
+	if (dataOffset > 0xFFFFFFFFull - globalBlock.size()) return false;
 	std::vector<std::vector<uint8_t>> blobs(spans.size());
 	std::vector<FileShardMeta> metas(spans.size());
 	std::atomic<size_t> next{ 0 };
@@ -1837,7 +1823,9 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 		for (;;) {
 			const size_t s = next.fetch_add(1);
 			if (s >= spans.size()) break;
-			if (!encodeFileShard(notes + spans[s].begin, spans[s].count, spans[s].units,
+			const double basePos = std::floor(notes[spans[s].begin].pos);
+			if (!encodeFileShard(notes + spans[s].begin, spans[s].count, basePos,
+				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(),
 				blobs[s], metas[s])) {
 				failed.store(true);
 				break;
@@ -1859,57 +1847,25 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	}
 	if (failed.load()) return false;
 
-	if (spans.size() > SIZE_MAX / 24) return false;
-	std::vector<uint8_t> dir;
-	dir.reserve(spans.size() * 24);
-	uint64_t bodyHash = 0xcbf29ce484222325ull;
-	uint64_t payloadBytes = 0;
+	// Literal file-position seek table: one uint32 absolute record offset per
+	// 1-second bucket; 0 marks an empty second.
+	std::vector<uint32_t> seekOffsets((size_t)seekCount, 0);
+	uint64_t cursor = dataOffset + globalBlock.size();
 	for (size_t s = 0; s < spans.size(); ++s) {
 		if (blobs[s].empty() || blobs[s].size() > 0xFFFFFFFFull) return false;
-		const ShardSpan& sp = spans[s];
-		const FileShardMeta& m = metas[s];
-		appendLE64(dir, bitsOf(notes[sp.begin].pos));
-		putVar(dir, blobs[s].size());
-		putVar(dir, sp.count);
-		dir.push_back((uint8_t)sp.units);
-		dir.push_back((uint8_t)m.scaleExp);
-		dir.push_back(m.constMask);
-		dir.push_back(m.flags);
-		putVar(dir, m.posBytes);
-		putVar(dir, m.durBytes);
-		putVar(dir, m.idxBytes);
-		putVar(dir, m.laneBytes);
-		putVar(dir, m.typeBytes);
-		putVar(dir, m.seekBytes);
-		appendLE32(dir, m.payloadHash);
-		if (payloadBytes > UINT64_MAX - blobs[s].size()) return false;
-		payloadBytes += blobs[s].size();
-		bodyHash = fnv1a(blobs[s].data(), blobs[s].size(), bodyHash);
+		int64_t sec = 0;
+		if (!secondOfPos(notes[spans[s].begin].pos, sec) || sec < baseSecond) return false;
+		const uint64_t bucket = (uint64_t)(sec - baseSecond);
+		if (bucket >= seekCount) return false;
+		if (seekOffsets[(size_t)bucket] != 0) return false;
+		if (cursor > 0xFFFFFFFFull) return false;
+		seekOffsets[(size_t)bucket] = (uint32_t)cursor;
+		if ((uint64_t)blobs[s].size() > 0xFFFFFFFFull - cursor) return false;
+		cursor += blobs[s].size();
 	}
+	if (cursor > 0xFFFFFFFFull) return false;
+	if (n > 0 && (seekOffsets.front() == 0 || seekOffsets.back() == 0)) return false;
 
-	// File-level seek table: one uint32 shard index per 1 s bucket. Bucket 0
-	// starts at shard 0 so negative positions still route correctly.
-	std::vector<uint8_t> fileSeek;
-	if (!spans.empty()) {
-		const double lastPos = notes[n - 1].pos;
-		uint64_t bucketCount = lastPos > 0.0
-			? (uint64_t)std::floor(lastPos / kSeekIntervalSeconds) + 1 : 1;
-		if (bucketCount <= (1ull << 20)) {
-			const size_t count = (size_t)bucketCount;
-			fileSeek.reserve(count * 4);
-			size_t s = 0;
-			for (size_t b = 0; b < count; ++b) {
-				if (b > 0) {
-					const double bucketStart = (double)b * kSeekIntervalSeconds;
-					while (s + 1 < spans.size() && notes[spans[s + 1].begin].pos <= bucketStart) ++s;
-				}
-				appendLE32(fileSeek, (uint32_t)s);
-			}
-		}
-	}
-	const uint64_t dataOffset = sizeof(FileHeader) + dir.size() + fileSeek.size();
-	if (payloadBytes > (uint64_t)SIZE_MAX - dataOffset) return false;
-	const uint64_t total = dataOffset + payloadBytes;
 	FileHeader fh{};
 	std::memcpy(fh.magic, "FVC6", 4);
 	fh.ver = kFileVersion;
@@ -1919,20 +1875,28 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	fh.noteCount = n;
 	fh.dirOffset = sizeof(FileHeader);
 	fh.dataOffset = dataOffset;
-	fh.fileBytes = total;
-	fh.bodyHash = bodyHash;
-	fh.reserved = 0;
+	fh.fileBytes = cursor;
+	fh.bodyHash = 0;
+	std::memcpy(&fh.reserved, &baseSecond, 8);
 
-	out.resize((size_t)total);
-	std::memcpy(out.data(), &fh, sizeof(fh));
-	if (!dir.empty()) std::memcpy(out.data() + fh.dirOffset, dir.data(), dir.size());
-	if (!fileSeek.empty())
-		std::memcpy(out.data() + fh.dirOffset + dir.size(), fileSeek.data(), fileSeek.size());
-	size_t at = (size_t)fh.dataOffset;
+	out.resize((size_t)cursor);
+	for (size_t b = 0; b < (size_t)seekCount; ++b) {
+		uint8_t* q = out.data() + sizeof(FileHeader) + b * 4u;
+		const uint32_t v = seekOffsets[b];
+		q[0] = (uint8_t)(v & 0xFFu);
+		q[1] = (uint8_t)((v >> 8) & 0xFFu);
+		q[2] = (uint8_t)((v >> 16) & 0xFFu);
+		q[3] = (uint8_t)((v >> 24) & 0xFFu);
+	}
+	if (!globalBlock.empty())
+		std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
+	size_t at = (size_t)(dataOffset + globalBlock.size());
 	for (size_t s = 0; s < spans.size(); ++s) {
 		std::memcpy(out.data() + at, blobs[s].data(), blobs[s].size());
 		at += blobs[s].size();
 	}
+	fh.bodyHash = fnv1a(out.data() + sizeof(FileHeader), (size_t)(cursor - sizeof(FileHeader)));
+	std::memcpy(out.data(), &fh, sizeof(fh));
 	return true;
 }
 

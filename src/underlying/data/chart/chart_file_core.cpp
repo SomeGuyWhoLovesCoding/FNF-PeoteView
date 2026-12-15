@@ -235,10 +235,9 @@ static inline void chart_router_reset() {
 	CHART_GRID_G = 1;
 }
 static inline uint64_t chart_shardSpan() {
-	// 2 s worth of router keys: the maximum FVC6 shard span. The
-	// encoder shortens a shard when it is dense; the store's edit-time
-	// shard creation never exceeds this maximum.
-	const double scaled = 2.0 * std::ldexp(1.0, CHART_E);
+	// Literally 1 s worth of router keys. FVC6 shards are constant
+	// 1-second buckets (floor(pos)) in both the file codec and the store.
+	const double scaled = fvc6::kShardSeconds * std::ldexp(1.0, CHART_E);
 	uint64_t s = scaled >= 9223372036854775807.0
 		? (uint64_t)INT64_MAX
 		: (uint64_t)std::llround(scaled);
@@ -2053,10 +2052,7 @@ static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
 static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
 	if (notes.size() <= fvc6::kMaxShardNotes) {
-		const uint32_t units = notes.empty()
-			? fvc6::kShardUnitsMax
-			: fvc6::shardUnitsForSpan(notes.front().pos, notes.back().pos);
-		fvc6::encodeShard(notes.data(), notes.size(), units, out);
+		fvc6::encodeShard(notes.data(), notes.size(), fvc6::kShardUnits, out);
 	}
 	else {
 		fvc6::encodeFile(notes.data(), notes.size(), out, chart_threads());
@@ -2099,9 +2095,8 @@ static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u);
 
 class ShardedNoteStore {
 public:
-	// The shard span is dynamic now (router keys at the current scale);
-	// SHARD_SPAN_SECONDS is the maximum FVC6 shard span (2 s).
-	static constexpr double SHARD_SPAN_SECONDS = 2.0;
+	// Constant FVC6 shard width: 1 second, aligned to floor(pos).
+	static constexpr double SHARD_SPAN_SECONDS = fvc6::kShardSeconds;
 	static inline uint64_t SHARD_TICKS() { return chart_shardSpan(); }
 	static constexpr size_t OPEN_SHARD_BUDGET = 256;
 	// F17: the LRU used to bound ONLY the number of open shards. Segment
@@ -3110,7 +3105,7 @@ private:
 	size_t findUnitByDoublePos(double pos, bool forInsert) const {
 		if (!fileSeekValid || !haveFile6 || units.empty()
 			|| units.size() != fileParsed6.hdr.shardCount
-			|| fileParsed6.seekShards.empty()) return SIZE_MAX;
+			|| fileParsed6.seekOffsets.empty()) return SIZE_MAX;
 		const uint64_t key = chart_keyOfPos(pos);
 		if (key < units[0].startKey) return forInsert ? units.size() : 0;
 		const uint32_t s = fileParsed6.shardForPosition(pos);
@@ -3698,7 +3693,7 @@ public:
 		}
 		fileParsed6 = std::move(fresh);
 		haveFile6 = true;
-		fileSeekValid = !fileParsed6.seekShards.empty()
+		fileSeekValid = !fileParsed6.seekOffsets.empty()
 			&& fileParsed6.hdr.shardCount == units.size();
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
@@ -4661,6 +4656,31 @@ public:
 		headerTest.close();
 
 		if (ends_with(pathStr, ".fvc")) {
+			bool fvcCurrent = true;
+			{
+				std::ifstream fvcHead(pathStr, std::ios::binary);
+				char head[6] = { 0, 0, 0, 0, 0, 0 };
+				if (!fvcHead.read(head, 6) || fvcHead.gcount() != 6) {
+					fvcCurrent = false;
+				}
+				else if (std::memcmp(head, "FVC5", 4) == 0) {
+					fvcCurrent = true;
+				}
+				else if (std::memcmp(head, "FVC6", 4) == 0) {
+					const uint16_t ver = (uint16_t)((uint8_t)head[4]
+						| ((uint16_t)(uint8_t)head[5] << 8));
+					fvcCurrent = (ver == fvc6::kFileVersion);
+				}
+				else fvcCurrent = false;
+				fvcHead.close();
+			}
+			if (!fvcCurrent) {
+				const std::string jsonPath = pathStr.substr(0, pathStr.length() - 4) + ".json";
+				std::ifstream jsonTest(jsonPath);
+				const bool jsonExists = jsonTest.good();
+				jsonTest.close();
+				if (jsonExists) transpileJsonToFvc(jsonPath.c_str());
+			}
 			filename = pathStr;
 			if (!headerExists) {
 				std::string jsonPath = pathStr.substr(0, pathStr.length() - 4) + ".json";
@@ -4683,10 +4703,17 @@ public:
 				bool fvcIsCurrent = false;
 				{
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
-					char magic[4] = { 0, 0, 0, 0 };
-					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4)
-						fvcIsCurrent = (std::memcmp(magic, "FVC5", 4) == 0)
-							|| (std::memcmp(magic, "FVC6", 4) == 0);
+					char head[6] = { 0, 0, 0, 0, 0, 0 };
+					if (fvcHead.read(head, 6) && fvcHead.gcount() == 6) {
+						if (std::memcmp(head, "FVC5", 4) == 0) {
+							fvcIsCurrent = true;
+						}
+						else if (std::memcmp(head, "FVC6", 4) == 0) {
+							const uint16_t ver = (uint16_t)((uint8_t)head[4]
+								| ((uint16_t)(uint8_t)head[5] << 8));
+							fvcIsCurrent = (ver == fvc6::kFileVersion);
+						}
+					}
 					fvcHead.close();
 				}
 				if (fvcIsCurrent) {

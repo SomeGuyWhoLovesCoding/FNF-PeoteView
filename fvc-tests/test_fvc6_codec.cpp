@@ -1,6 +1,6 @@
-// FVC6 codec tests: SOA planes, adaptive 1/16..2 s shards, seek tables,
-// single-level shard compression, exact round-trip, corruption rejection,
-// Store API.
+// FVC6 codec tests: SOA planes, constant 1-second shards, literal file
+// position seek tables, direct-from-offset reads, exact round-trip,
+// corruption rejection, Store API.
 #include "../src/underlying/data/chart/fvc6/fvc6.h"
 
 #include <cstdio>
@@ -77,42 +77,62 @@ static void testRoundTrip() {
 	CHECK(total == notes.size());
 }
 
-static void testAdaptiveShards() {
-	// Sparse: one note per second -> the longest 2 s shard.
+static void testConstantShards() {
+	// Sparse: one note per second -> literally one shard per 1-second bucket.
 	{
 		std::vector<fvc6::Note> notes = makeChart(40, 1.0, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount > 0);
+		CHECK(pf.hdr.shardCount == 40);
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			CHECK(pf.dir[i].shardUnits == fvc6::kShardUnitsMax);
-			CHECK(fvc6::shardSecondsOf(pf.dir[i]) >= 0.0625);
-			CHECK(fvc6::shardSecondsOf(pf.dir[i]) <= 2.0);
+			CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
+			CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+			CHECK(fvc6::doubleOf(pf.dir[i].firstPosBits) == (double)i);
 		}
 	}
-	// Dense: 25k notes/s -> shorter than the 2 s maximum, never below 1/16 s.
+	// Dense: 25k notes inside one second -> one 1-second shard (no adaptive split).
 	{
 		std::vector<fvc6::Note> notes = makeChart(25000, 0.00004, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount > 0);
-		bool sawShort = false;
-		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			CHECK(pf.dir[i].shardUnits >= fvc6::kShardUnitsMin);
-			CHECK(pf.dir[i].shardUnits <= fvc6::kShardUnitsMax);
-			if (pf.dir[i].shardUnits < fvc6::kShardUnitsMax) sawShort = true;
-			std::vector<fvc6::Note> one;
-			CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
-				pf.dir[i].compressedBytes, pf.dir[i], one));
-			CHECK(!one.empty());
-			CHECK(fvc6::bitsOf(one.front().pos) == pf.dir[i].firstPosBits);
-			CHECK(one.back().pos - one.front().pos <= fvc6::shardSecondsOf(pf.dir[i]) + 1e-12);
-		}
-		CHECK(sawShort);
+		CHECK(pf.hdr.shardCount == 1);
+		CHECK(pf.dir[0].shardUnits == fvc6::kShardUnits);
+		CHECK(pf.dir[0].noteCount == 25000);
+		CHECK(fvc6::shardSecondsOf(pf.dir[0]) == 1.0);
+		CHECK(fvc6::doubleOf(pf.dir[0].firstPosBits) == 0.0);
+		std::vector<fvc6::Note> one;
+		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[0],
+			pf.dir[0].compressedBytes, pf.dir[0], one));
+		CHECK(one.size() == notes.size());
+		CHECK(sameNotes(notes, one));
+	}
+	// Buckets are aligned to floor(pos), including negative positions.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(-1.75, 0.0, 0, 0, 0));
+		notes.push_back(fvc6::makeNote(-0.25, 0.0, 1, 0, 1));
+		notes.push_back(fvc6::makeNote(0.0, 0.0, 2, 0, 0));
+		notes.push_back(fvc6::makeNote(0.99, 0.0, 3, 0, 1));
+		notes.push_back(fvc6::makeNote(1.0, 0.0, 0, 0, 0));
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == 4); // seconds -2, -1, 0, 1
+		CHECK(pf.seekBaseSecond == -2);
+		CHECK(pf.seekOffsets.size() == 4);
+		for (uint32_t i = 0; i < 4; ++i) CHECK(pf.seekOffsets[i] != 0);
+		CHECK(fvc6::doubleOf(pf.dir[0].firstPosBits) == -2.0);
+		CHECK(fvc6::doubleOf(pf.dir[1].firstPosBits) == -1.0);
+		CHECK(pf.dir[0].noteCount == 1 && pf.dir[1].noteCount == 1);
+		CHECK(pf.dir[2].noteCount == 2 && pf.dir[3].noteCount == 1);
+		std::vector<fvc6::Note> dec;
+		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), dec));
+		CHECK(sameNotes(notes, dec));
 	}
 }
 
@@ -142,10 +162,9 @@ static void testSoaPlanes() {
 	CHECK(mh.constMask == 0);
 	CHECK(mh.posBytes > 0 && mh.durBytes > 0);
 	CHECK(mh.idxBytes > 0 && mh.laneBytes > 0 && mh.typeBytes > 0);
-	const size_t payload = mpf.dir[0].compressedBytes;
-	CHECK(mh.seekBytes > 0);
-	CHECK((size_t)mh.seekBytes + mh.posBytes + mh.durBytes + mh.idxBytes + mh.laneBytes
-		+ mh.typeBytes == payload);
+	const size_t recordBytes = mpf.dir[0].compressedBytes;
+	CHECK(recordBytes > (size_t)mh.posBytes + mh.durBytes + mh.idxBytes + mh.laneBytes
+		+ mh.typeBytes); // embedded record header, no checkpoint bloat
 
 	// Changing only the index plane must not change the other planes.
 	std::vector<fvc6::Note> changed = mixed;
@@ -159,7 +178,6 @@ static void testSoaPlanes() {
 	CHECK(ch.durBytes == mh.durBytes);
 	CHECK(ch.laneBytes == mh.laneBytes);
 	CHECK(ch.typeBytes == mh.typeBytes);
-	CHECK(ch.seekBytes == mh.seekBytes);
 }
 
 static void testSeekTables() {
@@ -169,12 +187,25 @@ static void testSeekTables() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.ver == fvc6::kFileVersion);
-	CHECK(pf.hdr.shardCount > 0);
-	CHECK(!pf.seekShards.empty());
-	for (size_t i = 0; i < pf.seekShards.size(); ++i) {
-		CHECK(pf.seekShards[i] < pf.hdr.shardCount);
-		if (i) CHECK(pf.seekShards[i] >= pf.seekShards[i - 1]);
+	CHECK(pf.hdr.shardCount == 25);
+	CHECK(pf.seekBaseSecond == 0);
+	CHECK(pf.seekOffsets.size() == 25);
+	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 4u);
+	for (size_t i = 0; i < pf.seekOffsets.size(); ++i) {
+		// The table stores literal absolute file byte offsets of the shards.
+		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
+		CHECK(pf.seekOffsets[i] >= pf.hdr.dataOffset);
+		CHECK((size_t)pf.seekOffsets[i] < bytes.size());
+		if (i) CHECK(pf.seekOffsets[i] > pf.seekOffsets[i - 1]);
+		CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
+		CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+		// The bytes in the binary match the literal offset values.
+		const uint8_t* row = bytes.data() + sizeof(fvc6::FileHeader) + i * 4u;
+		const uint32_t stored = (uint32_t)row[0] | ((uint32_t)row[1] << 8)
+			| ((uint32_t)row[2] << 16) | ((uint32_t)row[3] << 24);
+		CHECK(stored == pf.seekOffsets[i]);
 	}
+	// Routing probes (including gaps/out of range fallback).
 	const double probes[] = { -0.5, 0.0, 0.5, 1.0, 1.999, 2.0, 7.25, 12.5, 24.99, 100.0 };
 	for (double p : probes) {
 		uint32_t expect = 0;
@@ -182,8 +213,22 @@ static void testSeekTables() {
 			if (fvc6::doubleOf(pf.dir[i].firstPosBits) <= p) expect = i;
 		CHECK(pf.shardForPosition(p) == expect);
 	}
+	// Fast read: literal table entry -> direct record decode, no directory.
+	uint32_t off = 0;
+	CHECK(fvc6::findSeekOffsetForTime(bytes.data(), bytes.size(), 7.25, off));
+	CHECK(off == pf.seekOffsets[7]);
+	CHECK(!fvc6::findSeekOffsetForTime(bytes.data(), bytes.size(), -0.5, off));
+	CHECK(!fvc6::findSeekOffsetForTime(bytes.data(), bytes.size(), 25.0, off));
+	std::vector<fvc6::Note> direct;
+	CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 7.25, direct));
+	std::vector<fvc6::Note> byOffset;
+	CHECK(fvc6::decodeFileShardAt(bytes.data(), bytes.size(), pf.seekOffsets[7], 7.0, byOffset));
+	CHECK(direct.size() == pf.dir[7].noteCount);
+	CHECK(direct.size() == byOffset.size() && sameNotes(direct, byOffset));
+	for (const fvc6::Note& n : direct) CHECK(std::floor(n.pos) == 7.0);
 
-	bool sawSeek = false;
+	// Literal seek entries for every shard decode the same notes as the
+	// parsed directory path, and range decode remains compatible.
 	size_t rangeChecks = 0;
 	for (uint32_t s = 0; s < pf.hdr.shardCount; ++s) {
 		const fvc6::DirEntry& e = pf.dir[s];
@@ -191,10 +236,10 @@ static void testSeekTables() {
 		std::vector<fvc6::Note> full;
 		CHECK(fvc6::decodeFileShard(payload, e.compressedBytes, e, full));
 		CHECK(full.size() == e.noteCount);
-		if (e.noteCount > fvc6::kSeekStride) {
-			CHECK(e.seekBytes > 0);
-			sawSeek = true;
-		}
+		std::vector<fvc6::Note> atTime;
+		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(),
+			(double)s + 0.5, atTime));
+		CHECK(atTime.size() == full.size() && sameNotes(full, atTime));
 		auto checkRange = [&](uint32_t first, uint32_t count) {
 			std::vector<fvc6::Note> part;
 			CHECK(fvc6::decodeFileShardRange(payload, e.compressedBytes, e, first, count, part));
@@ -211,12 +256,6 @@ static void testSeekTables() {
 		const uint32_t n = e.noteCount;
 		checkRange(0, 1);
 		checkRange(n - 1, 1);
-		if (n > fvc6::kSeekStride) {
-			checkRange(fvc6::kSeekStride - 1, 3);
-			checkRange(fvc6::kSeekStride, 1);
-			if (n > 2 * fvc6::kSeekStride)
-				checkRange(2 * fvc6::kSeekStride, 4);
-		}
 		checkRange(n / 3, n - n / 3);
 		for (uint32_t q = 1; q <= 4; ++q) {
 			const uint32_t first = (uint32_t)((uint64_t)n * q / 5u);
@@ -224,8 +263,31 @@ static void testSeekTables() {
 			if (count) checkRange(first, count);
 		}
 	}
-	CHECK(sawSeek);
-	CHECK(rangeChecks > 20);
+	CHECK(rangeChecks > 100);
+
+	// Sparse seconds leave literal 0 entries; fast read returns an empty result.
+	{
+		std::vector<fvc6::Note> gapNotes;
+		gapNotes.push_back(fvc6::makeNote(0.5, 0.0, 0, 0, 0));
+		gapNotes.push_back(fvc6::makeNote(3.5, 0.0, 1, 0, 1));
+		std::vector<uint8_t> gapBytes;
+		CHECK(fvc6::encodeFile(gapNotes.data(), gapNotes.size(), gapBytes));
+		fvc6::ParsedFile gpf;
+		CHECK(fvc6::parseFile(gapBytes.data(), gapBytes.size(), gpf));
+		CHECK(gpf.hdr.shardCount == 2);
+		CHECK(gpf.seekBaseSecond == 0);
+		CHECK(gpf.seekOffsets.size() == 4);
+		CHECK(gpf.seekOffsets[0] == (uint32_t)gpf.offsets[0]);
+		CHECK(gpf.seekOffsets[1] == 0 && gpf.seekOffsets[2] == 0);
+		CHECK(gpf.seekOffsets[3] == (uint32_t)gpf.offsets[1]);
+		CHECK(gpf.shardForPosition(1.2) == 0);
+		std::vector<fvc6::Note> empty;
+		CHECK(fvc6::decodeFileShardAtTime(gapBytes.data(), gapBytes.size(), 1.2, empty));
+		CHECK(empty.empty());
+		std::vector<fvc6::Note> last;
+		CHECK(fvc6::decodeFileShardAtTime(gapBytes.data(), gapBytes.size(), 3.9, last));
+		CHECK(last.size() == 1 && last[0].idx == 1);
+	}
 
 	const fvc6::DirEntry& e0 = pf.dir[0];
 	std::vector<fvc6::Note> part;
@@ -265,7 +327,11 @@ static void testCompressionBudget() {
 	// is the 200 BPM 16th-note reference; the others show the overhead
 	// trend without making the test depend on one BPM.
 	const double steps[] = { 0.125, 0.1, 0.075, 0.05 };
-	for (double step : steps) {
+	// Previous FVC6 (2 s adaptive) B/note ceilings: the constant 1-second
+	// literal-seek format must not grow files past these numbers.
+	const double previousPerNote[] = { 4.57, 4.52, 3.64, 2.69 };
+	for (size_t i = 0; i < 4; ++i) {
+		const double step = steps[i];
 		std::vector<fvc6::Note> notes = makeChart(12000, step, true);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
@@ -274,7 +340,7 @@ static void testCompressionBudget() {
 			step, notes.size(), bytes.size(), perNote,
 			fvc6::planShards(notes.data(), notes.size()).size());
 		CHECK(perNote >= 1.0);
-		CHECK(perNote <= 16.0);
+		CHECK(perNote <= previousPerNote[i]);
 	}
 }
 
@@ -310,6 +376,27 @@ static void testCorruption() {
 	bad[(size_t)pf.offsets[0]] = 'X';
 	CHECK(!fvc6::decodeFileShard(bad.data() + pf.offsets[0],
 		pf.dir[0].compressedBytes, pf.dir[0], out));
+
+	// Flipping a byte deep in the record body must be caught by the
+	// per-record CRC (and by the whole-file body hash on parse).
+	bad = bytes;
+	const size_t bodyByte = (size_t)pf.offsets[0] + pf.dir[0].compressedBytes - 1;
+	bad[bodyByte] ^= 0x01;
+	CHECK(!fvc6::decodeFileShard(bad.data() + pf.offsets[0],
+		pf.dir[0].compressedBytes, pf.dir[0], out));
+	fvc6::ParsedFile pbad;
+	CHECK(!fvc6::parseFile(bad.data(), bad.size(), pbad));
+
+	// The literal-offset fast path validates record CRC and bucket identity,
+	// and the global duration block has its own CRC.
+	bad = bytes;
+	bad[(size_t)pf.offsets[0] + 2] ^= 0x01; // noteCount/size header byte
+	CHECK(!fvc6::decodeFileShardAtTime(bad.data(), bad.size(), 0.0, out));
+	bad = bytes;
+	const size_t gblock = (size_t)pf.hdr.dataOffset;
+	bad[gblock + 5] ^= 0x01; // first global duration bit pattern
+	CHECK(!fvc6::parseFile(bad.data(), bad.size(), pbad));
+	CHECK(!fvc6::decodeFileShardAtTime(bad.data(), bad.size(), 0.0, out));
 }
 
 static void testEmpty() {
@@ -351,7 +438,7 @@ static void testStore() {
 
 int main() {
 	testRoundTrip();
-	testAdaptiveShards();
+	testConstantShards();
 	testSoaPlanes();
 	testSeekTables();
 	testCompressionBudget();
