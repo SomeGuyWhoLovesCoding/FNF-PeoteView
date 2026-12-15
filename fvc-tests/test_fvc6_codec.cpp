@@ -1,5 +1,6 @@
-// FVC6 codec tests: SOA planes, adaptive 1/16..1/2 s shards, single-level
-// shard compression, exact round-trip, corruption rejection, Store API.
+// FVC6 codec tests: SOA planes, adaptive 1/16..2 s shards, seek tables,
+// single-level shard compression, exact round-trip, corruption rejection,
+// Store API.
 #include "../src/underlying/data/chart/fvc6/fvc6.h"
 
 #include <cstdio>
@@ -77,7 +78,7 @@ static void testRoundTrip() {
 }
 
 static void testAdaptiveShards() {
-	// Sparse: one note per second -> the longest 0.5 s shard.
+	// Sparse: one note per second -> the longest 2 s shard.
 	{
 		std::vector<fvc6::Note> notes = makeChart(40, 1.0, false);
 		std::vector<uint8_t> bytes;
@@ -88,10 +89,10 @@ static void testAdaptiveShards() {
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 			CHECK(pf.dir[i].shardUnits == fvc6::kShardUnitsMax);
 			CHECK(fvc6::shardSecondsOf(pf.dir[i]) >= 0.0625);
-			CHECK(fvc6::shardSecondsOf(pf.dir[i]) <= 0.5);
+			CHECK(fvc6::shardSecondsOf(pf.dir[i]) <= 2.0);
 		}
 	}
-	// Dense: 25k notes/s -> shorter than the 0.5 s maximum, never below 1/16 s.
+	// Dense: 25k notes/s -> shorter than the 2 s maximum, never below 1/16 s.
 	{
 		std::vector<fvc6::Note> notes = makeChart(25000, 0.00004, false);
 		std::vector<uint8_t> bytes;
@@ -142,7 +143,9 @@ static void testSoaPlanes() {
 	CHECK(mh.posBytes > 0 && mh.durBytes > 0);
 	CHECK(mh.idxBytes > 0 && mh.laneBytes > 0 && mh.typeBytes > 0);
 	const size_t payload = mpf.dir[0].compressedBytes;
-	CHECK((size_t)mh.posBytes + mh.durBytes + mh.idxBytes + mh.laneBytes + mh.typeBytes == payload);
+	CHECK(mh.seekBytes > 0);
+	CHECK((size_t)mh.seekBytes + mh.posBytes + mh.durBytes + mh.idxBytes + mh.laneBytes
+		+ mh.typeBytes == payload);
 
 	// Changing only the index plane must not change the other planes.
 	std::vector<fvc6::Note> changed = mixed;
@@ -156,6 +159,105 @@ static void testSoaPlanes() {
 	CHECK(ch.durBytes == mh.durBytes);
 	CHECK(ch.laneBytes == mh.laneBytes);
 	CHECK(ch.typeBytes == mh.typeBytes);
+	CHECK(ch.seekBytes == mh.seekBytes);
+}
+
+static void testSeekTables() {
+	std::vector<fvc6::Note> notes = makeChart(5000, 0.005, true);
+	std::vector<uint8_t> bytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.ver == fvc6::kFileVersion);
+	CHECK(pf.hdr.shardCount > 0);
+	CHECK(!pf.seekShards.empty());
+	for (size_t i = 0; i < pf.seekShards.size(); ++i) {
+		CHECK(pf.seekShards[i] < pf.hdr.shardCount);
+		if (i) CHECK(pf.seekShards[i] >= pf.seekShards[i - 1]);
+	}
+	const double probes[] = { -0.5, 0.0, 0.5, 1.0, 1.999, 2.0, 7.25, 12.5, 24.99, 100.0 };
+	for (double p : probes) {
+		uint32_t expect = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i)
+			if (fvc6::doubleOf(pf.dir[i].firstPosBits) <= p) expect = i;
+		CHECK(pf.shardForPosition(p) == expect);
+	}
+
+	bool sawSeek = false;
+	size_t rangeChecks = 0;
+	for (uint32_t s = 0; s < pf.hdr.shardCount; ++s) {
+		const fvc6::DirEntry& e = pf.dir[s];
+		const uint8_t* payload = bytes.data() + pf.offsets[s];
+		std::vector<fvc6::Note> full;
+		CHECK(fvc6::decodeFileShard(payload, e.compressedBytes, e, full));
+		CHECK(full.size() == e.noteCount);
+		if (e.noteCount > fvc6::kSeekStride) {
+			CHECK(e.seekBytes > 0);
+			sawSeek = true;
+		}
+		auto checkRange = [&](uint32_t first, uint32_t count) {
+			std::vector<fvc6::Note> part;
+			CHECK(fvc6::decodeFileShardRange(payload, e.compressedBytes, e, first, count, part));
+			bool same = part.size() == count;
+			for (uint32_t k = 0; same && k < count; ++k) {
+				same = fvc6::bitsOf(part[k].pos) == fvc6::bitsOf(full[first + k].pos)
+					&& fvc6::bitsOf(part[k].dur) == fvc6::bitsOf(full[first + k].dur)
+					&& part[k].idx == full[first + k].idx
+					&& part[k].kindLo == full[first + k].kindLo;
+			}
+			CHECK(same);
+			++rangeChecks;
+		};
+		const uint32_t n = e.noteCount;
+		checkRange(0, 1);
+		checkRange(n - 1, 1);
+		if (n > fvc6::kSeekStride) {
+			checkRange(fvc6::kSeekStride - 1, 3);
+			checkRange(fvc6::kSeekStride, 1);
+			if (n > 2 * fvc6::kSeekStride)
+				checkRange(2 * fvc6::kSeekStride, 4);
+		}
+		checkRange(n / 3, n - n / 3);
+		for (uint32_t q = 1; q <= 4; ++q) {
+			const uint32_t first = (uint32_t)((uint64_t)n * q / 5u);
+			const uint32_t count = std::min<uint32_t>(n - first, q * 7u + 1u);
+			if (count) checkRange(first, count);
+		}
+	}
+	CHECK(sawSeek);
+	CHECK(rangeChecks > 20);
+
+	const fvc6::DirEntry& e0 = pf.dir[0];
+	std::vector<fvc6::Note> part;
+	CHECK(!fvc6::decodeFileShardRange(bytes.data() + pf.offsets[0], e0.compressedBytes, e0,
+		e0.noteCount, 1, part));
+	std::vector<uint8_t> bad = bytes;
+	bad[(size_t)pf.offsets[0]] ^= 0x40;
+	CHECK(!fvc6::decodeFileShardRange(bad.data() + pf.offsets[0], e0.compressedBytes, e0,
+		0, 1, part));
+
+	// Non-dyadic positions (escape or raw fallback) still decode by range.
+	std::vector<fvc6::Note> esc;
+	for (int i = 0; i < 200; ++i)
+		esc.push_back(fvc6::makeNote((double)i * 0.005 + (double)(i % 7) * 1e-12, 0.0,
+			(uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
+	std::vector<uint8_t> escBytes;
+	CHECK(fvc6::encodeFile(esc.data(), esc.size(), escBytes));
+	fvc6::ParsedFile epf;
+	CHECK(fvc6::parseFile(escBytes.data(), escBytes.size(), epf));
+	CHECK(epf.hdr.shardCount == 1);
+	const fvc6::DirEntry& ee = epf.dir[0];
+	CHECK(ee.noteCount == 200);
+	std::vector<fvc6::Note> efull, epart;
+	CHECK(fvc6::decodeFileShard(escBytes.data() + epf.offsets[0], ee.compressedBytes, ee, efull));
+	CHECK(fvc6::decodeFileShardRange(escBytes.data() + epf.offsets[0], ee.compressedBytes, ee,
+		17, 90, epart));
+	bool esame = epart.size() == 90;
+	for (size_t k = 0; esame && k < epart.size(); ++k)
+		esame = fvc6::bitsOf(epart[k].pos) == fvc6::bitsOf(efull[17 + k].pos)
+			&& epart[k].idx == efull[17 + k].idx
+			&& epart[k].kindLo == efull[17 + k].kindLo;
+	CHECK(esame);
 }
 
 static void testCompressionBudget() {
@@ -251,6 +353,7 @@ int main() {
 	testRoundTrip();
 	testAdaptiveShards();
 	testSoaPlanes();
+	testSeekTables();
 	testCompressionBudget();
 	testCorruption();
 	testEmpty();

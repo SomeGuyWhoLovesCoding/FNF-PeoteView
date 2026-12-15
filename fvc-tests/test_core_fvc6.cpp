@@ -72,7 +72,10 @@ static void testCreateSaveLoad() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.noteCount == (uint64_t)notes.size() + 1);
+	CHECK(pf.hdr.ver == fvc6::kFileVersion);
 	CHECK(pf.hdr.shardCount > 0);
+	CHECK(!pf.seekShards.empty());
+	CHECK(pf.dir[0].seekBytes > 0);
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		CHECK(pf.dir[i].shardUnits >= fvc6::kShardUnitsMin);
 		CHECK(pf.dir[i].shardUnits <= fvc6::kShardUnitsMax);
@@ -103,6 +106,9 @@ static void testCreateSaveLoad() {
 	CHECK(core_lowerBoundPos(0.0) == 0);
 	CHECK(core_lowerBoundPos(0.0125) == 1);
 	CHECK(core_upperBoundPos(0.0125) == 2);
+	CHECK(core_lowerBoundPos(2.0) == 160);
+	CHECK(core_lowerBoundPos(4.9875) == 399);
+	CHECK(core_upperBoundPos(100.0) == core_getLength());
 	CHECK(core_lowerBoundPos(-1.0) == 0);
 	CHECK(core_upperBoundPos(100.0) == core_getLength());
 
