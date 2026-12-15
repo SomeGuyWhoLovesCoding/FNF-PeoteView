@@ -261,6 +261,13 @@ class VirtualNote {
 	// the number of extra notes folded into this head (8 bytes)
 	var addedAlpha:Float;
 
+	// How many chart notes this virtual note stands for (>= 1). Set by the
+	// spawner AO skipper (one 0.05 ms binary search per group) and by the
+	// render's sprite-identity check, which adds it to the head sprite's
+	// addedAlpha. It carries the overlap value, so the render never has to
+	// fold note by note just to count them.
+	var overlapCount:Int;
+
 	// the scale of the note (8 bytes)
 	var scale:Float;
 
