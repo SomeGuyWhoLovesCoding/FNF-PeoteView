@@ -55,8 +55,8 @@ int main() {
 	CHECK(pf.hdr.shardCount > 0);
 	CHECK(!pf.seekOffsets.empty());
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
-		CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+		const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
+		CHECK(base == std::floor(base));
 		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
 	}
 
@@ -121,6 +121,43 @@ int main() {
 		CHECK(fvc6::parseFile(customBytes.data(), customBytes.size(), cpf));
 		CHECK(!cpf.seekOffsets.empty());
 		CHECK(cpf.hdr.shardCount >= 2);
+	}
+	// An old FVC5 cache beside its JSON must be retranspiled to FVC6 v6.
+	{
+		const fs::path staleJson = dir / "stale.json";
+		const fs::path staleFvc = dir / "stale.fvc";
+		{
+			std::ofstream jf(staleJson, std::ios::binary | std::ios::trunc);
+			jf << "{\"song\":{\"song\":\"Stale\",\"bpm\":120,\"speed\":1,\"mania\":4,\"notes\":["
+			   << "{\"sectionNotes\":[[0,0,0],[500,1,0]],\"mustHitSection\":true}]}}";
+		}
+		auto writeFakeFvc5 = [&]() {
+			std::vector<uint8_t> oldBytes(80, 0);
+			std::memcpy(oldBytes.data(), "FVC5", 4);
+			oldBytes[4] = 3;
+			std::ofstream of(staleFvc, std::ios::binary | std::ios::trunc);
+			of.write(reinterpret_cast<const char*>(oldBytes.data()), (std::streamsize)oldBytes.size());
+		};
+		auto checkRetranspiled = [&]() {
+			std::vector<uint8_t> out;
+			CHECK(readFile(staleFvc.string(), out));
+			CHECK(out.size() > 64);
+			CHECK(std::memcmp(out.data(), "FVC6", 4) == 0);
+			fvc6::ParsedFile sp;
+			CHECK(fvc6::parseFile(out.data(), out.size(), sp));
+			CHECK(sp.hdr.ver == fvc6::kFileVersion);
+			CHECK(sp.hdr.noteCount == 2);
+		};
+		writeFakeFvc5();
+		core_loadChart(staleFvc.string().c_str());
+		CHECK(core_getLength() == 2);
+		core_destroyChart();
+		checkRetranspiled();
+		writeFakeFvc5();
+		core_loadChart(staleJson.string().c_str());
+		CHECK(core_getLength() == 2);
+		core_destroyChart();
+		checkRetranspiled();
 	}
 	fs::remove_all(dir, ec);
 	if (gFailures) {

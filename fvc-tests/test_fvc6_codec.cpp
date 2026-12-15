@@ -87,9 +87,9 @@ static void testConstantShards() {
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 		CHECK(pf.hdr.shardCount == 40);
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
-			CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
-			CHECK(fvc6::doubleOf(pf.dir[i].firstPosBits) == (double)i);
+			const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
+			CHECK(base == std::floor(base)); // literal whole-second bucket base
+			CHECK(base == (double)i);
 		}
 	}
 	// Dense: 25k notes inside one second -> one 1-second shard (no adaptive split).
@@ -100,9 +100,7 @@ static void testConstantShards() {
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 		CHECK(pf.hdr.shardCount == 1);
-		CHECK(pf.dir[0].shardUnits == fvc6::kShardUnits);
 		CHECK(pf.dir[0].noteCount == 25000);
-		CHECK(fvc6::shardSecondsOf(pf.dir[0]) == 1.0);
 		CHECK(fvc6::doubleOf(pf.dir[0].firstPosBits) == 0.0);
 		std::vector<fvc6::Note> one;
 		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[0],
@@ -197,13 +195,22 @@ static void testSeekTables() {
 		CHECK(pf.seekOffsets[i] >= pf.hdr.dataOffset);
 		CHECK((size_t)pf.seekOffsets[i] < bytes.size());
 		if (i) CHECK(pf.seekOffsets[i] > pf.seekOffsets[i - 1]);
-		CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
-		CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+		{
+			const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
+			CHECK(base == std::floor(base));
+		}
 		// The bytes in the binary match the literal offset values.
 		const uint8_t* row = bytes.data() + sizeof(fvc6::FileHeader) + i * 4u;
 		const uint32_t stored = (uint32_t)row[0] | ((uint32_t)row[1] << 8)
 			| ((uint32_t)row[2] << 16) | ((uint32_t)row[3] << 24);
 		CHECK(stored == pf.seekOffsets[i]);
+		// Row-coded position form is carried by bit 7 of the record scale
+		// byte, not a payload marker byte.
+		const uint8_t scaleByte = bytes[(size_t)pf.offsets[i] + 1];
+		const bool recordRow = (scaleByte & 0x80u) != 0;
+		const bool dirRow = (pf.dir[i].flags & fvc6::kFlagPosRow) != 0;
+		CHECK(recordRow == dirRow);
+		CHECK((scaleByte & 0x7Fu) == (uint8_t)pf.dir[i].scaleExp);
 	}
 	// Routing probes (including gaps/out of range fallback).
 	const double probes[] = { -0.5, 0.0, 0.5, 1.0, 1.999, 2.0, 7.25, 12.5, 24.99, 100.0 };
@@ -320,6 +327,32 @@ static void testSeekTables() {
 			&& epart[k].idx == efull[17 + k].idx
 			&& epart[k].kindLo == efull[17 + k].kindLo;
 	CHECK(esame);
+}
+
+static void testDurationRle() {
+	// Non-dyadic durations in long constant runs force the 0x60 duration
+	// PLANE mode, and exact double bits must survive the round trip.
+	std::vector<fvc6::Note> notes;
+	notes.reserve(400);
+	for (int i = 0; i < 400; ++i) {
+		const double dur = (i < 200) ? 0.0 : 1.0 / 3.0;
+		notes.push_back(fvc6::makeNote((double)i * 0.001, dur, 0, 0, 0));
+	}
+	std::vector<uint8_t> blob;
+	CHECK(fvc6::encodeShard(notes.data(), notes.size(), blob));
+	fvc6::ShardHeader h{};
+	CHECK(blob.size() > sizeof(h));
+	std::memcpy(&h, blob.data(), sizeof(h));
+	CHECK((h.constMask & 8u) == 0);
+	CHECK((h.flags & fvc6::kFlagShardRaw) == 0);
+	CHECK(h.durBytes > 0);
+	const size_t metaBytes = 8 + fvc6::constMetaBytes(h.constMask); // base position + constants
+	const uint8_t* dur = blob.data() + sizeof(h) + metaBytes + h.posBytes;
+	CHECK(dur < blob.data() + blob.size());
+	CHECK(dur[0] == 0x60u);
+	std::vector<fvc6::Note> out;
+	CHECK(fvc6::decodeShard(blob.data(), blob.size(), (uint32_t)notes.size(), out));
+	CHECK(sameNotes(notes, out));
 }
 
 static void testCompressionBudget() {
@@ -441,6 +474,7 @@ int main() {
 	testConstantShards();
 	testSoaPlanes();
 	testSeekTables();
+	testDurationRle();
 	testCompressionBudget();
 	testCorruption();
 	testEmpty();

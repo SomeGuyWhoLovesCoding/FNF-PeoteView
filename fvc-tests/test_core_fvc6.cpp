@@ -77,14 +77,14 @@ static void testCreateSaveLoad() {
 	CHECK(!pf.seekOffsets.empty());
 	CHECK(pf.seekOffsets.size() == pf.hdr.shardCount);
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		CHECK(pf.dir[i].shardUnits == fvc6::kShardUnits);
-		CHECK(fvc6::shardSecondsOf(pf.dir[i]) == 1.0);
+		const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
+		CHECK(base == std::floor(base));
 		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
 		std::vector<fvc6::Note> one;
 		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
 			pf.dir[i].compressedBytes, pf.dir[i], one));
 		CHECK(!one.empty());
-		CHECK(one.back().pos - one.front().pos <= fvc6::shardSecondsOf(pf.dir[i]) + 1e-12);
+		CHECK(one.back().pos - one.front().pos <= 1.0 + 1e-12);
 		CHECK(std::floor(one.front().pos) == fvc6::doubleOf(pf.dir[i].firstPosBits));
 		for (const fvc6::Note& note : one)
 			CHECK(std::floor(note.pos) == fvc6::doubleOf(pf.dir[i].firstPosBits));

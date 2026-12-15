@@ -40,7 +40,7 @@
 
 // FVC6: time-sharded, structure-of-arrays chart format. The core keeps
 // the same 24-byte ChartNote record and public API; only the on-disk
-// codec and the closed-unit image change.
+// codec and the closed-shard image change.
 #include "./fvc6/fvc6.h"
 
 template <class MainFn, class WorkerFn>
@@ -2023,18 +2023,18 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 	return plan;
 }
 
-// ---- unit image: the 24-byte records verbatim + 8-byte count/hash ----
+// ---- shard image: the 24-byte records verbatim + 8-byte count/hash ----
 // LRU close/reopen is the hot path (a shard scrolls out of the render
 // window and back): a raw mirror round-trips at memcpy speed with zero
-// model math, and the whole-file FVC5 compression happens at save time.
+// model math, and the whole-file FVC5/FVC6 compression happens at save time.
 #pragma pack(push, 1)
-struct ChartUnitImageHeader {
+struct ChartShardImageHeader {
 	char     magic[4];      // "CU24"
 	uint64_t noteCount;
 	uint64_t hash;          // FNV over the raw records
 };
 #pragma pack(pop)
-static_assert(sizeof(ChartUnitImageHeader) == 20, "unit image header is 20 bytes (64-bit count)");
+static_assert(sizeof(ChartShardImageHeader) == 20, "shard image header is 20 bytes (64-bit count)");
 
 // FNV over the 24-byte records, one 64-bit word per mix. CU24 images live in
 // RAM only (they are re-encoded on close), so the formula is free to change;
@@ -2049,10 +2049,10 @@ static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
 	return h;
 }
 
-static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>& notes) {
+static std::vector<uint8_t> chart_encode_shard_image(const std::vector<ChartNote>& notes) {
 	std::vector<uint8_t> out;
 	if (notes.size() <= fvc6::kMaxShardNotes) {
-		fvc6::encodeShard(notes.data(), notes.size(), fvc6::kShardUnits, out);
+		fvc6::encodeShard(notes.data(), notes.size(), out);
 	}
 	else {
 		fvc6::encodeFile(notes.data(), notes.size(), out, chart_threads());
@@ -2060,19 +2060,19 @@ static std::vector<uint8_t> chart_encode_unit_image(const std::vector<ChartNote>
 	return out;
 }
 
-// decode a unit image back into notes (false = corrupt). New images are
-// one FVC6 shard (or a small FVC6 file when a unit grew past 65,535
+// decode a shard image back into notes (false = corrupt). New images are
+// one FVC6 shard (or a small FVC6 file when a shard grew past 65,535
 // notes); the old CU24 raw mirror is still accepted for in-RAM images
 // written by an older build.
-static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
+static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
 	if (!data || size < 4) return false;
 	if (std::memcmp(data, "FVC6", 4) == 0)
 		return fvc6::decodeFile(data, size, out);
-	if (std::memcmp(data, "F6S2", 4) == 0)
+	if (std::memcmp(data, "F6S3", 4) == 0)
 		return fvc6::decodeShard(data, size, out);
 	if (std::memcmp(data, "CU24", 4) == 0) {
-		if (size < sizeof(ChartUnitImageHeader)) return false;
-		ChartUnitImageHeader h;
+		if (size < sizeof(ChartShardImageHeader)) return false;
+		ChartShardImageHeader h;
 		std::memcpy(&h, data, sizeof(h));
 		if ((size - sizeof(h)) % sizeof(ChartNote) != 0) return false;
 		const size_t n = (size - sizeof(h)) / sizeof(ChartNote);
@@ -2831,9 +2831,9 @@ private:
 		}
 	}
 
-	// Decode a closed unit's image. FVC6 units either reference their
-	// shard in the loaded file (zero-copy) or own a single-shard image
-	// (a unit that grew past 65,535 notes owns a small FVC6 file). The
+	// Decode a closed shard's image. FVC6 shards either reference their
+	// record in the loaded file (zero-copy) or own a single-shard image
+	// (a shard that grew past 65,535 notes owns a small FVC6 file). The
 	// legacy FVC5 path is handled by the caller.
 	bool decodeUnitImage(size_t ui, std::vector<ChartNote>& notes) {
 		Unit& u = units[ui];
@@ -2845,7 +2845,7 @@ private:
 				&& notes.size() == u.noteCount;
 		}
 		if (u.image.empty()) return false;
-		return chart_decode_unit_image(u.image.data(), u.image.size(), notes)
+		return chart_decode_shard_image(u.image.data(), u.image.size(), notes)
 			&& notes.size() == u.noteCount;
 	}
 
@@ -2988,7 +2988,7 @@ private:
 		}
 		{
 			u.hlqtInit();
-			// F20: STREAMING open — the unit image is decoded into v4
+			// F20: STREAMING open — the shard image is decoded into v4
 			// notes and loaded straight into the compact leaves. v4.1
 			// knows TWO cold forms: the CU24 raw mirror (post-edit
 			// close) and the FVC5 SEGMENT image (a loaded, untouched
@@ -3044,7 +3044,7 @@ private:
 			// gets the same contiguous array the old flat cache handed it.
 			std::vector<ChartNote> flat;
 			u.quadExport(flat);
-			u.image = chart_encode_unit_image(flat);
+			u.image = chart_encode_shard_image(flat);
 			u.imageIsFvc5 = false;
 			u.fromFile = false;
 			u.segIndex = 0;
@@ -4664,7 +4664,9 @@ public:
 					fvcCurrent = false;
 				}
 				else if (std::memcmp(head, "FVC5", 4) == 0) {
-					fvcCurrent = true;
+					// Legacy FVC5 is stale when a sibling JSON exists; only a
+					// standalone FVC5 (no JSON) is still loaded directly.
+					fvcCurrent = false;
 				}
 				else if (std::memcmp(head, "FVC6", 4) == 0) {
 					const uint16_t ver = (uint16_t)((uint8_t)head[4]
@@ -4706,7 +4708,9 @@ public:
 					char head[6] = { 0, 0, 0, 0, 0, 0 };
 					if (fvcHead.read(head, 6) && fvcHead.gcount() == 6) {
 						if (std::memcmp(head, "FVC5", 4) == 0) {
-							fvcIsCurrent = true;
+							// Opening a .json path: an old FVC5 cache beside it must
+							// be replaced by fresh FVC6.
+							fvcIsCurrent = false;
 						}
 						else if (std::memcmp(head, "FVC6", 4) == 0) {
 							const uint16_t ver = (uint16_t)((uint8_t)head[4]
