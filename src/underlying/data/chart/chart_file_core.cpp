@@ -287,9 +287,10 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 // FVC5 — the v4-era chart codec (24-byte notes: pos/dur doubles +
 // idx:32|type:24|lane:8 kind word). Whole-chart file layout:
 //   [Fvc5Header][kind table][dur dict][trained state][directory][images]
-// ONE serial training pass warms the models (stored in the file); every
-// segment image continues from that warm state — arithmetic coding never
-// restarts. Per-segment images encode/decode on a 2/4-thread pool
+// v6: NO training pass (stateBytes=0, cold adaptive models per segment
+// — the v5 train pass cost 57% of encode time and ~22 B/note of save-RAM
+// for +2.7% size), NO FNV hash trailer / running fold (another 30% of
+// encode and 25% of decode for 0.15% of file bytes). Per-segment images encode/decode on a 2/4-thread pool
 // (chart_threads(): 2 on mobile, 4 elsewhere) — the 24-byte record is
 // three 64-bit lanes, so a segment of notes is SIMD-friendly bulk work.
 // Positions are dyadic ints (pos = k*2^-E) — bit-exact doubles both
@@ -1181,11 +1182,17 @@ struct Fvc5File {
 	static uint8_t segConstMask(const std::vector<ChartNote>& notes,
 		uint32_t& cIdx, uint32_t& cType, uint32_t& cLane, double& cDur) {
 		if (notes.empty()) return 0;
+		return segConstMask(notes.data(), notes.size(), cIdx, cType, cLane, cDur);
+	}
+	// array/len form (streaming encoder passes a raw segment buffer)
+	static uint8_t segConstMask(const ChartNote* notes, size_t n,
+		uint32_t& cIdx, uint32_t& cType, uint32_t& cLane, double& cDur) {
+		if (n == 0) return 0;
 		uint8_t mask = 0x0F;
 		const ChartNote& f = notes[0];
 		cIdx = f.idx; cType = chart_typeOf(f); cLane = chart_laneOf(f); cDur = f.dur;
 		const uint64_t fDur = fvc5_dbits(f.dur);
-		for (size_t i = 1; i < notes.size() && mask; ++i) {
+		for (size_t i = 1; i < n && mask; ++i) {
 			if (notes[i].idx != cIdx) mask &= (uint8_t)~1u;
 			if (chart_typeOf(notes[i]) != cType) mask &= (uint8_t)~2u;
 			if (chart_laneOf(notes[i]) != cLane) mask &= (uint8_t)~4u;
@@ -1239,27 +1246,16 @@ struct Fvc5File {
 				}
 			}
 		}
-		// 2) TRAIN pass: run the coder over everything, discard the output,
-		//    keep the model state (the warm start every segment decodes from).
-		Fvc5RowCoder tr;
-		std::vector<uint8_t> trash;
-		tr.beginEncode(kinds, durDict);
-		tr.rc.encInit(trash);
-		{
-			int64_t pos = 0;
-			for (const SegIn& s : segs) {
-				pos = s.notes.empty() ? s.startK : fvc5_kof(s.notes.front().pos, scale);
-				pos = (pos - gridR) / (int64_t)gridG;   // grid coords
-				encodeSegRows(tr, s.notes, scale, pos, gridG, gridR);
-			}
-		}
-		// 3) per-segment images with the trained state, encoded in parallel
+		// 2/3) v6: NO train pass, NO hash trailer. Every segment encodes from
+		// COLD adaptive models (they adapt DURING the segment — a 240K-note
+		// segment trains itself as it goes) and carries no integrity trailer
+		// (decode verifies by exact consumption: every AC bit must be consumed
+		// and the note count must match the directory).
 		std::vector<std::vector<uint8_t>> images(segs.size());
 		const int T = chart_threads();
 		fvc5_parallel_for(segs.size(), T, [&](size_t si) {
 			Fvc5RowCoder c;
-			c.beginEncode(kinds, durDict);
-			fvc5_cloneModels(c.M, tr.M);   // warm
+			c.beginEncode(kinds, durDict);   // cold
 			std::vector<uint8_t>& img = images[si];
 			img.reserve(4096);
 			c.rc.encInit(img);
@@ -1270,17 +1266,9 @@ struct Fvc5File {
 			int64_t pos = (firstK - gridR) / (int64_t)gridG;
 			encodeSegRows(c, segs[si].notes, scale, pos, gridG, gridR);
 			c.rc.encFlush();
-			// 8-byte hash of the segment's notes (pos as k, dur as exact bits)
-			uint64_t h = 0xcbf29ce484222325ull;
-			for (const ChartNote& n : segs[si].notes) {
-				h ^= fvc5_noteHash(n, scale);
-				h *= 0x100000001b3ull;
-			}
-			for (int i = 0; i < 8; ++i) img.push_back((uint8_t)(h >> (8 * i)));
 		});
-		// 4) assemble
+		// 4) assemble — v6 state block is EMPTY (stateBytes = 0)
 		std::vector<uint8_t> state;
-		tr.M.store(state);
 		std::vector<uint8_t> dir;
 		fvc5_putu(dir, (uint64_t)segs.size());
 		{
@@ -1328,7 +1316,7 @@ struct Fvc5File {
 
 		Fvc5Header5 h{};
 		std::memcpy(h.magic, "FVC5", 4);
-		h.ver = 5;   // 64-bit total count (charts above 4.29G notes)
+		h.ver = 6;   // 64-bit count + no train state + no hash trailer
 		h.noteCount = outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
@@ -1349,7 +1337,13 @@ struct Fvc5File {
 	// pos is in GRID coordinates: k' = (k - gridR) / gridG.
 	static void encodeSegRows(Fvc5RowCoder& c, const std::vector<ChartNote>& notes,
 		double scale, int64_t& pos, uint64_t gridG, int64_t gridR) {
-		const size_t n = notes.size();
+		if (notes.empty()) return;
+		encodeSegRows(c, notes.data(), notes.size(), scale, pos, gridG, gridR);
+	}
+	// pointer/len core (streaming encoder passes a raw segment buffer)
+	static void encodeSegRows(Fvc5RowCoder& c, const ChartNote* notes, size_t n,
+		double scale, int64_t& pos, uint64_t gridG, int64_t gridR) {
+		if (n == 0) return;
 		// kid lookup for this note range: c.kinds is sorted, so the id IS the
 		// index. One binary search per kind CHANGE (a one-entry cache; charts
 		// run long stretches of one kind) replaces the per-segment hash map.
@@ -1379,10 +1373,135 @@ struct Fvc5File {
 			while (j < n && (j - i) < 255 && fvc5_kof(notes[j].pos, scale) == kRaw) ++j;
 			const int64_t gap = k - pos;
 			pos = k;
-			fvc5_encodeRow(c, gap, (uint32_t)(j - i), notes.data(), i, j, kid);
+			// encodeRow indexes notes[i..j) ABSOLUTELY: pass the base pointer
+			fvc5_encodeRow(c, gap, (uint32_t)(j - i), notes, i, j, kid);
 			i = j;
 		}
 	}
+
+	// ---- v6 streaming encoder (JSON path): census passes run over SAX
+	// events in the CALLER; this class encodes segment-by-segment with
+	// only one segment's notes in RAM at a time. Models start cold per
+	// segment (no train), images carry no trailer (no hash).
+	struct StreamEncoder {
+		std::vector<uint64_t> kinds;       // sorted distinct kind words
+		std::unordered_map<uint64_t, uint32_t> kindId;
+		std::vector<double> durDict;      // frequency-ordered (census pass)
+		int scaleExp = 0;
+		uint64_t gridG = 1;
+		int64_t gridR = 0;
+		// directory + compressed images accumulate here (~0.03 B/note).
+		// Each segment's image is kept in its Entry (sorted at finish):
+		// JSON notes can arrive in arbitrary FILE order, so window flushes
+		// may produce out-of-order segments; the final sort restores the
+		// directory's monotonic startK (the layout loadFromFvc expects).
+		struct Entry { int64_t startK; uint64_t notes; uint32_t bytes;
+			uint8_t constMask; uint32_t constIdx, constType, constLane; double constDur;
+			std::vector<uint8_t> image; };
+		std::vector<Entry> dir;
+		uint64_t noteCount = 0;
+
+		void init(std::vector<uint64_t>&& kinds_, std::vector<double>&& durDict_,
+			int scaleExp_, uint64_t gridG_, int64_t gridR_) {
+			kinds = std::move(kinds_);
+			durDict = std::move(durDict_);
+			scaleExp = scaleExp_;
+			gridG = gridG_ ? gridG_ : 1;
+			gridR = gridR_;
+			kindId.clear();
+			for (uint32_t i = 0; i < kinds.size(); ++i) kindId.emplace(kinds[i], i);
+			dir.clear();
+			noteCount = 0;
+		}
+
+		// notes must be ASCENDING and belong to this segment alone.
+		bool encodeSegment(const ChartNote* notes, size_t n, int64_t startK) {
+			if (n == 0) return true;
+			const double scale = std::ldexp(1.0, scaleExp);
+			Fvc5RowCoder c;
+			c.beginEncode(kinds, durDict);   // cold models — adapt in-segment
+			std::vector<uint8_t> img;
+			img.reserve(64 + n / 8);
+			c.rc.encInit(img);
+			fvc5_puti(img, (startK - gridR) / (int64_t)gridG);
+			int64_t pos = (startK - gridR) / (int64_t)gridG;
+			encodeSegRows(c, notes, n, scale, pos, gridG, gridR);
+			c.rc.encFlush();
+			// directory constants (same rule as the store's leaves)
+			uint32_t cIdx = 0, cType = 0, cLane = 0;
+			double cDur = 0.0;
+			const uint8_t cmask = Fvc5File::segConstMask(notes, n, cIdx, cType, cLane, cDur);
+			Entry e;
+			e.startK = startK; e.notes = (uint64_t)n; e.bytes = (uint32_t)img.size();
+			e.constMask = cmask; e.constIdx = cIdx; e.constType = cType;
+			e.constLane = cLane; e.constDur = cDur;
+			e.image = std::move(img);
+			dir.push_back(std::move(e));
+			noteCount += (uint64_t)n;
+			return true;
+		}
+
+		// finalize: sort segments by startK (JSON file order is arbitrary),
+		// then header + kinds + dict + grid + (empty state) + dir + images
+		std::vector<uint8_t> finish() {
+			std::sort(dir.begin(), dir.end(), [](const Entry& a, const Entry& b) {
+				return a.startK < b.startK;
+			});
+			std::vector<uint8_t> dirBlob;
+			fvc5_putu(dirBlob, (uint64_t)dir.size());
+			int64_t prevStart = 0;
+			for (const Entry& e : dir) {
+				fvc5_puti(dirBlob, e.startK - prevStart);
+				prevStart = e.startK;
+				fvc5_putu(dirBlob, e.notes);
+				fvc5_putu(dirBlob, e.bytes);
+				fvc5_putu(dirBlob, e.constMask);
+				if (e.constMask & 1u) fvc5_putu(dirBlob, e.constIdx);
+				if (e.constMask & 2u) fvc5_putu(dirBlob, e.constType);
+				if (e.constMask & 4u) fvc5_putu(dirBlob, e.constLane);
+				if (e.constMask & 8u) {
+					const uint64_t b = fvc5_dbits(e.constDur);
+					for (int q = 0; q < 8; ++q) dirBlob.push_back((uint8_t)(b >> (8 * q)));
+				}
+			}
+			std::vector<uint8_t> kindsBlob;
+			fvc5_putu(kindsBlob, kinds.size());
+			{
+				uint64_t prev = 0;
+				for (uint64_t k : kinds) { fvc5_putu(kindsBlob, k - prev); prev = k; }
+			}
+			std::vector<uint8_t> dictBlob;
+			fvc5_putu(dictBlob, durDict.size());
+			for (double d : durDict) {
+				const uint64_t b = fvc5_dbits(d);
+				for (int i = 0; i < 8; ++i) dictBlob.push_back((uint8_t)(b >> (8 * i)));
+			}
+			std::vector<uint8_t> gridBlob;
+			fvc5_putu(gridBlob, gridG);
+			fvc5_puti(gridBlob, gridR);
+			Fvc5Header5 h{};
+			std::memcpy(h.magic, "FVC5", 4);
+			h.ver = 6;
+			h.noteCount = noteCount;
+			h.segCount = (uint32_t)dir.size();
+			h.scaleExp = scaleExp;
+			h.dictBytes = (uint32_t)dictBlob.size();
+			h.stateBytes = 0;   // v6: no train state
+			h.dirBytes = (uint32_t)dirBlob.size();
+			std::vector<uint8_t> out;
+			{
+				size_t imgTotal = 0;
+				for (const Entry& e : dir) imgTotal += e.image.size();
+				out.reserve(sizeof(h) + kindsBlob.size() + dictBlob.size()
+					+ gridBlob.size() + dirBlob.size() + imgTotal);
+			}
+			auto app = [&](const std::vector<uint8_t>& b) { out.insert(out.end(), b.begin(), b.end()); };
+			out.insert(out.end(), (const uint8_t*)&h, (const uint8_t*)&h + sizeof(h));
+			app(kindsBlob); app(dictBlob); app(gridBlob); app(dirBlob);
+			for (const Entry& e : dir) app(e.image);
+			return out;
+		}
+	};
 
 	// hash of one note (position as k; duration as exact bits; kind word)
 	static uint64_t fvc5_noteHash(const ChartNote& n, double scale) {
@@ -1444,8 +1563,6 @@ struct Fvc5Decoder {
 	std::vector<double> durDict;
 	int scaleExp = 0;
 	double scale = 1.0, invScale = 1.0;
-	uint64_t wantHash = 0;
-	uint64_t runningHash = 0xcbf29ce484222325ull;
 	uint64_t noteCount = 0, taken = 0;
 	bool ok = false;
 	std::vector<ChartNote> pend;
@@ -1455,10 +1572,12 @@ struct Fvc5Decoder {
 	int64_t gridR = 0;
 
 	// init from an image blob (after the shared header blobs were parsed).
+	bool trailerBytes = 8;   // v6 images carry no hash trailer
 	bool initImage(const uint8_t* p, const uint8_t* end, int scaleExp_,
 		const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_,
-		uint64_t noteCount_, uint64_t gridG_, int64_t gridR_) {
+		uint64_t noteCount_, uint64_t gridG_, int64_t gridR_, uint32_t trailer_ = 8) {
 		gridG = gridG_; gridR = gridR_;
+		trailerBytes = trailer_;
 		scaleExp = scaleExp_;
 		scale = std::ldexp(1.0, scaleExp_);
 		invScale = std::ldexp(1.0, -scaleExp_);
@@ -1472,16 +1591,17 @@ struct Fvc5Decoder {
 		p = fvc5_geti(p, end, firstK);
 		if (!p) return false;
 		pos = firstK;
-		// 8-byte hash trailer lives at the END of the image
-		if ((size_t)(end - p) < 8) return false;
-		wantHash = 0;
-		for (int i = 0; i < 8; ++i) wantHash |= (uint64_t)(end[-8 + i]) << (8 * i);
-		end -= 8;
+		// v5 files still carry an 8-byte hash trailer at the end; v6
+		// images have none. The header's ver field says which (stateBytes
+		// is 0 only in v6).
+		if (trailerBytes) end -= trailerBytes;
+		if (p >= end) return false;
 		c.rc.decInit(p, end);
 		ok = true;
 		return true;
 	}
-	// restore warm models (from the file's state block)
+	// restore warm models (from the file's state block; v6 files carry
+	// no state — models start cold and adapt during the segment)
 	bool restoreState(const uint8_t*& p, const uint8_t* end) {
 		return c.M.restore(p, end, kinds.size(), (uint32_t)durDict.size());
 	}
@@ -1526,9 +1646,6 @@ struct Fvc5Decoder {
 					nn.idx = (uint32_t)(kw >> 32);
 					nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
 					pend.push_back(nn);
-					// hash
-					runningHash ^= Fvc5File::fvc5_noteHash(nn, scale);
-					runningHash *= 0x100000001b3ull;
 					// dynamic state
 					if (c.M.kindCount > 1) { c.prevKind2 = c.prevKind; c.prevKind = id; }
 					if (du != 0) {
@@ -1619,8 +1736,6 @@ struct Fvc5Decoder {
 			nn.idx = (uint32_t)(kw >> 32);
 			nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
 			pend.push_back(nn);
-			runningHash ^= Fvc5File::fvc5_noteHash(nn, scale);
-			runningHash *= 0x100000001b3ull;
 		}
 		for (uint32_t m = 0; m < count; ++m) {
 			c.rowKinds.push_back(decIds[m]);
@@ -1637,7 +1752,7 @@ struct Fvc5Decoder {
 		++taken;
 		return true;
 	}
-	bool consumedAll() { return ok && taken == noteCount && runningHash == wantHash; }
+	bool consumedAll() { return ok && taken == noteCount; }
 };
 
 // ---- parsed file ----
@@ -1670,11 +1785,11 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (size < sizeof(Fvc5Header)) return false;
 	std::memcpy(&P.hdr, data, sizeof(P.hdr));
 	if (std::memcmp(P.hdr.magic, "FVC5", 4) != 0) return false;
-	if (P.hdr.ver != 3 && P.hdr.ver != 4 && P.hdr.ver != 5) return false;
+	if (P.hdr.ver < 3 || P.hdr.ver > 6) return false;
 	P.ver = P.hdr.ver;
 	const uint8_t* p = nullptr;
-	if (P.hdr.ver == 5) {
-		// v5: the total count is 64-bit. Same fields, 4 bytes further on.
+	if (P.hdr.ver >= 5) {   // v5/v6: the total count is 64-bit. Same fields,
+		                   // 4 bytes further on than the v3/v4 header.
 		if (size < sizeof(Fvc5Header5)) return false;
 		Fvc5Header5 h5;
 		std::memcpy(&h5, data, sizeof(h5));
@@ -1732,9 +1847,9 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (!p || gG == 0) return false;
 	P.gridG = gG;
 	P.gridR = gR;
-	// state block
+	// state block (v6: absent — stateBytes == 0, cold models)
 	if ((size_t)(end - p) < P.hdr.stateBytes) return false;
-	P.state.assign(p, p + P.hdr.stateBytes);
+	if (P.hdr.stateBytes) P.state.assign(p, p + P.hdr.stateBytes);
 	p += P.hdr.stateBytes;
 	// directory
 	if ((size_t)(end - p) < P.hdr.dirBytes) return false;
@@ -1801,33 +1916,44 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	return P.ok;
 }
 
-// ---- decode ONE segment (streaming API for the repo's LRU open/close) ----
-static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote>& out) {
+// ---- segment decoder init (v6-aware: trailer only in v3-v5) ----
+static bool fvc5_segDecoder(const Fvc5Parsed& P, size_t si, Fvc5Decoder& dec) {
 	if (si >= P.dir.size()) return false;
 	const auto& d = P.dir[si];
 	const uint8_t* ip = P.images;
 	const uint64_t off = P.imgOff[si];
 	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
 	ip += off;
-	Fvc5Decoder dec;
-	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR))
+	// v6 images have no 8-byte hash trailer; v3-v5 do.
+	const uint32_t trailer = (P.ver >= 6) ? 0u : 8u;
+	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR, trailer))
 		return false;
-	{
-		const uint8_t* sp = P.state.data();
-		if (!dec.restoreState(sp, P.state.data() + P.state.size())) return false;
-	}
+	// v6 carries no state block; restoreState from an empty range leaves
+	// the cold models untouched (beginEncode already reset them).
+	if (P.state.empty()) return true;
+	const uint8_t* sp = P.state.data();
+	return dec.restoreState(sp, P.state.data() + P.state.size());
+}
+
+// ---- pull ONE note, applying the directory's shard-header constants ----
+static inline bool fvc5_pullConst(const Fvc5Parsed::Dir& d, Fvc5Decoder& dec, ChartNote& nn) {
+	if (!dec.pull(nn)) return false;
+	if (d.constMask & 1u) nn.idx = d.constIdx;
+	if (d.constMask & 2u) nn.kindLo = (nn.kindLo & ~0xFFFFFF00u) | ((d.constType & 0xFFFFFFu) << 8);
+	if (d.constMask & 4u) nn.kindLo = (nn.kindLo & ~0xFFu) | (d.constLane & 0xFFu);
+	if (d.constMask & 8u) nn.dur = d.constDur;
+	return true;
+}
+
+// ---- decode ONE segment flat (legacy callers, tests, exports) ----
+static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote>& out) {
+	Fvc5Decoder dec;
+	if (!fvc5_segDecoder(P, si, dec)) return false;
+	const Fvc5Parsed::Dir& d = P.dir[si];
 	out.clear();
 	out.reserve(d.notes);
 	ChartNote nn;
-	while (dec.pull(nn)) {
-		// v4 shard-header constants: fields that never change across
-		// this segment are restored from the directory entry.
-		if (d.constMask & 1u) nn.idx = d.constIdx;
-		if (d.constMask & 2u) nn.kindLo = (nn.kindLo & ~0xFFFFFF00u) | ((d.constType & 0xFFFFFFu) << 8);
-		if (d.constMask & 4u) nn.kindLo = (nn.kindLo & ~0xFFu) | (d.constLane & 0xFFu);
-		if (d.constMask & 8u) nn.dur = d.constDur;
-		out.push_back(nn);
-	}
+	while (fvc5_pullConst(d, dec, nn)) out.push_back(nn);
 	return dec.consumedAll() && out.size() == d.notes;
 }
 
@@ -1838,20 +1964,10 @@ static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote
 // not safe to compare against chart_keyOfPos without decoding. One init
 // + one state restore + one pull per segment is microseconds.
 static bool fvc5_firstNote(const Fvc5Parsed& P, size_t si, ChartNote& out) {
-	if (si >= P.dir.size()) return false;
-	const auto& d = P.dir[si];
-	const uint8_t* ip = P.images;
-	const uint64_t off = P.imgOff[si];
-	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
-	ip += off;
 	Fvc5Decoder dec;
-	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR))
-		return false;
-	{
-		const uint8_t* sp = P.state.data();
-		if (!dec.restoreState(sp, P.state.data() + P.state.size())) return false;
-	}
-	return dec.pull(out);
+	if (!fvc5_segDecoder(P, si, dec)) return false;
+	const Fvc5Parsed::Dir& d = P.dir[si];
+	return fvc5_pullConst(d, dec, out) ? true : false;
 }
 
 // ---- whole-file decode: segments are independent -> decode in parallel ----
@@ -1968,6 +2084,13 @@ static bool chart_decode_unit_image(const uint8_t* data, size_t size, std::vecto
 	return true;
 }
 
+// v6 leaf-direct: decode ONE segment straight into a store unit's
+// compact leaves (template on the unit type: ShardedNoteStore::Unit is
+// private, so the free function DEDUCES it instead of naming it).
+// Definition lives after the store (hunk Fb2).
+template <typename UnitT>
+static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u);
+
 class ShardedNoteStore {
 public:
 	// the shard span is dynamic now (router keys at the current scale);
@@ -2058,7 +2181,7 @@ private:
 		uint64_t noteCount = 0;
 		bool open = false;    // quad tree built (structural edits territory)
 		bool dirty = false;
-		bool warm = false;    // flat cache materialized (the read form)
+		bool warm = false;    // v6: compact-LEAF cache materialized (read form)
 		// judge/hit are sized for the current live order. Gameplay allocates
 		// them WITHOUT building the tree (see ensureBits): a dense spam
 		// segment is ~131K notes, and even the 24 B/note tree would cost
@@ -2067,7 +2190,11 @@ private:
 		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
 		uint32_t segIndex = 0;   // which segment of the loaded FVC5 file
 		std::vector<uint8_t> image;
-		std::vector<ChartNote> warmCache;  // flat decoded notes (CLOSED units only)
+		// v6: a WARM closed unit keeps its notes in the SAME compact-leaf
+		// form an open unit reads (12.13 B/note on the spam chart vs the
+		// old 24 B/note flat warmCache). The leaves live in the shared tree
+		// fields below; `warm` means "leaves built from the image". The
+		// flat vector<ChartNote> warmCache is GONE.
 
 		// The leaf capacity rule: a leaf holding more than this splits
 		// into two halves (median cut), recursively up the tree.
@@ -2370,6 +2497,63 @@ private:
 			hlqtRebuildPrefix();
 		}
 
+		// v6 LEAF-DIRECT: build the same compact leaves from a PULL
+		// source (the FVC5 decoder) without ever materializing a flat
+		// vector<ChartNote>. Constancy uses the editor path's own
+		// materialize-on-break rule (breakConstants -> materializeField):
+		// a field that breaks mid-stream gets the old constant filled
+		// into every already-built leaf, so the arrays stay exact. Peak
+		// RAM = final leaves + ONE in-flight leaf (~400 KB at the 16,384
+		// leaf cap), never a full flat decode (5.8 MB per 240K segment).
+		template <typename PullFn>
+		bool quadLoadPull(size_t n, PullFn&& pull) {
+			hlqtInit();
+			if (n == 0) return true;
+			liveCount = n;
+			ChartNote first;
+			if (!pull(first)) { liveCount = 0; return false; }
+			// start fully constant with the first note's values (same rule
+			// as computeConstants / the 1-note insert path)
+			constMask = 0x0F;
+			constIdx = first.idx; constType = chart_typeOf(first);
+			constLane = chart_laneOf(first); constDur = first.dur;
+			Leaf lf;
+			leafReserve(lf, std::min<size_t>(HLQT_LEAF_CAP, n));
+			leafPush(lf, first);
+			auto brokeBit = [&](uint8_t bit) {
+				// flush the in-flight leaf so materializeField sees every
+				// note pushed so far; those notes carried the old constant
+				if (leafCount(lf) > 0) {
+					leaves.push_back(std::move(lf));
+					lf = Leaf();
+				}
+				materializeField(bit);
+			};
+			for (size_t taken = 1; taken < n; ++taken) {
+				ChartNote cn;
+				if (!pull(cn)) { liveCount = taken; hlqtRebuildPrefix(); return false; }
+				uint8_t broken = 0;
+				if (idxConst() && cn.idx != constIdx) broken |= 1u;
+				if (typeConst() && chart_typeOf(cn) != constType) broken |= 2u;
+				if (laneConst() && chart_laneOf(cn) != constLane) broken |= 4u;
+				if (durConst() && fvc5_dbits(cn.dur) != fvc5_dbits(constDur)) broken |= 8u;
+				while (broken) {
+					const uint8_t bit = (uint8_t)(broken & (uint8_t)(~broken + 1u));
+					brokeBit(bit);
+					broken &= (uint8_t)~bit;
+				}
+				leafPush(lf, cn);
+				if (leafCount(lf) >= HLQT_LEAF_CAP) {
+					leaves.push_back(std::move(lf));
+					lf = Leaf();
+					if (taken + 1 < n) leafReserve(lf, std::min<size_t>(HLQT_LEAF_CAP, n - taken - 1));
+				}
+			}
+			if (leafCount(lf) > 0) leaves.push_back(std::move(lf));
+			hlqtRebuildPrefix();
+			return true;
+		}
+
 		// Contiguous ascending export (encode / save / close).
 		void quadExport(std::vector<ChartNote>& out) const {
 			out.clear();
@@ -2517,10 +2701,11 @@ private:
 		BitArray judge;
 		BitArray hit;
 
-		// v4.1: drop the warm flat cache (the unit keeps its compressed
-		// image; reads re-warm on demand).
+		// v6: drop the warm LEAF cache (the unit keeps its compressed
+		// image; reads re-warm on demand). A warm closed unit IS a
+		// leaf-built unit, so this is the same free path as close.
 		void freeWarm() {
-			std::vector<ChartNote>().swap(warmCache);
+			freeBlock();
 			warm = false;
 		}
 
@@ -2529,7 +2714,7 @@ private:
 		// notes just to read one judgement bit.
 		void ensureBits() {
 			if (judgeReady) return;
-			const size_t n = warm ? warmCache.size() : size();
+			const size_t n = size();   // v6: warm units are leaf-built
 			judge.init(n);
 			hit.init(n);
 			judgeReady = true;
@@ -2594,7 +2779,7 @@ private:
 	size_t warmNoteCount() const {
 		size_t n = 0;
 		for (const Unit& u : units)
-			if (u.warm) n += u.warmCache.size();
+			if (u.warm) n += u.live();   // v6: leaf counts
 		return n;
 	}
 
@@ -2613,37 +2798,39 @@ private:
 	// CLOSED units materialize their flat decode cache here; OPEN units
 	// read the tree directly (getNoteFields) and are never warm. Returns
 	// nullptr only on a corrupt image (caller falls back).
-	const ChartNote* ensureWarm(size_t ui) {
+	// v6: a warm CLOSED unit keeps compact LEAVES (the same form an open
+	// unit reads): 12.13 B/note on the spam chart vs 24 B/note flat, and
+	// the decode never materializes the flat vector either (peak = final
+	// leaves + one in-flight leaf). Readers call u.note(slot).
+	bool ensureWarm(size_t ui) {
 		Unit& u = units[ui];
-		// Open units read the tree directly (see getNoteFields); only
-		// CLOSED units use the flat decode cache.
 		if (u.warm) {
 			warmTouch(ui);
-			return u.warmCache.data();
+			return true;
 		}
 		if (u.imageIsFvc5) {
-			// COLD: decode this unit's own segment image with the file's
-			// shared state — flat, no tree, on the read thread.
-			std::vector<ChartNote> notes;
-			if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
-				|| notes.size() != u.noteCount)
-				return nullptr;
-			u.warmCache = std::move(notes);
+			// COLD FVC5: decode this unit's own segment image straight
+			// into its leaves.
+			if (!fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)) {
+				u.freeBlock();   // partial build on a corrupt image
+				return false;
+			}
 			u.warm = true;
 			++warmCount;
 			warmTouch(ui);
-			return u.warmCache.data();
+			return true;
 		}
-		// CU24 mirror (post-edit close form): memcpy-speed decode.
+		// CU24 mirror (post-edit close form): decode, then load leaves.
 		std::vector<ChartNote> notes;
 		if (!chart_decode_unit_image(u.image.data(), u.image.size(), notes)
 			|| notes.size() != u.noteCount)
-			return nullptr;
-		u.warmCache = std::move(notes);
+			return false;
+		u.quadLoadSorted(notes.data(), notes.size());
+		std::vector<ChartNote>().swap(notes);
 		u.warm = true;
 		++warmCount;
 		warmTouch(ui);
-		return u.warmCache.data();
+		return true;
 	}
 
 	void touch(size_t ui) {
@@ -2735,21 +2922,19 @@ private:
 			std::vector<ChartNote> notes;
 			bool ok = false;
 			if (u.warm) {
-				// flat cache already holds the notes — load the tree
-				// straight from it
-				notes = u.warmCache;
-				ok = notes.size() == u.noteCount;
+				// v6: the warm unit IS leaf-built — tree ready, no copy.
+				ok = u.live() == u.noteCount;
 			}
 			else if (u.imageIsFvc5 && haveFile) {
-				ok = fvc5_decodeSeg(fileParsed, u.segIndex, notes)
-					&& notes.size() == u.noteCount;
+				ok = fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)
+					&& u.live() == u.noteCount;
 			}
 			else {
 				ok = !u.image.empty()
 					&& chart_decode_unit_image(u.image.data(), u.image.size(), notes)
 					&& notes.size() == u.noteCount;
 			}
-			if (ok) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
+			if (ok && !u.warm && !notes.empty()) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				if (u.warm) { u.freeWarm(); --warmCount; warmForget(ui); }
 				u.freeBlock();
@@ -3015,28 +3200,25 @@ public:
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		if (u.open) return u.note(slot).pos;
-		const ChartNote* p = ensureWarm(ui);
-		if (!p) return 0.0;
-		return p[slot].pos;
+		if (u.open || u.warm) return u.note(slot).pos;
+		if (!ensureWarm(ui)) return 0.0;
+		return u.note(slot).pos;
 	}
 	double getNote_dur(int64_t id) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		if (u.open) return u.note(slot).dur;
-		const ChartNote* p = ensureWarm(ui);
-		if (!p) return 0.0;
-		return p[slot].dur;
+		if (u.open || u.warm) return u.note(slot).dur;
+		if (!ensureWarm(ui)) return 0.0;
+		return u.note(slot).dur;
 	}
 	uint64_t getNote_kind(int64_t id) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		if (u.open) return chart_kindOf(u.note(slot));
-		const ChartNote* p = ensureWarm(ui);
-		if (!p) return 0;
-		return chart_kindOf(p[slot]);
+		if (u.open || u.warm) return chart_kindOf(u.note(slot));
+		if (!ensureWarm(ui)) return 0;
+		return chart_kindOf(u.note(slot));
 	}
 
 	// One route + one read (tree when open, flat cache when closed), all
@@ -3045,16 +3227,15 @@ public:
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		if (u.open) {
+		if (u.open || u.warm) {
 			const ChartNote n = u.note(slot);
 			pos = n.pos;
 			dur = n.dur;
 			kind = chart_kindOf(n);
 			return true;
 		}
-		const ChartNote* p = ensureWarm(ui);
-		if (!p) { pos = 0.0; dur = 0.0; kind = 0; return false; }
-		const ChartNote& n = p[slot];
+		if (!ensureWarm(ui)) { pos = 0.0; dur = 0.0; kind = 0; return false; }
+		const ChartNote n = u.note(slot);
 		pos = n.pos;
 		dur = n.dur;
 		kind = chart_kindOf(n);
@@ -3252,7 +3433,7 @@ public:
 		ChartNote n = u.note(slot); // a COPY: note() returns by value
 		n.idx = (uint32_t)sum - n.idx;  // full 32-bit field, involution intact
 		u.setNote(slot, n); // rewrite the leaf entry in place
-		if (u.warm) u.warmCache[slot] = n;   // keep the flat copy coherent
+		// v6: warm units store in their leaves directly (setNote above)
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
@@ -3280,7 +3461,7 @@ public:
 		const uint32_t newLane = (uint32_t)wrapMod((int64_t)lane + dLane, strumlineCount);
 		n.kindLo = (n.kindLo & ~0xFFu) | newLane;
 		u.setNote(slot, n);
-		if (u.warm) u.warmCache[slot] = n;   // keep the flat copy coherent
+		// v6: warm units store in their leaves directly (setNote above)
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
@@ -3402,17 +3583,13 @@ public:
 				Unit& u = units[ui];
 				const size_t before = all.size();
 				if (u.open && u.live() > 0) {
-					if (u.warm) {
-						// v4.1: the flat cache IS the export — no tree walk
-						all.insert(all.end(), u.warmCache.begin(), u.warmCache.end());
-					}
-					else {
-						u.quadExport(exportBuf);
-						all.insert(all.end(), exportBuf.begin(), exportBuf.end());
-					}
+					// v6: open AND warm units both read the leaves
+					u.quadExport(exportBuf);
+					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
 				}
 				else if (u.warm) {
-					all.insert(all.end(), u.warmCache.begin(), u.warmCache.end());
+					u.quadExport(exportBuf);
+					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
 				}
 				else if (u.imageIsFvc5 && haveFile) {
 					// v4.1: cold FVC5 unit — decode its segment on demand
@@ -3619,9 +3796,8 @@ public:
 				p = first.pos;
 			}
 			else {
-				const ChartNote* w = ensureWarm(ui);
-				if (!w) return false;
-				p = w[0].pos;
+				if (!ensureWarm(ui)) return false;
+				p = u.note(0).pos;
 			}
 			const uint64_t k = chart_keyOfPos(p);
 			if (k != u.startKey) return false;
@@ -3632,6 +3808,19 @@ public:
 		return true;
 	}
 };
+
+// v6 leaf-direct decode: directory shard-header constants are applied on
+// the pull (same as the flat path); no flat vector<ChartNote> is built.
+template <typename UnitT>
+static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u) {
+	Fvc5Decoder dec;
+	if (!fvc5_segDecoder(P, si, dec)) return false;
+	const Fvc5Parsed::Dir& d = P.dir[si];
+	const bool ok = u.quadLoadPull((size_t)d.notes, [&](ChartNote& nn) -> bool {
+		return fvc5_pullConst(d, dec, nn);
+	});
+	return ok && dec.consumedAll() && u.live() == d.notes;
+}
 
 static bool ends_with_fvc(const std::string& str) {
 	static const std::string suffix = ".fvc";
@@ -3912,6 +4101,7 @@ private:
 	// v4 writeNote: positions and durations are EXACT source doubles — the
 	// JSON's ms values divided by 1000.0 land bit-exact in the float64
 	// lanes, and the FVC5 codec preserves them losslessly.
+public:   // v6: pure helper — public so tooling/tests can pack notes
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns) {
 		if (lane < 0) return false;
 		int strumline;
@@ -3932,6 +4122,166 @@ private:
 		outNote = packNote(pos, dur, (uint32_t)index, (uint32_t)type, (uint32_t)strumline);
 		return true;
 	}
+
+	// ---- v6 SAX note walk: one state machine for both JSON flavors ----
+	// VSlice: chart.notes.<diff>[ {t, d, l} ... ]
+	// Psych:  song.notes[ {sectionNotes: [[t, lane, sus] ...], ... } ]
+	// Fires noteFn(t_ms, lane, sustain_ms, mustHit) per note in FILE
+	// order; consumers sort what they keep. State = one frame per open
+	// container (explicit stack, no path-string archaeology).
+	struct JsonNoteWalk {
+		using NoteFn = void(*)(void* ud, double t, int lane, double sus, bool mustHit);
+		void* ud = nullptr;
+		NoteFn noteFn = nullptr;
+		bool psychSemantics = false;
+		bool psychV1 = false;
+
+		enum class FrameType { Obj, Arr };
+		struct Frame {
+			FrameType type = FrameType::Obj;
+			bool inChartNotes = false;   // VSlice: array under chart.notes
+			bool inChartNotesObj = false; // VSlice: the chart.notes OBJECT (diff map)
+			bool inNoteObj = false;       // VSlice: object inside a diff array
+			bool inSongNotes = false;     // Psych: array under song.notes
+			bool inSectNotes = false;     // Psych: array that IS sectionNotes
+			bool inNoteElems = false;     // Psych: array inside sectionNotes
+			bool inSectObj = false;       // Psych: object inside song.notes
+			bool keyIsT = false, keyIsD = false, keyIsL = false;
+			bool keyIsMustHit = false;
+			int noteElem = 0;
+		};
+		std::vector<Frame> st;
+		bool pendSectNotes = false, pendSongNotes = false, pendChartNotes = false;
+		double t = 0.0, l = 0.0;
+		int d = 0;
+		bool haveT = false, haveD = false;
+		double p_t = 0.0, p_sus = 0.0;
+		int p_lane = 0;
+		bool mustHit = true;
+		bool anyNote = false;
+
+		void fire() {
+			if (!noteFn) return;
+			if (psychSemantics) {
+				if (p_lane >= 0) { noteFn(ud, p_t, p_lane, p_sus, mustHit); anyNote = true; }
+			}
+			else if (haveT && haveD) { noteFn(ud, t, d, l, true); anyNote = true; }
+		}
+	};
+
+	struct JsonSaxHandler {
+		typedef rapidjson::SizeType SizeType;
+		JsonNoteWalk* W = nullptr;
+		bool Null() { return true; }
+		bool Bool(bool v) {
+			if (!W->st.empty() && W->st.back().keyIsMustHit) W->mustHit = v;
+			return true;
+		}
+		bool Int(int v) { return num((double)v); }
+		bool Uint(unsigned v) { return num((double)v); }
+		bool Int64(int64_t v) { return num((double)v); }
+		bool Uint64(uint64_t v) { return num((double)v); }
+		bool Double(double v) { return num(v); }
+		bool RawNumber(const char*, SizeType, bool) { return true; }
+		bool String(const char*, SizeType, bool) { return true; }
+		bool StartObject() {
+			JsonNoteWalk::Frame f;
+			f.type = JsonNoteWalk::FrameType::Obj;
+			if (!W->psychSemantics && inDiffArr()) f.inNoteObj = true;
+			if (W->psychSemantics && inSongNotesArr()) f.inSectObj = true;
+			// chart.notes VALUE is an OBJECT: every array inside it is a
+			// diff array (easy/hard/...), so the object frame inherits the
+			// chart-notes flag the Key set
+			if (W->pendChartNotes && !W->psychSemantics) {
+				f.inChartNotesObj = true;
+				W->pendChartNotes = false;
+			}
+			W->st.push_back(f);
+			if (f.inNoteObj) { W->haveT = W->haveD = false; W->t = W->l = 0.0; W->d = 0; }
+			return true;
+		}
+		bool Key(const char* s, SizeType len, bool) {
+			if (W->st.empty()) return true;
+			JsonNoteWalk::Frame& f = W->st.back();
+			f.keyIsT = len == 1 && s[0] == 't';
+			f.keyIsD = len == 1 && s[0] == 'd';
+			f.keyIsL = len == 1 && s[0] == 'l';
+			f.keyIsMustHit = len == 14 && std::memcmp(s, "mustHitSection", 14) == 0;
+			if (len == 12 && std::memcmp(s, "sectionNotes", 12) == 0) W->pendSectNotes = true;
+			if (len == 5 && std::memcmp(s, "notes", 5) == 0) {
+				if (W->psychSemantics) W->pendSongNotes = true;
+				else W->pendChartNotes = true;   // chart.notes OBJECT (diff map)
+			}
+			return true;
+		}
+		bool EndObject(SizeType) {
+			if (!W->st.empty()) {
+				if (W->st.back().inNoteObj) W->fire();   // VSlice note done
+				if (W->st.back().inSectObj) W->mustHit = true;   // section default
+				W->st.pop_back();
+			}
+			return true;
+		}
+		bool StartArray() {
+			JsonNoteWalk::Frame f;
+			f.type = JsonNoteWalk::FrameType::Arr;
+			if (W->pendSectNotes) { f.inSectNotes = true; W->pendSectNotes = false; }
+			if (W->pendSongNotes) { f.inSongNotes = true; W->pendSongNotes = false; }
+			if (W->pendChartNotes) { f.inChartNotes = true; W->pendChartNotes = false; }
+			// array directly inside the chart.notes object = a diff array
+			if (!W->st.empty() && W->st.back().inChartNotesObj) f.inChartNotes = true;
+			if (W->psychSemantics) {
+				bool insideSect = false;
+				for (const JsonNoteWalk::Frame& e : W->st)
+					if (e.type == JsonNoteWalk::FrameType::Arr && e.inSectNotes) { insideSect = true; break; }
+				if (insideSect) {
+					f.inNoteElems = true;
+					f.noteElem = 0;
+					W->p_t = W->p_sus = 0.0;
+					W->p_lane = 0;
+				}
+			}
+			W->st.push_back(f);
+			return true;
+		}
+		bool EndArray(SizeType) {
+			if (!W->st.empty()) {
+				if (W->st.back().inNoteElems && W->st.back().noteElem >= 2)
+					W->fire();   // Psych note done
+				W->st.pop_back();
+			}
+			return true;
+		}
+	private:
+		bool inDiffArr() const {
+			for (const JsonNoteWalk::Frame& e : W->st)
+				if (e.type == JsonNoteWalk::FrameType::Arr && e.inChartNotes) return true;
+			return false;
+		}
+		bool inSongNotesArr() const {
+			for (const JsonNoteWalk::Frame& e : W->st)
+				if (e.type == JsonNoteWalk::FrameType::Arr && e.inSongNotes) return true;
+			return false;
+		}
+		bool num(double v) {
+			if (W->st.empty()) return true;
+			JsonNoteWalk::Frame& f = W->st.back();
+			if (f.type == JsonNoteWalk::FrameType::Obj && f.inNoteObj) {
+				if (f.keyIsT) { W->t = v; W->haveT = true; }
+				else if (f.keyIsD) { W->d = (int)v; W->haveD = true; }
+				else if (f.keyIsL) W->l = v;
+			}
+			else if (f.type == JsonNoteWalk::FrameType::Arr && f.inNoteElems) {
+				switch (f.noteElem) {
+				case 0: W->p_t = v; break;
+				case 1: W->p_lane = (int)v; break;
+				case 2: W->p_sus = v; break;
+				}
+				++f.noteElem;
+			}
+			return true;
+		}
+	};
 
 	void transpileJsonToFvc(const char* jsonPath) {
 		std::ifstream ifs(jsonPath);
@@ -3982,99 +4332,255 @@ private:
 			return;
 		}
 
-		std::vector<ChartNote> collected;
+		// v6: no collected[] vector — the notes stream through three SAX
+		// passes (census, grid, encode) and only ONE planner segment is
+		// ever resident (~240K notes worst case). The chart file is
+		// created from the first decoded segment and grows from there.
 		size_t writeIndex = 0;
 		ChartNote currentNote;
 
-		if (isVSlice) {
-			const auto& chart = doc["chart"];
-			if (chart.HasMember("notes") && chart["notes"].IsObject()) {
-				for (auto& diff : chart["notes"].GetObject()) {
-					if (diff.value.IsArray()) {
-						for (const auto& note : diff.value.GetArray()) {
-							if (note.IsObject() && note.HasMember("t") && note.HasMember("d")) {
-								double t = note["t"].GetDouble();
-								int d = note["d"].GetInt();
-								double l = note.HasMember("l") && note["l"].IsNumber() ? note["l"].GetDouble() : 0;
-								if (writeNote(currentNote, t, d, l, true, false, true, totalColumns))
-									collected.push_back(currentNote);
-							}
-						}
-					}
-				}
-			}
-		}
-		else if (isPsych) {
-			const auto& song = doc["song"];
-			if (song.HasMember("notes") && song["notes"].IsArray()) {
-				for (const auto& section : song["notes"].GetArray()) {
-					if (section.IsObject() && section.HasMember("sectionNotes") && section["sectionNotes"].IsArray()) {
-						bool mustHit = true;
-						if (section.HasMember("mustHitSection") && section["mustHitSection"].IsBool())
-							mustHit = section["mustHitSection"].GetBool();
-						for (const auto& note : section["sectionNotes"].GetArray()) {
-							if (note.IsArray() && note.Size() >= 3) {
-								if (note[1].IsNumber() && note[1].GetInt() == -1) continue;
-								double t = note[0].IsNumber() ? note[0].GetDouble() : 0.0;
-								int lane = note[1].IsNumber() ? note[1].GetInt() : 0;
-								double sustain = note[2].IsNumber() ? note[2].GetDouble() : 0.0;
-								if (writeNote(currentNote, t, lane, sustain, mustHit, isPsychV1, false, totalColumns))
-									collected.push_back(currentNote);
-							}
-						}
-					}
-				}
-			}
-		}
+		// ---- shared SAX machinery for the three passes ----
+		struct PassCtx {
+			ChartFileReader* self = nullptr;
+			int totalColumns = 4;
+			bool isVSlice = false, isPsychV1 = false;
+		};
+		auto makeWalk = [&](void* ud, JsonNoteWalk::NoteFn fn, bool psych) {
+			JsonNoteWalk w;
+			w.ud = ud;
+			w.noteFn = fn;
+			w.psychSemantics = psych;
+			w.psychV1 = isPsychV1;
+			return w;
+		};
+		auto runSax = [&](JsonNoteWalk& w) {
+			JsonSaxHandler h;
+			h.W = &w;
+			std::ifstream s(jsonPath);
+			rapidjson::IStreamWrapper sw(s);
+			rapidjson::Reader reader;
+			reader.Parse(sw, h);
+		};
 
-		radix_sort_notes_inplace(collected.data(), collected.size());
-		writeIndex = collected.size();
-		if (writeIndex == 0) {
+		// ---- PASS 1: census (kinds, durDict freq, maxAbs, scale need) ----
+		struct Census {
+			PassCtx ctx;
+			std::unordered_map<uint64_t, uint32_t> kindFreq;
+			std::unordered_map<uint64_t, uint32_t> durFreq;
+			double maxAbs = 0.0;
+			int scaleNeed = 0;
+			uint64_t total = 0;
+			static void note(void* ud, double t, int lane, double sus, bool mustHit) {
+				Census* c = (Census*)ud;
+				ChartNote cn;
+				if (c->ctx.isVSlice) {
+					if (!c->ctx.self->writeNote(cn, t, lane, sus, true, false, true, c->ctx.totalColumns)) return;
+				}
+				else {
+					if (!c->ctx.self->writeNote(cn, t, lane, sus, mustHit, c->ctx.isPsychV1, false, c->ctx.totalColumns)) return;
+				}
+				++c->total;
+				const double a = cn.pos < 0 ? -cn.pos : cn.pos;
+				if (a > c->maxAbs) c->maxAbs = a;
+				++c->kindFreq[chart_kindOf(cn)];
+				if (cn.dur > 0.0) ++c->durFreq[fvc5_dbits(cn.dur)];
+				if (cn.pos != 0.0) {
+					int e;
+					std::frexp(cn.pos, &e);
+					const int exactNeed = 52 - e;
+					if (exactNeed > c->scaleNeed) c->scaleNeed = exactNeed;
+				}
+			}
+		};
+		Census census;
+		census.ctx.self = this;
+		census.ctx.totalColumns = totalColumns;
+		census.ctx.isVSlice = isVSlice;
+		census.ctx.isPsychV1 = isPsychV1;
+		{
+			JsonNoteWalk w = makeWalk(&census, &Census::note, isPsych);
+			runSax(w);
+		}
+		if (census.total == 0) {
 			out.close();
 			std::remove(fvcPath.c_str());
 			return;
 		}
-
-		// v4: FVC5 output — one trained model state, 24-byte notes with
-		// exact-double pos/dur, segments encoded on the thread pool.
+		// E: same rule as fvc5_pick_scale (need capped by 62 - log2(maxAbs))
+		int E = census.scaleNeed;
 		{
-			std::vector<ChartSegShard> infos;
-			std::vector<size_t> shardOff;
-			{
-				const uint64_t span = chart_shardSpan();
-				size_t i = 0;
-				while (i < collected.size()) {
-					const uint64_t st = chart_keyOf(collected[i]);
-					const uint64_t st0 = st - (st % span);
-					size_t j = i;
-					while (j < collected.size()
-						&& chart_keyOf(collected[j]) - st0 < span) ++j;
-					shardOff.push_back(i);
-					ChartSegShard inf; inf.startKey = st0; inf.noteCount = (uint64_t)(j - i); inf.modified = false;
-					infos.push_back(inf);
-					i = j;
+			double m = census.maxAbs > 0 ? census.maxAbs : 1.0;
+			int c = 0;
+			std::frexp(m, &c);
+			const int safe = 62 - c;
+			if (E > safe) E = safe;
+			if (E < 0) E = 0;
+		}
+		// kinds table: sorted distinct words
+		std::vector<uint64_t> kinds;
+		kinds.reserve(census.kindFreq.size());
+		for (auto& kv : census.kindFreq) kinds.push_back(kv.first);
+		std::sort(kinds.begin(), kinds.end());
+		// durDict: frequency-ordered distinct sustain bit patterns
+		std::vector<std::pair<uint32_t, uint64_t>> dv;
+		dv.reserve(census.durFreq.size());
+		for (auto& kv : census.durFreq) dv.emplace_back(kv.second, kv.first);
+		std::sort(dv.begin(), dv.end(), [](const auto& a, const auto& b) {
+			if (a.first != b.first) return a.first > b.first;
+			return a.second < b.second;
+		});
+		std::vector<double> durDict;
+		durDict.reserve(std::min(dv.size(), FVC5_DICT_MAX));
+		for (size_t i = 0; i < dv.size() && i < FVC5_DICT_MAX; ++i)
+			durDict.push_back(fvc5_dbits(dv[i].second));
+
+		// ---- PASS 2: grid gcd + residue over every position ----
+		struct GridPass {
+			PassCtx ctx;
+			int E = 0;
+			double scale = 1.0;
+			uint64_t G = 0;
+			int64_t prevK = 0;
+			bool first = true;
+			double firstPos = 0.0;
+			bool haveFirst = false;
+			static void note(void* ud, double t, int lane, double sus, bool mustHit) {
+				GridPass* g = (GridPass*)ud;
+				ChartNote cn;
+				if (g->ctx.isVSlice) {
+					if (!g->ctx.self->writeNote(cn, t, lane, sus, true, false, true, g->ctx.totalColumns)) return;
+				}
+				else {
+					if (!g->ctx.self->writeNote(cn, t, lane, sus, mustHit, g->ctx.isPsychV1, false, g->ctx.totalColumns)) return;
+				}
+				const int64_t k = fvc5_kof(cn.pos, g->scale);
+				if (g->first) {
+					g->first = false;
+					g->firstPos = cn.pos;
+					g->haveFirst = true;
+					g->prevK = k;
+					return;
+				}
+				const uint64_t d = (uint64_t)(k > g->prevK ? k - g->prevK : g->prevK - k);
+				if (d) {
+					uint64_t a = g->G, b = d;
+					while (b) { const uint64_t x = a % b; a = b; b = x; }
+					g->G = a;
+				}
+				g->prevK = k;
+			}
+		};
+		uint64_t gridG = 1;
+		int64_t gridR = 0;
+		{
+			GridPass gp;
+			gp.ctx.self = this;
+			gp.ctx.totalColumns = totalColumns;
+			gp.ctx.isVSlice = isVSlice;
+			gp.ctx.isPsychV1 = isPsychV1;
+			gp.E = E;
+			gp.scale = std::ldexp(1.0, E);
+			JsonNoteWalk w = makeWalk(&gp, &GridPass::note, isPsych);
+			runSax(w);
+			gridG = gp.G ? gp.G : 1;
+			if (gp.haveFirst)
+				gridR = fvc5_kof(gp.firstPos, std::ldexp(1.0, E)) % (int64_t)gridG;
+		}
+
+		// ---- PASS 3: stream-encode segment by segment ----
+		// The window buffers ONE planner segment (shard-span buckets; the
+		// same close rules as chart_plan_segments), sorts it with the same
+		// radix the old whole-chart path used, hands it to the streaming
+		// encoder, and drops it. Peak RAM = one window (~240K notes worst
+		// case, 5.8 MB flat) + the compressed images (~0.02 B/note).
+		struct StreamWindow {
+			PassCtx ctx;
+			Fvc5File::StreamEncoder* enc = nullptr;
+			uint64_t span = 1;
+			double scale = 1.0;
+			std::vector<ChartNote> notes;      // the ONE resident segment
+			uint64_t winBase = UINT64_MAX;     // LOWEST bucket in the window
+			uint64_t minBase = 0, maxBase = 0; // window edges (order-robust)
+			size_t shards = 0;                 // span-buckets covered
+			uint64_t winNotes = 0;
+
+			void flush() {
+				if (notes.empty()) return;
+				radix_sort_notes_inplace(notes.data(), notes.size());
+				enc->encodeSegment(notes.data(), notes.size(),
+					fvc5_kof(notes.front().pos, scale));
+				notes.clear();
+				winBase = UINT64_MAX;
+				minBase = maxBase = 0;
+				shards = 0;
+				winNotes = 0;
+			}
+			void add(const ChartNote& cn) {
+				notes.push_back(cn);
+				++winNotes;
+				const uint64_t k = chart_keyOf(cn);
+				const uint64_t base = k - (k % span);
+				if (winBase == UINT64_MAX) {
+					winBase = base;
+					minBase = base;
+					maxBase = base;
+					shards = 1;
+					return;
+				}
+				if (base < minBase) minBase = base;
+				if (base > maxBase) maxBase = base;
+				// span-buckets covered so far (by window edges)
+				shards = (size_t)((maxBase - minBase) / span) + 1;
+				// close ONLY on a FORWARD gap (planner "gapped" rule): the
+				// new bucket is > maxShards spans above the window top.
+				// Backward arrivals (shuffled JSON order) are absorbed —
+				// the flush sort and the finish sort keep every image and
+				// the directory exact.
+				const size_t minShards = ShardedNoteStore::SEGMENT_MIN_SHARDS;
+				const size_t maxShards = ShardedNoteStore::SEGMENT_MAX_SHARDS;
+				const uint32_t budget = ShardedNoteStore::SEGMENT_NOTE_BUDGET;
+				const uint64_t fwdOff = base > maxBase ? base - maxBase : 0;
+				const bool gapped = (fwdOff / span) > (uint64_t)maxShards;
+				if (gapped || shards >= maxShards
+					|| (shards >= minShards && winNotes >= budget)) {
+					flush();
+					winBase = base;
+					minBase = maxBase = base;
+					shards = 1;
+				}
+				else {
+					winBase = minBase;   // directory anchor = lowest bucket
 				}
 			}
-			const std::vector<ChartSegRange> ranges = chart_plan_segments(infos,
-				chart_shardSpan(), ShardedNoteStore::SEGMENT_MIN_SHARDS,
-				ShardedNoteStore::SEGMENT_MAX_SHARDS, ShardedNoteStore::SEGMENT_NOTE_BUDGET);
-			std::vector<Fvc5File::SegIn> segs(ranges.size());
-			for (size_t r = 0; r < ranges.size(); ++r) {
-				const size_t beg = shardOff[ranges[r].firstShard];
-				const size_t end = shardOff[ranges[r].lastShard] + infos[ranges[r].lastShard].noteCount;
-				segs[r].notes.assign(collected.begin() + (long)beg, collected.begin() + (long)end);
-				segs[r].startK = (int64_t)chart_keyOf(collected[beg]);
+			static void note(void* ud, double t, int lane, double sus, bool mustHit) {
+				StreamWindow* w = (StreamWindow*)ud;
+				ChartNote cn;
+				if (w->ctx.isVSlice) {
+					if (!w->ctx.self->writeNote(cn, t, lane, sus, true, false, true, w->ctx.totalColumns)) return;
+				}
+				else {
+					if (!w->ctx.self->writeNote(cn, t, lane, sus, mustHit, w->ctx.isPsychV1, false, w->ctx.totalColumns)) return;
+				}
+				w->add(cn);
 			}
-			double maxAbs = 0;
-			for (const ChartNote& n : collected) {
-				const double v = std::fabs(n.pos);
-				if (v > maxAbs) maxAbs = v;
-			}
-			const int E = fvc5_pick_scale(collected, maxAbs);
-			uint64_t noteCount = 0;
-			const std::vector<uint8_t> file = Fvc5File::encode(segs, E, noteCount);
-			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+		};
+		Fvc5File::StreamEncoder enc;
+		enc.init(std::move(kinds), std::move(durDict), E, gridG, gridR);
+		{
+			StreamWindow win;
+			win.ctx.self = this;
+			win.ctx.totalColumns = totalColumns;
+			win.ctx.isVSlice = isVSlice;
+			win.ctx.isPsychV1 = isPsychV1;
+			win.enc = &enc;
+			win.span = chart_shardSpan();
+			win.scale = std::ldexp(1.0, E);
+			JsonNoteWalk w = makeWalk(&win, &StreamWindow::note, isPsych);
+			runSax(w);
+			win.flush();   // final segment
 		}
+		const std::vector<uint8_t> file = enc.finish();
+		out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
 		out.close();
 
 		writeHeaderFile(songDir, doc, totalColumns);
@@ -4096,6 +4602,8 @@ private:
 		}
 		filename = fvcPath;
 	}
+#endif // transpiler-only members end here; loadFromFvc always compiles
+	// (open() calls it even in CHART_FILE_NO_TRANSPILER builds)
 
 	bool loadFromFvc(const char* path) {
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -4154,6 +4662,7 @@ private:
 		return false;
 	}
 
+#ifndef CHART_FILE_NO_TRANSPILER
 	void generateHeaderOnly(const char* jsonPath, const std::string& songDir) {
 		std::ifstream ifs(jsonPath);
 		if (!ifs) {
@@ -4186,7 +4695,7 @@ private:
 		if (suffix.size() > str.size()) return false;
 		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 	}
-#endif // CHART_FILE_NO_TRANSPILER
+#endif // transpiler-only members end (generateHeaderOnly above)
 
 public:
 	bool open(const char* path) {
