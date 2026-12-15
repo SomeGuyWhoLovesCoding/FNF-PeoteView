@@ -30,18 +30,6 @@ class NoteAOLog {
 	static var written:Int = 0;
 	static var truncated:Bool = false;
 
-	// Writes a session banner (so the file exists even when no overlap is
-	// found) and resets the line cap for the new session.
-	public static function begin(msg:String):Void {
-		if (!ENABLED) return;
-		written = 0;
-		pending = 0;
-		truncated = false;
-		buf = new StringBuf();
-		note('# ' + msg);
-		flush();
-	}
-
 	public static function note(msg:String):Void {
 		if (!ENABLED) return;
 		if (written + pending >= MAX_LINES) {
