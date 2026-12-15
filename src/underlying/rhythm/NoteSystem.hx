@@ -381,53 +381,15 @@ class NoteSystem {
 	// (Math.floor of the note's scroll diff — the exact criterion the
 	// old spawn-pass merge used, independent of the LUT and of Std.int
 	// truncation, so PAST notes fold as tightly as upcoming ones) with
-	// the same VISIBLE result — same noteskin handle and same duration,
-	// which is what the pixels depend on — fold into the first one's
-	// sprite: the head accumulates a fold count as occlusion shading (a
-	// missed member dims with its own miss alpha) and every folded note
-	// skips its own pooled element — the sprite-count win the AO look was
-	// built for. Notetype ids are NOT compared: they all map into the same
-	// handle by default, so a raw-id compare drew duplicate sprites for
-	// notes that are pixel-identical.
+	// the same type and duration fold into the first one's sprite: the
+	// head accumulates their alpha as occlusion shading (a missed member
+	// dims with its own miss alpha) and every folded note skips its own
+	// pooled element — the sprite-count win the AO look was built for.
 	// Gameplay is untouched by the folding: each folded note still
 	// judges, hits, misses and counts on its own timing, so combo
 	// counting stays 100% accurate.
 	// ==================================================================
-	// ==================================================================
-	// Render-side fold scratch (see renderVirtualNotes/renderVirtualSustains)
-	// One fixed list of heads for the CURRENT scroll row, reused every
-	// frame, so the fold allocates nothing. Rows never go backwards inside
-	// a column, so only the current row can receive a fold.
-	// ==================================================================
-	static var AO_MAX_HEADS:Int = 8;
-	var aoHeadVirtual:Array<VirtualNote> = null;
-	var aoHeadNote:Array<Note> = null;
-	var aoHeadHandle:Array<NoteskinHandle> = null;
-	var aoHeadDuration:Array<Float> = null;
-	var aoSusHeadHandle:Array<NoteskinHandle> = null;
-	var aoSusHeadDuration:Array<Float> = null;
-
-	inline function ensureAoScratch() {
-		if (aoHeadVirtual != null)
-			return;
-		aoHeadVirtual = [];
-		aoHeadNote = [];
-		aoHeadHandle = [];
-		aoHeadDuration = [];
-		aoSusHeadHandle = [];
-		aoSusHeadDuration = [];
-		for (_ in 0...AO_MAX_HEADS) {
-			aoHeadVirtual.push(null);
-			aoHeadNote.push(null);
-			aoHeadHandle.push(null);
-			aoHeadDuration.push(0.0);
-			aoSusHeadHandle.push(null);
-			aoSusHeadDuration.push(0.0);
-		}
-	}
-
 	function renderVirtualNotes(pos:Float) {
-		ensureAoScratch();
 		var downScroll = parent.downScroll;
 		var scrollSpeed = _cachedScrollSpeed;
 		var virtualNotes = virtualNoteBuffer.notes;
@@ -451,16 +413,10 @@ class NoteSystem {
 
 				// AO group state for this column's walk (slot order is
 				// chart order, so consecutive slots are consecutive notes
-				// of the column and their scroll rows never go backwards).
-				//
-				// One head per VISIBLE RESULT on the row, not one head for
-				// the whole column: the identity of a sprite is the noteskin
-				// HANDLE plus the duration, because every notetype id maps
-				// into that handle (typeToHandle). Comparing notetype ids
-				// kept every note of a different id unfolded even when it
-				// drew the exact same pixels on the exact same row.
-				var headRow:Float = -1e30; // row the heads below belong to
-				var headCount:Int = 0; // heads recorded for that row
+				// of the column — the chain the folding follows).
+				var headVirtual:VirtualNote = null; // last rendered note of this column
+				var headNote:Note = null; // its pooled render note
+				var headRow:Float = 0; // its linear scroll row
 				var noteToHitIdx = receptor.noteToHit_index;
 				var hitSprite:Note = null;
 
@@ -472,33 +428,16 @@ class NoteSystem {
 						continue;
 
 					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualNote.renderPos) - pos) * scrollSpeed);
-					// A new row starts a fresh head list.
-					if (row != headRow) {
-						headRow = row;
-						headCount = 0;
-					}
-
-					var handle = typeToHandle[virtualNote.ref.type];
-					var duration = virtualNote.ref.duration;
-
-					// Is a sprite with THIS identity already drawn on this row?
-					var foldAt = -1;
-					var h = 0;
-					while (h < headCount) {
-						if (aoHeadHandle[h] == handle && aoHeadDuration[h] == duration) {
-							foldAt = h;
-							break;
-						}
-						h++;
-					}
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
-					if (foldAt >= 0) {
-						var headVirtual = aoHeadVirtual[foldAt];
-						var headNote = aoHeadNote[foldAt];
+					if (headVirtual != null
+						&& row == headRow
+						&& virtualNote.ref.lane == headVirtual.ref.lane
+						&& virtualNote.ref.type == headVirtual.ref.type
+						&& virtualNote.ref.duration == headVirtual.ref.duration) {
 						// Fold into the head sprite: addedAlpha counts the EXTRA
 						// notes, and the shader turns that into the overlap
-						// illusion (one stacked layer per folded note).
+						// illusion: tex.a * color.alpha * (1.0 + addedAlpha).
 						// The head keeps its own base color alpha (1.0 normal,
 						// 0.5 missed), so the group alpha is one consistent
 						// function of the head state and the overlap count.
@@ -514,9 +453,9 @@ class NoteSystem {
 						continue;
 					}
 
-					// More distinct sprites on this row than the scratch list
-					// holds: draw this one, but do not register it as a head.
-					var register = headCount < AO_MAX_HEADS;
+					headVirtual = virtualNote;
+					headRow = row;
+					var handle = typeToHandle[virtualNote.ref.type];
 					var note = notePool.acquireNote();
 					// A head starts with zero folded notes. Without this, an
 					// element that was a head with folds last frame but has no
@@ -543,13 +482,7 @@ class NoteSystem {
 					note.changeID(j);
 					note.toNote();
 
-					if (register) {
-						aoHeadVirtual[headCount] = virtualNote;
-						aoHeadNote[headCount] = note;
-						aoHeadHandle[headCount] = handle;
-						aoHeadDuration[headCount] = duration;
-						headCount++;
-					}
+					headNote = note;
 					if (noteToHitIdx == virtualNote.globalIndex)
 						hitSprite = note;
 				}
@@ -565,7 +498,6 @@ class NoteSystem {
 	}
 
 	function renderVirtualSustains(pos:Float) {
-		ensureAoScratch();
 		var downScroll = parent.downScroll;
 		var scrollSpeed = _cachedScrollSpeed;
 		var virtualSustains = virtualNoteBuffer.sustains;
@@ -588,11 +520,9 @@ class NoteSystem {
 					baseScrollDir += 180;
 				}
 
-				// AO group state for this column's walk — same rule as the
-				// note fold: one head per visible result on the row, keyed by
-				// noteskin handle and duration.
-				var headRow:Float = -1e30;
-				var headCount:Int = 0;
+				// AO group state for this column's walk.
+				var headSustain:VirtualSustain = null; // last rendered sustain of this column
+				var headRow:Float = 0; // its linear scroll row
 
 				for (k in 0...length) {
 					var virtualSustain:VirtualSustain = index[k];
@@ -600,33 +530,23 @@ class NoteSystem {
 						continue;
 
 					var row = Math.floor((MetaNote.metaNotePositionToSongTime(virtualSustain.ref.renderPos) - pos) * scrollSpeed);
-					if (row != headRow) {
-						headRow = row;
-						headCount = 0;
-					}
-
-					var handle = typeToHandle[virtualSustain.ref.ref.type];
-					var duration = virtualSustain.ref.ref.duration;
 
 					// === AMBIENT OCCLUSION (render-side folding) ===
-					// Identical trails: same scroll row, same noteskin handle
-					// and same duration render the exact same sustain — fold
-					// them into the one already drawn. (The behavior pass
+					// Identical trails: same scroll row, same type and
+					// duration render the exact same sustain — fold them
+					// into the one already drawn. (The behavior pass
 					// counts and judges each of these notes separately;
 					// only the duplicated pixels fold away.)
-					var fold = false;
-					var h = 0;
-					while (h < headCount) {
-						if (aoSusHeadHandle[h] == handle && aoSusHeadDuration[h] == duration) {
-							fold = true;
-							break;
-						}
-						h++;
-					}
-					if (fold)
+					if (headSustain != null
+						&& row == headRow
+						&& virtualSustain.ref.ref.type == headSustain.ref.ref.type
+						&& virtualSustain.ref.ref.duration == headSustain.ref.ref.duration) {
 						continue;
+					}
 
-					var register = headCount < AO_MAX_HEADS;
+					headSustain = virtualSustain;
+					headRow = row;
+					var handle = typeToHandle[virtualSustain.ref.ref.type];
 					var sustain = notePool.acquireSustain();
 
 					// F23: same as notes — texSlot is gone, handle compare only.
@@ -646,11 +566,6 @@ class NoteSystem {
 					sustain.scrollDirection = baseScrollDir;
 					sustain.r = baseRot;
 					sustain.changeID(j);
-					if (register) {
-						aoSusHeadHandle[headCount] = handle;
-						aoSusHeadDuration[headCount] = duration;
-						headCount++;
-					}
 				}
 			}
 		}
