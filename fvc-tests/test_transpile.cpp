@@ -122,7 +122,8 @@ int main() {
 		CHECK(!cpf.seekOffsets.empty());
 		CHECK(cpf.hdr.shardCount >= 2);
 	}
-	// An old FVC5 cache beside its JSON must be retranspiled to FVC6 v7.
+	// An old FVC5 cache or stale FVC6 v7 cache beside its JSON must be
+	// retranspiled to the current FVC6 version.
 	{
 		const fs::path staleJson = dir / "stale.json";
 		const fs::path staleFvc = dir / "stale.fvc";
@@ -154,6 +155,24 @@ int main() {
 		core_destroyChart();
 		checkRetranspiled();
 		writeFakeFvc5();
+		core_loadChart(staleJson.string().c_str());
+		CHECK(core_getLength() == 2);
+		core_destroyChart();
+		checkRetranspiled();
+		auto writeFakeFvc6V7 = [&]() {
+			std::vector<uint8_t> oldBytes(80, 0);
+			std::memcpy(oldBytes.data(), "FVC6", 4);
+			oldBytes[4] = 7;
+			oldBytes[5] = 0;
+			std::ofstream of(staleFvc, std::ios::binary | std::ios::trunc);
+			of.write(reinterpret_cast<const char*>(oldBytes.data()), (std::streamsize)oldBytes.size());
+		};
+		writeFakeFvc6V7();
+		core_loadChart(staleFvc.string().c_str());
+		CHECK(core_getLength() == 2);
+		core_destroyChart();
+		checkRetranspiled();
+		writeFakeFvc6V7();
 		core_loadChart(staleJson.string().c_str());
 		CHECK(core_getLength() == 2);
 		core_destroyChart();

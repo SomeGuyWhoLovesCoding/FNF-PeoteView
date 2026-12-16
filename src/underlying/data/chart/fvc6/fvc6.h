@@ -9,8 +9,8 @@
 // out does not change the meaning of the index (ambient note occlusion
 // can compare the index plane directly). Constant fields are folded into
 // compact record metadata, and each plane picks palette / fixed-width /
-// verbatim encoding independently. A whole-shard raw fallback keeps the
-// format from ever being larger than 24 bytes per note.
+// LZP match-run / verbatim encoding independently. A whole-shard raw
+// fallback keeps the format from ever being larger than 24 bytes per note.
 //
 // File layout (little-endian):
 //   [FileHeader 64][seek table][global duration dictionary][shard records...]
@@ -62,7 +62,7 @@ namespace fvc6 {
 static constexpr uint32_t kMaxShardNotes = 65535;      // standalone uint16 count
 static constexpr uint32_t kMaxFileShardNotes = 1u << 24; // 1 s file shard limit
 static constexpr double   kShardSeconds = 1.0;         // literal constant 1 s shard
-static constexpr uint16_t kFileVersion = 7;            // v7: tick/LZP position coding
+static constexpr uint16_t kFileVersion = 8;            // v8: tick/LZP positions + LZP planes
 static constexpr double   kMaxSeekSecond = 9007199254740992.0; // 2^53
 static constexpr uint32_t kShardNotes = 32768;         // Store runtime split
 static constexpr uint32_t kShardMinNotes = 8192;       // Store merge floor
@@ -471,7 +471,7 @@ struct Tree16 {
 #pragma pack(push, 1)
 struct FileHeader {
 	char     magic[4];        // "FVC6"
-	uint16_t ver;             // 7: literal seek offsets + 1 s shards + tick/LZP positions
+	uint16_t ver;             // 8: literal seek offsets + 1 s shards + LZP positions/planes
 	uint16_t headerBytes;     // 64
 	uint32_t shardCount;
 	uint32_t flags;
@@ -508,8 +508,8 @@ struct DirEntry {
 };
 
 struct ShardHeader {
-	char     magic[4];        // "F6S4" ("F6S3" is still decoded)
-	uint16_t ver;             // 4
+	char     magic[4];        // "F6S5" ("F6S4"/"F6S3" are still decoded)
+	uint16_t ver;             // 5
 	uint16_t flags;           // see kFlag*
 	uint16_t noteCount;
 	int16_t  scaleExp;
@@ -649,7 +649,7 @@ struct ParsedFileShardRecord {
 	uint32_t bodyBytes = 0;
 };
 
-// Self-contained shard record layout (file v7):
+// Self-contained shard record layout (file v8):
 //   u8 kind = constMask | (flags << 4)
 //   u8 scaleExp
 //   varint noteCount
@@ -1086,10 +1086,12 @@ static inline bool tickOfPos(double pos, int64_t& t) {
 static inline double posOfTick(int64_t t) {
 	return ((double)t / 1e10) / 1000.0;
 }
-static size_t findBestTickLag(const std::vector<uint32_t>& syms, uint32_t K, size_t maxLag) {
+template <typename Sym>
+static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen) {
 	const size_t len = syms.size();
-	if (len < 8 || K < 2) return 0;
+	if (len < minLen || K < 2) return 0;
 	const size_t lim = std::min(maxLag, len / 2);
+	if (lim == 0) return 0;
 	const double logK = std::log2((double)K);
 	double bestEst = 1e300;
 	size_t bestLag = 0;
@@ -1104,6 +1106,9 @@ static size_t findBestTickLag(const std::vector<uint32_t>& syms, uint32_t K, siz
 		if (est < bestEst) { bestEst = est; bestLag = lag; }
 	}
 	return bestLag;
+}
+static size_t findBestTickLag(const std::vector<uint32_t>& syms, uint32_t K, size_t maxLag) {
+	return findBestLag(syms, K, maxLag, 8);
 }
 static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out) {
 	out.clear();
@@ -2042,12 +2047,25 @@ static inline int bitsFor(uint32_t v) {
 }
 
 // Planar index / lane / type codec
+// mode 4 (0x10): palette + periodic lag predictor + match-run bitstream
 // mode 3 (0x60): palette + order-1 adaptive binary-tree range coding
 // mode 0 (0x80|count): palette + fixed-width id bitstream
 // mode 1 (0x40|bits): fixed-width raw value bitstream
 // mode 2 (0x20): verbatim bytes (1 lane, 3 type, 4 index)
 // The smallest of the modes is chosen per field, so a plane is never
 // larger than the plain value array.
+//
+// LZP mode layout (0x10):
+//   u8 meta = (palMode << 6) | (count - 1)   // count 2..64
+//   palMode 0: implicit palette 0..count-1
+//   palMode 1: count delta-coded varint palette values (strictly ascending)
+//   varint lag (1..64) | varint mismatchCount
+//   bitstream: ceilLog2(count)-bit prefix for the first lag notes, then for
+//   each mismatch: varint(match run since previous mismatch) + palette id.
+//   The trailing match run is implicit. Matching notes copy the symbol lag
+//   notes back, which captures repeated column cycles across chart rows.
+static constexpr uint8_t kPlaneLzpMode = 0x10u;
+
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
 	std::vector<uint32_t> distinct(v, v + n);
 	std::sort(distinct.begin(), distinct.end());
@@ -2062,10 +2080,67 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	const size_t fixedBytes = 1 + bitSize(rawBits);
 	const size_t rawBytes = 1 + n * (size_t)fb;
 
+	const bool paletted = distinct.size() > 1 && distinct.size() <= 64;
+	std::vector<uint8_t> ids;
+	if (paletted) {
+		ids.resize(n);
+		for (size_t i = 0; i < n; ++i)
+			ids[i] = (uint8_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
+	}
+
+	// LZP palette mode: predict each symbol from lag notes back and code only
+	// the mismatches as match runs. This captures row-wise column cycles.
+	std::vector<uint8_t> lzpOut;
+	bool haveLzp = false;
+	if (paletted && n >= 2) {
+		const uint32_t K = (uint32_t)distinct.size();
+		const size_t lag = findBestLag(ids, K, 64, 2);
+		if (lag > 0) {
+			bool implicit = true;
+			for (size_t i = 0; i < distinct.size(); ++i)
+				if (distinct[i] != (uint32_t)i) { implicit = false; break; }
+			const uint8_t palMode = implicit ? 0u : 1u;
+			uint64_t mis = 0;
+			for (size_t i = lag; i < n; ++i) mis += (ids[i] != ids[i - lag]);
+			lzpOut.push_back(kPlaneLzpMode);
+			lzpOut.push_back((uint8_t)((palMode << 6) | (K - 1u)));
+			if (!implicit) {
+				putVar(lzpOut, distinct[0]);
+				for (size_t i = 1; i < distinct.size(); ++i)
+					putVar(lzpOut, distinct[i] - distinct[i - 1]);
+			}
+			putVar(lzpOut, (uint64_t)lag);
+			putVar(lzpOut, mis);
+			const int pbits = ceilLog2(K);
+			BitWriter w;
+			for (size_t i = 0; i < lag; ++i) w.put(ids[i], pbits);
+			size_t run = 0;
+			for (size_t i = lag; i < n; ++i) {
+				if (ids[i] == ids[i - lag]) ++run;
+				else {
+					w.putU(run);
+					w.put(ids[i], pbits);
+					run = 0;
+				}
+			}
+			w.flush();
+			lzpOut.insert(lzpOut.end(), w.out.begin(), w.out.end());
+			haveLzp = true;
+		}
+	}
+
+	uint8_t mode;
+	size_t bestBytes = rawBytes;
+	if (paletted && paletteBytes <= fixedBytes && paletteBytes <= rawBytes) {
+		mode = 0; bestBytes = paletteBytes;
+	}
+	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
+	else mode = 2;
+
 	// Adaptive range-coded palette: learns repeated transitions (for example
 	// the 3,2,1,0 column cycle) instead of always paying the full id width.
 	std::vector<uint8_t> rangeOut;
-	if (distinct.size() > 1 && distinct.size() <= 64) {
+	if (paletted) {
 		rangeOut.push_back(0x60u);
 		putVar(rangeOut, distinct.size());
 		for (uint32_t d : distinct) putVar(rangeOut, d);
@@ -2076,20 +2151,17 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 		tree.init((uint32_t)distinct.size());
 		uint32_t prev = 0;
 		for (size_t i = 0; i < n; ++i) {
-			const uint32_t id = (uint32_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
-			tree.put(ac, prev, id);
+			tree.put(ac, prev, ids[i]);
+			prev = ids[i];
 		}
 		ac.encFlush();
 		rangeOut.insert(rangeOut.end(), stream.begin(), stream.end());
 	}
-
-	uint8_t mode;
-	size_t bestBytes = rawBytes;
-	if (distinct.size() > 1 && distinct.size() <= 64 && paletteBytes <= fixedBytes && paletteBytes <= rawBytes) {
-		mode = 0; bestBytes = paletteBytes;
+	if (haveLzp && lzpOut.size() <= bestBytes
+			&& (rangeOut.empty() || lzpOut.size() <= rangeOut.size())) {
+		out = std::move(lzpOut);
+		return;
 	}
-	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
-	else mode = 2;
 	if (!rangeOut.empty() && rangeOut.size() <= bestBytes) {
 		out = std::move(rangeOut);
 		return;
@@ -2100,10 +2172,7 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 		w.put((uint32_t)(0x80u | (distinct.size() - 1)), 8);
 		for (uint32_t d : distinct) w.put(d, 32);
 		const int bits = ceilLog2((uint32_t)distinct.size());
-		for (size_t i = 0; i < n; ++i) {
-			const uint32_t id = (uint32_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
-			w.put(id, bits);
-		}
+		for (size_t i = 0; i < n; ++i) w.put(ids[i], bits);
 	} else if (mode == 1) {
 		w.put((uint32_t)(0x40u | (rawBits - 1)), 8);
 		for (size_t i = 0; i < n; ++i) w.put(v[i], rawBits);
@@ -2129,6 +2198,66 @@ static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* b
 		std::memcpy(p, &cur, 4);
 		return true;
 	};
+	if (data && bytes >= 2 && data[0] == kPlaneLzpMode) {
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		if (p >= end) return false;
+		const uint8_t meta = *p++;
+		const uint32_t palMode = (uint32_t)(meta >> 6);
+		const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+		if (count < 2 || count > 64 || palMode > 1) return false;
+		if (palMode == 0) {
+			for (uint32_t i = 0; i < count; ++i) pal[i] = i;
+		} else {
+			uint64_t v = 0;
+			if (!getVar(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[0] = (uint32_t)v;
+			for (uint32_t i = 1; i < count; ++i) {
+				uint64_t d = 0;
+				if (!getVar(p, end, d) || d == 0 || (uint64_t)pal[i - 1] + d > 0xFFFFFFFFull) return false;
+				pal[i] = (uint32_t)((uint64_t)pal[i - 1] + d);
+			}
+		}
+		uint64_t lagv = 0, misv = 0;
+		if (!getVar(p, end, lagv) || !getVar(p, end, misv)) return false;
+		if (lagv < 1 || lagv > 64 || lagv > (uint64_t)n) return false;
+		if (misv > (uint64_t)n - lagv) return false;
+		const size_t lag = (size_t)lagv;
+		const size_t misCount = (size_t)misv;
+		const int pbits = ceilLog2(count);
+		BitReader r(p, (size_t)(end - p));
+		uint32_t window[64] = {};
+		for (size_t i = 0; i < lag; ++i) {
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count || !set(i, pal[id])) return false;
+			window[i] = id;
+		}
+		size_t pos = lag;
+		size_t wi = 0;
+		for (size_t e = 0; e < misCount; ++e) {
+			const uint64_t run = r.getU();
+			if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+			for (uint64_t k = 0; k < run; ++k) {
+				const uint32_t pred = window[wi];
+				if (!set(pos, pal[pred])) return false;
+				++pos;
+				if (++wi == lag) wi = 0;
+			}
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count || !set(pos, pal[id])) return false;
+			window[wi] = id;
+			++pos;
+			if (++wi == lag) wi = 0;
+		}
+		while (pos < n) {
+			const uint32_t pred = window[wi];
+			if (!set(pos, pal[pred])) return false;
+			++pos;
+			if (++wi == lag) wi = 0;
+		}
+		if (!r.ok) return false;
+		return (r.bit + 7u) / 8u == (uint64_t)(end - p);
+	}
 	if (data && bytes >= 2 && data[0] == 0x60u) {
 		const uint8_t* p = data + 1;
 		const uint8_t* const end = data + bytes;
@@ -2211,8 +2340,8 @@ static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>
 	if (!validSortedNotes(notes, n)) return false;
 
 	ShardHeader h{};
-	std::memcpy(h.magic, "F6S4", 4);
-	h.ver = 4;
+	std::memcpy(h.magic, "F6S5", 4);
+	h.ver = 5;
 	h.noteCount = (uint16_t)n;
 	h.reserved0 = 0;
 	h.scaleExp = 0;
@@ -2323,9 +2452,10 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 	if (!blob || bytes < sizeof(ShardHeader)) return false;
 	ShardHeader h;
 	std::memcpy(&h, blob, sizeof(h));
+	const bool magicV5 = std::memcmp(h.magic, "F6S5", 4) == 0 && h.ver == 5;
 	const bool magicV4 = std::memcmp(h.magic, "F6S4", 4) == 0 && h.ver == 4;
 	const bool magicV3 = std::memcmp(h.magic, "F6S3", 4) == 0 && h.ver == 3;
-	if (!magicV4 && !magicV3) return false;
+	if (!magicV5 && !magicV4 && !magicV3) return false;
 	if (h.noteCount != expectCount || h.noteCount > kMaxShardNotes) return false;
 	if (h.reserved0 != 0) return false;
 	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow | kFlagPosTick)) return false;
@@ -2423,10 +2553,10 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, std::vector<No
 }
 
 // ============================================================
-// Self-contained file shard records (v6). The record carries its own
+// Self-contained file shard records (v8). The record carries its own
 // metadata; the seek table carries the literal absolute file offset and
 // the bucket base is the seek-table index in whole seconds. Standalone
-// shard images use encodeShard() above (F6S3 with its own header).
+// shard images use encodeShard() above (F6S5 with its own header).
 // ============================================================
 
 static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
@@ -2600,8 +2730,9 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 	std::memset(out.data(), 0, n * sizeof(Note));
 	if (!decodePosInto(ps, m.posBytes, n, m.scaleExp, m.flags, basePos, out.data())) return false;
 	if (m.flags & kFlagPosTick) {
-		for (size_t i = 0; i < n; ++i)
-			if (std::floor(out[i].pos) != basePos) return false;
+		// decodePosInto has already verified finite, sorted positions; the
+		// floor bucket is contiguous, so the two ends prove every row is in it.
+		if (std::floor(out[0].pos) != basePos || std::floor(out[n - 1].pos) != basePos) return false;
 	}
 	if (!decodeDurInto(ds, m.durBytes, n, cDur, (m.constMask & 8u) != 0,
 					   (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, out.data())) return false;
@@ -2716,8 +2847,8 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 	int64_t sec = 0;
 	if (!secondOfPos(pos, sec)) return false;
 	if (!decodeFileShardAt(data, size, off, (double)sec, out)) return false;
-	for (const Note& n : out)
-		if (std::floor(n.pos) != (double)sec) return false;
+	if (!out.empty() && (std::floor(out.front().pos) != (double)sec
+			|| std::floor(out.back().pos) != (double)sec)) return false;
 	return true;
 }
 

@@ -333,6 +333,177 @@ static void testSeekTables() {
 	CHECK(esame);
 }
 
+static bool decodeIndexPlane(const std::vector<uint8_t>& plane, size_t n,
+		std::vector<uint32_t>& out) {
+	std::vector<fvc6::Note> notes(n);
+	std::memset(notes.data(), 0, n * sizeof(fvc6::Note));
+	if (!fvc6::decodePlaneInto(plane.data(), plane.size(), n,
+			(char*)notes.data(), offsetof(fvc6::Note, idx), sizeof(fvc6::Note),
+			0, 0xFFFFFFFFu, 4)) return false;
+	out.resize(n);
+	for (size_t i = 0; i < n; ++i) out[i] = notes[i].idx;
+	return true;
+}
+
+static void testIndexPlaneLzp() {
+	// Implicit 0..3 palette, repeated cycle with mismatches (including a
+	// trailing mismatch and consecutive mismatches).
+	{
+		std::vector<uint32_t> vals(128);
+		for (size_t i = 0; i < vals.size(); ++i) vals[i] = (uint32_t)(i % 4);
+		vals[17] = 2;
+		vals[50] = 1;
+		vals[51] = 0;
+		vals[127] = 1;
+		std::vector<uint8_t> plane;
+		fvc6::encodePlane(vals.data(), vals.size(), 0, plane);
+		CHECK(plane.size() > 2);
+		CHECK(plane[0] == fvc6::kPlaneLzpMode);
+		CHECK((plane[1] >> 6) == 0);
+		CHECK((plane[1] & 0x3Fu) + 1u == 4u);
+		CHECK(plane[2] == 4); // lag
+		std::vector<uint32_t> out;
+		CHECK(decodeIndexPlane(plane, vals.size(), out));
+		CHECK(out == vals);
+
+		// Truncated/extra payload bytes, bad meta, lag and mismatch count.
+		std::vector<uint8_t> bad = plane;
+		bad.push_back(0);
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad.pop_back();
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[1] = (uint8_t)((2u << 6) | (plane[1] & 0x3Fu));
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[1] = 0; // count = 1
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[2] = 0; // lag = 0
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[2] = 65; // lag > 64
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[3] = 127; // mismatchCount > n - lag
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+
+		// Out-of-range palette id and an overlong match run.
+		{
+			std::vector<uint8_t> craft = { 0x10u, 0x02u }; // K = 3 implicit
+			fvc6::putVar(craft, 1);
+			fvc6::putVar(craft, 0);
+			fvc6::BitWriter w;
+			w.put(3, 2); // id 3 >= K
+			w.flush();
+			craft.insert(craft.end(), w.out.begin(), w.out.end());
+			CHECK(!decodeIndexPlane(craft, 3, out));
+		}
+		{
+			std::vector<uint8_t> craft = { 0x10u, 0x03u }; // K = 4 implicit
+			fvc6::putVar(craft, 1);
+			fvc6::putVar(craft, 1);
+			fvc6::BitWriter w;
+			w.put(0, 2); // prefix id 0
+			w.putU(10); // run longer than the notes that remain
+			w.put(1, 2);
+			w.flush();
+			craft.insert(craft.end(), w.out.begin(), w.out.end());
+			CHECK(!decodeIndexPlane(craft, 4, out));
+		}
+		// Bad non-implicit palette headers: zero delta and uint32 overflow.
+		{
+			std::vector<uint8_t> craft = { 0x10u, (uint8_t)((1u << 6) | 1u) };
+			fvc6::putVar(craft, 5);
+			fvc6::putVar(craft, 0);
+			fvc6::putVar(craft, 1);
+			fvc6::putVar(craft, 0);
+			craft.push_back(0);
+			CHECK(!decodeIndexPlane(craft, 1, out));
+			craft = { 0x10u, (uint8_t)((1u << 6) | 1u) };
+			fvc6::putVar(craft, 0xFFFFFFFFull);
+			fvc6::putVar(craft, 1);
+			fvc6::putVar(craft, 1);
+			fvc6::putVar(craft, 0);
+			craft.push_back(0);
+			CHECK(!decodeIndexPlane(craft, 1, out));
+		}
+		{
+			std::vector<uint8_t> craft = { 0x10u, 0x03u };
+			CHECK(!decodeIndexPlane(craft, 4, out));
+		}
+	}
+	// Full-width non-implicit palette, checked against the lane field mask.
+	{
+		const uint32_t pat[4] = { 0x7FFFFFFFu, 5u, 0xFFFFFFFFu, 0x80000000u };
+		std::vector<uint32_t> vals(64);
+		for (size_t i = 0; i < vals.size(); ++i) vals[i] = pat[i % 4];
+		vals[33] = 0x12345678u;
+		std::vector<uint8_t> plane;
+		fvc6::encodePlane(vals.data(), vals.size(), 0, plane);
+		CHECK(plane.size() > 2 && plane[0] == fvc6::kPlaneLzpMode);
+		CHECK((plane[1] >> 6) == 1);
+		CHECK((plane[1] & 0x3Fu) + 1u == 5u);
+		std::vector<uint32_t> out;
+		CHECK(decodeIndexPlane(plane, vals.size(), out));
+		CHECK(out == vals);
+		std::vector<fvc6::Note> laneOut(vals.size());
+		std::memset(laneOut.data(), 0, laneOut.size() * sizeof(fvc6::Note));
+		CHECK(!fvc6::decodePlaneInto(plane.data(), plane.size(), vals.size(),
+			(char*)laneOut.data(), offsetof(fvc6::Note, kindLo), sizeof(fvc6::Note),
+			0, 0xFFu, 1));
+	}
+	// Full 64-entry implicit palette (6-bit ids, lag 64 window wrap).
+	{
+		std::vector<uint32_t> vals(256);
+		for (size_t i = 0; i < vals.size(); ++i) vals[i] = (uint32_t)(i % 64);
+		vals[130] = 0;
+		std::vector<uint8_t> plane;
+		fvc6::encodePlane(vals.data(), vals.size(), 0, plane);
+		CHECK(plane.size() > 2 && plane[0] == fvc6::kPlaneLzpMode);
+		CHECK((plane[1] >> 6) == 0);
+		CHECK((plane[1] & 0x3Fu) + 1u == 64u);
+		std::vector<uint32_t> out;
+		CHECK(decodeIndexPlane(plane, vals.size(), out));
+		CHECK(out == vals);
+	}
+	// More than 64 distinct values uses the existing fixed/raw fallback.
+	{
+		std::vector<uint32_t> vals(200);
+		for (size_t i = 0; i < vals.size(); ++i) vals[i] = (uint32_t)(i * 700001u);
+		std::vector<uint8_t> plane;
+		fvc6::encodePlane(vals.data(), vals.size(), 0, plane);
+		CHECK(!plane.empty() && plane[0] != fvc6::kPlaneLzpMode);
+		std::vector<uint32_t> out;
+		CHECK(decodeIndexPlane(plane, vals.size(), out));
+		CHECK(out == vals);
+	}
+}
+
+static void testLegacyShardHeaders() {
+	// New shards use F6S5/5, while old F6S4/4 and F6S3/3 standalone shards
+	// remain decodable. Non-tick positions avoid the newer tick/LZP paths.
+	std::vector<fvc6::Note> notes;
+	for (int i = 0; i < 24; ++i)
+		notes.push_back(fvc6::makeNote((double)i / 3.0, 0.0, 0, 0, 0));
+	std::vector<uint8_t> blob;
+	CHECK(fvc6::encodeShard(notes.data(), notes.size(), blob));
+	CHECK(std::memcmp(blob.data(), "F6S5", 4) == 0);
+	CHECK(blob[4] == 5 && blob[5] == 0);
+	auto checkLegacy = [&](const char* magic, uint8_t ver) {
+		std::vector<uint8_t> old = blob;
+		std::memcpy(old.data(), magic, 4);
+		old[4] = ver;
+		old[5] = 0;
+		std::vector<fvc6::Note> out;
+		CHECK(fvc6::decodeShard(old.data(), old.size(), (uint32_t)notes.size(), out));
+		CHECK(sameNotes(notes, out));
+	};
+	checkLegacy("F6S4", 4);
+	checkLegacy("F6S3", 3);
+}
+
 static void testDurationRle() {
 	// Non-dyadic durations in long constant runs force the 0x60 duration
 	// PLANE mode, and exact double bits must survive the round trip.
@@ -730,7 +901,9 @@ int main() {
 	testRoundTrip();
 	testConstantShards();
 	testSoaPlanes();
+	testIndexPlaneLzp();
 	testSeekTables();
+	testLegacyShardHeaders();
 	testDurationRle();
 	testTickPositions();
 	testTickEdgePaths();
