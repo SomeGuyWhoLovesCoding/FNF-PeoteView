@@ -482,15 +482,15 @@ static void testIndexPlaneLzp() {
 }
 
 static void testLegacyShardHeaders() {
-	// New shards use F6S5/5, while old F6S4/4 and F6S3/3 standalone shards
-	// remain decodable. Non-tick positions avoid the newer tick/LZP paths.
+	// New shards use F6S6/6, while old F6S5/5, F6S4/4 and F6S3/3 standalone
+	// shards remain decodable. Non-tick positions avoid the newer tick/LZP paths.
 	std::vector<fvc6::Note> notes;
 	for (int i = 0; i < 24; ++i)
 		notes.push_back(fvc6::makeNote((double)i / 3.0, 0.0, 0, 0, 0));
 	std::vector<uint8_t> blob;
 	CHECK(fvc6::encodeShard(notes.data(), notes.size(), blob));
-	CHECK(std::memcmp(blob.data(), "F6S5", 4) == 0);
-	CHECK(blob[4] == 5 && blob[5] == 0);
+	CHECK(std::memcmp(blob.data(), "F6S6", 4) == 0);
+	CHECK(blob[4] == 6 && blob[5] == 0);
 	auto checkLegacy = [&](const char* magic, uint8_t ver) {
 		std::vector<uint8_t> old = blob;
 		std::memcpy(old.data(), magic, 4);
@@ -500,6 +500,7 @@ static void testLegacyShardHeaders() {
 		CHECK(fvc6::decodeShard(old.data(), old.size(), (uint32_t)notes.size(), out));
 		CHECK(sameNotes(notes, out));
 	};
+	checkLegacy("F6S5", 5);
 	checkLegacy("F6S4", 4);
 	checkLegacy("F6S3", 3);
 }
