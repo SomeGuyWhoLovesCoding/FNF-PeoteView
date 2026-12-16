@@ -781,6 +781,9 @@ static void testTickPositions() {
 		std::vector<fvc6::Note> badOut;
 		CHECK(!fvc6::decodeFileShard(bad.data() + pf.offsets[0], bp.dir[0].compressedBytes,
 			bp.dir[0], badOut));
+		badOut.assign(3, fvc6::makeNote(0.0, 0.0, 0, 0, 0));
+		CHECK(!fvc6::decodeFile(bad.data(), bad.size(), badOut));
+		CHECK(badOut.empty());
 	}
 }
 
@@ -804,6 +807,19 @@ static void testCompressionBudget() {
 		CHECK(perNote >= 1.0);
 		CHECK(perNote <= previousPerNote[i]);
 	}
+}
+
+static void testDeterministicOutput() {
+	std::vector<fvc6::Note> notes = makeChart(12000, 0.075, true);
+	std::vector<uint8_t> one, four;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), one, 1));
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), four, 4));
+	CHECK(one == four);
+	CHECK(one.size() == 42841);
+	CHECK(fvc6::fnv1a(one.data(), one.size()) == 0x2cb67313ac10bd49ull);
+	std::vector<fvc6::Note> decoded;
+	CHECK(fvc6::decodeFile(one.data(), one.size(), decoded));
+	CHECK(sameNotes(notes, decoded));
 }
 
 static void testCorruption() {
@@ -908,6 +924,7 @@ int main() {
 	testDurationRle();
 	testTickPositions();
 	testTickEdgePaths();
+	testDeterministicOutput();
 	testCompressionBudget();
 	testCorruption();
 	testEmpty();

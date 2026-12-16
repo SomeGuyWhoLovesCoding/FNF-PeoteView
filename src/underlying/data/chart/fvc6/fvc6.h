@@ -1190,8 +1190,8 @@ static void saisRec(const std::vector<int32_t>& s, int32_t upper, std::vector<in
 }
 static bool bwtEncodeCyclic(const std::vector<uint8_t>& x, std::vector<uint8_t>& L,
 							uint32_t& primary) {
+	if (x.size() < 2 || x.size() > 0x7FFFFFFFull) return false;
 	const uint32_t m = (uint32_t)x.size();
-	if (m < 2 || m > 0x7FFFFFFFu) return false;
 	std::vector<int32_t> s(m);
 	int32_t upper = 0;
 	for (uint32_t i = 0; i < m; ++i) {
@@ -3680,17 +3680,18 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 
 static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	out.clear();
+	auto fail = [&out]() { out.clear(); return false; };
 	ParsedFile pf;
-	if (!parseFile(data, size, pf)) return false;
+	if (!parseFile(data, size, pf)) return fail();
 	const size_t totalNotes = (size_t)pf.hdr.noteCount;
-	if (pf.hdr.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
+	if (pf.hdr.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return fail();
 	out.reserve(totalNotes);
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	size_t at = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dir[i];
 		const size_t n = e.noteCount;
-		if (n == 0 || n > kMaxFileShardNotes || at + n > totalNotes) return false;
+		if (n == 0 || n > kMaxFileShardNotes || at + n > totalNotes) return fail();
 		out.resize(at + n);
 		ParsedFileShardRecord rec{};
 		rec.noteCount = e.noteCount;
@@ -3708,14 +3709,15 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 			? (uint64_t)n * sizeof(Note)
 			: (uint64_t)constMetaBytes(e.constMask) + (uint64_t)e.posBytes + e.durBytes
 				+ e.idxBytes + e.laneBytes + e.typeBytes;
-		if (bodyBytes > e.compressedBytes || bodyBytes > 0xFFFFFFFFull) return false;
+		if (bodyBytes > e.compressedBytes || bodyBytes > 0xFFFFFFFFull) return fail();
 		rec.bodyBytes = (uint32_t)bodyBytes;
 		rec.body = data + pf.offsets[i] + (size_t)(e.compressedBytes - bodyBytes);
 		if (!decodeFileShardBodyTo(rec, doubleOf(e.firstPosBits), gdur,
-				pf.globalDurBits.size(), out.data() + at)) return false;
+				pf.globalDurBits.size(), out.data() + at)) return fail();
 		at += n;
 	}
-	return at == totalNotes;
+	if (at != totalNotes) return fail();
+	return true;
 }
 
 // ============================================================
