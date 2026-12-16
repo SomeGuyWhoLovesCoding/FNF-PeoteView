@@ -41,6 +41,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
+#include <emmintrin.h>
+#define FVC6_HAVE_SSE2 1
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1076,76 +1081,200 @@ static inline bool decodePosCompactInto(const uint8_t* data, size_t bytes, size_
 // Cyclic BWT helpers for the compact tick gap stream. The input always ends
 // with a unique 0 sentinel; symbols are 1..K. Decoding is O(n) via LF
 // mapping, so a whole shard's gaps decode without per-row arithmetic work.
-static bool bwtEncodeCyclic(const std::vector<uint8_t>& x, std::vector<uint8_t>& L,
-							uint32_t& primary) {
+template <typename IdxT>
+static bool bwtSortCyclicT(const std::vector<uint8_t>& x, std::vector<uint8_t>& L, uint32_t& primary) {
 	const uint32_t m = (uint32_t)x.size();
-	if (m < 2 || m > 0x7FFFFFFFu) return false;
-	std::vector<uint32_t> sa(m), rnk(m), rnk2(m), sa2(m), cnt(std::max<uint32_t>(m, 258u) + 1u, 0);
-	{
-		std::fill(cnt.begin(), cnt.end(), 0);
-		for (uint32_t i = 0; i < m; ++i) ++cnt[x[i]];
-		for (uint32_t i = 1; i < 256; ++i) cnt[i] += cnt[i - 1];
-		for (uint32_t i = m; i-- > 0;) sa[--cnt[x[i]]] = i;
-		uint32_t classes = 0;
-		uint32_t prev = 0xFFFFFFFFu;
+	static thread_local std::vector<IdxT> p, pn, c, cn;
+	static thread_local std::vector<uint32_t> cnt;
+	p.resize(m);
+	pn.resize(m);
+	c.resize(m);
+	cn.resize(m);
+	if (cnt.size() < (size_t)m + 2u) cnt.resize((size_t)m + 2u);
+	std::fill(cnt.begin(), cnt.begin() + 256, 0u);
+	for (uint32_t i = 0; i < m; ++i) ++cnt[x[i]];
+	uint32_t sum = 0;
+	for (uint32_t v = 0; v < 256; ++v) {
+		const uint32_t t = cnt[v];
+		cnt[v] = sum;
+		sum += t;
+	}
+	for (uint32_t i = 0; i < m; ++i) p[cnt[x[i]]++] = (IdxT)i;
+	uint32_t classes = 0;
+	uint32_t prev = 0xFFFFFFFFu;
+	for (uint32_t i = 0; i < m; ++i) {
+		const uint32_t v = (uint32_t)p[i];
+		if (x[v] != prev) { prev = x[v]; ++classes; }
+		c[v] = (IdxT)(classes - 1u);
+	}
+	for (uint32_t k = 1; k < m && classes < m; k <<= 1) {
+		std::fill(cnt.begin(), cnt.begin() + classes, 0u);
 		for (uint32_t i = 0; i < m; ++i) {
-			if (x[sa[i]] != prev) { prev = x[sa[i]]; ++classes; }
-			rnk[sa[i]] = classes - 1u;
+			uint32_t v = (uint32_t)p[i] + m - k;
+			if (v >= m) v -= m;
+			++cnt[(uint32_t)c[v]];
 		}
-		for (uint32_t k = 1; k < m && classes < m; k <<= 1) {
-			for (uint32_t i = 0; i < m; ++i) {
-				uint32_t v = sa[i] + m - k;
-				if (v >= m) v -= m;
-				sa2[i] = v;
-			}
-			std::fill(cnt.begin(), cnt.begin() + classes, 0);
-			for (uint32_t i = 0; i < m; ++i) ++cnt[rnk[sa2[i]]];
-			for (uint32_t i = 1; i < classes; ++i) cnt[i] += cnt[i - 1];
-			for (uint32_t i = m; i-- > 0;) {
-				const uint32_t v = sa2[i];
-				sa[--cnt[rnk[v]]] = v;
-			}
-			uint32_t cls = 1;
-			rnk2[sa[0]] = 0;
-			for (uint32_t i = 1; i < m; ++i) {
-				const uint32_t a = sa[i - 1], b = sa[i];
-				if (rnk[a] != rnk[b] || rnk[(a + k) % m] != rnk[(b + k) % m]) ++cls;
-				rnk2[b] = cls - 1u;
-			}
-			rnk.swap(rnk2);
-			classes = cls;
+		sum = 0;
+		for (uint32_t cl = 0; cl < classes; ++cl) {
+			const uint32_t t = cnt[cl];
+			cnt[cl] = sum;
+			sum += t;
 		}
+		for (uint32_t i = 0; i < m; ++i) {
+			uint32_t v = (uint32_t)p[i] + m - k;
+			if (v >= m) v -= m;
+			pn[cnt[(uint32_t)c[v]]++] = (IdxT)v;
+		}
+		uint32_t cls = 1;
+		cn[(uint32_t)pn[0]] = 0;
+		for (uint32_t i = 1; i < m; ++i) {
+			const uint32_t a = (uint32_t)pn[i - 1u], b = (uint32_t)pn[i];
+			uint32_t a2 = a + k; if (a2 >= m) a2 -= m;
+			uint32_t b2 = b + k; if (b2 >= m) b2 -= m;
+			if (c[a] != c[b] || c[a2] != c[b2]) ++cls;
+			cn[b] = (IdxT)(cls - 1u);
+		}
+		p.swap(pn);
+		c.swap(cn);
+		classes = cls;
 	}
 	L.resize(m);
 	primary = 0;
 	for (uint32_t i = 0; i < m; ++i) {
-		L[i] = x[(sa[i] + m - 1u) % m];
-		if (sa[i] == 0) primary = i;
+		uint32_t v = (uint32_t)p[i];
+		uint32_t prevIdx = v ? v - 1u : m - 1u;
+		L[i] = x[prevIdx];
+		if (v == 0) primary = i;
 	}
 	return true;
 }
-static bool bwtDecodeCyclic(const std::vector<uint8_t>& L, uint32_t primary, uint32_t maxSym,
-							std::vector<uint8_t>& x) {
-	const uint32_t m = (uint32_t)L.size();
-	if (m < 2 || primary >= m || maxSym > 255) return false;
-	std::vector<uint32_t> count((size_t)maxSym + 1u, 0);
+static void saisNaive(const std::vector<int32_t>& s, std::vector<int32_t>& sa) {
+	const int32_t n = (int32_t)s.size();
+	sa.resize((size_t)n);
+	for (int32_t i = 0; i < n; ++i) sa[(size_t)i] = i;
+	std::sort(sa.begin(), sa.end(), [&](int32_t a, int32_t b) {
+		if (a == b) return false;
+		while (a < n && b < n) {
+			if (s[(size_t)a] != s[(size_t)b]) return s[(size_t)a] < s[(size_t)b];
+			++a; ++b;
+		}
+		return a == n;
+	});
+}
+static void saisRec(const std::vector<int32_t>& s, int32_t upper, std::vector<int32_t>& sa) {
+	const int32_t n = (int32_t)s.size();
+	if (n == 0) { sa.clear(); return; }
+	if (n == 1) { sa.assign(1, 0); return; }
+	if (n == 2) {
+		sa.resize(2);
+		if (s[0] < s[1]) { sa[0] = 0; sa[1] = 1; }
+		else { sa[0] = 1; sa[1] = 0; }
+		return;
+	}
+	if (n < 32) { saisNaive(s, sa); return; }
+	std::vector<uint8_t> ls((size_t)n, 0);
+	for (int32_t i = n - 2; i >= 0; --i)
+		ls[(size_t)i] = (uint8_t)(s[(size_t)i] == s[(size_t)(i + 1)] ? ls[(size_t)(i + 1)]
+				: (s[(size_t)i] < s[(size_t)(i + 1)]));
+	std::vector<int32_t> sum_l((size_t)upper + 2u, 0), sum_s((size_t)upper + 2u, 0);
+	for (int32_t i = 0; i < n; ++i) {
+		if (!ls[(size_t)i]) ++sum_s[(size_t)s[(size_t)i]];
+		else ++sum_l[(size_t)s[(size_t)i] + 1u];
+	}
+	for (int32_t i = 0; i <= upper; ++i) {
+		sum_s[(size_t)i] += sum_l[(size_t)i];
+		if (i < upper) sum_l[(size_t)i + 1u] += sum_s[(size_t)i];
+	}
+	auto induce = [&](const std::vector<int32_t>& lms) {
+		sa.assign((size_t)n, -1);
+		std::vector<int32_t> buf((size_t)upper + 2u);
+		std::copy(sum_s.begin(), sum_s.end(), buf.begin());
+		for (int32_t d : lms) {
+			if (d < 0 || d >= n) continue;
+			sa[(size_t)buf[(size_t)s[(size_t)d]]++] = d;
+		}
+		std::copy(sum_l.begin(), sum_l.end(), buf.begin());
+		sa[(size_t)buf[(size_t)s[(size_t)(n - 1)]]++] = n - 1;
+		for (int32_t i = 0; i < n; ++i) {
+			const int32_t v = sa[(size_t)i];
+			if (v >= 1 && !ls[(size_t)(v - 1)]) {
+				sa[(size_t)buf[(size_t)s[(size_t)(v - 1)]]++] = v - 1;
+			}
+		}
+		std::copy(sum_l.begin(), sum_l.end(), buf.begin());
+		for (int32_t i = n - 1; i >= 0; --i) {
+			const int32_t v = sa[(size_t)i];
+			if (v >= 1 && ls[(size_t)(v - 1)]) {
+				sa[(size_t)--buf[(size_t)s[(size_t)(v - 1)] + 1u]] = v - 1;
+			}
+		}
+	};
+	std::vector<int32_t> lms_map((size_t)n + 1u, -1);
+	int32_t m = 0;
+	for (int32_t i = 1; i < n; ++i) {
+		if (!ls[(size_t)(i - 1)] && ls[(size_t)i]) lms_map[(size_t)i] = m++;
+	}
+	std::vector<int32_t> lms;
+	lms.reserve((size_t)m);
+	for (int32_t i = 1; i < n; ++i) {
+		if (!ls[(size_t)(i - 1)] && ls[(size_t)i]) lms.push_back(i);
+	}
+	induce(lms);
+	if (m > 0) {
+		std::vector<int32_t> sorted_lms;
+		sorted_lms.reserve((size_t)m);
+		for (int32_t v : sa) {
+			if (v >= 0 && lms_map[(size_t)v] != -1) sorted_lms.push_back(v);
+		}
+		if ((int32_t)sorted_lms.size() != m) { sa.clear(); return; }
+		std::vector<int32_t> rec_s((size_t)m);
+		int32_t rec_upper = 0;
+		rec_s[(size_t)lms_map[(size_t)sorted_lms[0]]] = 0;
+		for (int32_t i = 1; i < m; ++i) {
+			int32_t l = sorted_lms[(size_t)(i - 1)], r = sorted_lms[(size_t)i];
+			const int32_t end_l = (lms_map[(size_t)l] + 1 < m)
+				? lms[(size_t)(lms_map[(size_t)l] + 1)] : n;
+			const int32_t end_r = (lms_map[(size_t)r] + 1 < m)
+				? lms[(size_t)(lms_map[(size_t)r] + 1)] : n;
+			bool same = true;
+			if (end_l - l != end_r - r) same = false;
+			else {
+				while (l < end_l) {
+					if (s[(size_t)l] != s[(size_t)r]) break;
+					++l; ++r;
+				}
+				if (l == n || s[(size_t)l] != s[(size_t)r]) same = false;
+			}
+			if (!same) ++rec_upper;
+			rec_s[(size_t)lms_map[(size_t)sorted_lms[(size_t)i]]] = rec_upper;
+		}
+		std::vector<int32_t> rec_sa;
+		saisRec(rec_s, rec_upper, rec_sa);
+		if ((int32_t)rec_sa.size() != m) { sa.clear(); return; }
+		for (int32_t i = 0; i < m; ++i) sorted_lms[(size_t)i] = lms[(size_t)rec_sa[(size_t)i]];
+		induce(sorted_lms);
+	}
+}
+static bool bwtEncodeCyclic(const std::vector<uint8_t>& x, std::vector<uint8_t>& L,
+							uint32_t& primary) {
+	const uint32_t m = (uint32_t)x.size();
+	if (m < 2 || m > 0x7FFFFFFFu) return false;
+	std::vector<int32_t> s(m);
+	int32_t upper = 0;
 	for (uint32_t i = 0; i < m; ++i) {
-		if (L[i] > maxSym) return false;
-		++count[L[i]];
+		s[i] = x[i];
+		if (s[i] > upper) upper = s[i];
 	}
-	uint32_t sum = 0;
-	for (uint32_t c = 0; c <= maxSym; ++c) {
-		const uint32_t t = count[c];
-		count[c] = sum;
-		sum += t;
-	}
-	std::vector<uint32_t> next(m);
-	for (uint32_t i = 0; i < m; ++i) next[i] = count[L[i]]++;
-	x.resize(m);
-	uint32_t row = primary;
-	for (uint32_t k = m; k-- > 0;) {
-		x[k] = L[row];
-		row = next[row];
+	std::vector<int32_t> sa;
+	saisRec(s, upper, sa);
+	if (sa.size() != m) return false;
+	L.resize(m);
+	primary = 0;
+	for (uint32_t i = 0; i < m; ++i) {
+		const int32_t v = sa[i];
+		if (v < 0 || (uint32_t)v >= m) return false;
+		L[i] = x[v == 0 ? m - 1u : (uint32_t)v - 1u];
+		if (v == 0) primary = i;
 	}
 	return true;
 }
@@ -1292,6 +1421,27 @@ static inline bool tickOfPos(double pos, int64_t& t) {
 static inline double posOfTick(int64_t t) {
 	return ((double)t / 1e10) / 1000.0;
 }
+static inline size_t countEqualBytesSimd(const uint8_t* a, const uint8_t* b, size_t n) {
+	size_t i = 0;
+	uint64_t eq = 0;
+#if defined(FVC6_HAVE_SSE2)
+	const __m128i zero = _mm_setzero_si128();
+	const __m128i ones = _mm_set1_epi8(1);
+	__m128i acc = zero;
+	for (; i + 16 <= n; i += 16) {
+		const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+		const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+		const __m128i cm = _mm_cmpeq_epi8(va, vb);
+		const __m128i eqb = _mm_and_si128(cm, ones);
+		acc = _mm_add_epi64(acc, _mm_sad_epu8(eqb, zero));
+	}
+	uint64_t tmp[2];
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(tmp), acc);
+	eq = tmp[0] + tmp[1];
+#endif
+	for (; i < n; ++i) eq += (a[i] == b[i]);
+	return (size_t)eq;
+}
 template <typename Sym>
 static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen) {
 	const size_t len = syms.size();
@@ -1303,7 +1453,12 @@ static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLa
 	size_t bestLag = 0;
 	for (size_t lag = 1; lag <= lim; ++lag) {
 		size_t same = 0;
-		for (size_t i = lag; i < len; ++i) same += (syms[i] == syms[i - lag]);
+		if constexpr (sizeof(Sym) == 1) {
+			const uint8_t* p = reinterpret_cast<const uint8_t*>(syms.data());
+			same = countEqualBytesSimd(p + lag, p, len - lag);
+		} else {
+			for (size_t i = lag; i < len; ++i) same += (syms[i] == syms[i - lag]);
+		}
 		const size_t tot = len - lag;
 		const size_t mis = tot - same;
 		const double p = (double)mis / (double)tot;
@@ -1324,10 +1479,10 @@ static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out
 	rowTick.reserve(n);
 	rowCnt.reserve(n);
 	for (size_t i = 0; i < n;) {
-		int64_t t = 0;
-		if (!tickOfPos(notes[i].pos, t)) return false;
 		size_t j = i + 1;
 		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
+		int64_t t = 0;
+		if (!tickOfPos(notes[i].pos, t)) return false;
 		if (!rowTick.empty() && t <= rowTick.back()) return false;
 		rowTick.push_back(t);
 		rowCnt.push_back((uint32_t)(j - i));
@@ -1372,24 +1527,28 @@ static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out
 	std::vector<uint64_t> gapPal;
 	std::vector<uint32_t> gapSyms;
 	if (r > 1) {
-		std::unordered_map<uint64_t, uint32_t> gfreq;
-		gfreq.reserve(32);
+		uint64_t palArr[64];
+		size_t palK = 0;
 		for (size_t k = 1; k < r; ++k) {
 			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
 			if (g == 0 || g > (uint64_t)INT64_MAX) return false;
-			++gfreq[g];
+			size_t idx = 0;
+			while (idx < palK && palArr[idx] != g) ++idx;
+			if (idx == palK) {
+				if (palK >= 64) return false;
+				palArr[palK++] = g;
+			}
 		}
-		gapPal.reserve(gfreq.size());
-		for (const auto& kv : gfreq) gapPal.push_back(kv.first);
+		gapPal.assign(palArr, palArr + palK);
 		std::sort(gapPal.begin(), gapPal.end());
 		if (gapPal.empty() || gapPal.size() > 64) return false;
-		std::unordered_map<uint64_t, uint32_t> gid;
-		gid.reserve(gapPal.size() * 2 + 1);
-		for (size_t i = 0; i < gapPal.size(); ++i) gid.emplace(gapPal[i], (uint32_t)i);
 		gapSyms.resize(r - 1);
 		for (size_t k = 1; k < r; ++k) {
 			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			gapSyms[k - 1] = gid[g];
+			size_t idx = 0;
+			while (idx < gapPal.size() && gapPal[idx] != g) ++idx;
+			if (idx >= gapPal.size()) return false;
+			gapSyms[k - 1] = (uint32_t)idx;
 		}
 	}
 	const size_t gapLen = gapSyms.size();
@@ -1494,10 +1653,10 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 	rowTick.reserve(n);
 	rowCnt.reserve(n);
 	for (size_t i = 0; i < n;) {
-		int64_t t = 0;
-		if (!tickOfPos(notes[i].pos, t)) return false;
 		size_t j = i + 1;
 		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
+		int64_t t = 0;
+		if (!tickOfPos(notes[i].pos, t)) return false;
 		if (!rowTick.empty() && t <= rowTick.back()) return false;
 		rowTick.push_back(t);
 		rowCnt.push_back((uint32_t)(j - i));
@@ -1547,24 +1706,28 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 	std::vector<uint64_t> gapPal;
 	std::vector<uint32_t> gapSyms;
 	if (r > 1) {
-		std::unordered_map<uint64_t, uint32_t> gfreq;
-		gfreq.reserve(32);
+		uint64_t palArr[64];
+		size_t palK = 0;
 		for (size_t k = 1; k < r; ++k) {
 			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
 			if (g == 0 || g > (uint64_t)INT64_MAX) return false;
-			++gfreq[g];
+			size_t idx = 0;
+			while (idx < palK && palArr[idx] != g) ++idx;
+			if (idx == palK) {
+				if (palK >= 64) return false;
+				palArr[palK++] = g;
+			}
 		}
-		gapPal.reserve(gfreq.size());
-		for (const auto& kv : gfreq) gapPal.push_back(kv.first);
+		gapPal.assign(palArr, palArr + palK);
 		std::sort(gapPal.begin(), gapPal.end());
 		if (gapPal.empty() || gapPal.size() > 64) return false;
-		std::unordered_map<uint64_t, uint32_t> gid;
-		gid.reserve(gapPal.size() * 2 + 1);
-		for (size_t i = 0; i < gapPal.size(); ++i) gid.emplace(gapPal[i], (uint32_t)i);
 		gapSyms.resize(r - 1);
 		for (size_t k = 1; k < r; ++k) {
 			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			gapSyms[k - 1] = gid[g];
+			size_t idx = 0;
+			while (idx < gapPal.size() && gapPal[idx] != g) ++idx;
+			if (idx >= gapPal.size()) return false;
+			gapSyms[k - 1] = (uint32_t)idx;
 		}
 	}
 	const size_t K = gapPal.size();
@@ -1713,19 +1876,17 @@ static bool decodePosTickBwtInto(const uint8_t* p, const uint8_t* end, int64_t f
 		if (total > n) return false;
 	}
 	if (total != n) return false;
-	std::vector<double> rowPos(r);
-	int64_t tick = firstTick;
-	rowPos[0] = posOfTick(tick);
-	for (size_t i = 1; i < r; ++i) {
-		const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[i - 1]] : gapPal[0];
-		if (tick > INT64_MAX - (int64_t)g) return false;
-		tick += (int64_t)g;
-		rowPos[i] = posOfTick(tick);
-	}
 	size_t ni = 0;
+	int64_t tick = firstTick;
 	for (size_t k = 0; k < r; ++k) {
 		if (counts[k] > n - ni) return false;
-		for (uint32_t t = 0; t < counts[k]; ++t) out[ni++].pos = rowPos[k];
+		const double rowPos = posOfTick(tick);
+		for (uint32_t t = 0; t < counts[k]; ++t) out[ni++].pos = rowPos;
+		if (k + 1 < r) {
+			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			if (tick > INT64_MAX - (int64_t)g) return false;
+			tick += (int64_t)g;
+		}
 	}
 	return ni == n;
 }
@@ -1881,19 +2042,17 @@ static bool decodePosTickInto(const uint8_t* data, size_t bytes, size_t n, doubl
 		if (total > n) return false;
 	}
 	if (total != n) return false;
-	std::vector<double> rowPos(r);
-	int64_t tick = firstTick;
-	rowPos[0] = posOfTick(tick);
-	for (size_t i = 1; i < r; ++i) {
-		const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[i - 1]] : gapPal[0];
-		if (tick > INT64_MAX - (int64_t)g) return false;
-		tick += (int64_t)g;
-		rowPos[i] = posOfTick(tick);
-	}
 	size_t ni = 0;
+	int64_t tick = firstTick;
 	for (size_t k = 0; k < r; ++k) {
 		if (counts[k] > n - ni) return false;
-		for (uint32_t t = 0; t < counts[k]; ++t) out[ni++].pos = rowPos[k];
+		const double rowPos = posOfTick(tick);
+		for (uint32_t t = 0; t < counts[k]; ++t) out[ni++].pos = rowPos;
+		if (k + 1 < r) {
+			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			if (tick > INT64_MAX - (int64_t)g) return false;
+			tick += (int64_t)g;
+		}
 	}
 	return ni == n;
 }
@@ -2550,11 +2709,19 @@ static inline int bitsFor(uint32_t v) {
 static constexpr uint8_t kPlaneLzpMode = 0x10u;
 
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
-	std::vector<uint32_t> distinct(v, v + n);
-	std::sort(distinct.begin(), distinct.end());
-	distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
 	uint32_t maxV = 0;
 	for (size_t i = 0; i < n; ++i) if (v[i] > maxV) maxV = v[i];
+	std::vector<uint32_t> distinct;
+	if (maxV <= 255u) {
+		bool seen[256] = {};
+		for (size_t i = 0; i < n; ++i) seen[v[i]] = true;
+		distinct.reserve((size_t)maxV + 1u);
+		for (uint32_t x = 0; x <= maxV; ++x) if (seen[x]) distinct.push_back(x);
+	} else {
+		distinct.assign(v, v + n);
+		std::sort(distinct.begin(), distinct.end());
+		distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+	}
 	const int rawBits = bitsFor(maxV);
 	const int fb = fieldBytes(field);
 
@@ -2567,8 +2734,15 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	std::vector<uint8_t> ids;
 	if (paletted) {
 		ids.resize(n);
-		for (size_t i = 0; i < n; ++i)
-			ids[i] = (uint8_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
+		if (maxV <= 255u) {
+			uint8_t lut[256];
+			for (uint32_t x = 0; x <= maxV; ++x) lut[x] = 0xFFu;
+			for (size_t i = 0; i < distinct.size(); ++i) lut[distinct[i]] = (uint8_t)i;
+			for (size_t i = 0; i < n; ++i) ids[i] = lut[v[i]];
+		} else {
+			for (size_t i = 0; i < n; ++i)
+				ids[i] = (uint8_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
+		}
 	}
 
 	// LZP palette mode: predict each symbol from lag notes back and code only
@@ -2619,6 +2793,13 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	}
 	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
 	else mode = 2;
+
+	// A short LZP plane is already far below any range-coded or fixed palette
+	// alternative; skip building the slower fallback stream in that case.
+	if (haveLzp && lzpOut.size() <= bestBytes && lzpOut.size() <= 512u) {
+		out = std::move(lzpOut);
+		return;
+	}
 
 	// Adaptive range-coded palette: learns repeated transitions (for example
 	// the 3,2,1,0 column cycle) instead of always paying the full id width.
@@ -2672,9 +2853,14 @@ static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* b
 							size_t offset, size_t stride, int shift, uint32_t mask,
 							int expectedFb) {
 	uint32_t pal[64];
+	const bool fullWord = (shift == 0 && mask == 0xFFFFFFFFu);
 	auto set = [&](size_t i, uint32_t v) -> bool {
-		if ((((uint64_t)v << shift) & 0xFFFFFFFFull & ~(uint64_t)mask) != 0) return false;
 		char* p = base + i * stride + offset;
+		if (fullWord) {
+			std::memcpy(p, &v, 4);
+			return true;
+		}
+		if ((((uint64_t)v << shift) & 0xFFFFFFFFull & ~(uint64_t)mask) != 0) return false;
 		uint32_t cur;
 		std::memcpy(&cur, p, 4);
 		cur = (cur & ~mask) | ((v << shift) & mask);
@@ -3045,7 +3231,6 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	out.clear();
 	meta = FileShardMeta();
 	if (n == 0 || n > kMaxFileShardNotes) return false;
-	if (!validSortedNotes(notes, n)) return false;
 	if (!std::isfinite(basePos)) return false;
 
 	uint32_t cIdx = 0, cType = 0, cLane = 0;
@@ -3203,27 +3388,71 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 	const uint8_t* is = ds + m.durBytes;
 	const uint8_t* ls = is + m.idxBytes;
 	const uint8_t* ts = ls + m.laneBytes;
-	std::memset(dst, 0, n * sizeof(Note));
+	// dst is zero-initialized by the caller's vector resize.
 	if (!decodePosInto(ps, m.posBytes, n, m.scaleExp, m.flags, basePos, dst)) return false;
 	if (m.flags & kFlagPosTick) {
 		// decodePosInto has already verified finite, sorted positions; the
 		// floor bucket is contiguous, so the two ends prove every row is in it.
 		if (std::floor(dst[0].pos) != basePos || std::floor(dst[n - 1].pos) != basePos) return false;
 	}
-	if (!decodeDurInto(ds, m.durBytes, n, cDur, (m.constMask & 8u) != 0,
-					   (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, dst)) return false;
+	const bool durC = (m.constMask & 8u) != 0;
+	const bool laneC = (m.constMask & 4u) != 0;
+	const bool typeC = (m.constMask & 2u) != 0;
+	double constDur = 0.0;
+	if (durC) {
+		constDur = doubleOf(cDur);
+		if (!std::isfinite(constDur) || constDur < 0.0) return false;
+	} else if (!decodeDurInto(ds, m.durBytes, n, cDur, false,
+							 (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, dst)) return false;
 	if (m.constMask & 1u) {
 		for (size_t i = 0; i < n; ++i) dst[i].idx = cIdx;
 	} else if (!decodePlaneInto(is, m.idxBytes, n, (char*)dst, offsetof(Note, idx),
 							   sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
-	if (m.constMask & 4u) {
-		for (size_t i = 0; i < n; ++i) dst[i].kindLo |= cLane & 0xFFu;
-	} else if (!decodePlaneInto(ls, m.laneBytes, n, (char*)dst, offsetof(Note, kindLo),
-							   sizeof(Note), 0, 0xFFu, 1)) return false;
-	if (m.constMask & 2u) {
-		for (size_t i = 0; i < n; ++i) dst[i].kindLo |= (cType & 0xFFFFFFu) << 8;
-	} else if (!decodePlaneInto(ts, m.typeBytes, n, (char*)dst, offsetof(Note, kindLo),
-							   sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	if (laneC && typeC) {
+		const uint32_t kind = ((cType & 0xFFFFFFu) << 8) | (cLane & 0xFFu);
+		if (durC) {
+			for (size_t i = 0; i < n; ++i) {
+				dst[i].dur = constDur;
+				dst[i].kindLo = kind;
+			}
+		} else {
+			for (size_t i = 0; i < n; ++i) dst[i].kindLo = kind;
+		}
+		return true;
+	}
+	if (laneC) {
+		if (durC) {
+			for (size_t i = 0; i < n; ++i) {
+				dst[i].dur = constDur;
+				dst[i].kindLo |= cLane & 0xFFu;
+			}
+		} else {
+			for (size_t i = 0; i < n; ++i) dst[i].kindLo |= cLane & 0xFFu;
+		}
+		return decodePlaneInto(ts, m.typeBytes, n, (char*)dst, offsetof(Note, kindLo),
+							sizeof(Note), 8, 0xFFFFFF00u, 3);
+	}
+	if (typeC) {
+		if (!decodePlaneInto(ls, m.laneBytes, n, (char*)dst, offsetof(Note, kindLo),
+							sizeof(Note), 0, 0xFFu, 1)) return false;
+		const uint32_t tb = (cType & 0xFFFFFFu) << 8;
+		if (durC) {
+			for (size_t i = 0; i < n; ++i) {
+				dst[i].dur = constDur;
+				dst[i].kindLo |= tb;
+			}
+		} else {
+			for (size_t i = 0; i < n; ++i) dst[i].kindLo |= tb;
+		}
+		return true;
+	}
+	if (!decodePlaneInto(ls, m.laneBytes, n, (char*)dst, offsetof(Note, kindLo),
+						sizeof(Note), 0, 0xFFu, 1)) return false;
+	if (!decodePlaneInto(ts, m.typeBytes, n, (char*)dst, offsetof(Note, kindLo),
+						sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	if (durC) {
+		for (size_t i = 0; i < n; ++i) dst[i].dur = constDur;
+	}
 	return true;
 }
 
