@@ -3486,36 +3486,48 @@ struct FusedShardDecoder {
 		return 1;
 	}
 
-	bool next(Note& q) {
-		if (!ok || at >= n) return false;
-		if (runLeft == 0) {
-			if (runsRead >= runCount) { ok = false; return false; }
-			uint64_t len = 0;
-			if (!getVar(dp, dend, len) || len == 0 || len > (uint64_t)(n - at) || dp >= dend) {
-				ok = false;
-				return false;
+	// Fill up to `maxOut` notes into separate field arrays (compact leaf
+	// layout), crossing duration-run boundaries as needed. Used by the
+	// chart store to decode straight into leaves without a flat buffer.
+	size_t decodeRange(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		if (!ok || maxOut == 0 || at >= n) return 0;
+		size_t out = 0;
+		while (out < maxOut && at < n) {
+			if (runLeft == 0) {
+				if (runsRead >= runCount) { ok = false; return out; }
+				uint64_t len = 0;
+				if (!getVar(dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - at) || dp >= dend) { ok = false; return out; }
+				const uint8_t id = *dp++;
+				if (id >= dc) { ok = false; return out; }
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) { ok = false; return out; }
+				runDur = d;
+				runLeft = len;
+				++runsRead;
 			}
-			const uint8_t id = *dp++;
-			if (id >= dc) { ok = false; return false; }
-			const double d = doubleOf(dictBits[id]);
-			if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
-			runDur = d;
-			runLeft = len;
-			++runsRead;
+			uint64_t take = (uint64_t)(maxOut - out);
+			if (take > runLeft) take = runLeft;
+			const double d = runDur;
+			for (uint64_t k = 0; k < take; ++k) {
+				const double p = posOfTick(tick);
+				if (at == 0) firstPos = p;
+				lastPos = p;
+				posOut[out] = p;
+				durOut[out] = d;
+				idxOut[out] = idxIds[at];
+				laneOut[out] = laneIds[at];
+				++out;
+				++at;
+				--runLeft;
+				if (at < n) {
+					if (tick > INT64_MAX - gap) { ok = false; return out; }
+					tick += gap;
+				}
+			}
 		}
-		q.pos = posOfTick(tick);
-		q.dur = runDur;
-		q.idx = idxIds[at];
-		q.kindLo = typeKind | laneIds[at];
-		if (at == 0) firstPos = q.pos;
-		lastPos = q.pos;
-		++at;
-		--runLeft;
-		if (at < n) {
-			if (tick > INT64_MAX - gap) { ok = false; return false; }
-			tick += gap;
-		}
-		return true;
+		return out;
 	}
 
 	// Fast path for a dense destination buffer: loops over duration runs
@@ -4044,7 +4056,7 @@ static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* d
 	rec = ParsedFileShardRecord{};
 	if (!data || index >= pf.hdr.shardCount || index >= pf.dirOwned.size()
 			|| index >= pf.offsets.size()) return false;
-	const DirEntry& e = pf.dir[index];
+	const DirEntry& e = pf.dirOwned[index];
 	const size_t n = e.noteCount;
 	if (n == 0 || n > kMaxFileShardNotes) return false;
 	const uint64_t offset = pf.offsets[index];
@@ -4078,17 +4090,34 @@ using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shard
 // and call visit() for each shard. The note pointer is valid only during the
 // call. If visit() returns false, decoding stops and this returns false.
 // Optional outputs receive the total note and shard counts on success.
+static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr);
+
 static inline bool decodeFileStream(const uint8_t* data, size_t size,
 		FileNoteVisitor visit, void* user, uint64_t* outNoteCount = nullptr,
 		uint32_t* outShardCount = nullptr) {
 	if (!visit) return false;
 	ParsedFile pf;
 	if (!parseFile(data, size, pf)) return false;
+	return decodeFileStream(pf, data, size, visit, user, outNoteCount, outShardCount);
+}
+
+// Same streaming decode, reusing a ParsedFile that the caller already
+// parsed/validated from the same `data` bytes (avoids a second full parse).
+static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount,
+		uint32_t* outShardCount) {
+	if (!visit || !pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
+			|| pf.offsets.size() != pf.hdr.shardCount) return false;
+	if (pf.hdr.fileBytes > (uint64_t)size) return false;
 	if (pf.hdr.shardCount == 0) {
+		if (pf.hdr.noteCount != 0) return false;
 		if (outNoteCount) *outNoteCount = 0;
 		if (outShardCount) *outShardCount = 0;
 		return true;
 	}
+	if (!data) return false;
 	uint64_t total = 0;
 	uint64_t maxNotes = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
@@ -4111,7 +4140,7 @@ static inline bool decodeFileStream(const uint8_t* data, size_t size,
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	uint64_t done = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const DirEntry& e = pf.dir[i];
+		const DirEntry& e = pf.dirOwned[i];
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
 		if (!decodeFileShardBodyTo(rec, doubleOf(e.firstPosBits), gdur,

@@ -266,22 +266,25 @@ static void testLegacyFvc5Load() {
 static void testDenseProfileStreaming() {
 	const std::string path = "core_fvc6_dense.fvc";
 	std::remove(path.c_str());
-	const int count = 8000;
+	const int count = 40000;   // spans 3 leaves at HLQT_LEAF_CAP=16384
 	struct N { double pos, dur; uint32_t idx, type, lane; };
 	std::vector<N> notes;
 	notes.reserve(count);
 	core_createChart(path.c_str());
+	bool added = true;
 	for (int i = 0; i < count; ++i) {
 		const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
 		N n;
 		n.pos = fvc6::posOfTick(tick);
-		n.dur = (i >= 3000 && i < 6000) ? (1.0 / 3.0) : 0.0;
+		n.dur = (i >= 15000 && i < 30000) ? (1.0 / 3.0) : 0.0;
 		n.idx = (uint32_t)(i % 4);
 		n.type = 7;
 		n.lane = (uint32_t)(i % 2);
 		notes.push_back(n);
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
+		if (id != i) added = false;
 	}
+	CHECK(added);
 	CHECK(core_saveChart());
 	std::vector<uint8_t> bytes;
 	CHECK(readFile(path, bytes));
@@ -294,7 +297,7 @@ static void testDenseProfileStreaming() {
 	CHECK(pf.dir[0].constMask == 0x02);
 	core_destroyChart();
 
-	// Load prewarms a small fused-profile file through decodeFileStream.
+	// Load prewarms the fused-profile file through decodeFileStream.
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == count);
 	auto verify = [&]() {
@@ -330,6 +333,7 @@ static void testLargeShardImageStreaming() {
 	std::vector<N> notes;
 	notes.reserve(count + 1);
 	core_createChart(path.c_str());
+	bool added = true;
 	for (int i = 0; i < count; ++i) {
 		const int64_t tick = 1000000000000000LL + (int64_t)i * 1000000LL;
 		N n;
@@ -339,8 +343,10 @@ static void testLargeShardImageStreaming() {
 		n.type = 3;
 		n.lane = (uint32_t)(i % 2);
 		notes.push_back(n);
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
+		if (id != i) added = false;
 	}
+	CHECK(added);
 	N extra;
 	extra.pos = fvc6::posOfTick(1000000000000000LL + (int64_t)count * 1000000LL);
 	extra.dur = 0.0;
@@ -377,9 +383,10 @@ static void testLargeShardImageStreaming() {
 		}
 		return same;
 	};
-	// First read of the closed owned image uses decodeFileStream in decodeUnitLeaves.
+	// First read of the closed owned fused image decodes straight into leaves
+	// (non-fused owned images fall through decodeFileStream in decodeUnitLeaves).
 	CHECK(verify());
-	// Saving re-encodes through chart_decode_shard_image, which also streams.
+	// Saving re-encodes through chart_decode_shard_image, which streams with decodeFileStream.
 	CHECK(core_saveChart());
 	core_destroyChart();
 	core_loadChart(path.c_str());

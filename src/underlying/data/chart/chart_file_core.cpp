@@ -2079,9 +2079,10 @@ static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vect
 			return false;
 		}
 		out.clear();
+		if (pf.hdr.noteCount > (uint64_t)(SIZE_MAX / sizeof(ChartNote))) return false;
 		out.reserve((size_t)pf.hdr.noteCount);
 		CollectCtx ctx{ &out };
-		if (fvc6::decodeFileStream(data, size, visit, &ctx)) return true;
+		if (fvc6::decodeFileStream(pf, data, size, visit, &ctx)) return true;
 		out.clear();
 		return false;
 	}
@@ -2611,6 +2612,43 @@ private:
 			return quadLoadFinish();
 		}
 
+		// Bulk fused-profile load: type is the only constant field (the
+		// profile requires constMask 0x02), so every leaf gets dense field
+		// arrays filled directly by the decoder. Avoids per-note cursor
+		// checks, constant scans and flat ChartNote materialization.
+		bool quadLoadFused(fvc6::FusedShardDecoder& dec) {
+			if (!dec.ok || dec.n < 2) return false;
+			hlqtInit();
+			const size_t n = (size_t)dec.n;
+			constMask = 0x02;
+			constType = dec.typeKind >> 8;
+			constIdx = 0;
+			constLane = 0;
+			constDur = 0.0;
+			liveCount = n;
+			try {
+				leaves.reserve((n + HLQT_LEAF_CAP - 1) / HLQT_LEAF_CAP);
+				for (size_t beg = 0; beg < n; ) {
+					const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
+					Leaf lf;
+					lf.pos.resize(take);
+					lf.dur.resize(take);
+					lf.idx.resize(take);
+					lf.lane.resize(take);
+					const size_t got = dec.decodeRange(lf.pos.data(), lf.dur.data(),
+						lf.idx.data(), lf.lane.data(), take);
+					if (got != take) return false;
+					leaves.push_back(std::move(lf));
+					beg += take;
+				}
+			} catch (...) {
+				return false;
+			}
+			if (!dec.finish()) return false;
+			hlqtRebuildPrefix();
+			return true;
+		}
+
 		// Contiguous ascending export (encode / save / close).
 		void quadExport(std::vector<ChartNote>& out) const {
 			out.clear();
@@ -2923,18 +2961,34 @@ private:
 				fused, &decodeScratch);
 			if (fs < 0) return false;
 			if (fs > 0) {
-				u.quadLoadStart((size_t)u.noteCount);
-				fvc6::Note n;
-				while (fused.next(n)) {
-					if (!u.quadLoadPush(n)) { u.freeBlock(); return false; }
-				}
-				if (!fused.finish() || !u.quadLoadFinish()) { u.freeBlock(); return false; }
+				if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
 				return true;
 			}
 		}
 		if (!u.fromFile && !u.image.empty() && u.image.size() >= 4
 				&& std::memcmp(u.image.data(), "FVC6", 4) == 0) {
 			if (u.noteCount > (uint64_t)SIZE_MAX) return false;
+			fvc6::ParsedFile ipf;
+			if (!fvc6::parseFile(u.image.data(), u.image.size(), ipf)) {
+				u.freeBlock();
+				return false;
+			}
+			// A single-shard fused image decodes straight into leaves with
+			// no flat shard buffer. Other shard images use decodeFileStream.
+			if (ipf.hdr.shardCount == 1 && ipf.dirOwned.size() == 1
+					&& ipf.hdr.noteCount == u.noteCount) {
+				fvc6::ParsedFileShardRecord rec;
+				if (fvc6::fileShardRecordFromDir(ipf, u.image.data(), 0, rec)) {
+					fvc6::FusedShardDecoder fused;
+					const int fs = fvc6::initFusedFileShard(rec,
+						fvc6::doubleOf(ipf.dirOwned[0].firstPosBits), fused, &decodeScratch);
+					if (fs < 0) { u.freeBlock(); return false; }
+					if (fs > 0) {
+						if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
+						return true;
+					}
+				}
+			}
 			struct StreamCtx { Unit* unit; uint64_t expected; uint64_t got; bool ok; };
 			StreamCtx ctx{ &u, u.noteCount, 0, true };
 			auto visit = [](const fvc6::Note* notes, size_t count, uint32_t, void* user) -> bool {
@@ -2950,7 +3004,7 @@ private:
 				return true;
 			};
 			u.quadLoadStart((size_t)u.noteCount);
-			const bool ok = fvc6::decodeFileStream(u.image.data(), u.image.size(), visit, &ctx);
+			const bool ok = fvc6::decodeFileStream(ipf, u.image.data(), u.image.size(), visit, &ctx);
 			if (!ok || !ctx.ok || ctx.got != u.noteCount || !u.quadLoadFinish()) {
 				u.freeBlock();
 				return false;
@@ -2972,7 +3026,13 @@ private:
 	void prewarmLoadedFvc6() {
 		if (!haveFile6 || totalNotes <= 0
 				|| totalNotes > (int64_t)OPEN_NOTE_BUDGET
+				|| units.size() > OPEN_SHARD_BUDGET
 				|| units.size() != fileParsed6.hdr.shardCount) return;
+		auto cleanup = [this]() {
+			for (Unit& u : units) { u.freeBlock(); u.warm = false; }
+			warmCount = 0;
+			warmLru.clear();
+		};
 		struct Ctx { ShardedNoteStore* store; bool ok; };
 		Ctx ctx{ this, true };
 		auto visit = [](const fvc6::Note* notes, size_t count, uint32_t shardIndex,
@@ -2996,23 +3056,14 @@ private:
 			u.warm = true;
 			return true;
 		};
-		const bool ok = fvc6::decodeFileStream(fileBytes.data(), fileBytes.size(), visit, &ctx);
-		if (!ok || !ctx.ok || units.empty()) {
-			for (Unit& u : units) { u.freeBlock(); u.warm = false; }
-			warmCount = 0;
-			warmLru.clear();
-			return;
-		}
+		const bool ok = fvc6::decodeFileStream(fileParsed6, fileBytes.data(), fileBytes.size(),
+			visit, &ctx);
+		if (!ok || !ctx.ok || units.empty()) { cleanup(); return; }
 		warmCount = 0;
 		warmLru.clear();
 		warmLru.reserve(units.size());
 		for (size_t ui = units.size(); ui-- > 0;) {
-			if (!units[ui].warm) {
-				for (Unit& u : units) { u.freeBlock(); u.warm = false; }
-				warmCount = 0;
-				warmLru.clear();
-				return;
-			}
+			if (!units[ui].warm) { cleanup(); return; }
 			warmLru.push_back(ui);
 			++warmCount;
 		}
