@@ -457,7 +457,7 @@ static bool decodeReferenceShard(const fvc6::ParsedFile& pf, const uint8_t* data
 	if (!fvc6::fileShardRecordFromDir(pf, data, i, rec)) return false;
 	const fvc6::DirEntry& e = pf.dir[i];
 	const size_t n = e.noteCount;
-	if (n == 0 || n > fvc6::kMaxFileShardNotes) return false;
+	if (n == 0) return false;
 	ref.assign(n, Note{});
 	if (e.flags & fvc6::kFlagShardRaw) {
 		if (rec.bodyBytes != n * sizeof(Note)) return false;

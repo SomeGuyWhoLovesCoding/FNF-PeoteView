@@ -7,9 +7,9 @@
 //
 // The original chart has 2,359,436 notes, so 640 copies gives 1,510,039,040
 // notes. Spreading them over the original 90.115 s span gives about
-// 16.756 million notes per 1-second shard, under kMaxFileShardNotes
-// (16,777,216). Shards are encoded and written one at a time, so the full
-// note list never has to live in RAM.
+// 16.756 million notes per 1-second shard; shard counts are uint32 varints
+// with no smaller per-shard note cap. Shards are encoded and written one at
+// a time, so the full note list never has to live in RAM.
 //
 // Usage:
 //   generate_billion_monster [input.fvc] [output.fvc] [multiplier] [--verify]
@@ -331,9 +331,9 @@ int main(int argc, char** argv) {
 		}
 		if (hi == lo) continue;
 		const uint64_t count = hi - lo;
-		if (count > fvc6::kMaxFileShardNotes) {
-			std::fprintf(stderr, "Shard %lld has %llu notes, over limit %u. Use a smaller multiplier.\n",
-				(long long)sec, (unsigned long long)count, fvc6::kMaxFileShardNotes);
+		if (count > 0xFFFFFFFFull) {
+			std::fprintf(stderr, "Shard %lld has %llu notes, over the uint32 count limit. Use a smaller multiplier.\n",
+				(long long)sec, (unsigned long long)count);
 			return 1;
 		}
 		ShardRange r;
@@ -356,8 +356,8 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "Shard count mismatch.\n");
 		return 1;
 	}
-	std::printf("shards: %zu, buckets: %u, max notes/shard: %llu (limit %u)\n",
-		ranges.size(), seekCount, (unsigned long long)maxShard, fvc6::kMaxFileShardNotes);
+	std::printf("shards: %zu, buckets: %u, max notes/shard: %llu\n",
+		ranges.size(), seekCount, (unsigned long long)maxShard);
 
 	std::vector<uint64_t> globalDur;
 	collectGlobalDur(source, globalDur);

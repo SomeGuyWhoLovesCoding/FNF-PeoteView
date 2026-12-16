@@ -2612,19 +2612,21 @@ private:
 			return quadLoadFinish();
 		}
 
-		// Bulk fused-profile load: type is the only constant field (the
-		// profile requires constMask 0x02), so every leaf gets dense field
-		// arrays filled directly by the decoder. Avoids per-note cursor
-		// checks, constant scans and flat ChartNote materialization.
-		bool quadLoadFused(fvc6::FusedShardDecoder& dec) {
-			if (!dec.ok || dec.n < 2) return false;
+		// === Shared leaf builder ===
+		// One builder for every bulk load path (prewarm, owned shard images,
+		// lazy file shards). Allocates the final compact leaf arrays up front:
+		// constant fields stay folded in constMask/const values and only
+		// non-constant fields get vectors. Decoders route field writes into
+		// these arrays directly, so no flat shard Note buffer is needed.
+		bool prepareLeaves(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
+				uint32_t cLane, double cDur) {
 			hlqtInit();
-			const size_t n = (size_t)dec.n;
-			constMask = 0x02;
-			constType = dec.typeKind >> 8;
-			constIdx = 0;
-			constLane = 0;
-			constDur = 0.0;
+			constMask = (uint8_t)(mask & 0x0Fu);
+			constIdx = cIdx;
+			constType = cType & 0xFFFFFFu;
+			constLane = cLane & 0xFFu;
+			constDur = cDur;
+			if (n == 0) return true;
 			liveCount = n;
 			try {
 				leaves.reserve((n + HLQT_LEAF_CAP - 1) / HLQT_LEAF_CAP);
@@ -2632,21 +2634,67 @@ private:
 					const size_t take = std::min<size_t>(HLQT_LEAF_CAP, n - beg);
 					Leaf lf;
 					lf.pos.resize(take);
-					lf.dur.resize(take);
-					lf.idx.resize(take);
-					lf.lane.resize(take);
-					const size_t got = dec.decodeRange(lf.pos.data(), lf.dur.data(),
-						lf.idx.data(), lf.lane.data(), take);
-					if (got != take) return false;
+					if (!durConst()) lf.dur.resize(take);
+					if (!idxConst()) lf.idx.resize(take);
+					if (!typeConst()) lf.type.resize(take);
+					if (!laneConst()) lf.lane.resize(take);
 					leaves.push_back(std::move(lf));
 					beg += take;
 				}
 			} catch (...) {
 				return false;
 			}
-			if (!dec.finish()) return false;
 			hlqtRebuildPrefix();
 			return true;
+		}
+
+		// Field sink backed by the shared leaf builder. The file-shard
+		// decoder templates write directly to the leaf arrays by flat note
+		// index; no intermediate Note array exists.
+		struct LeafTarget {
+			Unit* u = nullptr;
+			bool configure(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
+					uint32_t cLane, double cDur) {
+				return u && u->prepareLeaves(n, mask, cIdx, cType, cLane, cDur);
+			}
+			fvc6::Note* flatNotePtr() { return nullptr; }
+			size_t leafIndex(size_t i) const { return i / HLQT_LEAF_CAP; }
+			size_t leafOffset(size_t i) const { return i % HLQT_LEAF_CAP; }
+			void setPos(size_t i, double v) { u->leaves[leafIndex(i)].pos[leafOffset(i)] = v; }
+			double getPos(size_t i) const { return u->leaves[leafIndex(i)].pos[leafOffset(i)]; }
+			void setDur(size_t i, double v) {
+				if (!u->durConst()) u->leaves[leafIndex(i)].dur[leafOffset(i)] = v;
+			}
+			void setIdx(size_t i, uint32_t v) {
+				if (!u->idxConst()) u->leaves[leafIndex(i)].idx[leafOffset(i)] = v;
+			}
+			void setLane(size_t i, uint32_t v) {
+				if (!u->laneConst()) u->leaves[leafIndex(i)].lane[leafOffset(i)] = (uint8_t)v;
+			}
+			void setType(size_t i, uint32_t v) {
+				if (!u->typeConst()) u->leaves[leafIndex(i)].type[leafOffset(i)] = v & 0xFFFFFFu;
+			}
+			void fillConstDur(size_t, double) {}
+			void fillConstIdx(size_t, uint32_t) {}
+			void fillConstLane(size_t, uint32_t) {}
+			void fillConstType(size_t, uint32_t) {}
+		};
+
+		// Bulk fused-profile load: type is the only constant field (the
+		// profile requires constMask 0x02), so every leaf gets dense field
+		// arrays from the shared builder filled by the decoder.
+		bool quadLoadFused(fvc6::FusedShardDecoder& dec) {
+			if (!dec.ok || dec.n < 2) return false;
+			const size_t n = (size_t)dec.n;
+			if (!prepareLeaves(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
+			for (size_t li = 0; li < leaves.size(); ++li) {
+				Leaf& lf = leaves[li];
+				const size_t take = lf.pos.size();
+				const size_t got = dec.decodeRange(lf.pos.data(), lf.dur.data(),
+					lf.idx.data(), lf.lane.data(), take);
+				if (got != take) return false;
+			}
+			return dec.finish();
 		}
 
 		// Contiguous ascending export (encode / save / close).
@@ -2942,10 +2990,58 @@ private:
 			&& notes.size() == u.noteCount;
 	}
 
+	// Sink adapter for the shared leaf builder. With `store` set it maps each
+	// file shard to its unit (prewarm); with `store == nullptr` it decodes one
+	// shard into the bound unit (owned shard images and lazy file reads).
+	struct StoreLeafSink : Unit::LeafTarget {
+		ShardedNoteStore* store = nullptr;
+		bool markWarm = false;
+		bool beginShard(uint32_t idx, size_t count) {
+			if (store) {
+				if (idx >= store->units.size()) return false;
+				Unit& x = store->units[idx];
+				if (!x.fromFile || x.segIndex != idx || x.noteCount != (uint64_t)count
+						|| x.warm) return false;
+				u = &x;
+				return true;
+			}
+			if (idx != 0 || !u || u->noteCount != (uint64_t)count || u->warm) return false;
+			return true;
+		}
+		bool endShard(uint32_t) {
+			if (markWarm && u) u->warm = true;
+			return true;
+		}
+	};
+
+	// Shared direct-to-leaf shard decode for loaded FVC6 file shards and
+	// non-fused owned FVC6 shard images. Fused shards use the dense pull path;
+	// every other shard decodes field arrays straight into Unit::prepareLeaves.
+	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
+			double basePos, const uint64_t* gdur, size_t gcount) {
+		fvc6::FusedShardDecoder fused;
+		const int fs = fvc6::initFusedFileShard(rec, basePos, fused, &decodeScratch);
+		if (fs < 0) { u.freeBlock(); return false; }
+		if (fs > 0) {
+			if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
+			return true;
+		}
+		StoreLeafSink sink;
+		sink.store = nullptr;
+		sink.markWarm = false;
+		sink.u = &u;
+		if (!fvc6::decodeFileShardBodyIntoTarget(rec, basePos, gdur, gcount,
+				sink, &decodeScratch)) {
+			u.freeBlock();
+			return false;
+		}
+		return true;
+	}
+
 	// Decode a unit straight into its compact leaf arrays. Loaded FVC6 shards
-	// in the fused profile use the pull decoder with no flat Note buffer.
-	// Owned FVC6 shard images stream through decodeFileStream into the same
-	// leaf builder. Other images keep the vector fallback.
+	// and non-fused owned FVC6 shard images stream through the shared leaf
+	// builder, so no full-shard Note buffer is allocated. Other images keep
+	// the vector fallback.
 	bool decodeUnitLeaves(size_t ui) {
 		Unit& u = units[ui];
 		if (u.fromFile && haveFile6) {
@@ -2956,14 +3052,10 @@ private:
 			fvc6::ParsedFileShardRecord rec;
 			if (!fvc6::fileShardRecordFromDir(fileParsed6, fileBytes.data(), u.segIndex, rec))
 				return false;
-			fvc6::FusedShardDecoder fused;
-			const int fs = fvc6::initFusedFileShard(rec, fvc6::doubleOf(d.firstPosBits),
-				fused, &decodeScratch);
-			if (fs < 0) return false;
-			if (fs > 0) {
-				if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
-				return true;
-			}
+			const uint64_t* gdur = fileParsed6.globalDurBits.empty()
+				? nullptr : fileParsed6.globalDurBits.data();
+			return streamShardIntoUnit(u, rec, fvc6::doubleOf(d.firstPosBits), gdur,
+				fileParsed6.globalDurBits.size());
 		}
 		if (!u.fromFile && !u.image.empty() && u.image.size() >= 4
 				&& std::memcmp(u.image.data(), "FVC6", 4) == 0) {
@@ -2973,22 +3065,24 @@ private:
 				u.freeBlock();
 				return false;
 			}
-			// A single-shard fused image decodes straight into leaves with
-			// no flat shard buffer. Other shard images use decodeFileStream.
+			// Owned shard images are single-shard FVC6 files. Decode that
+			// shard straight into leaves with the shared builder (fused and
+			// non-fused), with no flat shard Note buffer.
 			if (ipf.hdr.shardCount == 1 && ipf.dirOwned.size() == 1
 					&& ipf.hdr.noteCount == u.noteCount) {
 				fvc6::ParsedFileShardRecord rec;
-				if (fvc6::fileShardRecordFromDir(ipf, u.image.data(), 0, rec)) {
-					fvc6::FusedShardDecoder fused;
-					const int fs = fvc6::initFusedFileShard(rec,
-						fvc6::doubleOf(ipf.dirOwned[0].firstPosBits), fused, &decodeScratch);
-					if (fs < 0) { u.freeBlock(); return false; }
-					if (fs > 0) {
-						if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
-						return true;
-					}
+				if (!fvc6::fileShardRecordFromDir(ipf, u.image.data(), 0, rec)) {
+					u.freeBlock();
+					return false;
 				}
+				const uint64_t* gdur = ipf.globalDurBits.empty()
+					? nullptr : ipf.globalDurBits.data();
+				return streamShardIntoUnit(u, rec,
+					fvc6::doubleOf(ipf.dirOwned[0].firstPosBits), gdur,
+					ipf.globalDurBits.size());
 			}
+			// Defensive fallback for a multi-shard owned image: stream
+			// through the shared leaf push builder.
 			struct StreamCtx { Unit* unit; uint64_t expected; uint64_t got; bool ok; };
 			StreamCtx ctx{ &u, u.noteCount, 0, true };
 			auto visit = [](const fvc6::Note* notes, size_t count, uint32_t, void* user) -> bool {
@@ -3019,46 +3113,31 @@ private:
 	}
 
 	// Streaming prewarm for a loaded FVC6 file that fits inside the warm
-	// note budget: decode the whole file once through decodeFileStream and
-	// build compact leaves directly, then keep the cold file bytes for LRU
-	// re-decode. Larger files stay cold-lazy (the fused pull decoder then
-	// loads each shard straight into leaves on first read).
+	// note budget: decode the whole file once through the target-streaming
+	// decodeFileStream directly into each unit's compact leaves (no flat shard
+	// Note buffer), then keep the cold file bytes for LRU re-decode. Larger
+	// files stay cold-lazy (each shard streams straight into leaves on first
+	// read).
 	void prewarmLoadedFvc6() {
 		if (!haveFile6 || totalNotes <= 0
 				|| totalNotes > (int64_t)OPEN_NOTE_BUDGET
 				|| units.size() > OPEN_SHARD_BUDGET
 				|| units.size() != fileParsed6.hdr.shardCount) return;
+		for (const Unit& u : units) if (u.warm) return;
 		auto cleanup = [this]() {
 			for (Unit& u : units) { u.freeBlock(); u.warm = false; }
 			warmCount = 0;
 			warmLru.clear();
 		};
-		struct Ctx { ShardedNoteStore* store; bool ok; };
-		Ctx ctx{ this, true };
-		auto visit = [](const fvc6::Note* notes, size_t count, uint32_t shardIndex,
-				void* user) -> bool {
-			Ctx* c = (Ctx*)user;
-			if (!c->ok || count == 0 || shardIndex >= c->store->units.size()) {
-				c->ok = false;
-				return false;
-			}
-			Unit& u = c->store->units[shardIndex];
-			if (!u.fromFile || u.segIndex != shardIndex || u.noteCount != (uint64_t)count
-					|| u.warm) {
-				c->ok = false;
-				return false;
-			}
-			u.quadLoadStart(count);
-			for (size_t i = 0; i < count; ++i) {
-				if (!u.quadLoadPush(notes[i])) { u.freeBlock(); c->ok = false; return false; }
-			}
-			if (!u.quadLoadFinish()) { u.freeBlock(); c->ok = false; return false; }
-			u.warm = true;
-			return true;
-		};
+		StoreLeafSink sink;
+		sink.store = this;
+		sink.markWarm = true;
+		uint64_t noteCount = 0;
+		uint32_t shardCount = 0;
 		const bool ok = fvc6::decodeFileStream(fileParsed6, fileBytes.data(), fileBytes.size(),
-			visit, &ctx);
-		if (!ok || !ctx.ok || units.empty()) { cleanup(); return; }
+			sink, &noteCount, &shardCount);
+		if (!ok || noteCount != (uint64_t)totalNotes || shardCount != units.size()
+				|| units.empty()) { cleanup(); return; }
 		warmCount = 0;
 		warmLru.clear();
 		warmLru.reserve(units.size());
