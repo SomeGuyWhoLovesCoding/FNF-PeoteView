@@ -474,6 +474,7 @@ static void testShardNoteCountCapRemoved() {
 	pos.push_back(3);               // countMode 3: one repeated row count
 	fvc6::putVar(pos, n);           // row holds every note
 	fvc6::putVar(pos, 0);           // no gap palette
+	fvc6::putVar(pos, 0);           // no lag predictor
 	std::vector<uint8_t> body;
 	fvc6::appendLE32(body, 7);      // const idx
 	fvc6::appendLE24(body, 9);      // const type
