@@ -1081,73 +1081,6 @@ static inline bool decodePosCompactInto(const uint8_t* data, size_t bytes, size_
 // Cyclic BWT helpers for the compact tick gap stream. The input always ends
 // with a unique 0 sentinel; symbols are 1..K. Decoding is O(n) via LF
 // mapping, so a whole shard's gaps decode without per-row arithmetic work.
-template <typename IdxT>
-static bool bwtSortCyclicT(const std::vector<uint8_t>& x, std::vector<uint8_t>& L, uint32_t& primary) {
-	const uint32_t m = (uint32_t)x.size();
-	static thread_local std::vector<IdxT> p, pn, c, cn;
-	static thread_local std::vector<uint32_t> cnt;
-	p.resize(m);
-	pn.resize(m);
-	c.resize(m);
-	cn.resize(m);
-	if (cnt.size() < (size_t)m + 2u) cnt.resize((size_t)m + 2u);
-	std::fill(cnt.begin(), cnt.begin() + 256, 0u);
-	for (uint32_t i = 0; i < m; ++i) ++cnt[x[i]];
-	uint32_t sum = 0;
-	for (uint32_t v = 0; v < 256; ++v) {
-		const uint32_t t = cnt[v];
-		cnt[v] = sum;
-		sum += t;
-	}
-	for (uint32_t i = 0; i < m; ++i) p[cnt[x[i]]++] = (IdxT)i;
-	uint32_t classes = 0;
-	uint32_t prev = 0xFFFFFFFFu;
-	for (uint32_t i = 0; i < m; ++i) {
-		const uint32_t v = (uint32_t)p[i];
-		if (x[v] != prev) { prev = x[v]; ++classes; }
-		c[v] = (IdxT)(classes - 1u);
-	}
-	for (uint32_t k = 1; k < m && classes < m; k <<= 1) {
-		std::fill(cnt.begin(), cnt.begin() + classes, 0u);
-		for (uint32_t i = 0; i < m; ++i) {
-			uint32_t v = (uint32_t)p[i] + m - k;
-			if (v >= m) v -= m;
-			++cnt[(uint32_t)c[v]];
-		}
-		sum = 0;
-		for (uint32_t cl = 0; cl < classes; ++cl) {
-			const uint32_t t = cnt[cl];
-			cnt[cl] = sum;
-			sum += t;
-		}
-		for (uint32_t i = 0; i < m; ++i) {
-			uint32_t v = (uint32_t)p[i] + m - k;
-			if (v >= m) v -= m;
-			pn[cnt[(uint32_t)c[v]]++] = (IdxT)v;
-		}
-		uint32_t cls = 1;
-		cn[(uint32_t)pn[0]] = 0;
-		for (uint32_t i = 1; i < m; ++i) {
-			const uint32_t a = (uint32_t)pn[i - 1u], b = (uint32_t)pn[i];
-			uint32_t a2 = a + k; if (a2 >= m) a2 -= m;
-			uint32_t b2 = b + k; if (b2 >= m) b2 -= m;
-			if (c[a] != c[b] || c[a2] != c[b2]) ++cls;
-			cn[b] = (IdxT)(cls - 1u);
-		}
-		p.swap(pn);
-		c.swap(cn);
-		classes = cls;
-	}
-	L.resize(m);
-	primary = 0;
-	for (uint32_t i = 0; i < m; ++i) {
-		uint32_t v = (uint32_t)p[i];
-		uint32_t prevIdx = v ? v - 1u : m - 1u;
-		L[i] = x[prevIdx];
-		if (v == 0) primary = i;
-	}
-	return true;
-}
 static void saisNaive(const std::vector<int32_t>& s, std::vector<int32_t>& sa) {
 	const int32_t n = (int32_t)s.size();
 	sa.resize((size_t)n);
@@ -1243,7 +1176,7 @@ static void saisRec(const std::vector<int32_t>& s, int32_t upper, std::vector<in
 					if (s[(size_t)l] != s[(size_t)r]) break;
 					++l; ++r;
 				}
-				if (l == n || s[(size_t)l] != s[(size_t)r]) same = false;
+				if (l == n || r == n || s[(size_t)l] != s[(size_t)r]) same = false;
 			}
 			if (!same) ++rec_upper;
 			rec_s[(size_t)lms_map[(size_t)sorted_lms[(size_t)i]]] = rec_upper;
@@ -2982,13 +2915,6 @@ static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* b
 // ============================================================
 // Shard encode / decode
 // ============================================================
-static inline bool allSameU32(const Note* notes, size_t n, uint32_t (*get)(const Note&), uint32_t& out) {
-	if (n == 0) { out = 0; return true; }
-	out = get(notes[0]);
-	for (size_t i = 1; i < n; ++i) if (get(notes[i]) != out) return false;
-	return true;
-}
-
 static inline void appendLE32(std::vector<uint8_t>& v, uint32_t x) {
 	for (int i = 0; i < 4; ++i) v.push_back((uint8_t)(x >> (8 * i)));
 }
@@ -3022,15 +2948,17 @@ static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>
 		return true;
 	}
 
-	uint32_t cIdx = 0, cType = 0, cLane = 0;
-	const bool idxConst = allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
-	const bool typeConst = allSameU32(notes, n, [](const Note& x) { return typeOf(x); }, cType);
-	const bool laneConst = allSameU32(notes, n, [](const Note& x) { return laneOf(x); }, cLane);
-
+	uint32_t cIdx = notes[0].idx, cType = typeOf(notes[0]), cLane = laneOf(notes[0]);
+	bool idxConst = true, typeConst = true, laneConst = true;
 	uint64_t constDur = bitsOf(notes[0].dur);
 	bool durConst = true;
-	for (size_t i = 1; i < n; ++i)
-		if (bitsOf(notes[i].dur) != constDur) { durConst = false; break; }
+	for (size_t i = 1; i < n && (idxConst || typeConst || laneConst || durConst); ++i) {
+		const Note& q = notes[i];
+		if (idxConst && q.idx != cIdx) idxConst = false;
+		if (typeConst && typeOf(q) != cType) typeConst = false;
+		if (laneConst && laneOf(q) != cLane) laneConst = false;
+		if (durConst && bitsOf(q.dur) != constDur) durConst = false;
+	}
 
 	std::vector<uint8_t> durStream;
 	bool durRaw = false;
@@ -3049,20 +2977,21 @@ static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>
 		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
 
 	std::vector<uint8_t> idxStream, laneStream, typeStream;
+	static thread_local std::vector<uint32_t> planeScratch;
 	if (!idxConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = notes[i].idx;
-		encodePlane(v.data(), n, 0, idxStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
+		encodePlane(planeScratch.data(), n, 0, idxStream);
 	}
 	if (!laneConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = laneOf(notes[i]);
-		encodePlane(v.data(), n, 2, laneStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 2, laneStream);
 	}
 	if (!typeConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = typeOf(notes[i]);
-		encodePlane(v.data(), n, 1, typeStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 1, typeStream);
 	}
 
 	h.constMask = 0;
@@ -3233,15 +3162,17 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	if (n == 0 || n > kMaxFileShardNotes) return false;
 	if (!std::isfinite(basePos)) return false;
 
-	uint32_t cIdx = 0, cType = 0, cLane = 0;
-	const bool idxConst = allSameU32(notes, n, [](const Note& x) { return x.idx; }, cIdx);
-	const bool typeConst = allSameU32(notes, n, [](const Note& x) { return typeOf(x); }, cType);
-	const bool laneConst = allSameU32(notes, n, [](const Note& x) { return laneOf(x); }, cLane);
-
+	uint32_t cIdx = notes[0].idx, cType = typeOf(notes[0]), cLane = laneOf(notes[0]);
+	bool idxConst = true, typeConst = true, laneConst = true;
 	uint64_t constDur = bitsOf(notes[0].dur);
 	bool durConst = true;
-	for (size_t i = 1; i < n; ++i)
-		if (bitsOf(notes[i].dur) != constDur) { durConst = false; break; }
+	for (size_t i = 1; i < n && (idxConst || typeConst || laneConst || durConst); ++i) {
+		const Note& q = notes[i];
+		if (idxConst && q.idx != cIdx) idxConst = false;
+		if (typeConst && typeOf(q) != cType) typeConst = false;
+		if (laneConst && laneOf(q) != cLane) laneConst = false;
+		if (durConst && bitsOf(q.dur) != constDur) durConst = false;
+	}
 
 	std::vector<uint8_t> durStream;
 	bool durRaw = false;
@@ -3259,20 +3190,21 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
 
 	std::vector<uint8_t> idxStream, laneStream, typeStream;
+	static thread_local std::vector<uint32_t> planeScratch;
 	if (!idxConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = notes[i].idx;
-		encodePlane(v.data(), n, 0, idxStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
+		encodePlane(planeScratch.data(), n, 0, idxStream);
 	}
 	if (!laneConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = laneOf(notes[i]);
-		encodePlane(v.data(), n, 2, laneStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 2, laneStream);
 	}
 	if (!typeConst) {
-		std::vector<uint32_t> v(n);
-		for (size_t i = 0; i < n; ++i) v[i] = typeOf(notes[i]);
-		encodePlane(v.data(), n, 1, typeStream);
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 1, typeStream);
 	}
 
 	meta.constMask = 0;
@@ -3620,7 +3552,24 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 // ============================================================
 static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 1) {
 	out.clear();
-	if (!validSortedNotes(notes, n)) return false;
+	std::vector<uint64_t> globalDur;
+	if (n > 0) {
+		globalDur.reserve(std::min<size_t>(n, 1024));
+		double prevPos = 0.0;
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t pb = 0, db = 0;
+			std::memcpy(&pb, &notes[i].pos, 8);
+			std::memcpy(&db, &notes[i].dur, 8);
+			if ((pb & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if ((db & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if (!(notes[i].dur >= 0.0)) return false;
+			if (i && notes[i].pos < prevPos) return false;
+			prevPos = notes[i].pos;
+			if (notes[i].dur > 0.0) globalDur.push_back(db);
+		}
+		std::sort(globalDur.begin(), globalDur.end());
+		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
+	}
 	int64_t baseSecond = 0, lastSecond = 0;
 	uint64_t seekCount = 0;
 	if (n > 0) {
@@ -3635,14 +3584,6 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 
 	const std::vector<ShardSpan> spans = planShards(notes, n);
 	if (spans.size() > 0xFFFFFFFFull) return false;
-	std::vector<uint64_t> globalDur;
-	if (n > 0) {
-		globalDur.reserve(std::min<size_t>(n, 1024));
-		for (size_t i = 0; i < n; ++i)
-			if (notes[i].dur > 0.0) globalDur.push_back(bitsOf(notes[i].dur));
-		std::sort(globalDur.begin(), globalDur.end());
-		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
-	}
 	if (globalDur.size() > 0xFFFFFFFFull) return false;
 	std::vector<uint8_t> globalBlock;
 	if (n > 0) {
@@ -3741,14 +3682,16 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 	out.clear();
 	ParsedFile pf;
 	if (!parseFile(data, size, pf)) return false;
+	const size_t totalNotes = (size_t)pf.hdr.noteCount;
 	if (pf.hdr.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
-	out.resize((size_t)pf.hdr.noteCount);
+	out.reserve(totalNotes);
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	size_t at = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dir[i];
 		const size_t n = e.noteCount;
-		if (n == 0 || n > kMaxFileShardNotes || at + n > (size_t)pf.hdr.noteCount) return false;
+		if (n == 0 || n > kMaxFileShardNotes || at + n > totalNotes) return false;
+		out.resize(at + n);
 		ParsedFileShardRecord rec{};
 		rec.noteCount = e.noteCount;
 		rec.meta.posBytes = e.posBytes;
@@ -3772,7 +3715,7 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 				pf.globalDurBits.size(), out.data() + at)) return false;
 		at += n;
 	}
-	return at == (size_t)pf.hdr.noteCount;
+	return at == totalNotes;
 }
 
 // ============================================================
