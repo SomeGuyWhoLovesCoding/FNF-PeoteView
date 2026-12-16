@@ -1,0 +1,208 @@
+#define HL_NAME(n) chart_file_##n
+
+#include <hl.h>
+
+// Include the core implementation
+#include "chart_file_core.cpp"
+
+// ============================================================================
+// HL API (Haxe interface)
+// ============================================================================
+
+HL_PRIM void HL_NAME(loadChart)(vstring* inFile) {
+    const char* path = hl_to_utf8(inFile->bytes);
+    core_loadChart(path);
+}
+
+// v4: 24-byte notes — position/duration are seconds (float64, exact).
+HL_PRIM double HL_NAME(getNote_pos)(int64_t atIndex) {
+    return core_getNote_pos(atIndex);
+}
+
+HL_PRIM double HL_NAME(getNote_dur)(int64_t atIndex) {
+    return core_getNote_dur(atIndex);
+}
+
+HL_PRIM int64_t HL_NAME(getNote_kind)(int64_t atIndex) {
+    return (int64_t)core_getNote_kind(atIndex);
+}
+
+// v4.1: the fast read — pos/dur/kind through ONE FFI crossing. kind is
+// the return value; pos/dur land in static slots the two getters below
+// fetch (single-threaded caller: the engine reads notes on the game
+// thread; HL has no cheap out-params).
+HL_PRIM int64_t HL_NAME(getNoteFields3)(int64_t atIndex) {
+    return core_getNoteFields3(atIndex);
+}
+HL_PRIM double HL_NAME(getNoteFieldsPos)(_NO_ARG) {
+    return core_getNoteFieldsPos();
+}
+HL_PRIM double HL_NAME(getNoteFieldsDur)(_NO_ARG) {
+    return core_getNoteFieldsDur();
+}
+
+HL_PRIM int64_t HL_NAME(addNote)(double position, double duration, int index, int type, int lane) {
+    return core_addNote(position, duration, index, type, lane);
+}
+
+HL_PRIM void HL_NAME(insertNote)(double globalPosition, double duration, int index, int type) {
+    core_insertNote(globalPosition, duration, index, type);
+}
+
+HL_PRIM int64_t HL_NAME(insertNoteAtId)(int64_t id, double position, double duration, int index, int type, int lane) {
+    return core_insertNoteAtId(id, position, duration, index, type, lane);
+}
+
+HL_PRIM void HL_NAME(removeNote)(int64_t globalIndex) {
+    core_removeNote(globalIndex);
+}
+
+HL_PRIM bool HL_NAME(saveChart)(_NO_ARG) {
+    return core_saveChart();
+}
+
+HL_PRIM int64_t HL_NAME(getLength)(_NO_ARG) {
+    return core_getLength();
+}
+
+HL_PRIM void HL_NAME(destroyChart)(_NO_ARG) {
+    core_destroyChart();
+}
+
+HL_PRIM bool HL_NAME(getJudgement)(int64_t globalIndex) {
+    return core_getJudgement(globalIndex);
+}
+
+HL_PRIM void HL_NAME(setJudgement)(int64_t globalIndex, bool value) {
+    core_setJudgement(globalIndex, value);
+}
+
+HL_PRIM bool HL_NAME(getHitFlag)(int64_t globalIndex) {
+    return core_getHitFlag(globalIndex);
+}
+
+HL_PRIM void HL_NAME(setHitFlag)(int64_t globalIndex, bool value) {
+    core_setHitFlag(globalIndex, value);
+}
+
+HL_PRIM void HL_NAME(setEditorMode)(bool value) {
+    core_setEditorMode(value);
+}
+
+// === Judgement state (per-shard, in-RAM, flat) — see chart_file.h ===
+
+HL_PRIM void HL_NAME(clearJudgements)(_NO_ARG) {
+    core_clearJudgements();
+}
+
+// === getNotesFromRange (persistent result block + custom length) ===
+
+HL_PRIM int64_t HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int index,
+    int64_t fromIndex, int64_t toIndex) {
+    return core_getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex);
+}
+
+HL_PRIM int64_t HL_NAME(getRangeNoteAt)(int at) {
+    return core_getRangeNoteAt(at);
+}
+
+// === Bulk edit API (v3.5) — stage notes/ranges, then commit once ===
+
+HL_PRIM void HL_NAME(stageNote)(double position, double duration, int index, int type, int lane) {
+    core_stageNote(position, duration, index, type, lane);
+}
+
+HL_PRIM int64_t HL_NAME(addNotes)(_NO_ARG) {
+    return core_addNotes();
+}
+
+HL_PRIM void HL_NAME(stageRemovalRange)(int64_t lo, int64_t hi) {
+    core_stageRemovalRange(lo, hi);
+}
+
+HL_PRIM int64_t HL_NAME(removeNotesFromRangeArray)(_NO_ARG) {
+    return core_removeNotesFromRangeArray();
+}
+
+HL_PRIM void HL_NAME(clearStaged)(_NO_ARG) {
+    core_clearStaged();
+}
+
+HL_PRIM int HL_NAME(getAddedRangeCount)(_NO_ARG) {
+    return core_getAddedRangeCount();
+}
+
+HL_PRIM int64_t HL_NAME(getAddedRangeLo)(int at) {
+    return core_getAddedRangeLo(at);
+}
+
+HL_PRIM int64_t HL_NAME(getAddedRangeHi)(int at) {
+    return core_getAddedRangeHi(at);
+}
+
+// === Mirror API (v3.7) — see chart_file.h ===
+
+HL_PRIM void HL_NAME(stageMirrorRange)(int64_t lo, int64_t hi) {
+    core_stageMirrorRange(lo, hi);
+}
+
+HL_PRIM int64_t HL_NAME(mirrorNotesFromSelectionRanges)(int indexLo, int indexHi) {
+    return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
+}
+
+// === Shift API (v3.8) — see chart_file.h ===
+
+HL_PRIM void HL_NAME(stageShiftRange)(int64_t lo, int64_t hi) {
+    core_stageShiftRange(lo, hi);
+}
+
+HL_PRIM int64_t HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
+    int mania, int strumlineCount) {
+    return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
+}
+
+// === Position bound queries (v4.6) — see chart_file.h ===
+
+HL_PRIM int64_t HL_NAME(lowerBoundPos)(double position) {
+    return core_lowerBoundPos(position);
+}
+
+HL_PRIM int64_t HL_NAME(upperBoundPos)(double position) {
+    return core_upperBoundPos(position);
+}
+
+// ============================================================================
+// Haxe bindings
+// ============================================================================
+DEFINE_PRIM(_VOID, loadChart, _STRING)
+DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
+DEFINE_PRIM(_I64,  upperBoundPos, _F64)
+DEFINE_PRIM(_I64,  getNote_first8, _I64)
+DEFINE_PRIM(_I64,  getNote_last4, _I64)
+DEFINE_PRIM(_I64,  addNote, _I64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_VOID,  insertNote, _I64 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  insertNoteAtId, _I64 _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_VOID, removeNote, _I64)
+DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
+DEFINE_PRIM(_I64,  getLength, _NO_ARG)
+DEFINE_PRIM(_VOID, destroyChart, _NO_ARG)
+DEFINE_PRIM(_BOOL, getJudgement, _I64)
+DEFINE_PRIM(_VOID, setJudgement, _I64 _BOOL)
+DEFINE_PRIM(_BOOL, getHitFlag, _I64)
+DEFINE_PRIM(_VOID, setHitFlag, _I64 _BOOL)
+DEFINE_PRIM(_VOID, setEditorMode, _BOOL)
+DEFINE_PRIM(_VOID, clearJudgements, _NO_ARG)
+DEFINE_PRIM(_I64,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
+DEFINE_PRIM(_I64,  getRangeNoteAt, _I32)
+DEFINE_PRIM(_VOID, stageNote, _I64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  addNotes, _NO_ARG)
+DEFINE_PRIM(_VOID, stageRemovalRange, _I64 _I64)
+DEFINE_PRIM(_I64,  removeNotesFromRangeArray, _NO_ARG)
+DEFINE_PRIM(_VOID, clearStaged, _NO_ARG)
+DEFINE_PRIM(_I32,  getAddedRangeCount, _NO_ARG)
+DEFINE_PRIM(_I64,  getAddedRangeLo, _I32)
+DEFINE_PRIM(_I64,  getAddedRangeHi, _I32)
+DEFINE_PRIM(_VOID, stageMirrorRange, _I64 _I64)
+DEFINE_PRIM(_I64,  mirrorNotesFromSelectionRanges, _I32 _I32)
+DEFINE_PRIM(_VOID, stageShiftRange, _I64 _I64)
+DEFINE_PRIM(_I64,  shiftNotesFromSelectionRanges, _I32 _I32 _I32 _I32)

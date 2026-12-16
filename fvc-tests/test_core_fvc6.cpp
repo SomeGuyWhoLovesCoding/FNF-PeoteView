@@ -263,6 +263,132 @@ static void testLegacyFvc5Load() {
 	std::remove(path.c_str());
 }
 
+static void testDenseProfileStreaming() {
+	const std::string path = "core_fvc6_dense.fvc";
+	std::remove(path.c_str());
+	const int count = 8000;
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> notes;
+	notes.reserve(count);
+	core_createChart(path.c_str());
+	for (int i = 0; i < count; ++i) {
+		const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
+		N n;
+		n.pos = fvc6::posOfTick(tick);
+		n.dur = (i >= 3000 && i < 6000) ? (1.0 / 3.0) : 0.0;
+		n.idx = (uint32_t)(i % 4);
+		n.type = 7;
+		n.lane = (uint32_t)(i % 2);
+		notes.push_back(n);
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+	}
+	CHECK(core_saveChart());
+	std::vector<uint8_t> bytes;
+	CHECK(readFile(path, bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 1);
+	CHECK(pf.hdr.noteCount == (uint64_t)count);
+	CHECK(pf.dirOwned.size() == 1);
+	CHECK(pf.dir[0].flags == 0x30);
+	CHECK(pf.dir[0].constMask == 0x02);
+	core_destroyChart();
+
+	// Load prewarms a small fused-profile file through decodeFileStream.
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	auto verify = [&]() {
+		bool same = true;
+		for (int i = 0; i < count; ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			if (!core_getNoteFields(i, p, d, k)
+					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
+					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
+					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
+				same = false;
+				break;
+			}
+		}
+		return same;
+	};
+	CHECK(verify());
+	// Drop the streamed warm leaves: reads now use lazy fused leaf-direct decode.
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) st->forceCloseAll();
+	CHECK(verify());
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testLargeShardImageStreaming() {
+	const std::string path = "core_fvc6_large_image.fvc";
+	std::remove(path.c_str());
+	const int count = 66000;
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> notes;
+	notes.reserve(count + 1);
+	core_createChart(path.c_str());
+	for (int i = 0; i < count; ++i) {
+		const int64_t tick = 1000000000000000LL + (int64_t)i * 1000000LL;
+		N n;
+		n.pos = fvc6::posOfTick(tick);
+		n.dur = (i % 997 == 0) ? 0.25 : 0.0;
+		n.idx = (uint32_t)(i % 4);
+		n.type = 3;
+		n.lane = (uint32_t)(i % 2);
+		notes.push_back(n);
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+	}
+	N extra;
+	extra.pos = fvc6::posOfTick(1000000000000000LL + (int64_t)count * 1000000LL);
+	extra.dur = 0.0;
+	extra.idx = 0;
+	extra.type = 3;
+	extra.lane = 0;
+	CHECK(core_saveChart());
+	core_destroyChart();
+
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (!st) { core_destroyChart(); std::remove(path.c_str()); return; }
+	st->forceCloseAll();
+	CHECK(core_addNote(extra.pos, extra.dur, (int)extra.idx, (int)extra.type, (int)extra.lane) >= 0);
+	notes.push_back(extra);
+	CHECK(core_getLength() == count + 1);
+	// Closing a 66001-note dirty shard produces an owned FVC6 shard image
+	// (above the standalone 16-bit note-count limit).
+	st->forceCloseShard(0);
+	auto verify = [&]() {
+		bool same = true;
+		for (size_t i = 0; i < notes.size(); ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			if (!core_getNoteFields((int64_t)i, p, d, k)
+					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
+					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
+					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
+				same = false;
+				break;
+			}
+		}
+		return same;
+	};
+	// First read of the closed owned image uses decodeFileStream in decodeUnitLeaves.
+	CHECK(verify());
+	// Saving re-encodes through chart_decode_shard_image, which also streams.
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)notes.size());
+	CHECK(verify());
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
 static void testEmptyChart() {
 	const std::string path = "core_fvc6_empty.fvc";
 	std::remove(path.c_str());
@@ -284,6 +410,8 @@ int main() {
 	testCreateSaveLoad();
 	testEditsAndPersistence();
 	testLegacyFvc5Load();
+	testDenseProfileStreaming();
+	testLargeShardImageStreaming();
 	testEmptyChart();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);

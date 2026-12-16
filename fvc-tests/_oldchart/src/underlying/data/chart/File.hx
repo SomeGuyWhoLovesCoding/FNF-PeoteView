@@ -1,0 +1,512 @@
+package underlying.data.chart;
+
+/**
+ * @since Development
+**/
+#if cpp
+import cpp.ConstCharStar;
+
+@:buildXml('<include name="../../../chartFileBuild.xml" />')
+@:unreflective @:keep
+@:include("./include/chart_file.h")
+extern class File {
+	@:native("remap") static function remap(newLength:Int64):Bool;
+
+	@:runtime inline static function loadChart(inFile:String):Void {
+		var str = ConstCharStar.fromString(inFile);
+		_loadChart(str);
+	}
+	@:native("loadChart") static function _loadChart(inFile:ConstCharStar):Void;
+	@:native("getNote_pos") static function getNote_pos(atIndex:Int64):Float;
+	@:native("getNote_dur") static function getNote_dur(atIndex:Int64):Float;
+	@:native("getNote_kind") static function getNote_kind(atIndex:Int64):Int64;
+	// v4.1 fast read: ONE FFI crossing returns all three lanes (one
+	// shared lock + one flat-array fetch on the C++ side) through two
+	// reused module-scratch floats; the kind comes back as the return.
+	@:native("getNoteFields3") static function _getNoteFields3(atIndex:Int64):Int64;
+	@:native("getNoteFieldsPos") static function _getNoteFieldsPos():Float;
+	@:native("getNoteFieldsDur") static function _getNoteFieldsDur():Float;
+	@:runtime inline static function getNote(atIndex:Int64):MetaNote {
+		// ONE FFI crossing: the kind word returns; pos/dur land in the
+		// C++ static slots the two getters fetch. (Single-threaded
+		// caller — the engine reads notes on the game thread.)
+		final kind = _getNoteFields3(atIndex);
+		return new MetaNote.MetaNoteImpl(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
+	}
+	/**
+	 * Refills `out` (the spawner's one flat MetaNoteCmd) with the note at
+	 * `atIndex` in place — no MetaNote object is built in the hot loop.
+	 * The note pool copies the cmd into its stable per-slot MetaNote.
+	 */
+	@:runtime inline static function readCmd(atIndex:Int64, out:MetaNoteCmd):Void {
+		final kind = _getNoteFields3(atIndex);
+		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
+	}
+	/** Position-only read for search/scan probes — no MetaNote allocation. */
+	@:runtime inline static function getNotePosition(atIndex:Int64):Float {
+		_getNoteFields3(atIndex); // fills the shared pos/dur slots
+		return _getNoteFieldsPos();
+	}
+	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
+	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	/**
+	 * Adds a note from its raw fields — the editor-facing API.
+	 *   position: seconds (float64 — the exact double is stored on the note)
+	 *   duration: seconds (float64; 0 = tap note; negatives clamp to 0)
+	 *   index:    column index within the strumline (full 32-bit field)
+	 *   type:     notetype — a pure skin/behavior id (NoteSystem.typeToHandle);
+	 *             it does NOT decide where the note draws (24-bit field)
+	 *   lane:     strumline id STORED ON the note (full 8-bit field) —
+	 *             the note draws/judges on this strumline; placement
+	 *             passes the hovered strumline, the transpiler the source
+	 *             chart's side
+	 * The C++ side locates the note's 0.5-second shard and its sorted slot
+	 * from the position. Returns the new note's global chart index — pass
+	 * it to removeNote() later.
+	 */
+	@:native("addNote") static function addNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	/** Removes the note with the given global chart index. */
+	@:native("removeNote") static function removeNote(atIndex:Int64):Void;
+	/** Writes the live sharded store back out as a .fvc snapshot. */
+	@:native("saveChart") static function saveChart():Bool;
+	@:native("getLength") static function getLength():Int64;
+	@:native("destroyChart") static function destroyChart():Void;
+	@:native("getJudgement") static function getJudgement(globalIndex:Int64):Bool;
+	@:native("setJudgement") static function setJudgement(globalIndex:Int64, value:Bool):Void;
+	@:native("getHitFlag") static function getHitFlag(globalIndex:Int64):Bool;
+	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
+	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
+
+	// === Judgement state (per-shard, in-RAM, flat) ===
+	// Every chart shard owns its own flat judgement bit array inside the
+	// chart file's C++ side: allocated freshly zeroed when the shard
+	// opens, kept index-aligned across note inserts/removes, and destroyed
+	// when the shard closes — a shard that leaves the LRU window and comes
+	// back is automatically un-judged, so no manual index zero-out is ever
+	// needed for that. getJudgement/setJudgement above read/write those
+	// per-note bits; clearJudgements zeroes ONLY the active shards.
+	/** Zeroes the judgement bits of the ACTIVE shards (closed shards reopen freshly zeroed). */
+	@:native("clearJudgements") static function clearJudgements():Void;
+
+	/**
+	 * `getNotesFromRange` — collects the global indexes in
+	 * [fromIndex .. toIndex] whose note belongs to (lane, index): the exact
+	 * member list of an ambient-occluded visual note (its head plus every
+	 * chart note that folds into its sprite). The results land in a
+	 * PERSISTENT memory block on the C++ side — reused across calls, grown
+	 * geometrically, never reallocated per call — that tracks its own
+	 * custom length variable; the return value is that length, and
+	 * getRangeNoteAt() reads entries back with zero allocation.
+	 *   strumlineCount: strumline count used to clamp each note's stored
+	 *                   lane (same rule as NoteSystem.clampLane)
+	 *   lane:           the strumline the visual note is on
+	 *   index:          the column (receptor index) of the visual note
+	 */
+	@:native("getNotesFromRange") static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int64;
+	/** Reads entry `at` of the persistent block filled by the last getNotesFromRange call (-1 when out of range). */
+	@:native("getRangeNoteAt") static function getRangeNoteAt(at:Int):Int64;
+
+	// === Bulk edit API (v3.5) — stage, then commit ONE call ===
+	// The batch gestures (paste, delete-selection, undo/redo of either)
+	// stage every note/range first, then commit once: ONE lock, ONE FFI
+	// crossing instead of one per note. The per-note fields and units are
+	// exactly addNote()'s; the removal ranges are inclusive global id
+	// ranges, normalized (sorted, touching/overlapping merged, clamped) on
+	// the C++ side so no id can ever be removed twice.
+	/**
+	 * Stage one note to add (fields exactly as addNote's). The staging
+	 * buffers live on the C++ side — no Haxe-side accumulation.
+	 */
+	@:native("stageNote") static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void;
+	/**
+	 * Commits every staged note as ONE bulk insert, ascending by position
+	 * (ties keep staging order). Returns the number added and fills the
+	 * ADDED-RANGE BLOCK on the C++ side: the exact final global indexes
+	 * of the newly added notes as inclusive coalesced [lo..hi] ranges —
+	 * read with getAddedRangeCount/Lo/Hi. THE key point for undo: a
+	 * per-note add() id goes stale the moment a later add lands at or
+	 * below it; addNotes' group ranges are FINAL by construction (a
+	 * group of m ties around the first member's id r occupies exactly
+	 * [r .. r+m-1], later groups land strictly above it), so they are the
+	 * 100%-correct removal input for undoing the paste.
+	 */
+	@:native("addNotes") static function addNotes():Int64;
+	/**
+	 * Stage one inclusive [lo..hi] global id range to remove. Overlapping/
+	 * touching staged ranges are merged at commit — an id staged twice is
+	 * removed once.
+	 */
+	@:native("stageRemovalRange") static function stageRemovalRange(lo:Int64, hi:Int64):Void;
+	/**
+	 * Commits every staged range as ONE bulk removal, highest id first so
+	 * lower ids stay valid while the higher ones disappear. Returns the
+	 * number of notes removed. THE undo-of-paste path: pass the paste's
+	 * recorded added-ranges — removing exactly those indexes removes
+	 * every note the paste added and nothing else.
+	 */
+	@:native("removeNotesFromRangeArray") static function removeNotesFromRangeArray():Int64;
+	/** Drops everything staged (an aborted gesture — selection changed mid-stage, etc.). */
+	@:native("clearStaged") static function clearStaged():Void;
+	// === Mirror API (v3.7) — in-place column flip, undo = same call again ===
+	/**
+		Stage one inclusive [lo..hi] global id range to mirror (the
+		selection's id ranges). Ranges are NOT normalized at commit — the
+		flip is an involution per note, so an id staged twice lands back
+		on its original column.
+	**/
+	@:native("stageMirrorRange") static function stageMirrorRange(lo:Int64, hi:Int64):Void;
+	/**
+		Commits every staged mirror range as ONE locked pass: every
+		note's column index becomes indexLo + indexHi - index (the
+		mirror axis pair read off the SELECTION's column bounds). In
+		place — no note is added or removed, ids never move (the store
+		orders by position only) — so the selection survives untouched
+		and UNDO/REDO replay exactly this call on the same ranges:
+		"mirror the notes back", no remove-and-readd. Returns the number
+		of notes flipped.
+	**/
+	@:native("mirrorNotesFromSelectionRanges") static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int64;
+	// === Shift API (v3.8) — in-place column/lane move (Alt+arrows) ===
+	/**
+		Stage one inclusive [lo..hi] global id range to shift (the
+		selection's id ranges). Ranges are NOT normalized at commit —
+		the shift is a pure field rewrite per note.
+	**/
+	@:native("stageShiftRange") static function stageShiftRange(lo:Int64, hi:Int64):Void;
+	/**
+		Commits every staged shift range as ONE locked pass: every
+		note's column becomes wrapMod(column + dIndex, mania) and its
+		lane wrapMod(lane + dLane, strumlineCount) — the exact landing
+		discipline of the paste. In place — ids never move — so the
+		selection survives untouched and UNDO/REDO replay the inverse
+		delta on the same ranges. Returns the number of notes shifted.
+	**/
+	@:native("shiftNotesFromSelectionRanges") static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int64;
+	/** Number of ranges in the persistent added-range block filled by the last addNotes call. */
+	@:native("getAddedRangeCount") static function getAddedRangeCount():Int;
+	/** Range `at`'s inclusive lower id (or -1 when out of range). */
+	@:native("getAddedRangeLo") static function getAddedRangeLo(at:Int):Int64;
+	/** Range `at`'s inclusive upper id (or -1 when out of range). */
+	@:native("getAddedRangeHi") static function getAddedRangeHi(at:Int):Int64;
+
+	// === Native editor clipboard (v4.4) ===
+	// The clipboard lives in the core as a compact array of relative note
+	// fields. copy and paste are ONE FFI crossing each; no per-note Haxe
+	// object is ever built (a select-all copy on the 2.35M chart used to
+	// allocate 2.35M EditNoteData objects).
+	/** Stage one inclusive [lo..hi] global id range to copy. */
+	@:native("stageClipboardRange") static function stageClipboardRange(lo:Int64, hi:Int64):Void;
+	/** Consume the staged ranges into the clipboard (positions rebased to the earliest note). Returns the number copied. */
+	@:native("clipboardCopy") static function clipboardCopy():Int64;
+	/** Add the clipboard at anchorPos (seconds), wrapping index/lane from the anchor slot; occupied slots are skipped. Fills the added-range block. */
+	@:native("clipboardPaste") static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int64;
+	@:native("clipboardCount") static function clipboardCount():Int64;
+	@:native("clipboardHas") static function clipboardHas():Bool;
+	@:native("clipboardClear") static function clipboardClear():Void;
+
+	// === Native removal undo snapshot (v4.5) ===
+	// The delete/cut undo record lives in the core: capture reads the
+	// currently staged removal ranges into a compact native array (the
+	// staged ranges stay staged — the removal commit consumes them),
+	// replay re-adds them with ONE addNotes commit, and the Haxe command
+	// keeps only the returned int id. A select-all delete therefore
+	// allocates ONE native snapshot instead of millions of Haxe objects.
+	/** Snapshot the currently staged removal ranges. Returns the id, or -1 when empty. */
+	@:native("captureRemovalSnapshot") static function captureRemovalSnapshot():Int;
+	/** Re-add a snapshot at its absolute positions. Returns the count; fills the added-range block. */
+	@:native("replayRemovalSnapshot") static function replayRemovalSnapshot(id:Int):Int64;
+	/** Free a snapshot (its command left the undo/redo history). */
+	@:native("dropRemovalSnapshot") static function dropRemovalSnapshot(id:Int):Void;
+
+	// === Native slot queries (v4.4) ===
+	/** Exact (index, lane, position); strumlineCount clamps stored lanes like the engine (<= 0 = raw lane). */
+	@:native("editorFindNoteAt") static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):Int64;
+	/** Exact (index, lane, position) with the RAW stored lane (paste occupancy). */
+	@:native("editorFindNoteAtSlot") static function findNoteAtSlot(index:Int, lane:Int, position:Float):Int64;
+	/** Nearest (index, lane) inside position +/- tolerance. */
+	@:native("editorFindNoteNear") static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
+	/** Every (index, lane) inside the tolerance window, ascending in the persistent range block. */
+	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
+
+	// === Position bound queries (v4.6) ===
+	/**
+	 * First global id whose note position is >= `position` (seconds), or
+	 * getLength() when no note qualifies. Segment directed: at most ONE
+	 * segment decodes, instead of one per global binary-search probe.
+	 */
+	@:native("lowerBoundPos") static function lowerBoundPos(position:Float):Int64;
+	/** First global id whose note position is > `position` (seconds), or getLength(). */
+	@:native("upperBoundPos") static function upperBoundPos(position:Float):Int64;
+}
+#elseif hl
+class File {
+	@:hlNative("chart_file", "remap")
+	public static function remap(newLength:Int64):Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "loadChart")
+	public static function loadChart(inFile:String):Void {}
+
+	@:hlNative("chart_file", "getNote_pos")
+	public static function getNote_pos(atIndex:hl.I64):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "getNote_dur")
+	public static function getNote_dur(atIndex:hl.I64):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "getNote_kind")
+	public static function getNote_kind(atIndex:hl.I64):hl.I64 {
+		return 0;
+	}
+
+	//BOTTLENECK: low per-call heap allocation of MetaNoteImpl in the note-read path; GC churn if called per-frame in note loops | FIX: return the packed Int64 and decode in the caller, or fill a reusable scratch MetaNote via out-param
+	@:runtime inline public static function getNote(atIndex:Int64):MetaNote {
+		final kind = getNoteFields3(atIndex);
+		return new MetaNote.MetaNoteImpl(getNoteFieldsPos(), getNoteFieldsDur(), kind);
+	}
+
+	/** Refills one flat MetaNoteCmd in place (the spawner's feed record). */
+	public static function readCmd(atIndex:hl.I64, out:MetaNoteCmd):Void {
+		// The index read MUST run first: it is what fills the shared pos/dur
+		// slots. Reading them as call arguments left the order up to the
+		// compiler, and a left-to-right build handed the cmd the PREVIOUS
+		// note's position and duration (the hl target already does it this
+		// way).
+		final kind = getNoteFields3(atIndex);
+		out.setFields(getNoteFieldsPos(), getNoteFieldsDur(), kind);
+	}
+
+	/** Position-only read for search/scan probes — no MetaNote allocation. */
+	public static function getNotePosition(atIndex:hl.I64):Float {
+		getNoteFields3(atIndex);
+		return getNoteFieldsPos();
+	}
+
+	@:hlNative("chart_file", "getNoteFields3")
+	public static function getNoteFields3(atIndex:hl.I64):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getNoteFieldsPos")
+	public static function getNoteFieldsPos():Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "getNoteFieldsDur")
+	public static function getNoteFieldsDur():Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "insertNote")
+	public static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void {}
+
+	@:hlNative("chart_file", "insertNoteAtId")
+	public static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {
+		return 0;
+	}
+
+	/**
+	 * Adds a note from its raw fields — the editor-facing API.
+	 * See the cpp target's addNote docs for the field units.
+	 * Returns the new note's global chart index.
+	 */
+	@:hlNative("chart_file", "addNote")
+	public static function addNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {
+		return 0;
+	}
+
+	/** Removes the note with the given global chart index. */
+	@:hlNative("chart_file", "removeNote")
+	public static function removeNote(atIndex:hl.I64):Void {}
+
+	/** Writes the live sharded store back out as a .fvc snapshot. */
+	@:hlNative("chart_file", "saveChart")
+	public static function saveChart():Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "getLength")
+	public static function getLength():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "destroyChart")
+	public static function destroyChart():Void {}
+
+	@:hlNative("chart_file", "getJudgement")
+	public static function getJudgement(globalIndex:hl.I64):Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "setJudgement")
+	public static function setJudgement(globalIndex:hl.I64, value:Bool):Void {}
+
+	@:hlNative("chart_file", "getHitFlag")
+	public static function getHitFlag(globalIndex:hl.I64):Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "setHitFlag")
+	public static function setHitFlag(globalIndex:hl.I64, value:Bool):Void {}
+
+	@:hlNative("chart_file", "setEditorMode")
+	public static function setEditorMode(value:Bool):Void {};
+
+	// === Judgement state (per-shard, in-RAM, flat) +
+	// getNotesFromRange (persistent block, custom length).
+	// See the cpp target's docs for the semantics. ===
+
+	@:hlNative("chart_file", "clearJudgements")
+	public static function clearJudgements():Void {}
+
+	@:hlNative("chart_file", "getNotesFromRange")
+	public static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getRangeNoteAt")
+	public static function getRangeNoteAt(at:Int):hl.I64 {
+		return -1;
+	}
+
+	// === Bulk edit API (v3.5) — stage, then commit ONE call ===
+	// See the cpp target's docs for the full contract, including the
+	// exact-index guarantee of addNotes (its added-range block is the
+	// 100%-correct removal input for undoing a paste). ===
+
+	@:hlNative("chart_file", "stageNote")
+	public static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void {}
+
+	@:hlNative("chart_file", "addNotes")
+	public static function addNotes():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "stageRemovalRange")
+	public static function stageRemovalRange(lo:hl.I64, hi:hl.I64):Void {}
+
+	@:hlNative("chart_file", "removeNotesFromRangeArray")
+	public static function removeNotesFromRangeArray():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clearStaged")
+	public static function clearStaged():Void {}
+
+	// === Mirror API (v3.7) — see the cpp target's docs for the contract ===
+
+	@:hlNative("chart_file", "stageMirrorRange")
+	public static function stageMirrorRange(lo:hl.I64, hi:hl.I64):Void {}
+
+	@:hlNative("chart_file", "mirrorNotesFromSelectionRanges")
+	public static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):hl.I64 {
+		return 0;
+	}
+
+	// === Shift API (v3.8) — see the cpp target's docs for the contract ===
+
+	@:hlNative("chart_file", "stageShiftRange")
+	public static function stageShiftRange(lo:hl.I64, hi:hl.I64):Void {}
+
+	@:hlNative("chart_file", "shiftNotesFromSelectionRanges")
+	public static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getAddedRangeCount")
+	public static function getAddedRangeCount():Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "getAddedRangeLo")
+	public static function getAddedRangeLo(at:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "getAddedRangeHi")
+	public static function getAddedRangeHi(at:Int):hl.I64 {
+		return -1;
+	}
+
+	// === Native editor clipboard (v4.4) ===
+
+	@:hlNative("chart_file", "stageClipboardRange")
+	public static function stageClipboardRange(lo:hl.I64, hi:hl.I64):Void {}
+
+	@:hlNative("chart_file", "clipboardCopy")
+	public static function clipboardCopy():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardPaste")
+	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardCount")
+	public static function clipboardCount():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "clipboardHas")
+	public static function clipboardHas():Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "clipboardClear")
+	public static function clipboardClear():Void {}
+
+	// === Native removal undo snapshot (v4.5) ===
+
+	@:hlNative("chart_file", "captureRemovalSnapshot")
+	public static function captureRemovalSnapshot():Int {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "replayRemovalSnapshot")
+	public static function replayRemovalSnapshot(id:Int):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "dropRemovalSnapshot")
+	public static function dropRemovalSnapshot(id:Int):Void {}
+
+	// === Native slot queries (v4.4) ===
+
+	@:hlNative("chart_file", "editorFindNoteAt")
+	public static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNoteAtSlot")
+	public static function findNoteAtSlot(index:Int, lane:Int, position:Float):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNoteNear")
+	public static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorFindNotesNear")
+	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
+		return 0;
+	}
+
+	// === Position bound queries (v4.6) ===
+
+	@:hlNative("chart_file", "lowerBoundPos")
+	public static function lowerBoundPos(position:Float):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "upperBoundPos")
+	public static function upperBoundPos(position:Float):hl.I64 {
+		return 0;
+	}
+}
+#end

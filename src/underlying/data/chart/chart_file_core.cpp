@@ -2066,8 +2066,25 @@ static std::vector<uint8_t> chart_encode_shard_image(const std::vector<ChartNote
 // written by an older build.
 static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
 	if (!data || size < 4) return false;
-	if (std::memcmp(data, "FVC6", 4) == 0)
-		return fvc6::decodeFile(data, size, out);
+	if (std::memcmp(data, "FVC6", 4) == 0) {
+		struct CollectCtx { std::vector<ChartNote>* out; };
+		auto visit = [](const fvc6::Note* notes, size_t count, uint32_t, void* user) -> bool {
+			CollectCtx* c = (CollectCtx*)user;
+			c->out->insert(c->out->end(), notes, notes + count);
+			return true;
+		};
+		fvc6::ParsedFile pf;
+		if (!fvc6::parseFile(data, size, pf)) {
+			out.clear();
+			return false;
+		}
+		out.clear();
+		out.reserve((size_t)pf.hdr.noteCount);
+		CollectCtx ctx{ &out };
+		if (fvc6::decodeFileStream(data, size, visit, &ctx)) return true;
+		out.clear();
+		return false;
+	}
 	if (std::memcmp(data, "F6S6", 4) == 0 || std::memcmp(data, "F6S5", 4) == 0
 			|| std::memcmp(data, "F6S4", 4) == 0 || std::memcmp(data, "F6S3", 4) == 0)
 		return fvc6::decodeShard(data, size, out);
@@ -2249,6 +2266,10 @@ private:
 		mutable std::vector<size_t> prefix;   // prefix[i] = notes in leaves[0..i)
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
+		// In-flight leaf for push/pull bulk loading (one leaf, not a flat copy).
+		Leaf qbLeaf;
+		size_t qbTotal = 0;
+		size_t qbTaken = 0;
 
 		// Per-shard constant fields (bit0 idx, bit1 type, bit2 lane, bit3 dur).
 		uint8_t constMask = 0;
@@ -2449,6 +2470,10 @@ private:
 			prefixDirty = true;
 			liveCount = 0;
 			constMask = 0;
+			leafClear(qbLeaf);
+			qbLeaf = Leaf();
+			qbTotal = 0;
+			qbTaken = 0;
 		}
 
 		size_t live() const { return liveCount; }
@@ -2501,61 +2526,89 @@ private:
 			hlqtRebuildPrefix();
 		}
 
-		// v6 LEAF-DIRECT: build the same compact leaves from a PULL
-		// source (the FVC5 decoder) without ever materializing a flat
-		// vector<ChartNote>. Constancy uses the editor path's own
-		// materialize-on-break rule (breakConstants -> materializeField):
-		// a field that breaks mid-stream gets the old constant filled
-		// into every already-built leaf, so the arrays stay exact. Peak
-		// RAM = final leaves + ONE in-flight leaf (~400 KB at the 16,384
-		// leaf cap), never a full flat decode (5.8 MB per 240K segment).
-		template <typename PullFn>
-		bool quadLoadPull(size_t n, PullFn&& pull) {
+		// v6 LEAF-DIRECT: build compact leaves from a PUSH or PULL source
+		// without ever materializing a flat vector<ChartNote>. Constancy
+		// uses the editor path's own materialize-on-break rule: a field
+		// that breaks mid-stream gets the old constant filled into every
+		// already-built leaf. Peak RAM = final leaves + ONE in-flight leaf
+		// (~400 KB at the 16,384 leaf cap).
+		void quadLoadStart(size_t n) {
 			hlqtInit();
-			if (n == 0) return true;
-			liveCount = n;
-			ChartNote first;
-			if (!pull(first)) { liveCount = 0; return false; }
-			// start fully constant with the first note's values (same rule
-			// as computeConstants / the 1-note insert path)
-			constMask = 0x0F;
-			constIdx = first.idx; constType = chart_typeOf(first);
-			constLane = chart_laneOf(first); constDur = first.dur;
-			Leaf lf;
-			leafReserve(lf, std::min<size_t>(HLQT_LEAF_CAP, n));
-			leafPush(lf, first);
-			auto brokeBit = [&](uint8_t bit) {
-				// flush the in-flight leaf so materializeField sees every
-				// note pushed so far; those notes carried the old constant
-				if (leafCount(lf) > 0) {
-					leaves.push_back(std::move(lf));
-					lf = Leaf();
+			qbTotal = n;
+			qbTaken = 0;
+			if (n > 0) liveCount = n;
+		}
+
+		bool quadLoadPush(const ChartNote& cn) {
+			if (qbTaken >= qbTotal) return false;
+			if (qbTaken == 0) {
+				// Start fully constant with the first note's values (same rule
+				// as computeConstants / the 1-note insert path).
+				constMask = 0x0F;
+				constIdx = cn.idx;
+				constType = chart_typeOf(cn);
+				constLane = chart_laneOf(cn);
+				constDur = cn.dur;
+				leafReserve(qbLeaf, std::min<size_t>(HLQT_LEAF_CAP, qbTotal));
+				leafPush(qbLeaf, cn);
+				++qbTaken;
+				return true;
+			}
+			uint8_t broken = 0;
+			if (idxConst() && cn.idx != constIdx) broken |= 1u;
+			if (typeConst() && chart_typeOf(cn) != constType) broken |= 2u;
+			if (laneConst() && chart_laneOf(cn) != constLane) broken |= 4u;
+			if (durConst() && fvc5_dbits(cn.dur) != fvc5_dbits(constDur)) broken |= 8u;
+			while (broken) {
+				const uint8_t bit = (uint8_t)(broken & (uint8_t)(~broken + 1u));
+				if (leafCount(qbLeaf) > 0) {
+					leaves.push_back(std::move(qbLeaf));
+					qbLeaf = Leaf();
 				}
 				materializeField(bit);
-			};
-			for (size_t taken = 1; taken < n; ++taken) {
-				ChartNote cn;
-				if (!pull(cn)) { liveCount = taken; hlqtRebuildPrefix(); return false; }
-				uint8_t broken = 0;
-				if (idxConst() && cn.idx != constIdx) broken |= 1u;
-				if (typeConst() && chart_typeOf(cn) != constType) broken |= 2u;
-				if (laneConst() && chart_laneOf(cn) != constLane) broken |= 4u;
-				if (durConst() && fvc5_dbits(cn.dur) != fvc5_dbits(constDur)) broken |= 8u;
-				while (broken) {
-					const uint8_t bit = (uint8_t)(broken & (uint8_t)(~broken + 1u));
-					brokeBit(bit);
-					broken &= (uint8_t)~bit;
-				}
-				leafPush(lf, cn);
-				if (leafCount(lf) >= HLQT_LEAF_CAP) {
-					leaves.push_back(std::move(lf));
-					lf = Leaf();
-					if (taken + 1 < n) leafReserve(lf, std::min<size_t>(HLQT_LEAF_CAP, n - taken - 1));
-				}
+				broken &= (uint8_t)~bit;
 			}
-			if (leafCount(lf) > 0) leaves.push_back(std::move(lf));
+			if (leafCount(qbLeaf) == 0)
+				leafReserve(qbLeaf, std::min<size_t>(HLQT_LEAF_CAP, qbTotal - qbTaken));
+			leafPush(qbLeaf, cn);
+			++qbTaken;
+			if (leafCount(qbLeaf) >= HLQT_LEAF_CAP && qbTaken < qbTotal) {
+				leaves.push_back(std::move(qbLeaf));
+				qbLeaf = Leaf();
+			}
+			return true;
+		}
+
+		bool quadLoadFinish() {
+			if (qbTaken != qbTotal) return false;
+			if (leafCount(qbLeaf) > 0) leaves.push_back(std::move(qbLeaf));
+			qbLeaf = Leaf();
+			qbTotal = 0;
+			qbTaken = 0;
 			hlqtRebuildPrefix();
 			return true;
+		}
+
+		void quadLoadAbort() {
+			leafClear(qbLeaf);
+			qbLeaf = Leaf();
+			qbTotal = 0;
+			qbTaken = 0;
+			liveCount = 0;
+		}
+
+		template <typename PullFn>
+		bool quadLoadPull(size_t n, PullFn&& pull) {
+			quadLoadStart(n);
+			if (n == 0) return true;
+			for (size_t taken = 0; taken < n; ++taken) {
+				ChartNote cn;
+				if (!pull(cn) || !quadLoadPush(cn)) {
+					quadLoadAbort();
+					return false;
+				}
+			}
+			return quadLoadFinish();
 		}
 
 		// Contiguous ascending export (encode / save / close).
@@ -2779,6 +2832,7 @@ private:
 	// True while units still map 1:1 to the loaded FVC6 shard order, so the
 	// file's 1 s seek table can route position queries in O(1).
 	bool fileSeekValid = false;
+	fvc6::DecodeScratch decodeScratch;   // reused fused-decode id buffers
 	size_t warmCount = 0;
 	std::vector<size_t> warmLru;
 
@@ -2850,6 +2904,120 @@ private:
 			&& notes.size() == u.noteCount;
 	}
 
+	// Decode a unit straight into its compact leaf arrays. Loaded FVC6 shards
+	// in the fused profile use the pull decoder with no flat Note buffer.
+	// Owned FVC6 shard images stream through decodeFileStream into the same
+	// leaf builder. Other images keep the vector fallback.
+	bool decodeUnitLeaves(size_t ui) {
+		Unit& u = units[ui];
+		if (u.fromFile && haveFile6) {
+			if (u.segIndex >= fileParsed6.hdr.shardCount
+					|| u.segIndex >= fileParsed6.dirOwned.size()) return false;
+			const fvc6::DirEntry& d = fileParsed6.dir[u.segIndex];
+			if (d.noteCount == 0 || (uint64_t)d.noteCount != u.noteCount) return false;
+			fvc6::ParsedFileShardRecord rec;
+			if (!fvc6::fileShardRecordFromDir(fileParsed6, fileBytes.data(), u.segIndex, rec))
+				return false;
+			fvc6::FusedShardDecoder fused;
+			const int fs = fvc6::initFusedFileShard(rec, fvc6::doubleOf(d.firstPosBits),
+				fused, &decodeScratch);
+			if (fs < 0) return false;
+			if (fs > 0) {
+				u.quadLoadStart((size_t)u.noteCount);
+				fvc6::Note n;
+				while (fused.next(n)) {
+					if (!u.quadLoadPush(n)) { u.freeBlock(); return false; }
+				}
+				if (!fused.finish() || !u.quadLoadFinish()) { u.freeBlock(); return false; }
+				return true;
+			}
+		}
+		if (!u.fromFile && !u.image.empty() && u.image.size() >= 4
+				&& std::memcmp(u.image.data(), "FVC6", 4) == 0) {
+			if (u.noteCount > (uint64_t)SIZE_MAX) return false;
+			struct StreamCtx { Unit* unit; uint64_t expected; uint64_t got; bool ok; };
+			StreamCtx ctx{ &u, u.noteCount, 0, true };
+			auto visit = [](const fvc6::Note* notes, size_t count, uint32_t, void* user) -> bool {
+				StreamCtx* c = (StreamCtx*)user;
+				if (!c->ok || c->got > c->expected || count > c->expected - c->got) {
+					c->ok = false;
+					return false;
+				}
+				for (size_t i = 0; i < count; ++i) {
+					if (!c->unit->quadLoadPush(notes[i])) { c->ok = false; return false; }
+				}
+				c->got += count;
+				return true;
+			};
+			u.quadLoadStart((size_t)u.noteCount);
+			const bool ok = fvc6::decodeFileStream(u.image.data(), u.image.size(), visit, &ctx);
+			if (!ok || !ctx.ok || ctx.got != u.noteCount || !u.quadLoadFinish()) {
+				u.freeBlock();
+				return false;
+			}
+			return true;
+		}
+		std::vector<ChartNote> notes;
+		if (!decodeUnitImage(ui, notes)) return false;
+		if (notes.size() != u.noteCount) return false;
+		u.quadLoadSorted(notes.data(), notes.size());
+		return true;
+	}
+
+	// Streaming prewarm for a loaded FVC6 file that fits inside the warm
+	// note budget: decode the whole file once through decodeFileStream and
+	// build compact leaves directly, then keep the cold file bytes for LRU
+	// re-decode. Larger files stay cold-lazy (the fused pull decoder then
+	// loads each shard straight into leaves on first read).
+	void prewarmLoadedFvc6() {
+		if (!haveFile6 || totalNotes <= 0
+				|| totalNotes > (int64_t)OPEN_NOTE_BUDGET
+				|| units.size() != fileParsed6.hdr.shardCount) return;
+		struct Ctx { ShardedNoteStore* store; bool ok; };
+		Ctx ctx{ this, true };
+		auto visit = [](const fvc6::Note* notes, size_t count, uint32_t shardIndex,
+				void* user) -> bool {
+			Ctx* c = (Ctx*)user;
+			if (!c->ok || count == 0 || shardIndex >= c->store->units.size()) {
+				c->ok = false;
+				return false;
+			}
+			Unit& u = c->store->units[shardIndex];
+			if (!u.fromFile || u.segIndex != shardIndex || u.noteCount != (uint64_t)count
+					|| u.warm) {
+				c->ok = false;
+				return false;
+			}
+			u.quadLoadStart(count);
+			for (size_t i = 0; i < count; ++i) {
+				if (!u.quadLoadPush(notes[i])) { u.freeBlock(); c->ok = false; return false; }
+			}
+			if (!u.quadLoadFinish()) { u.freeBlock(); c->ok = false; return false; }
+			u.warm = true;
+			return true;
+		};
+		const bool ok = fvc6::decodeFileStream(fileBytes.data(), fileBytes.size(), visit, &ctx);
+		if (!ok || !ctx.ok || units.empty()) {
+			for (Unit& u : units) { u.freeBlock(); u.warm = false; }
+			warmCount = 0;
+			warmLru.clear();
+			return;
+		}
+		warmCount = 0;
+		warmLru.clear();
+		warmLru.reserve(units.size());
+		for (size_t ui = units.size(); ui-- > 0;) {
+			if (!units[ui].warm) {
+				for (Unit& u : units) { u.freeBlock(); u.warm = false; }
+				warmCount = 0;
+				warmLru.clear();
+				return;
+			}
+			warmLru.push_back(ui);
+			++warmCount;
+		}
+	}
+
 	// CLOSED units materialize their flat decode cache here; OPEN units
 	// read the tree directly (getNoteFields) and are never warm. Returns
 	// nullptr only on a corrupt image (caller falls back).
@@ -2875,12 +3043,9 @@ private:
 			warmTouch(ui);
 			return true;
 		}
-		// FVC6 shard (loaded file or post-edit close form): decode, then
-		// load leaves.
-		std::vector<ChartNote> notes;
-		if (!decodeUnitImage(ui, notes)) return false;
-		u.quadLoadSorted(notes.data(), notes.size());
-		std::vector<ChartNote>().swap(notes);
+		// FVC6 shard (loaded file or post-edit close form): decode straight
+		// into compact leaves, with no flat note vector.
+		if (!decodeUnitLeaves(ui)) { u.freeBlock(); return false; }
 		u.warm = true;
 		++warmCount;
 		warmTouch(ui);
@@ -2996,16 +3161,14 @@ private:
 			// file — decoded through the file context). Validation
 			// (payload bounds, hash, exact consumption) still refuses
 			// a corrupt image.
-			std::vector<ChartNote> notes;
 			bool ok = false;
 			if (u.imageIsFvc5 && haveFile) {
 				ok = fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)
 					&& u.live() == u.noteCount;
 			}
 			else {
-				ok = decodeUnitImage(ui, notes);
+				ok = decodeUnitLeaves(ui);
 			}
-			if (ok && !notes.empty()) ok = (u.quadLoadSorted(notes.data(), notes.size()), true);
 			if (!ok) {
 				u.freeBlock();
 				std::vector<uint8_t>().swap(u.image);
@@ -3277,6 +3440,7 @@ public:
 		std::vector<uint8_t>().swap(fileBytes);
 		fileParsed = Fvc5Parsed();
 		fileParsed6 = fvc6::ParsedFile();
+		decodeScratch = fvc6::DecodeScratch();
 		modifiedBits = BitArray();
 	}
 
@@ -3684,15 +3848,19 @@ public:
 	// compressed time shard in the loaded file. The parsed view is rebuilt
 	// over OUR buffer (the caller's P views the buffer being moved).
 	void adoptColdFvc6(std::vector<uint8_t>&& bytes, fvc6::ParsedFile& P, std::vector<Segment>&& segs) {
-		(void)P;
 		adoptSegments(std::move(segs));
 		fileBytes = std::move(bytes);
-		fvc6::ParsedFile fresh;
-		if (!fvc6::parseFile(fileBytes.data(), fileBytes.size(), fresh)) {
+		// ParsedFile holds its own owned directory vectors (no pointers into
+		// the file bytes), so the parsed view moves with the buffer without
+		// a second full-file parse.
+		fileParsed6 = std::move(P);
+		fileParsed6.dir = fileParsed6.dirOwned.empty() ? nullptr : fileParsed6.dirOwned.data();
+		if (!fileParsed6.ok || fileParsed6.dirOwned.size() != fileParsed6.hdr.shardCount
+				|| fileParsed6.offsets.size() != fileParsed6.hdr.shardCount) {
 			haveFile6 = false;
+			fileParsed6 = fvc6::ParsedFile();
 			return;
 		}
-		fileParsed6 = std::move(fresh);
 		haveFile6 = true;
 		fileSeekValid = !fileParsed6.seekOffsets.empty()
 			&& fileParsed6.hdr.shardCount == units.size();
@@ -3701,6 +3869,7 @@ public:
 			if (!u.fromFile || u.segIndex >= fileParsed6.hdr.shardCount) continue;
 			u.startKey = chart_keyOfPos(fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits));
 		}
+		prewarmLoadedFvc6();
 	}
 
 	bool writeTo(const char* path) {
