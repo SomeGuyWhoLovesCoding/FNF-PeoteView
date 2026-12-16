@@ -3269,6 +3269,163 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	return true;
 }
 
+// ============================================================
+// Fused one-pass file shard decode (v9 dense-chart profile)
+//
+// The dense profile is:
+//   - constant-tick positions: 0x83 header, one note per row, one gap
+//   - 0x60 duration RLE plane
+//   - implicit-palette LZP index and lane planes (ids 0..count-1)
+//   - constant type (kind high 24 bits)
+// The compact index/lane ids decode into byte arrays, duration runs are
+// streamed, and each 24-byte Note is written exactly once. dst does not
+// need to be zero-initialized.
+// ============================================================
+
+// Decode an implicit-palette (palMode 0) LZP plane into compact palette id
+// bytes. The validation matches the LZP branch of decodePlaneInto().
+static inline bool decodeLzpImplicitIds(const uint8_t* data, size_t bytes, size_t n,
+										uint8_t* ids) {
+	if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+	const uint8_t* p = data + 1;
+	const uint8_t* const end = data + bytes;
+	const uint8_t meta = *p++;
+	const uint32_t palMode = (uint32_t)(meta >> 6);
+	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+	if (palMode != 0 || count < 2 || count > 64) return false;
+	uint64_t lagv = 0, misv = 0;
+	if (!getVar(p, end, lagv) || !getVar(p, end, misv)) return false;
+	if (lagv < 1 || lagv > 64 || lagv > (uint64_t)n) return false;
+	if (misv > (uint64_t)n - lagv) return false;
+	const size_t lag = (size_t)lagv;
+	const size_t misCount = (size_t)misv;
+	const int pbits = ceilLog2(count);
+	BitReader r(p, (size_t)(end - p));
+	uint8_t window[64] = {};
+	for (size_t i = 0; i < lag; ++i) {
+		const uint32_t id = r.get(pbits);
+		if (!r.ok || id >= count) return false;
+		window[i] = (uint8_t)id;
+		ids[i] = (uint8_t)id;
+	}
+	size_t pos = lag;
+	size_t wi = 0;
+	for (size_t e = 0; e < misCount; ++e) {
+		const uint64_t run = r.getU();
+		if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+		for (uint64_t k = 0; k < run; ++k) {
+			ids[pos++] = window[wi];
+			if (++wi == lag) wi = 0;
+		}
+		const uint32_t id = r.get(pbits);
+		if (!r.ok || id >= count || pos >= n) return false;
+		ids[pos++] = (uint8_t)id;
+		window[wi] = (uint8_t)id;
+		if (++wi == lag) wi = 0;
+	}
+	while (pos < n) {
+		ids[pos++] = window[wi];
+		if (++wi == lag) wi = 0;
+	}
+	return r.ok && (r.bit + 7u) / 8u == (uint64_t)(end - p);
+}
+
+static inline bool isImplicitLzpPlane(const uint8_t* data, size_t bytes) {
+	if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+	const uint8_t meta = data[1];
+	const uint32_t palMode = (uint32_t)(meta >> 6);
+	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+	return palMode == 0 && count >= 2 && count <= 64;
+}
+
+// Parse the constant single-note-row tick header (0x83 BWT count mode with
+// one constant gap). Returns false if the plane uses another tick shape.
+static inline bool parseConstTickSingleRows(const uint8_t* data, size_t bytes, size_t n,
+										int64_t& firstDelta, uint64_t& gap) {
+	if (!data || bytes == 0 || n < 2) return false;
+	const uint8_t* p = data;
+	const uint8_t* const end = data + bytes;
+	int64_t fd = 0;
+	uint64_t rows = 0, cnt = 0, kc = 0, g = 0;
+	if (!getSVar(p, end, fd) || !getVar(p, end, rows) || p >= end) return false;
+	if (*p++ != 0x83u) return false;
+	if (!getVar(p, end, cnt) || cnt != 1u) return false;
+	if (!getVar(p, end, kc) || kc != 1u) return false;
+	if (!getVar(p, end, g) || g == 0 || g > (uint64_t)INT64_MAX) return false;
+	if (rows != (uint64_t)n || p != end) return false;
+	firstDelta = fd;
+	gap = g;
+	return true;
+}
+
+// Decode one file shard record with the fused one-pass profile. Returns
+// 1 when decoded, 0 when the shard is not in the profile (the caller uses
+// the general decoder), and -1 when the profile matches but data is invalid.
+static inline int decodeFileShardFused(const uint8_t* ps, size_t posBytes,
+		const uint8_t* ds, size_t durBytes, const uint8_t* is, size_t idxBytes,
+		const uint8_t* ls, size_t laneBytes, size_t n, uint32_t cType,
+		double basePos, Note* dst) {
+	if (n < 2) return 0;
+	int64_t firstDelta = 0;
+	uint64_t gap = 0;
+	if (!parseConstTickSingleRows(ps, posBytes, n, firstDelta, gap)) return 0;
+	if (!ds || durBytes < 2 || ds[0] != 0x60u) return 0;
+	const uint32_t dc = ds[1];
+	if (dc == 0 || dc > 63) return 0;
+	const uint8_t* dp = ds + 2;
+	const uint8_t* const dend = ds + durBytes;
+	if ((size_t)(dend - dp) < (size_t)dc * 8u) return 0;
+	uint64_t dictBits[63];
+	for (uint32_t k = 0; k < dc; ++k) {
+		uint64_t b = 0;
+		for (int q = 0; q < 8; ++q)
+			b |= (uint64_t)dp[(size_t)k * 8u + (size_t)q] << (8 * q);
+		dictBits[k] = b;
+	}
+	dp += (size_t)dc * 8u;
+	uint64_t runCount = 0;
+	if (!getVar(dp, dend, runCount) || runCount == 0 || runCount > (uint64_t)n) return 0;
+	if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
+	static thread_local std::vector<uint8_t> idxIds;
+	static thread_local std::vector<uint8_t> laneIds;
+	idxIds.resize(n);
+	laneIds.resize(n);
+	if (!decodeLzpImplicitIds(is, idxBytes, n, idxIds.data())) return 0;
+	if (!decodeLzpImplicitIds(ls, laneBytes, n, laneIds.data())) return 0;
+	// Profile matched. From here any data error fails the shard.
+	int64_t baseTick = 0;
+	if (!tickOfPos(basePos, baseTick)) return -1;
+	if ((firstDelta > 0 && baseTick > INT64_MAX - firstDelta)
+			|| (firstDelta < 0 && baseTick < INT64_MIN - firstDelta)) return -1;
+	int64_t tick = baseTick + firstDelta;
+	const int64_t g = (int64_t)gap;
+	const uint32_t typeKind = (cType & 0xFFFFFFu) << 8;
+	size_t at = 0;
+	for (uint64_t ri = 0; ri < runCount; ++ri) {
+		uint64_t len = 0;
+		if (!getVar(dp, dend, len) || len == 0 || len > (uint64_t)(n - at) || dp >= dend) return -1;
+		const uint8_t id = *dp++;
+		if (id >= dc) return -1;
+		const double d = doubleOf(dictBits[id]);
+		if (!std::isfinite(d) || d < 0.0) return -1;
+		for (uint64_t k = 0; k < len; ++k) {
+			Note& q = dst[at];
+			q.pos = posOfTick(tick);
+			q.dur = d;
+			q.idx = idxIds[at];
+			q.kindLo = typeKind | laneIds[at];
+			++at;
+			if (at < n) {
+				if (tick > INT64_MAX - g) return -1;
+				tick += g;
+			}
+		}
+	}
+	if (at != n || dp != dend) return -1;
+	if (std::floor(dst[0].pos) != basePos || std::floor(dst[n - 1].pos) != basePos) return -1;
+	return 1;
+}
+
 static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double basePos,
 									 const uint64_t* globalDur, size_t globalDurCount, Note* dst) {
 	const size_t n = r.noteCount;
@@ -3320,7 +3477,14 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 	const uint8_t* is = ds + m.durBytes;
 	const uint8_t* ls = is + m.idxBytes;
 	const uint8_t* ts = ls + m.laneBytes;
-	// dst is zero-initialized by the caller's vector resize.
+	if (m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && m.constMask == 0x02u) {
+		const int fused = decodeFileShardFused(ps, m.posBytes, ds, m.durBytes,
+				is, m.idxBytes, ls, m.laneBytes, n, cType, basePos, dst);
+		if (fused > 0) return true;
+		if (fused < 0) return false;
+	}
+	// The general path writes every note field itself, so dst does not
+	// need to be zero-initialized.
 	if (!decodePosInto(ps, m.posBytes, n, m.scaleExp, m.flags, basePos, dst)) return false;
 	if (m.flags & kFlagPosTick) {
 		// decodePosInto has already verified finite, sorted positions; the
@@ -3340,6 +3504,9 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 		for (size_t i = 0; i < n; ++i) dst[i].idx = cIdx;
 	} else if (!decodePlaneInto(is, m.idxBytes, n, (char*)dst, offsetof(Note, idx),
 							   sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+	if (!(laneC && typeC)) {
+		for (size_t i = 0; i < n; ++i) dst[i].kindLo = 0;
+	}
 	if (laneC && typeC) {
 		const uint32_t kind = ((cType & 0xFFFFFFu) << 8) | (cLane & 0xFFu);
 		if (durC) {
@@ -3393,6 +3560,7 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 								   std::vector<Note>& out) {
 	out.clear();
 	if (r.noteCount == 0 || r.noteCount > kMaxFileShardNotes) return false;
+	out.reserve(r.noteCount);
 	out.resize(r.noteCount);
 	return decodeFileShardBodyTo(r, basePos, globalDur, globalDurCount, out.data());
 }
@@ -3675,6 +3843,92 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	}
 	fh.bodyHash = fnv1a(out.data() + sizeof(FileHeader), (size_t)(cursor - sizeof(FileHeader)));
 	std::memcpy(out.data(), &fh, sizeof(fh));
+	return true;
+}
+
+// Build the in-memory shard record view for directory entry `index` from
+// the file bytes. Shared by tools and by streaming decode.
+static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* data,
+										  uint32_t index, ParsedFileShardRecord& rec) {
+	rec = ParsedFileShardRecord{};
+	if (!data || index >= pf.hdr.shardCount || index >= pf.dirOwned.size()
+			|| index >= pf.offsets.size()) return false;
+	const DirEntry& e = pf.dir[index];
+	const size_t n = e.noteCount;
+	if (n == 0 || n > kMaxFileShardNotes) return false;
+	const uint64_t offset = pf.offsets[index];
+	if (offset >= pf.hdr.fileBytes) return false;
+	const uint64_t bodyBytes = (e.flags & kFlagShardRaw)
+		? (uint64_t)n * sizeof(Note)
+		: (uint64_t)constMetaBytes(e.constMask) + (uint64_t)e.posBytes + e.durBytes
+			+ e.idxBytes + e.laneBytes + e.typeBytes;
+	if (bodyBytes > e.compressedBytes || bodyBytes > 0xFFFFFFFFull) return false;
+	if ((uint64_t)e.compressedBytes > pf.hdr.fileBytes - offset) return false;
+	rec.noteCount = e.noteCount;
+	rec.meta.posBytes = e.posBytes;
+	rec.meta.durBytes = e.durBytes;
+	rec.meta.idxBytes = e.idxBytes;
+	rec.meta.laneBytes = e.laneBytes;
+	rec.meta.typeBytes = e.typeBytes;
+	rec.meta.recordBytes = e.compressedBytes;
+	rec.meta.payloadHash = e.payloadHash;
+	rec.meta.scaleExp = e.scaleExp;
+	rec.meta.flags = e.flags;
+	rec.meta.constMask = e.constMask;
+	rec.bodyBytes = (uint32_t)bodyBytes;
+	rec.body = data + offset + (size_t)(e.compressedBytes - bodyBytes);
+	return true;
+}
+
+using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);
+
+// Streaming full-file decode: parse once, decode shards one at a time into
+// one reusable buffer whose size is the largest shard (not the whole file),
+// and call visit() for each shard. The note pointer is valid only during the
+// call. If visit() returns false, decoding stops and this returns false.
+// Optional outputs receive the total note and shard counts on success.
+static inline bool decodeFileStream(const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return false;
+	if (pf.hdr.shardCount == 0) {
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		return true;
+	}
+	uint64_t total = 0;
+	uint64_t maxNotes = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		if (n == 0 || n > kMaxFileShardNotes) return false;
+		if (total > pf.hdr.noteCount || n > pf.hdr.noteCount - total) return false;
+		total += n;
+		if (n > maxNotes) maxNotes = n;
+	}
+	if (total != pf.hdr.noteCount) return false;
+	if (maxNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	std::unique_ptr<Note[]> buffer;
+	try {
+		buffer.reset(new Note[(size_t)maxNotes]);
+	} catch (...) {
+		return false;
+	}
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	uint64_t done = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dir[i];
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		if (!decodeFileShardBodyTo(rec, doubleOf(e.firstPosBits), gdur,
+				pf.globalDurBits.size(), buffer.get())) return false;
+		if (!visit(buffer.get(), e.noteCount, i, user)) return false;
+		done += e.noteCount;
+	}
+	if (done != total) return false;
+	if (outNoteCount) *outNoteCount = done;
+	if (outShardCount) *outShardCount = pf.hdr.shardCount;
 	return true;
 }
 

@@ -1,12 +1,14 @@
 // Benchmark decode paths for a billion-note FVC6 spam monster.
 //
 // Usage:
-//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--decodefile|--profile|--seek N]
+//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--decodefile|--profile|--verify|--seek N]
 //
 // --meta        print parsed file and shard-plane metadata
-// --stream      decode every shard one at a time (one reusable buffer)
+// --stream      streaming full-file decode with decodeFileStream()
 // --decodefile  decode all notes into one vector with decodeFile()
-// --profile     time each plane stage and single-pass output fills on one shard
+// --profile     time each plane stage and the fused full-shard decode on one shard
+// --verify      compare decodeFileStream() output bit-for-bit against an
+//               independent reference built from the low-level decoders
 // --seek        run N random one-second seeks with decodeFileShardAtTime; the first
 //               call is a fresh-process cold seek and all calls are reported
 // Run --decodefile and --stream in separate processes to measure their memory.
@@ -16,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -79,56 +82,9 @@ static double cpuSeconds() {
 	return 0.0;
 }
 
-struct TickConstHeader {
-	int64_t firstDelta = 0;
-	uint64_t rows = 0;
-	uint64_t gap = 0;
-};
-
-static bool parseConstTickHeader(const uint8_t* ps, size_t bytes, double basePos, size_t expectNotes,
-								 TickConstHeader& out) {
-	const uint8_t* p = ps;
-	const uint8_t* const end = ps + bytes;
-	int64_t firstDelta = 0;
-	uint64_t rows = 0, constCount = 0, gapPalette = 0, gap = 0;
-	if (!fvc6::getSVar(p, end, firstDelta) || !fvc6::getVar(p, end, rows)
-			|| p >= end || *p++ != 0x83u
-			|| !fvc6::getVar(p, end, constCount) || constCount != 1
-			|| !fvc6::getVar(p, end, gapPalette) || gapPalette != 1
-			|| !fvc6::getVar(p, end, gap) || gap == 0
-			|| rows != expectNotes) return false;
-	int64_t baseTick = 0;
-	if (!fvc6::tickOfPos(basePos, baseTick)) return false;
-	out.firstDelta = firstDelta;
-	out.rows = rows;
-	out.gap = gap;
-	return true;
-}
-
 static bool buildRecordFromDir(const fvc6::ParsedFile& pf, const uint8_t* data, uint32_t i,
 							   fvc6::ParsedFileShardRecord& rec) {
-	const fvc6::DirEntry& e = pf.dir[i];
-	const size_t n = e.noteCount;
-	rec = fvc6::ParsedFileShardRecord{};
-	rec.noteCount = e.noteCount;
-	rec.meta.posBytes = e.posBytes;
-	rec.meta.durBytes = e.durBytes;
-	rec.meta.idxBytes = e.idxBytes;
-	rec.meta.laneBytes = e.laneBytes;
-	rec.meta.typeBytes = e.typeBytes;
-	rec.meta.recordBytes = e.compressedBytes;
-	rec.meta.payloadHash = e.payloadHash;
-	rec.meta.scaleExp = e.scaleExp;
-	rec.meta.flags = e.flags;
-	rec.meta.constMask = e.constMask;
-	const uint64_t bodyBytes = (e.flags & fvc6::kFlagShardRaw)
-		? (uint64_t)n * sizeof(Note)
-		: (uint64_t)fvc6::constMetaBytes(e.constMask) + (uint64_t)e.posBytes + e.durBytes
-			+ e.idxBytes + e.laneBytes + e.typeBytes;
-	if (bodyBytes > e.compressedBytes || bodyBytes > 0xFFFFFFFFull) return false;
-	rec.bodyBytes = (uint32_t)bodyBytes;
-	rec.body = data + pf.offsets[i] + (size_t)(e.compressedBytes - bodyBytes);
-	return true;
+	return fvc6::fileShardRecordFromDir(pf, data, i, rec);
 }
 
 static void printMeta(const fvc6::ParsedFile& pf) {
@@ -229,56 +185,55 @@ static int runDecodeFile(const uint8_t* data, size_t size) {
 	return ok ? 0 : 1;
 }
 
-static int runStream(const uint8_t* data, size_t size) {
-	Mem base = readMem();
-	const double wallStart = secondsNow();
-	const double cpuStart = cpuSeconds();
-
-	fvc6::ParsedFile pf;
-	const double parseStart = secondsNow();
-	const bool parsed = fvc6::parseFile(data, size, pf);
-	const double parseSec = secondsNow() - parseStart;
-	std::printf("parseFile: ok=%s wall=%.6f s\n", parsed ? "yes" : "no", parseSec);
-	if (!parsed) return 1;
-
-	std::vector<Note> shard;
+struct StreamCtx {
 	uint64_t totalNotes = 0;
 	uint64_t maxShardNotes = 0;
 	uint64_t check = 0;
-	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
-	bool streamOk = true;
-	std::string streamFail = "none";
-	double decodeStart = secondsNow();
-	try {
-		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			const fvc6::DirEntry& e = pf.dir[i];
-			fvc6::ParsedFileShardRecord rec;
-			if (!buildRecordFromDir(pf, data, i, rec)) { streamOk = false; streamFail = "record"; break; }
-			shard.clear();
-			shard.resize(e.noteCount);
-			if (!fvc6::decodeFileShardBodyTo(rec, fvc6::doubleOf(e.firstPosBits), gdur,
-					pf.globalDurBits.size(), shard.data())) {
-				streamOk = false; streamFail = "decode"; break;
-			}
-			totalNotes += shard.size();
-			maxShardNotes = std::max<uint64_t>(maxShardNotes, shard.size());
-			check ^= fvc6::bitsOf(shard.front().pos) ^ fvc6::bitsOf(shard.back().pos)
-				^ (uint64_t)shard[shard.size() / 2].idx;
-		}
-	} catch (const std::bad_alloc&) {
-		streamOk = false; streamFail = "std::bad_alloc";
+	uint32_t nextShard = 0;
+	bool ok = true;
+};
+
+static bool streamVisit(const Note* notes, size_t count, uint32_t shardIndex, void* user) {
+	StreamCtx& c = *(StreamCtx*)user;
+	if (shardIndex != c.nextShard || count == 0) {
+		c.ok = false;
+		return false;
 	}
-	const double decodeSec = secondsNow() - decodeStart;
+	++c.nextShard;
+	c.totalNotes += count;
+	c.maxShardNotes = std::max<uint64_t>(c.maxShardNotes, count);
+	c.check ^= fvc6::bitsOf(notes[0].pos) ^ fvc6::bitsOf(notes[count - 1].pos)
+		^ (uint64_t)notes[count / 2].idx;
+	return true;
+}
+
+static int runStream(const uint8_t* data, size_t size) {
+	Mem base = readMem();
+	StreamCtx ctx;
+	uint64_t outNotes = 0;
+	uint32_t outShards = 0;
+	const double wallStart = secondsNow();
+	const double cpuStart = cpuSeconds();
+	bool streamOk = false;
+	try {
+		streamOk = fvc6::decodeFileStream(data, size, streamVisit, &ctx, &outNotes, &outShards);
+	} catch (const std::bad_alloc&) {
+		streamOk = false;
+	} catch (...) {
+		streamOk = false;
+	}
 	const double wallSec = secondsNow() - wallStart;
 	const double cpuSec = cpuSeconds() - cpuStart;
 	Mem end = readMem();
-	std::printf("streamFull: ok=%s fail=%s notes=%llu maxShardNotes=%llu decodeWall=%.6f s "
-		"totalWall=%.6f s cpu=%.6f s notes/s=%.0f outGB/s=%.2f check=0x%016llX\n",
-		streamOk ? "yes" : "no", streamFail.c_str(), (unsigned long long)totalNotes,
-		(unsigned long long)maxShardNotes, decodeSec, wallSec, cpuSec,
-		decodeSec > 0 ? (double)totalNotes / decodeSec : 0.0,
-		decodeSec > 0 ? gb(totalNotes * sizeof(Note)) / decodeSec : 0.0,
-		(unsigned long long)check);
+	if (streamOk && (!ctx.ok || outNotes != ctx.totalNotes)) streamOk = false;
+	const uint64_t notes = ctx.totalNotes;
+	std::printf("streamFull: ok=%s api=decodeFileStream shards=%u notes=%llu outNotes=%llu "
+		"maxShardNotes=%llu wall=%.6f s cpu=%.6f s notes/s=%.0f outGB/s=%.2f check=0x%016llX\n",
+		streamOk ? "yes" : "no", outShards, (unsigned long long)notes,
+		(unsigned long long)outNotes, (unsigned long long)ctx.maxShardNotes, wallSec, cpuSec,
+		wallSec > 0 ? (double)notes / wallSec : 0.0,
+		wallSec > 0 ? gb(notes * sizeof(Note)) / wallSec : 0.0,
+		(unsigned long long)ctx.check);
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
 		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),
@@ -298,86 +253,74 @@ static int runProfile(const uint8_t* data, size_t size) {
 	const fvc6::DirEntry& e = pf.dir[si];
 	fvc6::ParsedFileShardRecord rec;
 	if (!buildRecordFromDir(pf, data, si, rec)) return 1;
-	const uint8_t* body = rec.body;
 	const size_t n = e.noteCount;
-	const uint8_t* ps = body + fvc6::constMetaBytes(e.constMask);
+	const size_t metaBytes = fvc6::constMetaBytes(e.constMask);
+	const uint8_t* body = rec.body;
+	const uint8_t* ps = body + metaBytes;
 	const uint8_t* ds = ps + e.posBytes;
-			const uint8_t* is = ds + e.durBytes;
-		const uint8_t* ls = is + e.idxBytes;
-		const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
-		const double basePos = fvc6::doubleOf(e.firstPosBits);
-		std::printf("profile shard=%u notes=%zu flags=0x%02X constMask=0x%02X scale=%d\n",
-			si, n, e.flags, e.constMask, e.scaleExp);
-		std::printf("plane modes: pos=0x%02X dur=0x%02X idx=0x%02X lane=0x%02X typeBytes=%u\n",
-			ps[0], ds[0], is[0], ls[0], e.typeBytes);
-		// Parse the constant-row/constant-gap tick header (monster fast path).
-		TickConstHeader tickHeader;
-		const bool tickConst = parseConstTickHeader(ps, e.posBytes, basePos, n, tickHeader);
-		if (tickConst) {
-			std::printf("pos header: firstDelta=%lld rows=%llu gap=%llu mode=0x83 constCount=1 gapPalette=1\n",
-				(long long)tickHeader.firstDelta, (unsigned long long)tickHeader.rows,
-				(unsigned long long)tickHeader.gap);
-		} else {
-			std::printf("pos header: not constant-row single-gap tick mode\n");
+	const uint8_t* is = ds + e.durBytes;
+	const uint8_t* ls = is + e.idxBytes;
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	const double basePos = fvc6::doubleOf(e.firstPosBits);
+	const bool fusedProfile = e.flags == (uint8_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick)
+		&& e.constMask == 0x02u;
+	std::printf("profile shard=%u notes=%zu flags=0x%02X constMask=0x%02X scale=%d fusedProfile=%s\n",
+		si, n, e.flags, e.constMask, e.scaleExp, fusedProfile ? "yes" : "no");
+	std::printf("plane modes: pos=0x%02X dur=0x%02X idx=0x%02X lane=0x%02X typeBytes=%u\n",
+		ps[0], ds[0], is[0], ls[0], e.typeBytes);
+	int64_t tickFirstDelta = 0;
+	uint64_t tickGap = 0;
+	const bool tickConst = fvc6::parseConstTickSingleRows(ps, e.posBytes, n,
+		tickFirstDelta, tickGap);
+	if (tickConst) {
+		std::printf("pos header: firstDelta=%lld rows=%zu gap=%llu mode=0x83 constCount=1 gapPalette=1\n",
+			(long long)tickFirstDelta, n, (unsigned long long)tickGap);
+	} else {
+		std::printf("pos header: not constant-row single-gap tick mode\n");
+	}
+	auto dumpRle = [](const char* name, const uint8_t* p, size_t bytes) {
+		if (bytes >= 2 && p[0] == 0x60u) {
+			const uint8_t* q = p + 2 + (size_t)p[1] * 8u;
+			const uint8_t* end = p + bytes;
+			uint64_t runs = 0;
+			if (fvc6::getVar(q, end, runs))
+				std::printf("%s RLE: dict=%u runs=%llu\n",
+					name, (unsigned)p[1], (unsigned long long)runs);
 		}
-		auto dumpRle = [](const char* name, const uint8_t* p, size_t bytes) {
-			if (bytes >= 2 && p[0] == 0x60u) {
-				const uint8_t* q = p + 2 + (size_t)p[1] * 8u;
-				const uint8_t* end = p + bytes;
-				uint64_t runs = 0;
-				if (fvc6::getVar(q, end, runs))
-					std::printf("%s RLE: dict=%u runs=%llu\n",
-						name, (unsigned)p[1], (unsigned long long)runs);
-			}
-		};
-		dumpRle("dur", ds, e.durBytes);
-		auto dumpLzp = [](const char* name, const uint8_t* p, size_t bytes) {
-			if (bytes >= 2 && p[0] == 0x10u) {
-				const uint8_t* q = p + 1;
-				const uint8_t* end = p + bytes;
-				const uint8_t meta = *q++;
-				const uint32_t palMode = meta >> 6;
-				const uint32_t count = (meta & 0x3Fu) + 1u;
-				uint64_t lag = 0, mis = 0;
-				if (palMode == 1) {
-					for (uint32_t i = 0; i < count; ++i) {
-						uint64_t v = 0;
-						fvc6::getVar(q, end, v);
-					}
-				}
-				fvc6::getVar(q, end, lag);
-				fvc6::getVar(q, end, mis);
-				std::printf("%s LZP: palMode=%u count=%u lag=%llu mismatches=%llu\n",
-					name, palMode, count, (unsigned long long)lag, (unsigned long long)mis);
-			}
-		};
-		dumpLzp("idx", is, e.idxBytes);
-		dumpLzp("lane", ls, e.laneBytes);
-		auto implicitLzpHeader = [](const uint8_t* p, size_t bytes) {
-			if (bytes < 2 || p[0] != 0x10u) return false;
-			const uint8_t meta = p[1];
+	};
+	dumpRle("dur", ds, e.durBytes);
+	auto dumpLzp = [](const char* name, const uint8_t* p, size_t bytes) {
+		if (bytes >= 2 && p[0] == 0x10u) {
+			const uint8_t* q = p + 1;
+			const uint8_t* end = p + bytes;
+			const uint8_t meta = *q++;
 			const uint32_t palMode = meta >> 6;
 			const uint32_t count = (meta & 0x3Fu) + 1u;
-			return palMode == 0 && count >= 2 && count <= 64;
-		};
-		const bool protoEligible = tickConst && ds[0] == 0x60u && ds[1] >= 1 && ds[1] <= 63
-			&& e.typeBytes == 0 && (e.constMask & 2u) != 0
-			&& implicitLzpHeader(is, e.idxBytes) && implicitLzpHeader(ls, e.laneBytes);
-		if (!protoEligible)
-			std::printf("prototype skipped: shard is not in the supported constant-tick/RLE/IMPLICIT-LZP profile\n");
+			uint64_t lag = 0, mis = 0;
+			if (palMode == 1) {
+				for (uint32_t i = 0; i < count; ++i) {
+					uint64_t v = 0;
+					fvc6::getVar(q, end, v);
+				}
+			}
+			fvc6::getVar(q, end, lag);
+			fvc6::getVar(q, end, mis);
+			std::printf("%s LZP: palMode=%u count=%u lag=%llu mismatches=%llu\n",
+				name, palMode, count, (unsigned long long)lag, (unsigned long long)mis);
+		}
+	};
+	dumpLzp("idx", is, e.idxBytes);
+	dumpLzp("lane", ls, e.laneBytes);
 	uint32_t cType = 0;
-	if (e.constMask & 2u) {
+	if (e.constMask & 2u)
 		cType = (uint32_t)body[0] | ((uint32_t)body[1] << 8) | ((uint32_t)body[2] << 16);
-	}
 	std::printf("const type=%u\n", cType);
 
 	const int reps = 3;
 	std::vector<Note> dst(n);
-	std::vector<double> tFull, tMemset, tFused, tPos, tDur, tIdx, tLane, tPosOnly, tDurOnly, tIdxOnly, tKindOnly, tOrZero, tFastTick, tCompact, tAssemble;
+	std::vector<double> tFull, tMemset, tFused, tPos, tDur, tIdx, tLane, tPosOnly, tDurOnly,
+		tIdxOnly, tFastTick;
 	uint64_t tickMismatch = 0;
-	uint64_t protoMismatch = 0;
-	std::vector<uint8_t> idxIds(protoEligible ? n : 0), laneIds(protoEligible ? n : 0);
-	std::vector<Note> protoRef(protoEligible ? n : 0);
 	volatile uint64_t sink = 0;
 	for (int r = 0; r < reps; ++r) {
 		{
@@ -403,15 +346,14 @@ static int runProfile(const uint8_t* data, size_t size) {
 			for (size_t i = 0; i < n; ++i) dst[i].pos = basePos + (double)i;
 			tPosOnly.push_back(secondsNow() - t0);
 		}
-		// Direct constant-row/single-gap tick fill (no 67 MB row arrays).
 		if (tickConst) {
 			int64_t baseTick = 0;
 			if (!fvc6::tickOfPos(basePos, baseTick)) return 1;
 			const double t0 = secondsNow();
-			int64_t tick = baseTick + tickHeader.firstDelta;
+			int64_t tick = baseTick + tickFirstDelta;
 			for (size_t i = 0; i < n; ++i) {
 				dst[i].pos = fvc6::posOfTick(tick);
-				tick += (int64_t)tickHeader.gap;
+				tick += (int64_t)tickGap;
 			}
 			tFastTick.push_back(secondsNow() - t0);
 		}
@@ -425,154 +367,38 @@ static int runProfile(const uint8_t* data, size_t size) {
 			for (size_t i = 0; i < n; ++i) dst[i].idx = (uint32_t)i;
 			tIdxOnly.push_back(secondsNow() - t0);
 		}
-		{
-			const double t0 = secondsNow();
-			for (size_t i = 0; i < n; ++i) dst[i].kindLo = (uint32_t)i;
-			tKindOnly.push_back(secondsNow() - t0);
-		}
-		{
-			std::memset(dst.data(), 0, n * sizeof(Note));
-			const double t0 = secondsNow();
-			for (size_t i = 0; i < n; ++i) dst[i].kindLo |= (cType << 8);
-			tOrZero.push_back(secondsNow() - t0);
-		}
-
 		std::fill(dst.begin(), dst.end(), Note{});
 		{
 			const double t0 = secondsNow();
 			if (!fvc6::decodePosInto(ps, e.posBytes, n, e.scaleExp, e.flags, basePos, dst.data())) return 1;
 			tPos.push_back(secondsNow() - t0);
-			// Verify the constant-row/single-gap direct tick loop is bit-exact.
 			if (tickConst) {
 				int64_t baseTick = 0;
 				if (!fvc6::tickOfPos(basePos, baseTick)) return 1;
-				int64_t tick = baseTick + tickHeader.firstDelta;
+				int64_t tick = baseTick + tickFirstDelta;
 				for (size_t i = 0; i < n; ++i) {
 					if (fvc6::bitsOf(fvc6::posOfTick(tick)) != fvc6::bitsOf(dst[i].pos)) ++tickMismatch;
-					tick += (int64_t)tickHeader.gap;
+					tick += (int64_t)tickGap;
 				}
 			}
 		}
 		{
 			const double t0 = secondsNow();
-			if (!fvc6::decodeDurInto(ds, e.durBytes, n, 0, false, false, gdur, pf.globalDurBits.size(), dst.data())) return 1;
+			if (!fvc6::decodeDurInto(ds, e.durBytes, n, 0, false, false, gdur,
+					pf.globalDurBits.size(), dst.data())) return 1;
 			tDur.push_back(secondsNow() - t0);
 		}
 		{
 			const double t0 = secondsNow();
-			if (!fvc6::decodePlaneInto(is, e.idxBytes, n, (char*)dst.data(), offsetof(Note, idx), sizeof(Note), 0, 0xFFFFFFFFu, 4)) return 1;
+			if (!fvc6::decodePlaneInto(is, e.idxBytes, n, (char*)dst.data(), offsetof(Note, idx),
+					sizeof(Note), 0, 0xFFFFFFFFu, 4)) return 1;
 			tIdx.push_back(secondsNow() - t0);
 		}
 		{
 			const double t0 = secondsNow();
-			if (!fvc6::decodePlaneInto(ls, e.laneBytes, n, (char*)dst.data(), offsetof(Note, kindLo), sizeof(Note), 0, 0xFFu, 1)) return 1;
+			if (!fvc6::decodePlaneInto(ls, e.laneBytes, n, (char*)dst.data(), offsetof(Note, kindLo),
+					sizeof(Note), 0, 0xFFu, 1)) return 1;
 			tLane.push_back(secondsNow() - t0);
-		}
-		// Measurement-only prototype for the next pass: decode compact planes,
-		// then write each 24-byte Note once with tick positions and RLE durations.
-		if (protoEligible) {
-			auto decodeLzpIds = [&](const uint8_t* p, size_t bytes, uint8_t* outIds) -> bool {
-				if (bytes < 2 || p[0] != 0x10u) return false;
-				const uint8_t* q = p + 1;
-				const uint8_t* const pend = p + bytes;
-				const uint8_t meta = *q++;
-				const uint32_t palMode = meta >> 6;
-				const uint32_t count = (meta & 0x3Fu) + 1u;
-				if (palMode != 0 || count < 2 || count > 64) return false;
-				uint64_t lagv = 0, misv = 0;
-				if (!fvc6::getVar(q, pend, lagv) || !fvc6::getVar(q, pend, misv)) return false;
-				if (lagv < 1 || lagv > 64 || lagv > (uint64_t)n) return false;
-				if (misv > (uint64_t)n - lagv) return false;
-				const size_t lag = (size_t)lagv;
-				const size_t mis = (size_t)misv;
-				const int pbits = fvc6::ceilLog2(count);
-				fvc6::BitReader r(q, (size_t)(pend - q));
-				uint8_t window[64] = {};
-				for (size_t i = 0; i < lag; ++i) {
-					const uint32_t id = r.get(pbits);
-					if (!r.ok || id >= count) return false;
-					window[i] = (uint8_t)id;
-					outIds[i] = (uint8_t)id;
-				}
-				size_t pos = lag;
-				size_t wi = 0;
-				for (size_t e = 0; e < mis; ++e) {
-					const uint64_t run = r.getU();
-					if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
-					for (uint64_t k = 0; k < run; ++k) {
-						outIds[pos++] = window[wi];
-						if (++wi == lag) wi = 0;
-					}
-					const uint32_t id = r.get(pbits);
-					if (!r.ok || id >= count || pos >= n) return false;
-					outIds[pos++] = (uint8_t)id;
-					window[wi] = (uint8_t)id;
-					if (++wi == lag) wi = 0;
-				}
-				while (pos < n) {
-					outIds[pos++] = window[wi];
-					if (++wi == lag) wi = 0;
-				}
-				return r.ok && (r.bit + 7u) / 8u == (uint64_t)(pend - q);
-			};
-			{
-				const double t0 = secondsNow();
-				if (!decodeLzpIds(is, e.idxBytes, idxIds.data())) return 1;
-				if (!decodeLzpIds(ls, e.laneBytes, laneIds.data())) return 1;
-				tCompact.push_back(secondsNow() - t0);
-			}
-			{
-				uint64_t runCount = 0;
-				uint64_t dict[63] = {};
-				const uint8_t* dp = ds + 2;
-				const uint8_t* dend = ds + e.durBytes;
-				const uint32_t dc = ds[1];
-				if ((size_t)(dend - dp) < (size_t)dc * 8u) return 1;
-				for (uint32_t k = 0; k < dc; ++k)
-					dict[k] = fvc6::readLE32(dp + k * 8) | ((uint64_t)fvc6::readLE32(dp + k * 8 + 4) << 32);
-				dp += (size_t)dc * 8u;
-				if (!fvc6::getVar(dp, dend, runCount) || runCount == 0) return 1;
-				std::vector<uint32_t> runLen;
-				std::vector<double> runDur;
-				uint64_t total = 0;
-				for (uint64_t k = 0; k < runCount; ++k) {
-					uint64_t len = 0;
-					if (!fvc6::getVar(dp, dend, len) || dp >= dend) return 1;
-					const uint8_t id = *dp++;
-					if (id >= dc) return 1;
-					runLen.push_back((uint32_t)len);
-					runDur.push_back(fvc6::doubleOf(dict[id]));
-					total += len;
-				}
-				int64_t baseTick = 0;
-				if (total != n || !fvc6::tickOfPos(basePos, baseTick)) return 1;
-				const double t0 = secondsNow();
-				int64_t tick = baseTick + tickHeader.firstDelta;
-				const uint32_t typeKind = cType << 8;
-				size_t runIdx = 0, runAt = 0;
-				double dur = runDur[0];
-				for (size_t i = 0; i < n; ++i) {
-					Note& q = dst[i];
-					q.pos = fvc6::posOfTick(tick);
-					q.dur = dur;
-					q.idx = idxIds[i];
-					q.kindLo = typeKind | laneIds[i];
-					tick += (int64_t)tickHeader.gap;
-					if (++runAt == runLen[runIdx] && runIdx + 1 < runLen.size()) {
-						++runIdx;
-						runAt = 0;
-						dur = runDur[runIdx];
-					}
-				}
-				tAssemble.push_back(secondsNow() - t0);
-				sink ^= fvc6::bitsOf(dst[n / 2].pos);
-			}
-			if (!fvc6::decodeFileShardBodyTo(rec, basePos, gdur, pf.globalDurBits.size(), protoRef.data())) return 1;
-			for (size_t i = 0; i < n; ++i) {
-				if (fvc6::bitsOf(protoRef[i].pos) != fvc6::bitsOf(dst[i].pos)
-						|| fvc6::bitsOf(protoRef[i].dur) != fvc6::bitsOf(dst[i].dur)
-						|| protoRef[i].idx != dst[i].idx || protoRef[i].kindLo != dst[i].kindLo) ++protoMismatch;
-			}
 		}
 		{
 			std::fill(dst.begin(), dst.end(), Note{});
@@ -587,6 +413,7 @@ static int runProfile(const uint8_t* data, size_t size) {
 	std::printf("stage medians (s, share of full):\n");
 	const double full = med(tFull);
 	auto show = [&](const char* name, const std::vector<double>& v) {
+		if (v.empty()) return;
 		std::printf("  %-12s %8.4f s  %5.1f%%  (%.2f GB/s out)\n", name, med(v),
 			full > 0 ? 100.0 * med(v) / full : 0.0, med(v) > 0 ? gb((uint64_t)bytesNote) / med(v) : 0.0);
 	};
@@ -600,21 +427,182 @@ static int runProfile(const uint8_t* data, size_t size) {
 	show("pos loop", tPosOnly);
 	show("dur loop", tDurOnly);
 	show("idx loop", tIdxOnly);
-	show("kind loop", tKindOnly);
-	show("or-zero loop", tOrZero);
 	show("fast tick", tFastTick);
-			if (protoEligible) {
-			show("compact IDs", tCompact);
-			show("assemble", tAssemble);
-			const double compact = med(tCompact), assemble = med(tAssemble);
-			std::printf("proto next pass: %.4f s (%.2f GB/s out, %.2fx faster than full body)\n",
-				compact + assemble, (compact + assemble) > 0 ? gb((uint64_t)bytesNote) / (compact + assemble) : 0.0,
-				(compact + assemble) > 0 ? full / (compact + assemble) : 0.0);
-		}
-	std::printf("fastTickMismatch=%llu protoMismatch=%llu\n",
-		(unsigned long long)tickMismatch, (unsigned long long)protoMismatch);
+	std::printf("fastTickMismatch=%llu\n", (unsigned long long)tickMismatch);
 	std::printf("sink=0x%016llX\n", (unsigned long long)sink);
 	return 0;
+}
+
+struct VerifyCtx {
+	const fvc6::ParsedFile* pf = nullptr;
+	const uint8_t* data = nullptr;
+	std::vector<Note> ref;
+	uint32_t nextShard = 0;
+	uint64_t shards = 0;
+	uint64_t totalNotes = 0;
+	uint64_t mismatches = 0;
+	uint64_t bucketMismatches = 0;
+	uint64_t countMismatches = 0;
+	uint64_t refFailures = 0;
+	uint64_t firstBadShard = 0;
+	uint64_t firstBadNote = 0;
+	bool ok = true;
+};
+
+// Independent reference: decode the shard with the low-level position,
+// duration and plane decoders on a zero-initialized note buffer.
+static bool decodeReferenceShard(const fvc6::ParsedFile& pf, const uint8_t* data, uint32_t i,
+								 std::vector<Note>& ref) {
+	fvc6::ParsedFileShardRecord rec;
+	if (!fvc6::fileShardRecordFromDir(pf, data, i, rec)) return false;
+	const fvc6::DirEntry& e = pf.dir[i];
+	const size_t n = e.noteCount;
+	if (n == 0 || n > fvc6::kMaxFileShardNotes) return false;
+	ref.assign(n, Note{});
+	if (e.flags & fvc6::kFlagShardRaw) {
+		if (rec.bodyBytes != n * sizeof(Note)) return false;
+		std::memcpy(ref.data(), rec.body, rec.bodyBytes);
+		for (size_t k = 0; k < n; ++k) if (!fvc6::validNote(ref[k])) return false;
+		for (size_t k = 1; k < n; ++k) if (ref[k].pos < ref[k - 1].pos) return false;
+		return true;
+	}
+	const size_t metaBytes = fvc6::constMetaBytes(e.constMask);
+	if (metaBytes > rec.bodyBytes) return false;
+	const size_t planeSum = (size_t)e.posBytes + e.durBytes + e.idxBytes + e.laneBytes + e.typeBytes;
+	if (metaBytes + planeSum != rec.bodyBytes) return false;
+	const uint8_t* body = rec.body;
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	{
+		size_t mo = 0;
+		if (e.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
+		if (e.constMask & 2u) {
+			cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8)
+				| ((uint32_t)body[mo + 2] << 16);
+			mo += 3;
+		}
+		if (e.constMask & 4u) { cLane = body[mo]; mo += 1; }
+		if (e.constMask & 8u) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
+	}
+	const uint8_t* ps = body + metaBytes;
+	const uint8_t* ds = ps + e.posBytes;
+	const uint8_t* is = ds + e.durBytes;
+	const uint8_t* ls = is + e.idxBytes;
+	const uint8_t* ts = ls + e.laneBytes;
+	const double basePos = fvc6::doubleOf(e.firstPosBits);
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	if (!fvc6::decodePosInto(ps, e.posBytes, n, e.scaleExp, e.flags, basePos, ref.data()))
+		return false;
+	if ((e.flags & fvc6::kFlagPosTick)
+			&& (std::floor(ref[0].pos) != basePos || std::floor(ref[n - 1].pos) != basePos))
+		return false;
+	const bool durC = (e.constMask & 8u) != 0;
+	const bool laneC = (e.constMask & 4u) != 0;
+	const bool typeC = (e.constMask & 2u) != 0;
+	if (durC) {
+		const double d = fvc6::doubleOf(cDur);
+		if (!std::isfinite(d) || d < 0.0) return false;
+		for (size_t k = 0; k < n; ++k) ref[k].dur = d;
+	} else if (!fvc6::decodeDurInto(ds, e.durBytes, n, cDur, false,
+			(e.flags & fvc6::kFlagDurRaw) != 0, gdur, pf.globalDurBits.size(), ref.data()))
+		return false;
+	if (e.constMask & 1u) {
+		for (size_t k = 0; k < n; ++k) ref[k].idx = cIdx;
+	} else if (!fvc6::decodePlaneInto(is, e.idxBytes, n, (char*)ref.data(), offsetof(Note, idx),
+			sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+	if (laneC && typeC) {
+		const uint32_t kind = ((cType & 0xFFFFFFu) << 8) | (cLane & 0xFFu);
+		for (size_t k = 0; k < n; ++k) ref[k].kindLo = kind;
+	} else if (laneC) {
+		for (size_t k = 0; k < n; ++k) ref[k].kindLo |= cLane & 0xFFu;
+		if (!fvc6::decodePlaneInto(ts, e.typeBytes, n, (char*)ref.data(), offsetof(Note, kindLo),
+				sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	} else if (typeC) {
+		if (!fvc6::decodePlaneInto(ls, e.laneBytes, n, (char*)ref.data(), offsetof(Note, kindLo),
+				sizeof(Note), 0, 0xFFu, 1)) return false;
+		const uint32_t tb = (cType & 0xFFFFFFu) << 8;
+		for (size_t k = 0; k < n; ++k) ref[k].kindLo |= tb;
+	} else {
+		if (!fvc6::decodePlaneInto(ls, e.laneBytes, n, (char*)ref.data(), offsetof(Note, kindLo),
+				sizeof(Note), 0, 0xFFu, 1)) return false;
+		if (!fvc6::decodePlaneInto(ts, e.typeBytes, n, (char*)ref.data(), offsetof(Note, kindLo),
+				sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	}
+	return true;
+}
+
+static bool verifyVisit(const Note* notes, size_t count, uint32_t shardIndex, void* user) {
+	VerifyCtx& c = *(VerifyCtx*)user;
+	if (shardIndex != c.nextShard || !c.pf) {
+		c.ok = false;
+		return false;
+	}
+	++c.nextShard;
+	++c.shards;
+	const fvc6::DirEntry& e = c.pf->dir[shardIndex];
+	if (count != (size_t)e.noteCount) {
+		++c.countMismatches;
+		c.ok = false;
+		return false;
+	}
+	c.totalNotes += count;
+	if (!decodeReferenceShard(*c.pf, c.data, shardIndex, c.ref)) {
+		++c.refFailures;
+		c.ok = false;
+		return false;
+	}
+	const double basePos = fvc6::doubleOf(e.firstPosBits);
+	if (std::floor(notes[0].pos) != basePos || std::floor(notes[count - 1].pos) != basePos) {
+		++c.bucketMismatches;
+		c.ok = false;
+	}
+	for (size_t k = 0; k < count; ++k) {
+		if (fvc6::bitsOf(notes[k].pos) != fvc6::bitsOf(c.ref[k].pos)
+				|| fvc6::bitsOf(notes[k].dur) != fvc6::bitsOf(c.ref[k].dur)
+				|| notes[k].idx != c.ref[k].idx
+				|| notes[k].kindLo != c.ref[k].kindLo) {
+			if (c.mismatches == 0) {
+				c.firstBadShard = shardIndex;
+				c.firstBadNote = k;
+			}
+			++c.mismatches;
+			c.ok = false;
+		}
+	}
+	return true;
+}
+
+static int runVerify(const uint8_t* data, size_t size) {
+	fvc6::ParsedFile pf;
+	if (!fvc6::parseFile(data, size, pf)) {
+		std::printf("verify: parseFile failed\n");
+		return 1;
+	}
+	VerifyCtx ctx;
+	ctx.pf = &pf;
+	ctx.data = data;
+	uint64_t outNotes = 0;
+	uint32_t outShards = 0;
+	const double t0 = secondsNow();
+	const bool streamOk = fvc6::decodeFileStream(data, size, verifyVisit, &ctx,
+		&outNotes, &outShards);
+	const double sec = secondsNow() - t0;
+	const bool ok = streamOk && ctx.ok && ctx.mismatches == 0 && ctx.bucketMismatches == 0
+		&& ctx.countMismatches == 0 && ctx.refFailures == 0
+		&& ctx.nextShard == pf.hdr.shardCount && outShards == pf.hdr.shardCount
+		&& outNotes == pf.hdr.noteCount && ctx.totalNotes == pf.hdr.noteCount;
+	std::printf("verify: ok=%s streamOk=%s shards=%llu/%u notes=%llu/%llu mismatches=%llu "
+		"bucketMismatches=%llu countMismatches=%llu refFailures=%llu wall=%.6f s\n",
+		ok ? "yes" : "no", streamOk ? "yes" : "no",
+		(unsigned long long)ctx.shards, pf.hdr.shardCount,
+		(unsigned long long)outNotes, (unsigned long long)pf.hdr.noteCount,
+		(unsigned long long)ctx.mismatches, (unsigned long long)ctx.bucketMismatches,
+		(unsigned long long)ctx.countMismatches, (unsigned long long)ctx.refFailures, sec);
+	if (!ok && ctx.mismatches > 0) {
+		std::printf("verify: first mismatch shard=%llu note=%llu\n",
+			(unsigned long long)ctx.firstBadShard, (unsigned long long)ctx.firstBadNote);
+	}
+	return ok ? 0 : 1;
 }
 
 static int runSeek(const uint8_t* data, size_t size, int count) {
@@ -693,7 +681,8 @@ int main(int argc, char** argv) {
 	int positional = 0;
 	for (int i = 1; i < argc; ++i) {
 		const std::string arg = argv[i];
-		if (arg == "--meta" || arg == "--stream" || arg == "--decodefile" || arg == "--profile") {
+		if (arg == "--meta" || arg == "--stream" || arg == "--decodefile" || arg == "--profile"
+				|| arg == "--verify") {
 			mode = arg;
 		} else if (arg == "--seek") {
 			mode = "--seek";
@@ -729,5 +718,6 @@ int main(int argc, char** argv) {
 	if (mode == "--decodefile") return runDecodeFile(data, size);
 	if (mode == "--stream") return runStream(data, size);
 	if (mode == "--profile") return runProfile(data, size);
+	if (mode == "--verify") return runVerify(data, size);
 	return runSeek(data, size, seekCount);
 }

@@ -914,6 +914,160 @@ static void testStore() {
 	std::remove(path.c_str());
 }
 
+struct StreamCollect {
+	std::vector<fvc6::Note>* out = nullptr;
+	uint32_t nextShard = 0;
+	size_t calls = 0;
+};
+
+static bool collectVisit(const fvc6::Note* notes, size_t count, uint32_t shardIndex, void* user) {
+	StreamCollect* c = (StreamCollect*)user;
+	if (shardIndex != c->nextShard) return false;
+	++c->nextShard;
+	++c->calls;
+	c->out->insert(c->out->end(), notes, notes + count);
+	return true;
+}
+
+static bool stopVisit(const fvc6::Note*, size_t, uint32_t, void*) { return false; }
+
+static void testStreamingDecode() {
+	// Empty file: no shards, the callback is never called.
+	{
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(nullptr, 0, bytes));
+		std::vector<fvc6::Note> got;
+		StreamCollect col;
+		col.out = &got;
+		uint64_t notes = 1;
+		uint32_t shards = 1;
+		CHECK(fvc6::decodeFileStream(bytes.data(), bytes.size(), collectVisit, &col, &notes, &shards));
+		CHECK(col.calls == 0 && got.empty() && notes == 0 && shards == 0);
+	}
+	auto checkPoison = [&](const std::vector<fvc6::Note>& notes, const std::vector<uint8_t>& bytes) {
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+		size_t at = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			fvc6::ParsedFileShardRecord rec;
+			CHECK(fvc6::fileShardRecordFromDir(pf, bytes.data(), i, rec));
+			std::vector<fvc6::Note> buf(pf.dir[i].noteCount);
+			std::memset(buf.data(), 0xA5, buf.size() * sizeof(fvc6::Note));
+			CHECK(fvc6::decodeFileShardBodyTo(rec, fvc6::doubleOf(pf.dir[i].firstPosBits),
+				gdur, pf.globalDurBits.size(), buf.data()));
+			bool same = at + buf.size() <= notes.size();
+			CHECK(same);
+			for (size_t k = 0; same && k < buf.size(); ++k) {
+				const fvc6::Note& a = notes[at + k];
+				const fvc6::Note& b = buf[k];
+				same = fvc6::bitsOf(a.pos) == fvc6::bitsOf(b.pos)
+					&& fvc6::bitsOf(a.dur) == fvc6::bitsOf(b.dur)
+					&& a.idx == b.idx && a.kindLo == b.kindLo;
+			}
+			CHECK(same);
+			at += buf.size();
+		}
+		CHECK(at == notes.size());
+	};
+
+	// Mixed chart: all four fields vary, so the general decoder runs into
+	// the uninitialized streaming buffer.
+	{
+		std::vector<fvc6::Note> notes = makeChart(3000, 0.0007, true);
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		std::vector<fvc6::Note> got;
+		StreamCollect col;
+		col.out = &got;
+		uint64_t outNotes = 0;
+		uint32_t outShards = 0;
+		CHECK(fvc6::decodeFileStream(bytes.data(), bytes.size(), collectVisit, &col,
+			&outNotes, &outShards));
+		CHECK(sameNotes(notes, got));
+		CHECK(outNotes == notes.size() && outShards == pf.hdr.shardCount);
+		CHECK(col.calls == pf.hdr.shardCount);
+		checkPoison(notes, bytes);
+	}
+
+	// Dense-chart fused profile: unique constant-gap ticks, 0x60 duration
+	// RLE, implicit LZP index/lane planes, constant type.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.reserve(8000);
+		for (int i = 0; i < 8000; ++i) {
+			const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
+			const double dur = (i >= 3000 && i < 6000) ? 1.0 / 3.0 : 0.0;
+			notes.push_back(fvc6::makeNote(fvc6::posOfTick(tick), dur,
+				(uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
+		}
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == 1);
+		const fvc6::DirEntry& e = pf.dir[0];
+		CHECK(e.flags == (uint8_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick));
+		CHECK(e.constMask == 0x02u);
+		CHECK(e.noteCount == notes.size());
+		fvc6::ParsedFileShardRecord rec;
+		CHECK(fvc6::fileShardRecordFromDir(pf, bytes.data(), 0, rec));
+		const size_t metaBytes = fvc6::constMetaBytes(e.constMask);
+		const uint8_t* ps = rec.body + metaBytes;
+		const uint8_t* ds = ps + e.posBytes;
+		const uint8_t* is = ds + e.durBytes;
+		const uint8_t* ls = is + e.idxBytes;
+		int64_t firstDelta = 0;
+		uint64_t gap = 0;
+		CHECK(fvc6::parseConstTickSingleRows(ps, e.posBytes, notes.size(), firstDelta, gap));
+		CHECK(ds[0] == 0x60u);
+		CHECK(fvc6::isImplicitLzpPlane(is, e.idxBytes));
+		CHECK(fvc6::isImplicitLzpPlane(ls, e.laneBytes));
+		std::vector<fvc6::Note> got;
+		StreamCollect col;
+		col.out = &got;
+		uint64_t outNotes = 0;
+		uint32_t outShards = 0;
+		CHECK(fvc6::decodeFileStream(bytes.data(), bytes.size(), collectVisit, &col,
+			&outNotes, &outShards));
+		CHECK(sameNotes(notes, got));
+		CHECK(outNotes == notes.size() && outShards == 1);
+		checkPoison(notes, bytes);
+		CHECK(!fvc6::decodeFileStream(bytes.data(), bytes.size(), stopVisit, nullptr));
+	}
+
+	// General-decoder constant-field branches with a poisoned buffer:
+	// constant lane with varying type, and constant type with two-note rows.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 600; ++i) {
+			const double dur = (i < 300) ? 0.0 : 1.0 / 3.0;
+			notes.push_back(fvc6::makeNote((double)i * 0.0007, dur,
+				(uint32_t)(i % 4), (uint32_t)(i % 3), 0u));
+		}
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		checkPoison(notes, bytes);
+	}
+	{
+		std::vector<fvc6::Note> notes;
+		for (int row = 0; row < 300; ++row) {
+			const double pos = fvc6::posOfTick(100000000000LL + (int64_t)row * 1000000000LL);
+			for (int k = 0; k < 2; ++k) {
+				const int i = row * 2 + k;
+				const double dur = (i < 200) ? 0.0 : 1.0 / 3.0;
+				notes.push_back(fvc6::makeNote(pos, dur,
+					(uint32_t)(i % 4), 9u, (uint32_t)(i % 2)));
+			}
+		}
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		checkPoison(notes, bytes);
+	}
+}
+
 int main() {
 	testRoundTrip();
 	testConstantShards();
@@ -929,6 +1083,7 @@ int main() {
 	testCorruption();
 	testEmpty();
 	testStore();
+	testStreamingDecode();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
 		return 1;
