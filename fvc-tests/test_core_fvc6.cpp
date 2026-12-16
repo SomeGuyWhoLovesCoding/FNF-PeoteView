@@ -396,6 +396,129 @@ static void testLargeShardImageStreaming() {
 	std::remove(path.c_str());
 }
 
+static void testNonFusedOwnedImageStreaming() {
+	const std::string path = "core_fvc6_nonfused_image.fvc";
+	std::remove(path.c_str());
+	const int count = 66000;
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> notes;
+	notes.reserve(count + 1);
+	core_createChart(path.c_str());
+	bool added = true;
+	for (int i = 0; i < count; ++i) {
+		const int64_t tick = 1000000000000000LL + (int64_t)i * 1000000LL;
+		N n;
+		n.pos = fvc6::posOfTick(tick);
+		n.dur = (i % 997 == 0) ? 0.25 : 0.0;
+		n.idx = (uint32_t)(i % 4);
+		n.type = 3u + (uint32_t)(i & 1);   // non-constant type: not the fused profile
+		n.lane = (uint32_t)(i % 2);
+		notes.push_back(n);
+		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
+		if (id != i) added = false;
+	}
+	CHECK(added);
+	CHECK(core_saveChart());
+	core_destroyChart();
+
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (!st) { core_destroyChart(); std::remove(path.c_str()); return; }
+	st->forceCloseAll();
+	N extra;
+	extra.pos = fvc6::posOfTick(1000000000000000LL + (int64_t)count * 1000000LL);
+	extra.dur = 0.0;
+	extra.idx = 1;
+	extra.type = 4;
+	extra.lane = 1;
+	CHECK(core_addNote(extra.pos, extra.dur, (int)extra.idx, (int)extra.type, (int)extra.lane) >= 0);
+	notes.push_back(extra);
+	CHECK(core_getLength() == count + 1);
+	st->forceCloseShard(0);
+	auto verify = [&]() {
+		bool same = true;
+		for (size_t i = 0; i < notes.size(); ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			if (!core_getNoteFields((int64_t)i, p, d, k)
+					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
+					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
+					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
+				same = false;
+				break;
+			}
+		}
+		return same;
+	};
+	// First read decodes the non-fused owned FVC6 shard image straight into
+	// leaves through the shared builder, with no flat shard Note buffer.
+	CHECK(verify());
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)notes.size());
+	CHECK(verify());
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testShardNoteCountCapRemoved() {
+	// No 16,777,216-note per-shard ceiling: a record with 16,777,217 notes
+	// parses and streams into a target without a flat Note buffer.
+	const uint32_t n = 16777217u;
+	std::vector<uint8_t> pos;
+	fvc6::putSVar(pos, 0);          // firstTick = 0
+	fvc6::putVar(pos, 1);           // one row
+	pos.push_back(3);               // countMode 3: one repeated row count
+	fvc6::putVar(pos, n);           // row holds every note
+	fvc6::putVar(pos, 0);           // no gap palette
+	std::vector<uint8_t> body;
+	fvc6::appendLE32(body, 7);      // const idx
+	fvc6::appendLE24(body, 9);      // const type
+	body.push_back(1);              // const lane
+	fvc6::appendLE64(body, fvc6::bitsOf(0.25));   // const dur
+	body.insert(body.end(), pos.begin(), pos.end());
+	std::vector<uint8_t> rec;
+	rec.push_back(0x0F);            // constMask 0x0F (all non-position fields)
+	rec.push_back(0x40);            // tick position mode, scale 0
+	fvc6::putVar(rec, n);
+	fvc6::putVar(rec, pos.size());
+	uint16_t crc = fvc6::crc16Update(0xFFFFu, rec.data(), rec.size());
+	crc = fvc6::crc16Update(crc, body.data(), body.size());
+	fvc6::appendLE16(rec, crc);
+	rec.insert(rec.end(), body.begin(), body.end());
+	fvc6::ParsedFileShardRecord parsed;
+	CHECK(fvc6::parseFileShardRecord(rec.data(), rec.size(), parsed));
+	CHECK(parsed.noteCount == n);
+	CHECK(parsed.meta.recordBytes == rec.size());
+	CHECK(parsed.meta.flags == (fvc6::kFlagPosRow | fvc6::kFlagPosTick));
+	struct CountTarget {
+		size_t n = 0;
+		uint64_t posWrites = 0;
+		bool configure(size_t count, uint8_t, uint32_t, uint32_t, uint32_t, double) {
+			n = count;
+			return true;
+		}
+		fvc6::Note* flatNotePtr() { return nullptr; }
+		void setPos(size_t, double) { ++posWrites; }
+		double getPos(size_t) const { return 0.0; }
+		void setDur(size_t, double) {}
+		void setIdx(size_t, uint32_t) {}
+		void setLane(size_t, uint32_t) {}
+		void setType(size_t, uint32_t) {}
+		void fillConstDur(size_t, double) {}
+		void fillConstIdx(size_t, uint32_t) {}
+		void fillConstLane(size_t, uint32_t) {}
+		void fillConstType(size_t, uint32_t) {}
+	};
+	CountTarget target;
+	CHECK(fvc6::decodeFileShardBodyIntoTarget(parsed, 0.0, nullptr, 0, target));
+	CHECK(target.n == n);
+	CHECK(target.posWrites == n);
+}
+
 static void testEmptyChart() {
 	const std::string path = "core_fvc6_empty.fvc";
 	std::remove(path.c_str());
@@ -419,6 +542,8 @@ int main() {
 	testLegacyFvc5Load();
 	testDenseProfileStreaming();
 	testLargeShardImageStreaming();
+	testNonFusedOwnedImageStreaming();
+	testShardNoteCountCapRemoved();
 	testEmptyChart();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
