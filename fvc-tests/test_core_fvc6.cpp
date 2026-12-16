@@ -383,8 +383,8 @@ static void testLargeShardImageStreaming() {
 		}
 		return same;
 	};
-	// First read of the closed owned fused image decodes straight into leaves
-	// (non-fused owned images fall through decodeFileStream in decodeUnitLeaves).
+	// First read of the closed owned image decodes straight into leaves through
+	// the shared builder (fused and non-fused).
 	CHECK(verify());
 	// Saving re-encodes through chart_decode_shard_image, which streams with decodeFileStream.
 	CHECK(core_saveChart());

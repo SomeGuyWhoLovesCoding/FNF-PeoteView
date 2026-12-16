@@ -2990,26 +2990,20 @@ private:
 			&& notes.size() == u.noteCount;
 	}
 
-	// Sink adapter for the shared leaf builder. With `store` set it maps each
-	// file shard to its unit (prewarm); with `store == nullptr` it decodes one
-	// shard into the bound unit (owned shard images and lazy file reads).
+	// Prewarm sink: maps each file shard to its cold unit, streams the shard's
+	// fields directly into that unit's leaves, then marks the unit warm.
 	struct StoreLeafSink : Unit::LeafTarget {
 		ShardedNoteStore* store = nullptr;
-		bool markWarm = false;
 		bool beginShard(uint32_t idx, size_t count) {
-			if (store) {
-				if (idx >= store->units.size()) return false;
-				Unit& x = store->units[idx];
-				if (!x.fromFile || x.segIndex != idx || x.noteCount != (uint64_t)count
-						|| x.warm) return false;
-				u = &x;
-				return true;
-			}
-			if (idx != 0 || !u || u->noteCount != (uint64_t)count || u->warm) return false;
+			if (!store || idx >= store->units.size()) return false;
+			Unit& x = store->units[idx];
+			if (!x.fromFile || x.segIndex != idx || x.noteCount != (uint64_t)count
+					|| x.warm) return false;
+			u = &x;
 			return true;
 		}
 		bool endShard(uint32_t) {
-			if (markWarm && u) u->warm = true;
+			if (u) u->warm = true;
 			return true;
 		}
 	};
@@ -3026,12 +3020,15 @@ private:
 			if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
 			return true;
 		}
-		StoreLeafSink sink;
-		sink.store = nullptr;
-		sink.markWarm = false;
-		sink.u = &u;
-		if (!fvc6::decodeFileShardBodyIntoTarget(rec, basePos, gdur, gcount,
-				sink, &decodeScratch)) {
+		Unit::LeafTarget target;
+		target.u = &u;
+		try {
+			if (!fvc6::decodeFileShardBodyIntoTarget(rec, basePos, gdur, gcount,
+					target, &decodeScratch)) {
+				u.freeBlock();
+				return false;
+			}
+		} catch (...) {
 			u.freeBlock();
 			return false;
 		}
@@ -3131,11 +3128,10 @@ private:
 		};
 		StoreLeafSink sink;
 		sink.store = this;
-		sink.markWarm = true;
 		uint64_t noteCount = 0;
 		uint32_t shardCount = 0;
 		const bool ok = fvc6::decodeFileStream(fileParsed6, fileBytes.data(), fileBytes.size(),
-			sink, &noteCount, &shardCount);
+			sink, &noteCount, &shardCount, &decodeScratch);
 		if (!ok || noteCount != (uint64_t)totalNotes || shardCount != units.size()
 				|| units.empty()) { cleanup(); return; }
 		warmCount = 0;

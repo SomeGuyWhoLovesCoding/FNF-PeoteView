@@ -1241,21 +1241,21 @@ static bool bwtEncodeCyclic(const std::vector<uint8_t>& x, std::vector<uint8_t>&
 	return true;
 }
 static inline void bwtPutGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem, uint32_t z) {
-	const uint32_t v = z + 1u;
+	const uint64_t v = (uint64_t)z + 1u;
 	int k = 0;
-	while (k < 30 && (1u << (k + 1)) <= v) ++k;
+	while (k < 31 && ((uint64_t)1u << (k + 1)) <= v) ++k;
 	for (int j = 0; j < k; ++j) ac.bit16(pUnary[j], 1);
 	ac.bit16(pUnary[k], 0);
-	const uint32_t rem = v - (1u << k);
+	const uint32_t rem = (uint32_t)(v - ((uint64_t)1u << k));
 	for (int j = k - 1; j >= 0; --j) ac.bit16(pRem[j], (rem >> j) & 1u);
 }
 static inline bool bwtGetGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem, uint32_t& z) {
 	int k = 0;
-	while (k < 30) {
+	while (k < 31) {
 		if (ac.decBit16(pUnary[k]) == 0) break;
 		++k;
 	}
-	if (k >= 30) return false;
+	if (k >= 31) return false;
 	uint32_t rem = 0;
 	for (int j = k - 1; j >= 0; --j) rem = (rem << 1) | ac.decBit16(pRem[j]);
 	const uint64_t v = ((uint64_t)1u << k) + rem;
@@ -1266,7 +1266,7 @@ static inline bool bwtGetGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem,
 static bool bwtBuildGapRanks(const std::vector<uint32_t>& syms, uint32_t K,
 						 uint32_t& primary, std::vector<uint8_t>& ranks) {
 	const size_t n = syms.size();
-	if (n == 0 || K < 2 || K > 64 || n >= (size_t)(1u << 24)) return false;
+	if (n == 0 || K < 2 || K > 64 || n > 0x7FFFFFFEull) return false;
 	std::vector<uint8_t> x(n + 1);
 	for (size_t i = 0; i < n; ++i) {
 		if (syms[i] >= K) return false;
@@ -1310,8 +1310,9 @@ static void bwtWriteGapRanks(ArithCoder& ac, const std::vector<uint8_t>& ranks, 
 static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint32_t primary,
 							std::vector<uint32_t>& syms) {
 	if (K < 2 || K > 64) return false;
+	if (gapLen > 0x7FFFFFFEull) return false;
 	const size_t m = gapLen + 1u;
-	if (primary >= m || m < 2 || m >= (size_t)(1u << 24)) return false;
+	if (primary >= m || m < 2) return false;
 	uint16_t pUnary[32], pRem[32];
 	for (int i = 0; i < 32; ++i) { pUnary[i] = 32768u; pRem[i] = 32768u; }
 	Tree16 nz;
@@ -3849,7 +3850,11 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 									 DecodeScratch* scratch = nullptr) {
 	if (!dst) return false;
 	FlatNoteTarget target{ dst };
-	return decodeFileShardBodyIntoTarget(r, basePos, globalDur, globalDurCount, target, scratch);
+	try {
+		return decodeFileShardBodyIntoTarget(r, basePos, globalDur, globalDurCount, target, scratch);
+	} catch (...) {
+		return false;
+	}
 }
 
 static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double basePos,
@@ -4209,7 +4214,8 @@ static inline bool decodeFileStream(const uint8_t* data, size_t size,
 // call sink.endShard(). Used by the chart store's shared leaf builder.
 template <class Sink>
 static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
-		Sink& sink, uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr) {
+		Sink& sink, uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr,
+		DecodeScratch* scratch = nullptr) {
 	if (!pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
 			|| pf.offsets.size() != pf.hdr.shardCount) return false;
 	if (pf.hdr.fileBytes > (uint64_t)size) return false;
@@ -4235,8 +4241,12 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 		if (!sink.beginShard(i, e.noteCount)) return false;
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
-		if (!decodeFileShardBodyIntoTarget(rec, doubleOf(e.firstPosBits), gdur,
-				pf.globalDurBits.size(), sink, nullptr)) return false;
+		try {
+			if (!decodeFileShardBodyIntoTarget(rec, doubleOf(e.firstPosBits), gdur,
+					pf.globalDurBits.size(), sink, scratch)) return false;
+		} catch (...) {
+			return false;
+		}
 		if (!sink.endShard(i)) return false;
 		done += e.noteCount;
 	}
