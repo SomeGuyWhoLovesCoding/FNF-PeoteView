@@ -3282,6 +3282,30 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 // need to be zero-initialized.
 // ============================================================
 
+// Reusable scratch space for the fused one-pass shard decoder. The two
+// byte arrays hold compact index and lane ids, one byte per note. A caller
+// that decodes many shards (decodeFileStream, decodeFile) keeps one scratch
+// object; a single-shard decode uses a matching local allocation.
+struct DecodeScratch {
+	std::unique_ptr<uint8_t[]> idxIds;
+	std::unique_ptr<uint8_t[]> laneIds;
+	size_t capacity = 0;
+
+	bool ensure(size_t n) {
+		if (n <= capacity) return true;
+		try {
+			std::unique_ptr<uint8_t[]> a(new uint8_t[n]);
+			std::unique_ptr<uint8_t[]> b(new uint8_t[n]);
+			idxIds = std::move(a);
+			laneIds = std::move(b);
+			capacity = n;
+		} catch (...) {
+			return false;
+		}
+		return true;
+	}
+};
+
 // Decode an implicit-palette (palMode 0) LZP plane into compact palette id
 // bytes. The validation matches the LZP branch of decodePlaneInto().
 static inline bool decodeLzpImplicitIds(const uint8_t* data, size_t bytes, size_t n,
@@ -3364,7 +3388,7 @@ static inline bool parseConstTickSingleRows(const uint8_t* data, size_t bytes, s
 static inline int decodeFileShardFused(const uint8_t* ps, size_t posBytes,
 		const uint8_t* ds, size_t durBytes, const uint8_t* is, size_t idxBytes,
 		const uint8_t* ls, size_t laneBytes, size_t n, uint32_t cType,
-		double basePos, Note* dst) {
+		double basePos, DecodeScratch* scratch, Note* dst) {
 	if (n < 2) return 0;
 	int64_t firstDelta = 0;
 	uint64_t gap = 0;
@@ -3386,12 +3410,11 @@ static inline int decodeFileShardFused(const uint8_t* ps, size_t posBytes,
 	uint64_t runCount = 0;
 	if (!getVar(dp, dend, runCount) || runCount == 0 || runCount > (uint64_t)n) return 0;
 	if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
-	static thread_local std::vector<uint8_t> idxIds;
-	static thread_local std::vector<uint8_t> laneIds;
-	idxIds.resize(n);
-	laneIds.resize(n);
-	if (!decodeLzpImplicitIds(is, idxBytes, n, idxIds.data())) return 0;
-	if (!decodeLzpImplicitIds(ls, laneBytes, n, laneIds.data())) return 0;
+	DecodeScratch localScratch;
+	DecodeScratch* sc = scratch ? scratch : &localScratch;
+	if (!sc->ensure(n)) return -1;
+	if (!decodeLzpImplicitIds(is, idxBytes, n, sc->idxIds.get())) return 0;
+	if (!decodeLzpImplicitIds(ls, laneBytes, n, sc->laneIds.get())) return 0;
 	// Profile matched. From here any data error fails the shard.
 	int64_t baseTick = 0;
 	if (!tickOfPos(basePos, baseTick)) return -1;
@@ -3412,8 +3435,8 @@ static inline int decodeFileShardFused(const uint8_t* ps, size_t posBytes,
 			Note& q = dst[at];
 			q.pos = posOfTick(tick);
 			q.dur = d;
-			q.idx = idxIds[at];
-			q.kindLo = typeKind | laneIds[at];
+			q.idx = sc->idxIds[at];
+			q.kindLo = typeKind | sc->laneIds[at];
 			++at;
 			if (at < n) {
 				if (tick > INT64_MAX - g) return -1;
@@ -3426,8 +3449,8 @@ static inline int decodeFileShardFused(const uint8_t* ps, size_t posBytes,
 	return 1;
 }
 
-static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double basePos,
-									 const uint64_t* globalDur, size_t globalDurCount, Note* dst) {
+static inline bool decodeFileShardBodyToScratch(const ParsedFileShardRecord& r, double basePos,
+									 const uint64_t* globalDur, size_t globalDurCount, Note* dst, DecodeScratch* scratch) {
 	const size_t n = r.noteCount;
 	if (n == 0 || n > kMaxFileShardNotes) return false;
 	const FileShardMeta& m = r.meta;
@@ -3479,7 +3502,7 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 	const uint8_t* ts = ls + m.laneBytes;
 	if (m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && m.constMask == 0x02u) {
 		const int fused = decodeFileShardFused(ps, m.posBytes, ds, m.durBytes,
-				is, m.idxBytes, ls, m.laneBytes, n, cType, basePos, dst);
+				is, m.idxBytes, ls, m.laneBytes, n, cType, basePos, scratch, dst);
 		if (fused > 0) return true;
 		if (fused < 0) return false;
 	}
@@ -3553,6 +3576,11 @@ static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double 
 		for (size_t i = 0; i < n; ++i) dst[i].dur = constDur;
 	}
 	return true;
+}
+
+static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double basePos,
+		const uint64_t* globalDur, size_t globalDurCount, Note* dst) {
+	return decodeFileShardBodyToScratch(r, basePos, globalDur, globalDurCount, dst, nullptr);
 }
 
 static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double basePos,
@@ -3915,14 +3943,16 @@ static inline bool decodeFileStream(const uint8_t* data, size_t size,
 	} catch (...) {
 		return false;
 	}
+	DecodeScratch scratch;
+	if (!scratch.ensure((size_t)maxNotes)) return false;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	uint64_t done = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dir[i];
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
-		if (!decodeFileShardBodyTo(rec, doubleOf(e.firstPosBits), gdur,
-				pf.globalDurBits.size(), buffer.get())) return false;
+		if (!decodeFileShardBodyToScratch(rec, doubleOf(e.firstPosBits), gdur,
+				pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
 		if (!visit(buffer.get(), e.noteCount, i, user)) return false;
 		done += e.noteCount;
 	}
@@ -3941,33 +3971,17 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 	if (pf.hdr.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return fail();
 	out.reserve(totalNotes);
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	DecodeScratch scratch;
 	size_t at = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dir[i];
 		const size_t n = e.noteCount;
 		if (n == 0 || n > kMaxFileShardNotes || at + n > totalNotes) return fail();
 		out.resize(at + n);
-		ParsedFileShardRecord rec{};
-		rec.noteCount = e.noteCount;
-		rec.meta.posBytes = e.posBytes;
-		rec.meta.durBytes = e.durBytes;
-		rec.meta.idxBytes = e.idxBytes;
-		rec.meta.laneBytes = e.laneBytes;
-		rec.meta.typeBytes = e.typeBytes;
-		rec.meta.recordBytes = e.compressedBytes;
-		rec.meta.payloadHash = e.payloadHash;
-		rec.meta.scaleExp = e.scaleExp;
-		rec.meta.flags = e.flags;
-		rec.meta.constMask = e.constMask;
-		const uint64_t bodyBytes = (e.flags & kFlagShardRaw)
-			? (uint64_t)n * sizeof(Note)
-			: (uint64_t)constMetaBytes(e.constMask) + (uint64_t)e.posBytes + e.durBytes
-				+ e.idxBytes + e.laneBytes + e.typeBytes;
-		if (bodyBytes > e.compressedBytes || bodyBytes > 0xFFFFFFFFull) return fail();
-		rec.bodyBytes = (uint32_t)bodyBytes;
-		rec.body = data + pf.offsets[i] + (size_t)(e.compressedBytes - bodyBytes);
-		if (!decodeFileShardBodyTo(rec, doubleOf(e.firstPosBits), gdur,
-				pf.globalDurBits.size(), out.data() + at)) return fail();
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return fail();
+		if (!decodeFileShardBodyToScratch(rec, doubleOf(e.firstPosBits), gdur,
+				pf.globalDurBits.size(), out.data() + at, &scratch)) return fail();
 		at += n;
 	}
 	if (at != totalNotes) return fail();

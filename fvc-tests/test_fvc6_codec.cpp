@@ -1036,6 +1036,95 @@ static void testStreamingDecode() {
 		CHECK(outNotes == notes.size() && outShards == 1);
 		checkPoison(notes, bytes);
 		CHECK(!fvc6::decodeFileStream(bytes.data(), bytes.size(), stopVisit, nullptr));
+
+		// Malformed fused-profile records with valid checksums must fail in
+		// both whole-file and streaming decode.
+		const size_t recOff = (size_t)pf.offsets[0];
+		const uint8_t* rp = bytes.data() + recOff + 2;
+		const uint8_t* rend = bytes.data() + bytes.size();
+		uint64_t tmp = 0;
+		CHECK(fvc6::getVar(rp, rend, tmp)); // noteCount
+		CHECK(fvc6::getVar(rp, rend, tmp)); // posBytes
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		for (int k = 1; k < 5; ++k) {
+			if (!(e.constMask & constBits[k])) CHECK(fvc6::getVar(rp, rend, tmp));
+		}
+		const size_t crcOff = (size_t)(rp - bytes.data());
+		const size_t bodyOff = crcOff + 2;
+		CHECK(bodyOff == (size_t)(rec.body - bytes.data()));
+		auto refresh = [&](std::vector<uint8_t>& f) {
+			const size_t crcRel = crcOff - recOff;
+			uint16_t crc = fvc6::crc16Update(0xFFFFu, f.data() + recOff, crcRel);
+			crc = fvc6::crc16Update(crc, f.data() + bodyOff,
+				e.compressedBytes - crcRel - 2);
+			f[recOff + crcRel] = (uint8_t)(crc & 0xFFu);
+			f[recOff + crcRel + 1] = (uint8_t)(crc >> 8);
+			fvc6::FileHeader fh;
+			std::memcpy(&fh, f.data(), sizeof(fh));
+			fh.bodyHash = fvc6::fnv1a(f.data() + sizeof(fvc6::FileHeader),
+				f.size() - sizeof(fvc6::FileHeader));
+			std::memcpy(f.data(), &fh, sizeof(fh));
+		};
+		auto expectRejected = [&](std::vector<uint8_t> badBytes) {
+			refresh(badBytes);
+			fvc6::ParsedFile bp;
+			CHECK(fvc6::parseFile(badBytes.data(), badBytes.size(), bp));
+			std::vector<fvc6::Note> out;
+			CHECK(!fvc6::decodeFile(badBytes.data(), badBytes.size(), out));
+			std::vector<fvc6::Note> streamed;
+			StreamCollect sc;
+			sc.out = &streamed;
+			CHECK(!fvc6::decodeFileStream(badBytes.data(), badBytes.size(), collectVisit, &sc));
+		};
+		{
+			// Tick header row count becomes 2 (2 * rows > noteCount).
+			const uint8_t* p = ps;
+			const uint8_t* end = ps + e.posBytes;
+			int64_t fd = 0;
+			uint64_t rows = 0;
+			CHECK(fvc6::getSVar(p, end, fd));
+			CHECK(fvc6::getVar(p, end, rows));
+			CHECK(p + 1 < end && p[0] == 0x83u);
+			std::vector<uint8_t> bad = bytes;
+			bad[(size_t)(p - bytes.data()) + 1] = 2;
+			expectRejected(bad);
+		}
+		{
+			// Duration RLE run id outside the palette.
+			const uint8_t* p = ds + 2 + (size_t)ds[1] * 8u;
+			const uint8_t* end = ds + e.durBytes;
+			uint64_t runs = 0, runLen = 0;
+			CHECK(fvc6::getVar(p, end, runs));
+			CHECK(fvc6::getVar(p, end, runLen));
+			CHECK(p < end);
+			std::vector<uint8_t> bad = bytes;
+			bad[(size_t)(p - bytes.data())] = ds[1];
+			expectRejected(bad);
+		}
+		{
+			// Implicit LZP index mismatch count overruns the bitstream.
+			const uint8_t* p = is + 2;
+			const uint8_t* end = is + e.idxBytes;
+			uint64_t lag = 0, mis = 0;
+			CHECK(fvc6::getVar(p, end, lag));
+			const uint8_t* misAt = p;
+			CHECK(fvc6::getVar(p, end, mis));
+			std::vector<uint8_t> bad = bytes;
+			bad[(size_t)(misAt - bytes.data())] = 0x7Fu;
+			expectRejected(bad);
+		}
+		{
+			// Implicit LZP lane mismatch count overruns the bitstream.
+			const uint8_t* p = ls + 2;
+			const uint8_t* end = ls + e.laneBytes;
+			uint64_t lag = 0, mis = 0;
+			CHECK(fvc6::getVar(p, end, lag));
+			const uint8_t* misAt = p;
+			CHECK(fvc6::getVar(p, end, mis));
+			std::vector<uint8_t> bad = bytes;
+			bad[(size_t)(misAt - bytes.data())] = 0x7Fu;
+			expectRejected(bad);
+		}
 	}
 
 	// General-decoder constant-field branches with a poisoned buffer:

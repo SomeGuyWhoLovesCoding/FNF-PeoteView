@@ -627,8 +627,16 @@ static int runSeek(const uint8_t* data, size_t size, int count) {
 
 	std::random_device rd;
 	std::mt19937_64 rng(((uint64_t)rd() << 32) ^ rd() ^ (uint64_t)secondsNow());
+	// Size the reusable caller buffer to the largest shard once, so shard
+	// size changes during repeated seeks do not reallocate.
+	fvc6::ParsedFile pf;
+	if (!fvc6::parseFile(data, size, pf)) { std::printf("seek parseFile failed\n"); return 1; }
+	uint64_t maxShardNotes = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i)
+		maxShardNotes = std::max<uint64_t>(maxShardNotes, pf.dir[i].noteCount);
 	std::uniform_int_distribution<int64_t> dist(0, (int64_t)seekCount - 1);
 	std::vector<Note> out;
+	out.reserve((size_t)maxShardNotes);
 	std::vector<double> times;
 	std::vector<uint32_t> notes;
 	double firstWall = 0.0;
