@@ -204,13 +204,17 @@ static void testSeekTables() {
 		const uint32_t stored = (uint32_t)row[0] | ((uint32_t)row[1] << 8)
 			| ((uint32_t)row[2] << 16) | ((uint32_t)row[3] << 24);
 		CHECK(stored == pf.seekOffsets[i]);
-		// Row-coded position form is carried by bit 7 of the record scale
-		// byte, not a payload marker byte.
+		// Position form is carried by bit 7 (row) and bit 6 (tick) of the
+		// record scale byte, not a payload marker byte.
 		const uint8_t scaleByte = bytes[(size_t)pf.offsets[i] + 1];
 		const bool recordRow = (scaleByte & 0x80u) != 0;
+		const bool recordTick = (scaleByte & 0x40u) != 0;
 		const bool dirRow = (pf.dir[i].flags & fvc6::kFlagPosRow) != 0;
-		CHECK(recordRow == dirRow);
-		CHECK((scaleByte & 0x7Fu) == (uint8_t)pf.dir[i].scaleExp);
+		const bool dirTick = (pf.dir[i].flags & fvc6::kFlagPosTick) != 0;
+		CHECK((recordRow || recordTick) == dirRow);
+		CHECK(recordTick == dirTick);
+		CHECK(!(recordRow && recordTick));
+		CHECK((scaleByte & 0x3Fu) == (uint8_t)pf.dir[i].scaleExp);
 	}
 	// Routing probes (including gaps/out of range fallback).
 	const double probes[] = { -0.5, 0.0, 0.5, 1.0, 1.999, 2.0, 7.25, 12.5, 24.99, 100.0 };
@@ -355,6 +359,259 @@ static void testDurationRle() {
 	CHECK(sameNotes(notes, out));
 }
 
+static std::vector<fvc6::Note> tickRowNotes(const std::vector<int64_t>& ticks,
+		const std::vector<uint32_t>& counts) {
+	std::vector<fvc6::Note> notes;
+	for (size_t i = 0; i < ticks.size(); ++i) {
+		const double pos = fvc6::posOfTick(ticks[i]);
+		for (uint32_t k = 0; k < counts[i]; ++k)
+			notes.push_back(fvc6::makeNote(pos, 0.0, 0, 0, 0));
+	}
+	return notes;
+}
+
+static void checkTickPlanePath(const std::vector<fvc6::Note>& notes, uint8_t wantMode, int wantLag) {
+	std::vector<uint8_t> plane;
+	CHECK(fvc6::encodePosTick(notes.data(), notes.size(), plane));
+	const uint8_t* p = plane.data();
+	const uint8_t* const end = plane.data() + plane.size();
+	int64_t first = 0;
+	uint64_t r = 0;
+	CHECK(fvc6::getSVar(p, end, first));
+	CHECK(fvc6::getVar(p, end, r));
+	CHECK(r > 0);
+	CHECK(p < end);
+	const uint8_t mode = *p++;
+	CHECK(mode == wantMode);
+	if (mode == 3) {
+		uint64_t c = 0;
+		CHECK(fvc6::getVar(p, end, c));
+	} else if (mode == 0 || mode == 2) {
+		uint64_t pc = 0;
+		CHECK(fvc6::getVar(p, end, pc));
+		for (uint64_t i = 0; i < pc; ++i) {
+			uint64_t c = 0;
+			CHECK(fvc6::getVar(p, end, c));
+		}
+		if (mode == 2) {
+			uint64_t runs = 0;
+			CHECK(fvc6::getVar(p, end, runs));
+			for (uint64_t i = 0; i < runs; ++i) {
+				uint64_t len = 0, id = 0;
+				CHECK(fvc6::getVar(p, end, len));
+				CHECK(fvc6::getVar(p, end, id));
+			}
+		}
+	}
+	uint64_t K = 0;
+	CHECK(fvc6::getVar(p, end, K));
+	for (uint64_t i = 0; i < K; ++i) {
+		uint64_t dv = 0;
+		CHECK(fvc6::getVar(p, end, dv));
+	}
+	uint64_t lag = 0;
+	CHECK(fvc6::getVar(p, end, lag));
+	if (wantLag == 0) CHECK(lag == 0);
+	else if (wantLag == 1) CHECK(lag > 0);
+	std::vector<fvc6::Note> out(notes.size());
+	CHECK(fvc6::decodePosInto(plane.data(), plane.size(), notes.size(), 0,
+		(uint16_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick), 0.0, out.data()));
+	bool same = out.size() == notes.size();
+	for (size_t i = 0; same && i < notes.size(); ++i)
+		same = fvc6::bitsOf(out[i].pos) == fvc6::bitsOf(notes[i].pos);
+	CHECK(same);
+}
+
+static void testTickEdgePaths() {
+	// Single-row tick shard (constant count, no gap stream, lag = 0).
+	{
+		std::vector<fvc6::Note> one = tickRowNotes({ 500000000000LL }, { 3 });
+		checkTickPlanePath(one, 3, 0);
+		std::vector<uint8_t> plane;
+		CHECK(fvc6::encodePosTick(one.data(), one.size(), plane));
+		const uint16_t flags = (uint16_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick);
+		auto dec = [&](const std::vector<uint8_t>& v) {
+			std::vector<fvc6::Note> o(3);
+			return fvc6::decodePosInto(v.data(), v.size(), 3, 0, flags, 0.0, o.data());
+		};
+		CHECK(dec(plane));
+		std::vector<uint8_t> bad = plane;
+		bad.resize(bad.size() - 1);
+		CHECK(!dec(bad));
+		bad = plane;
+		bad.push_back(0);
+		CHECK(!dec(bad));
+		const uint8_t* p = plane.data();
+		const uint8_t* end = plane.data() + plane.size();
+		int64_t first = 0;
+		uint64_t r = 0;
+		CHECK(fvc6::getSVar(p, end, first));
+		CHECK(fvc6::getVar(p, end, r));
+		const size_t modeOff = (size_t)(p - plane.data());
+		bad = plane;
+		bad[modeOff] = 9;
+		CHECK(!dec(bad));
+		const uint8_t* q = p + 1;
+		uint64_t count = 0;
+		CHECK(fvc6::getVar(q, end, count));
+		bad = plane;
+		bad[modeOff + 1] = 2;
+		CHECK(!dec(bad));
+	}
+	// Negative first tick with periodic gaps.
+	{
+		const int64_t pat[8] = { 2244971264LL, 2244971265LL, 2244971264LL, 2244971265LL,
+			2244971264LL, 2244971264LL, 2244971265LL, 2244971264LL };
+		std::vector<int64_t> ticks;
+		std::vector<uint32_t> counts;
+		int64_t t = -5000000000000LL;
+		for (int row = 0; row < 41; ++row) {
+			if (row) t += pat[(row - 1) & 7];
+			ticks.push_back(t);
+			counts.push_back(1u);
+		}
+		checkTickPlanePath(tickRowNotes(ticks, counts), 3, -1);
+	}
+	// Arithmetic count stream (mode 0) with rapidly alternating row counts.
+	{
+		const int64_t pat[4] = { 2244971264LL, 2244971265LL, 2244971264LL, 2244971264LL };
+		std::vector<int64_t> ticks;
+		std::vector<uint32_t> counts;
+		int64_t t = 500000000000LL;
+		for (int row = 0; row < 400; ++row) {
+			if (row) t += pat[(row - 1) & 3];
+			ticks.push_back(t);
+			counts.push_back((row & 1) ? 2u : 1u);
+		}
+		checkTickPlanePath(tickRowNotes(ticks, counts), 0, 1);
+	}
+	// Raw count stream (mode 1) with more than 64 distinct row counts.
+	{
+		const int64_t pat[4] = { 2244971264LL, 2244971265LL, 2244971264LL, 2244971264LL };
+		std::vector<int64_t> ticks;
+		std::vector<uint32_t> counts;
+		int64_t t = 500000000000LL;
+		for (int row = 0; row < 66; ++row) {
+			if (row) t += pat[(row - 1) & 3];
+			ticks.push_back(t);
+			counts.push_back((uint32_t)(row + 1));
+		}
+		checkTickPlanePath(tickRowNotes(ticks, counts), 1, 1);
+	}
+	// Short gap sequence falls back to the order-1 gap model (lag = 0).
+	{
+		const int64_t gaps[4] = { 2244971264LL, 2244971265LL, 2244971256LL, 2244971267LL };
+		std::vector<int64_t> ticks;
+		std::vector<uint32_t> counts;
+		int64_t t = 500000000000LL;
+		for (int row = 0; row < 5; ++row) {
+			if (row) t += gaps[row - 1];
+			ticks.push_back(t);
+			counts.push_back(1u);
+		}
+		checkTickPlanePath(tickRowNotes(ticks, counts), 3, 0);
+	}
+}
+
+static void testTickPositions() {
+	// Tick-exact decimal positions with a periodic gap pattern, mixed row
+	// counts, and a second constant-gap shard. The tick/LZP position form
+	// must be selected and round-trip bit-exactly in file and shard modes.
+	std::vector<fvc6::Note> notes;
+	const int64_t pat[8] = { 2244971264LL, 2244971265LL, 2244971264LL, 2244971265LL,
+		2244971264LL, 2244971264LL, 2244971265LL, 2244971264LL };
+	int64_t tick = 500000000000LL;
+	for (int row = 0; row < 600; ++row) {
+		if (row) tick += pat[(row - 1) & 7];
+		const double pos = fvc6::posOfTick(tick);
+		const uint32_t cnt = row < 300 ? 1u : (row < 450 ? 4u : 2u);
+		for (uint32_t k = 0; k < cnt; ++k)
+			notes.push_back(fvc6::makeNote(pos, 0.0, 0, 0, 0));
+	}
+	int64_t tick2 = 10000000000000LL + 500000000000LL;
+	for (int row = 0; row < 200; ++row) {
+		if (row) tick2 += 10000000000LL;
+		const double pos = fvc6::posOfTick(tick2);
+		for (uint32_t k = 0; k < 4; ++k)
+			notes.push_back(fvc6::makeNote(pos, 0.0, 0, 0, 0));
+	}
+	std::vector<uint8_t> bytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 2);
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		CHECK((pf.dir[i].flags & fvc6::kFlagPosTick) != 0);
+		CHECK((pf.dir[i].flags & fvc6::kFlagPosRow) != 0);
+	}
+	std::vector<fvc6::Note> decoded;
+	CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
+	CHECK(sameNotes(notes, decoded));
+	std::vector<fvc6::Note> atTime;
+	CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 0.25, atTime));
+	CHECK(atTime.size() == 1200);
+	std::vector<fvc6::Note> part;
+	CHECK(fvc6::decodeFileShardRange(bytes.data() + pf.offsets[0], pf.dir[0].compressedBytes,
+		pf.dir[0], 317, 23, part));
+	bool samePart = part.size() == 23;
+	for (size_t i = 0; samePart && i < part.size(); ++i)
+		samePart = fvc6::bitsOf(part[i].pos) == fvc6::bitsOf(notes[317 + i].pos);
+	CHECK(samePart);
+	// Standalone shard image uses the same tick form.
+	std::vector<uint8_t> blob;
+	CHECK(fvc6::encodeShard(notes.data(), 1200, blob));
+	fvc6::ShardHeader sh{};
+	std::memcpy(&sh, blob.data(), sizeof(sh));
+	CHECK((sh.flags & fvc6::kFlagPosTick) != 0);
+	std::vector<fvc6::Note> one;
+	CHECK(fvc6::decodeShard(blob.data(), blob.size(), 1200, one));
+	CHECK(one.size() == 1200);
+	bool sameOne = true;
+	for (size_t i = 0; i < one.size(); ++i)
+		sameOne = sameOne && fvc6::bitsOf(one[i].pos) == fvc6::bitsOf(notes[i].pos);
+	CHECK(sameOne);
+	// A tick record with a valid recomputed CRC that decodes outside its
+	// literal 1-second bucket must still be rejected.
+	{
+		std::vector<uint8_t> bad = bytes;
+		const uint8_t* rec = bad.data() + pf.offsets[0];
+		const uint8_t* rp = rec + 2;
+		const uint8_t* recEnd = rec + pf.dir[0].compressedBytes;
+		uint64_t nc = 0, posBytes = 0;
+		CHECK(fvc6::getVar(rp, recEnd, nc));
+		CHECK(fvc6::getVar(rp, recEnd, posBytes));
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		for (int k = 1; k < 5; ++k) {
+			if (!(pf.dir[0].constMask & constBits[k])) {
+				uint64_t sz = 0;
+				CHECK(fvc6::getVar(rp, recEnd, sz));
+			}
+		}
+		const size_t crcOff = (size_t)(rp - rec);
+		uint8_t* body = bad.data() + (size_t)pf.offsets[0] + crcOff + 2;
+		const size_t bodyBytes = pf.dir[0].compressedBytes - crcOff - 2;
+		uint8_t* posAt = body + fvc6::constMetaBytes(pf.dir[0].constMask);
+		std::vector<uint8_t> oldV, newV;
+		fvc6::putSVar(oldV, 500000000000LL);
+		fvc6::putSVar(newV, -500000000000LL);
+		CHECK(oldV.size() == newV.size());
+		std::memcpy(posAt, newV.data(), newV.size());
+		uint16_t crc = fvc6::crc16Update(0xFFFFu, rec, crcOff);
+		crc = fvc6::crc16Update(crc, body, bodyBytes);
+		bad[(size_t)pf.offsets[0] + crcOff] = (uint8_t)(crc & 0xFFu);
+		bad[(size_t)pf.offsets[0] + crcOff + 1] = (uint8_t)(crc >> 8);
+		fvc6::FileHeader fh;
+		std::memcpy(&fh, bad.data(), sizeof(fh));
+		fh.bodyHash = fvc6::fnv1a(bad.data() + sizeof(fvc6::FileHeader), bad.size() - sizeof(fvc6::FileHeader));
+		std::memcpy(bad.data(), &fh, sizeof(fh));
+		fvc6::ParsedFile bp;
+		CHECK(fvc6::parseFile(bad.data(), bad.size(), bp));
+		std::vector<fvc6::Note> badOut;
+		CHECK(!fvc6::decodeFileShard(bad.data() + pf.offsets[0], bp.dir[0].compressedBytes,
+			bp.dir[0], badOut));
+	}
+}
+
 static void testCompressionBudget() {
 	// Normal 4-column charts at several note densities. The 0.075 s case
 	// is the 200 BPM 16th-note reference; the others show the overhead
@@ -475,6 +732,8 @@ int main() {
 	testSoaPlanes();
 	testSeekTables();
 	testDurationRle();
+	testTickPositions();
+	testTickEdgePaths();
 	testCompressionBudget();
 	testCorruption();
 	testEmpty();

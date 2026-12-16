@@ -2068,7 +2068,7 @@ static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vect
 	if (!data || size < 4) return false;
 	if (std::memcmp(data, "FVC6", 4) == 0)
 		return fvc6::decodeFile(data, size, out);
-	if (std::memcmp(data, "F6S3", 4) == 0)
+	if (std::memcmp(data, "F6S4", 4) == 0 || std::memcmp(data, "F6S3", 4) == 0)
 		return fvc6::decodeShard(data, size, out);
 	if (std::memcmp(data, "CU24", 4) == 0) {
 		if (size < sizeof(ChartShardImageHeader)) return false;

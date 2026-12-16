@@ -62,7 +62,7 @@ namespace fvc6 {
 static constexpr uint32_t kMaxShardNotes = 65535;      // standalone uint16 count
 static constexpr uint32_t kMaxFileShardNotes = 1u << 24; // 1 s file shard limit
 static constexpr double   kShardSeconds = 1.0;         // literal constant 1 s shard
-static constexpr uint16_t kFileVersion = 6;            // v6: literal 1 s shards, row/gap coding
+static constexpr uint16_t kFileVersion = 7;            // v7: tick/LZP position coding
 static constexpr double   kMaxSeekSecond = 9007199254740992.0; // 2^53
 static constexpr uint32_t kShardNotes = 32768;         // Store runtime split
 static constexpr uint32_t kShardMinNotes = 8192;       // Store merge floor
@@ -305,6 +305,39 @@ struct ArithCoder {
 		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
 		return b;
 	}
+	// 16-bit probability range coder with fast shift-3 adaptation and
+	// clamped endpoints. Used by the tick position plane so long runs of
+	// one bit can converge far below the 12-bit coder's probability floor.
+	static inline void upProb16(uint16_t& p, uint32_t b) {
+		if (b == 0) {
+			uint32_t d = ((uint32_t)(65535u - p) + 7u) >> 3;
+			if (d == 0) d = 1;
+			const uint32_t np = (uint32_t)p + d;
+			p = (uint16_t)(np > 65534u ? 65534u : np);
+		} else {
+			uint32_t d = ((uint32_t)p + 7u) >> 3;
+			if (d == 0) d = 1;
+			p = (uint16_t)((uint32_t)p > d ? (uint32_t)p - d : 1u);
+		}
+	}
+	void bit16(uint16_t& p, uint32_t b) {
+		const uint32_t bound = (range >> 16) * (uint32_t)p;
+		if (b == 0) { range = bound; upProb16(p, 0); }
+		else { low += bound; range -= bound; upProb16(p, 1); }
+		while ((range >> 24) == 0) {
+			if (encodeMode) { shiftLow(); range <<= 8; }
+			else { range <<= 8; code = (code << 8) | nextByte(); }
+		}
+	}
+	uint32_t decBit16(uint16_t& p) {
+		if (decBad) return 0;
+		const uint32_t bound = (range >> 16) * (uint32_t)p;
+		uint32_t b;
+		if (code < bound) { range = bound; upProb16(p, 0); b = 0; }
+		else { code -= bound; range -= bound; upProb16(p, 1); b = 1; }
+		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
+		return b;
+	}
 	bool bad() const { return decBad; }
 };
 
@@ -396,13 +429,49 @@ struct ContextTree {
 	}
 };
 
+// Adaptive binary-tree symbol coder using 16-bit probabilities (a context
+// count of 1 is an order-0 model).
+struct Tree16 {
+	int bits = 0;
+	uint32_t alphabet = 0;
+	uint32_t stride = 1;
+	std::vector<uint16_t> probs;
+
+	void init(uint32_t contextCount, uint32_t alphabet_) {
+		alphabet = alphabet_ ? alphabet_ : 1u;
+		bits = 0;
+		while ((1u << bits) < alphabet) ++bits;
+		stride = 1u << bits;
+		probs.assign((size_t)contextCount * (size_t)stride, 32768u);
+	}
+	void put(ArithCoder& ac, uint32_t context, uint32_t sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = bits - 1; b >= 0; --b) {
+			const uint32_t bit = (sym >> b) & 1u;
+			ac.bit16(ctx[m], bit);
+			m = (m << 1) | bit;
+		}
+	}
+	bool get(ArithCoder& ac, uint32_t context, uint32_t& sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = 0; b < bits; ++b) {
+			const uint32_t bit = ac.decBit16(ctx[m]);
+			m = (m << 1) | bit;
+		}
+		sym = m - stride;
+		return sym < alphabet;
+	}
+};
+
 // ============================================================
 // Header records
 // ============================================================
 #pragma pack(push, 1)
 struct FileHeader {
 	char     magic[4];        // "FVC6"
-	uint16_t ver;             // 5: literal seek offsets + constant 1 s shards
+	uint16_t ver;             // 7: literal seek offsets + 1 s shards + tick/LZP positions
 	uint16_t headerBytes;     // 64
 	uint32_t shardCount;
 	uint32_t flags;
@@ -439,8 +508,8 @@ struct DirEntry {
 };
 
 struct ShardHeader {
-	char     magic[4];        // "F6S3"
-	uint16_t ver;             // 3
+	char     magic[4];        // "F6S4" ("F6S3" is still decoded)
+	uint16_t ver;             // 4
 	uint16_t flags;           // see kFlag*
 	uint16_t noteCount;
 	int16_t  scaleExp;
@@ -465,6 +534,9 @@ enum : uint16_t {
 	// Internal-only RAM flag: row-coded position plane. On disk this bit
 	// is carried in bit 7 of the record's scaleExp byte.
 	kFlagPosRow     = 1u << 4,
+	// Internal-only RAM flag: tick/LZP position plane. On disk this bit is
+	// carried in bit 6 of the record's scaleExp byte.
+	kFlagPosTick    = 1u << 5,
 };
 
 // ============================================================
@@ -532,6 +604,22 @@ static inline bool getVar(const uint8_t*& p, const uint8_t* end, uint64_t& x) {
 	}
 	return false;
 }
+static inline void putSVar(std::vector<uint8_t>& v, int64_t x) {
+	const uint64_t u = (uint64_t)x;
+	putVar(v, (u << 1) ^ (x < 0 ? ~0ull : 0ull));
+}
+static inline bool getSVar(const uint8_t*& p, const uint8_t* end, int64_t& x) {
+	uint64_t z = 0;
+	if (!getVar(p, end, z)) return false;
+	const uint64_t mag = (z >> 1) ^ ((z & 1u) ? ~0ull : 0ull);
+	x = (int64_t)mag;
+	return true;
+}
+static inline size_t varBytes(uint64_t x) {
+	size_t n = 1;
+	while (x >= 0x80) { x >>= 7; ++n; }
+	return n;
+}
 
 static inline size_t constMetaBytes(uint8_t mask) {
 	return (mask & 1u ? 4u : 0u) + (mask & 2u ? 3u : 0u)
@@ -561,7 +649,7 @@ struct ParsedFileShardRecord {
 	uint32_t bodyBytes = 0;
 };
 
-// Self-contained shard record layout (file v5):
+// Self-contained shard record layout (file v7):
 //   u8 kind = constMask | (flags << 4)
 //   u8 scaleExp
 //   varint noteCount
@@ -613,7 +701,9 @@ static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, Parsed
 	out.meta.flags = (uint8_t)((kind >> 4) & 0x0Fu);
 	if (out.meta.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
 	const bool posRow = (scaleRaw & 0x80u) != 0;
-	const uint8_t scale = (uint8_t)(scaleRaw & 0x7Fu);
+	const bool posTick = (scaleRaw & 0x40u) != 0;
+	if (posRow && posTick) return false;
+	const uint8_t scale = (uint8_t)(scaleRaw & 0x3Fu);
 	uint64_t nc = 0;
 	if (!getVar(p, end, nc) || nc == 0 || nc > kMaxFileShardNotes) return false;
 	out.noteCount = (uint32_t)nc;
@@ -624,8 +714,9 @@ static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, Parsed
 	}
 	else {
 		if (scale > 62) return false;
-		if (posRow && (out.meta.flags & kFlagPosRaw)) return false;
-		if (posRow) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow);
+		if ((posRow || posTick) && (out.meta.flags & kFlagPosRaw)) return false;
+		if (posTick) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow | kFlagPosTick);
+		else if (posRow) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow);
 		out.meta.scaleExp = (int16_t)scale;
 		if (!getVar(p, end, sizes[0]) || sizes[0] == 0 || sizes[0] > 0xFFFFFFFFull) return false;
 		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
@@ -762,6 +853,7 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 struct PosPlan {
 	int scaleExp = 0;
 	bool rowForm = false;
+	bool tickForm = false;
 	uint64_t gridG = 1;
 	uint64_t gridR = 0;
 	std::vector<uint64_t> gapDict;
@@ -863,7 +955,7 @@ static void buildGapDict(const PosPlan& plan, std::vector<uint64_t>& dict) {
 	for (size_t i = 0; i < tc; ++i) dict.push_back(top[i].v);
 }
 
-// Compact bitstream fallback (record scale-exp bit 7 = 0): the gap
+// Compact bitstream fallback (record scale-exp bits 7 and 6 = 0): the gap
 // recurrence form is smaller for short sparse shards where the row coder
 // header costs more than the data.
 static inline void encodePosCompact(const Note* notes, size_t n, int E, PosPlan& plan,
@@ -967,6 +1059,374 @@ static inline bool decodePosCompactInto(const uint8_t* data, size_t bytes, size_
 			if (esc[i]) out[i].pos = doubleOf(r.get64());
 	}
 	return r.ok && r.done();
+}
+
+// Tick position plane (record scale-exp bit 6 = 1):
+//   svarint firstTick | varint rowCount | countMode byte + count header
+//   | varint gapPaletteCount + delta-coded gap ticks | varint lag
+//   | optional 16-bit range-coded count/gap stream
+// countMode: 0 = palette order-1 counts in stream, 1 = raw 32-bit counts
+// in stream, 2 = palette RLE runs in header, 3 = constant count in header.
+// Rows are decoded from integer 1e-13 s ticks as ((double)t / 1e10) / 1000.0.
+// With lag > 0, lag prefix gap symbols are coded order-1, then each gap is
+// predicted from the symbol lag rows back. A match flag uses context
+// (predicted symbol, previous two flags); a mismatch codes the zigzagged
+// symbol index difference with a model selected by the predicted symbol.
+// lag = 0 codes every gap symbol with an order-1 model.
+static inline bool tickOfPos(double pos, int64_t& t) {
+	if (!std::isfinite(pos)) return false;
+	const double scaled = pos * 1e13;
+	if (!(scaled >= -9.0e18 && scaled <= 9.0e18)) return false;
+	const int64_t tv = (int64_t)std::llround(scaled);
+	const double back = ((double)tv / 1e10) / 1000.0;
+	if (bitsOf(back) != bitsOf(pos)) return false;
+	t = tv;
+	return true;
+}
+static inline double posOfTick(int64_t t) {
+	return ((double)t / 1e10) / 1000.0;
+}
+static size_t findBestTickLag(const std::vector<uint32_t>& syms, uint32_t K, size_t maxLag) {
+	const size_t len = syms.size();
+	if (len < 8 || K < 2) return 0;
+	const size_t lim = std::min(maxLag, len / 2);
+	const double logK = std::log2((double)K);
+	double bestEst = 1e300;
+	size_t bestLag = 0;
+	for (size_t lag = 1; lag <= lim; ++lag) {
+		size_t same = 0;
+		for (size_t i = lag; i < len; ++i) same += (syms[i] == syms[i - lag]);
+		const size_t tot = len - lag;
+		const size_t mis = tot - same;
+		const double p = (double)mis / (double)tot;
+		const double H = (p <= 0.0 || p >= 1.0) ? 0.0 : (-p * std::log2(p) - (1.0 - p) * std::log2(1.0 - p));
+		const double est = H * (double)tot + (double)mis * 2.0 + (double)lag * logK * 0.4;
+		if (est < bestEst) { bestEst = est; bestLag = lag; }
+	}
+	return bestLag;
+}
+static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	out.clear();
+	if (n == 0) return false;
+	std::vector<int64_t> rowTick;
+	std::vector<uint32_t> rowCnt;
+	rowTick.reserve(n);
+	rowCnt.reserve(n);
+	for (size_t i = 0; i < n;) {
+		int64_t t = 0;
+		if (!tickOfPos(notes[i].pos, t)) return false;
+		size_t j = i + 1;
+		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
+		if (!rowTick.empty() && t <= rowTick.back()) return false;
+		rowTick.push_back(t);
+		rowCnt.push_back((uint32_t)(j - i));
+		i = j;
+	}
+	const size_t r = rowTick.size();
+	if (r == 0 || r > n) return false;
+	std::vector<uint32_t> cntPal(rowCnt.begin(), rowCnt.end());
+	std::sort(cntPal.begin(), cntPal.end());
+	cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
+	const bool allSameCnt = cntPal.size() == 1;
+	uint8_t countMode = 3;
+	std::vector<uint32_t> cntIds;
+	std::vector<std::pair<uint32_t, uint32_t>> cntRuns;
+	if (!allSameCnt) {
+		if (cntPal.size() <= 64) {
+			cntIds.resize(r);
+			for (size_t i = 0; i < r; ++i)
+				cntIds[i] = (uint32_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[i]) - cntPal.begin());
+			for (size_t i = 0; i < r;) {
+				size_t j = i + 1;
+				while (j < r && cntIds[j] == cntIds[i]) ++j;
+				cntRuns.emplace_back((uint32_t)(j - i), cntIds[i]);
+				i = j;
+			}
+			uint64_t rleExtra = varBytes((uint64_t)cntRuns.size());
+			for (const auto& run : cntRuns) rleExtra += varBytes(run.first) + varBytes(run.second);
+			std::vector<uint8_t> tmp;
+			ArithCoder tac;
+			tac.encInit(tmp);
+			Tree16 ct;
+			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (uint32_t id : cntIds) { ct.put(tac, prev, id); prev = id; }
+			tac.encFlush();
+			const uint64_t arithExtra = tmp.size() > 5u ? (uint64_t)tmp.size() - 5u : 0u;
+			countMode = (rleExtra <= arithExtra) ? 2u : 0u;
+		} else {
+			countMode = 1;
+		}
+	}
+	std::vector<uint64_t> gapPal;
+	std::vector<uint32_t> gapSyms;
+	if (r > 1) {
+		std::unordered_map<uint64_t, uint32_t> gfreq;
+		gfreq.reserve(32);
+		for (size_t k = 1; k < r; ++k) {
+			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+			if (g == 0 || g > (uint64_t)INT64_MAX) return false;
+			++gfreq[g];
+		}
+		gapPal.reserve(gfreq.size());
+		for (const auto& kv : gfreq) gapPal.push_back(kv.first);
+		std::sort(gapPal.begin(), gapPal.end());
+		if (gapPal.empty() || gapPal.size() > 64) return false;
+		std::unordered_map<uint64_t, uint32_t> gid;
+		gid.reserve(gapPal.size() * 2 + 1);
+		for (size_t i = 0; i < gapPal.size(); ++i) gid.emplace(gapPal[i], (uint32_t)i);
+		gapSyms.resize(r - 1);
+		for (size_t k = 1; k < r; ++k) {
+			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+			gapSyms[k - 1] = gid[g];
+		}
+	}
+	const size_t gapLen = gapSyms.size();
+	size_t bestLag = 0;
+	if (gapLen >= 8 && gapPal.size() >= 2)
+		bestLag = findBestTickLag(gapSyms, (uint32_t)gapPal.size(), 1024);
+	auto build = [&](size_t useLag) -> std::vector<uint8_t> {
+		std::vector<uint8_t> v;
+		putSVar(v, rowTick[0]);
+		putVar(v, (uint64_t)r);
+		v.push_back(countMode);
+		if (countMode == 3) {
+			putVar(v, rowCnt[0]);
+		} else if (countMode == 0 || countMode == 2) {
+			putVar(v, cntPal.size());
+			for (uint32_t c : cntPal) putVar(v, c);
+			if (countMode == 2) {
+				putVar(v, cntRuns.size());
+				for (const auto& run : cntRuns) { putVar(v, run.first); putVar(v, run.second); }
+			}
+		}
+		putVar(v, gapPal.size());
+		for (size_t i = 0; i < gapPal.size(); ++i) {
+			if (i == 0) putVar(v, gapPal[i]);
+			else putVar(v, gapPal[i] - gapPal[i - 1]);
+		}
+		putVar(v, (uint64_t)useLag);
+		const bool countArith = (countMode == 0 || countMode == 1);
+		const bool gapArith = (gapLen > 0 && gapPal.size() > 1);
+		if (countArith || gapArith) {
+			std::vector<uint8_t> stream;
+			ArithCoder ac;
+			ac.encInit(stream);
+			if (countMode == 0) {
+				Tree16 ct;
+				ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+				uint32_t prev = 0;
+				for (uint32_t id : cntIds) { ct.put(ac, prev, id); prev = id; }
+			} else if (countMode == 1) {
+				for (uint32_t c : rowCnt) arithRawPut(ac, c, 32);
+			}
+			if (gapArith) {
+				const uint32_t K = (uint32_t)gapPal.size();
+				if (useLag == 0) {
+					Tree16 gt;
+					gt.init(K, K);
+					uint32_t prevSym = 0;
+					for (uint32_t sym : gapSyms) { gt.put(ac, prevSym, sym); prevSym = sym; }
+				} else {
+					Tree16 initTree;
+					initTree.init(K, K);
+					uint32_t prevSym = 0;
+					for (size_t i = 0; i < useLag; ++i) {
+						initTree.put(ac, prevSym, gapSyms[i]);
+						prevSym = gapSyms[i];
+					}
+					Tree16 deltaTree;
+					deltaTree.init(K, 2 * K - 1);
+					std::vector<uint16_t> flagP((size_t)K * 4u, 32768u);
+					uint32_t fctx = 0;
+					for (size_t i = useLag; i < gapLen; ++i) {
+						const uint32_t pred = gapSyms[i - useLag];
+						const bool mis = gapSyms[i] != pred;
+						uint16_t& fp = flagP[(size_t)pred * 4u + fctx];
+						ac.bit16(fp, mis ? 1u : 0u);
+						fctx = ((fctx << 1) | (mis ? 1u : 0u)) & 3u;
+						if (mis) {
+							const int32_t d = (int32_t)gapSyms[i] - (int32_t)pred;
+							const uint32_t ds = d > 0 ? (uint32_t)(2 * d - 1) : (uint32_t)(-2 * d);
+							deltaTree.put(ac, pred, ds);
+						}
+					}
+				}
+			}
+			ac.encFlush();
+			v.insert(v.end(), stream.begin(), stream.end());
+		}
+		return v;
+	};
+	out = build(bestLag);
+	if (bestLag != 0) {
+		std::vector<uint8_t> ord = build(0);
+		if (ord.size() < out.size()) out.swap(ord);
+	}
+	return true;
+}
+
+static bool decodePosTickInto(const uint8_t* data, size_t bytes, size_t n, Note* out) {
+	if (!data || n == 0 || bytes == 0) return false;
+	const uint8_t* p = data;
+	const uint8_t* const end = data + bytes;
+	int64_t firstTick = 0;
+	uint64_t rv = 0;
+	if (!getSVar(p, end, firstTick) || !getVar(p, end, rv)) return false;
+	if (rv == 0 || rv > (uint64_t)n) return false;
+	const size_t r = (size_t)rv;
+	if (p >= end) return false;
+	const uint8_t countMode = *p++;
+	if (countMode > 3) return false;
+	std::vector<uint32_t> cntPal;
+	std::vector<uint32_t> counts(r, 0);
+	if (countMode == 3) {
+		uint64_t c = 0;
+		if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+		for (size_t k = 0; k < r; ++k) counts[k] = (uint32_t)c;
+	} else if (countMode == 0 || countMode == 2) {
+		uint64_t pc = 0;
+		if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
+		cntPal.resize((size_t)pc);
+		for (size_t i = 0; i < (size_t)pc; ++i) {
+			uint64_t c = 0;
+			if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+			if (i && c <= cntPal[i - 1]) return false;
+			cntPal[i] = (uint32_t)c;
+		}
+		if (countMode == 2) {
+			uint64_t runs = 0;
+			if (!getVar(p, end, runs) || runs == 0 || runs > (uint64_t)r) return false;
+			size_t at = 0;
+			for (uint64_t ri = 0; ri < runs; ++ri) {
+				uint64_t len = 0, id = 0;
+				if (!getVar(p, end, len) || !getVar(p, end, id)) return false;
+				if (len == 0 || id >= cntPal.size() || len > (uint64_t)(r - at)) return false;
+				for (uint64_t t = 0; t < len; ++t) counts[at++] = cntPal[(size_t)id];
+			}
+			if (at != r) return false;
+		}
+	}
+	uint64_t kv = 0;
+	if (!getVar(p, end, kv) || kv > 64) return false;
+	const size_t K = (size_t)kv;
+	if (r == 1) { if (K != 0) return false; }
+	else if (K == 0) return false;
+	std::vector<uint64_t> gapPal(K);
+	uint64_t prevGap = 0;
+	for (size_t i = 0; i < K; ++i) {
+		uint64_t dv = 0;
+		if (!getVar(p, end, dv)) return false;
+		uint64_t val = 0;
+		if (i == 0) val = dv;
+		else {
+			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			val = prevGap + dv;
+		}
+		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
+		gapPal[i] = val;
+		prevGap = val;
+	}
+	uint64_t lagv = 0;
+	if (!getVar(p, end, lagv)) return false;
+	if (lagv > 1024) return false;
+	const size_t lag = (size_t)lagv;
+	const size_t gapLen = r > 1 ? r - 1 : 0;
+	if (lag > 0 && (gapLen == 0 || K < 2 || lag > gapLen)) return false;
+	if (gapLen > 0 && K == 1 && lag != 0) return false;
+	const bool needArith = (countMode == 0 || countMode == 1) || (gapLen > 0 && K > 1);
+	std::vector<uint32_t> gapSyms(gapLen, 0);
+	if (!needArith) {
+		if (p != end) return false;
+	} else {
+		ArithCoder ac;
+		ac.decInit(p, end);
+		if (countMode == 0) {
+			Tree16 ct;
+			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (size_t k = 0; k < r; ++k) {
+				uint32_t id = 0;
+				if (!ct.get(ac, prev, id) || id >= cntPal.size()) return false;
+				counts[k] = cntPal[id];
+				prev = id;
+			}
+		} else if (countMode == 1) {
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, 32);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = (uint32_t)c;
+			}
+		}
+		if (gapLen > 0 && K > 1) {
+			const uint32_t Ku = (uint32_t)K;
+			if (lag == 0) {
+				Tree16 gt;
+				gt.init(Ku, Ku);
+				uint32_t prevSym = 0;
+				for (size_t i = 0; i < gapLen; ++i) {
+					uint32_t sym = 0;
+					if (!gt.get(ac, prevSym, sym) || sym >= Ku) return false;
+					gapSyms[i] = sym;
+					prevSym = sym;
+				}
+			} else {
+				Tree16 initTree;
+				initTree.init(Ku, Ku);
+				uint32_t prevSym = 0;
+				for (size_t i = 0; i < lag; ++i) {
+					uint32_t sym = 0;
+					if (!initTree.get(ac, prevSym, sym) || sym >= Ku) return false;
+					gapSyms[i] = sym;
+					prevSym = sym;
+				}
+				Tree16 deltaTree;
+				deltaTree.init(Ku, 2 * Ku - 1);
+				std::vector<uint16_t> flagP((size_t)Ku * 4u, 32768u);
+				uint32_t fctx = 0;
+				const uint32_t dAlpha = 2 * Ku - 1;
+				for (size_t i = lag; i < gapLen; ++i) {
+					const uint32_t pred = gapSyms[i - lag];
+					uint16_t& fp = flagP[(size_t)pred * 4u + fctx];
+					const uint32_t mis = ac.decBit16(fp);
+					fctx = ((fctx << 1) | (mis ? 1u : 0u)) & 3u;
+					uint32_t sym = pred;
+					if (mis) {
+						uint32_t ds = 0;
+						if (!deltaTree.get(ac, pred, ds) || ds == 0 || ds >= dAlpha) return false;
+						const int32_t d = (ds & 1u) ? (int32_t)((ds + 1u) / 2u) : -(int32_t)(ds / 2u);
+						const int64_t sv = (int64_t)pred + d;
+						if (sv < 0 || sv >= (int64_t)Ku) return false;
+						sym = (uint32_t)sv;
+					}
+					gapSyms[i] = sym;
+				}
+			}
+		}
+		if (ac.bad()) return false;
+	}
+	uint64_t total = 0;
+	for (uint32_t c : counts) {
+		if (c == 0) return false;
+		total += c;
+		if (total > n) return false;
+	}
+	if (total != n) return false;
+	std::vector<double> rowPos(r);
+	int64_t tick = firstTick;
+	rowPos[0] = posOfTick(tick);
+	for (size_t i = 1; i < r; ++i) {
+		const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[i - 1]] : gapPal[0];
+		if (tick > INT64_MAX - (int64_t)g) return false;
+		tick += (int64_t)g;
+		rowPos[i] = posOfTick(tick);
+	}
+	size_t ni = 0;
+	for (size_t k = 0; k < r; ++k) {
+		if (counts[k] > n - ni) return false;
+		for (uint32_t t = 0; t < counts[k]; ++t) out[ni++].pos = rowPos[k];
+	}
+	return ni == n;
 }
 
 // Position plane, row-coded form (record scale-exp bit 7 = 1):
@@ -1093,13 +1553,24 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 	std::vector<uint8_t> compact;
 	encodePosCompact(notes, n, E, plan, anyEscape, compact);
 	plan.rowForm = true;
+	plan.tickForm = false;
 	if (compact.size() < out.size()) {
 		out = std::move(compact);
 		plan.rowForm = false;
 	}
-
-	if (out.size() <= n * 8u) return true;
+	std::vector<uint8_t> tick;
+	const bool tickOk = encodePosTick(notes, n, tick);
+	const size_t rawBytes = n * 8u;
+	if (tickOk && tick.size() < out.size() && tick.size() <= rawBytes) {
+		out = std::move(tick);
+		plan.rowForm = true;
+		plan.tickForm = true;
+		anyEscape = false;
+		return true;
+	}
+	if (out.size() <= rawBytes) return true;
 	plan.rowForm = false;
+	plan.tickForm = false;
 	BitWriter rw;
 	for (size_t i = 0; i < n; ++i) rw.put64(bitsOf(notes[i].pos));
 	rw.flush();
@@ -1110,11 +1581,14 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 static bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
 						  uint16_t flags, double basePos, Note* out) {
 	if (n == 0) return true;
+	if ((flags & kFlagPosTick) && ((flags & kFlagPosRaw) || !(flags & kFlagPosRow))) return false;
 	if (flags & kFlagPosRaw) {
 		if (bytes != n * 8u) return false;
 		BitReader r(data, bytes);
 		for (size_t i = 0; i < n; ++i) out[i].pos = doubleOf(r.get64());
 		if (!r.ok || !r.done()) return false;
+	} else if (flags & kFlagPosTick) {
+		if (!decodePosTickInto(data, bytes, n, out)) return false;
 	} else if (!(flags & kFlagPosRow)) {
 		if (!data || bytes == 0) return false;
 		if (!decodePosCompactInto(data, bytes, n, E, flags, basePos, out)) return false;
@@ -1737,8 +2211,8 @@ static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>
 	if (!validSortedNotes(notes, n)) return false;
 
 	ShardHeader h{};
-	std::memcpy(h.magic, "F6S3", 4);
-	h.ver = 3;
+	std::memcpy(h.magic, "F6S4", 4);
+	h.ver = 4;
 	h.noteCount = (uint16_t)n;
 	h.reserved0 = 0;
 	h.scaleExp = 0;
@@ -1773,7 +2247,8 @@ static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>
 	h.flags = (uint16_t)((posPacked ? 0 : kFlagPosRaw)
 		| (posEscapes ? kFlagPosEscapes : 0)
 		| (durRaw ? kFlagDurRaw : 0)
-		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0));
+		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0)
+		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
 
 	std::vector<uint8_t> idxStream, laneStream, typeStream;
 	if (!idxConst) {
@@ -1848,11 +2323,14 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expec
 	if (!blob || bytes < sizeof(ShardHeader)) return false;
 	ShardHeader h;
 	std::memcpy(&h, blob, sizeof(h));
-	if (std::memcmp(h.magic, "F6S3", 4) != 0 || h.ver != 3) return false;
+	const bool magicV4 = std::memcmp(h.magic, "F6S4", 4) == 0 && h.ver == 4;
+	const bool magicV3 = std::memcmp(h.magic, "F6S3", 4) == 0 && h.ver == 3;
+	if (!magicV4 && !magicV3) return false;
 	if (h.noteCount != expectCount || h.noteCount > kMaxShardNotes) return false;
 	if (h.reserved0 != 0) return false;
-	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow)) return false;
-	if ((h.flags & kFlagPosRaw) && (h.flags & kFlagPosRow)) return false;
+	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow | kFlagPosTick)) return false;
+	if ((h.flags & kFlagPosRaw) && (h.flags & (kFlagPosRow | kFlagPosTick))) return false;
+	if ((h.flags & kFlagPosTick) && !(h.flags & kFlagPosRow)) return false;
 	if ((h.flags & kFlagShardRaw) && h.flags != kFlagShardRaw) return false;
 	if (h.constMask & ~(uint8_t)0x0F) return false;
 	const uint8_t* p = blob + sizeof(h);
@@ -1982,7 +2460,8 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	meta.flags = (uint8_t)((posPacked ? 0 : kFlagPosRaw)
 		| (posEscapes ? kFlagPosEscapes : 0)
 		| (durRaw ? kFlagDurRaw : 0)
-		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0));
+		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0)
+		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
 
 	std::vector<uint8_t> idxStream, laneStream, typeStream;
 	if (!idxConst) {
@@ -2042,7 +2521,10 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	}
 	out.reserve(18 + body.size());
 	out.push_back((uint8_t)((meta.constMask & 0x0Fu) | ((meta.flags & 0x0Fu) << 4)));
-	out.push_back((uint8_t)((meta.scaleExp & 0x7Fu) | ((meta.flags & kFlagPosRow) ? 0x80u : 0u)));
+	uint8_t scaleByte = (uint8_t)(meta.scaleExp & 0x3Fu);
+	if (meta.flags & kFlagPosTick) scaleByte |= 0x40u;
+	else if (meta.flags & kFlagPosRow) scaleByte |= 0x80u;
+	out.push_back(scaleByte);
 	putVar(out, n);
 	if (!raw) {
 		putVar(out, meta.posBytes);
@@ -2067,8 +2549,9 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 	const size_t n = r.noteCount;
 	if (n == 0 || n > kMaxFileShardNotes) return false;
 	const FileShardMeta& m = r.meta;
-	if (m.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow)) return false;
-	if ((m.flags & kFlagPosRaw) && (m.flags & kFlagPosRow)) return false;
+	if (m.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow | kFlagPosTick)) return false;
+	if ((m.flags & kFlagPosRaw) && (m.flags & (kFlagPosRow | kFlagPosTick))) return false;
+	if ((m.flags & kFlagPosTick) && !(m.flags & kFlagPosRow)) return false;
 	if (m.constMask & ~(uint8_t)0x0F) return false;
 	if (m.flags & kFlagShardRaw) {
 		if (m.flags != kFlagShardRaw || m.constMask != 0 || r.bodyBytes != n * sizeof(Note)) return false;
@@ -2116,6 +2599,10 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 	out.resize(n);
 	std::memset(out.data(), 0, n * sizeof(Note));
 	if (!decodePosInto(ps, m.posBytes, n, m.scaleExp, m.flags, basePos, out.data())) return false;
+	if (m.flags & kFlagPosTick) {
+		for (size_t i = 0; i < n; ++i)
+			if (std::floor(out[i].pos) != basePos) return false;
+	}
 	if (!decodeDurInto(ds, m.durBytes, n, cDur, (m.constMask & 8u) != 0,
 					   (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, out.data())) return false;
 	if (m.constMask & 1u) {

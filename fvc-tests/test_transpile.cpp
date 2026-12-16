@@ -122,7 +122,7 @@ int main() {
 		CHECK(!cpf.seekOffsets.empty());
 		CHECK(cpf.hdr.shardCount >= 2);
 	}
-	// An old FVC5 cache beside its JSON must be retranspiled to FVC6 v6.
+	// An old FVC5 cache beside its JSON must be retranspiled to FVC6 v7.
 	{
 		const fs::path staleJson = dir / "stale.json";
 		const fs::path staleFvc = dir / "stale.fvc";
