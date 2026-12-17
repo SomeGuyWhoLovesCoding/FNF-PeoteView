@@ -70,10 +70,8 @@ static constexpr double   kShardSeconds = 1.0;         // nominal legacy 1 s sha
 static constexpr double   kShardUnitSeconds = 0.125;   // one 1/8 s shard grid unit
 static constexpr uint32_t kShardUnitsPerSecond = 8;
 static constexpr uint32_t kShardUnitsMin = 1;          // 0.125 s
-static constexpr uint32_t kShardUnitsShortMax = 4;     // 0.5 s
 static constexpr uint32_t kShardUnitsLongMin = 8;      // 1 s
 static constexpr uint32_t kShardUnitsLongMax = 32;     // 4 s
-static constexpr double   kShortGapSeconds = 0.01;     // 10 ms gap threshold
 static constexpr uint16_t kFileVersion = 10;           // v10: adaptive shards + 63-bit counts/offsets
 static constexpr uint16_t kLegacyFileVersion = 9;      // v9: fixed 1 s shards
 static constexpr double   kMaxSeekSecond = 9007199254740992.0; // 2^53
@@ -527,7 +525,7 @@ struct Tree16 {
 #pragma pack(push, 1)
 struct FileHeader {
 	char     magic[4];        // "FVC6"
-	uint16_t ver;             // 9: literal seek offsets + 1 s shards + BWT tick positions
+	uint16_t ver;             // 10: adaptive shards + 63-bit counts and 64-bit seek offsets
 	uint16_t headerBytes;     // 64
 	uint32_t shardCount;
 	uint32_t flags;
@@ -542,10 +540,10 @@ static_assert(sizeof(FileHeader) == 64, "FVC6 file header is 64 bytes");
 
 // In-memory view of one shard record. The record's compact metadata is
 // embedded in the file at dataOffset; this struct is the parsed form used
-// by the core and by tests. firstPosBits is the 1-second bucket base (the
-// position decoder's base) — not necessarily the first note's position.
+// by the core and by tests. firstPosBits is the shard base (the position
+// decoder's base) — not necessarily the first note's position.
 struct DirEntry {
-	uint64_t firstPosBits;    // f64 bits of the shard start/base (0.125 s grid)
+	uint64_t firstPosBits;    // f64 bits of the shard start/base (1/8 s grid)
 	uint64_t dataOffset;      // absolute file offset of the shard record
 	uint64_t compressedBytes; // total record bytes (header + body)
 	uint64_t noteCount;
@@ -1015,6 +1013,7 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 	if (h.ver != kFileVersion || h.headerBytes != sizeof(FileHeader)) return false;
 	if (h.flags != 0 || h.dirOffset != sizeof(FileHeader)) return false;
 	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
+	if (h.fileBytes > kMaxNoteCount) return false;
 	if (((h.dataOffset - sizeof(FileHeader)) % 8u) != 0) return false;
 	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 8u;
 	if (seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
@@ -3528,7 +3527,7 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 	if (n == 0 || (uint64_t)n > kMaxNoteCount || n > SIZE_MAX / sizeof(Note)) return false;
 	if (!std::isfinite(basePos)) return false;
 	if (spanUnits < kShardUnitsMin || spanUnits > kShardUnitsLongMax) return false;
-	if (!(endPos > basePos)) endPos = basePos + (double)spanUnits * kShardUnitSeconds;
+	endPos = basePos + (double)spanUnits * kShardUnitSeconds;
 	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
 	if (!(notes[0].pos >= basePos) || !(notes[n - 1].pos < endPos)) return false;
 	meta.basePos = basePos;
@@ -4196,6 +4195,8 @@ static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const D
 		if (!parseFileShardRecord(payload, bytes, rec)) return false;
 	}
 	if (rec.meta.recordBytes != bytes) return false;
+	if (rec.meta.basePos != e.basePos() || rec.meta.endPos != e.endPos()
+		|| rec.meta.spanUnits != e.spanUnits) return false;
 	if (rec.noteCount != e.noteCount || rec.meta.flags != e.flags
 		|| rec.meta.constMask != e.constMask || rec.meta.scaleExp != e.scaleExp
 		|| rec.meta.posBytes != e.posBytes || rec.meta.durBytes != e.durBytes
@@ -4206,7 +4207,7 @@ static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const D
 }
 
 // Decode a shard record directly at its literal absolute file offset. The
-// caller supplies the 1-second bucket base (the record does not repeat it).
+// caller supplies the shard base (v9 fixed 1 s bucket or v10 record base).
 // The small global duration block is read from the header's dataOffset.
 static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t offset,
 								 double basePos, std::vector<Note>& out, DirEntry* info = nullptr) {
@@ -4214,7 +4215,8 @@ static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t 
 	if (!data || offset >= (uint64_t)size || size < sizeof(FileHeader)) return false;
 	FileHeader fh;
 	std::memcpy(&fh, data, sizeof(fh));
-	if (std::memcmp(fh.magic, "FVC6", 4) != 0 || fh.ver != kFileVersion
+	if (std::memcmp(fh.magic, "FVC6", 4) != 0
+		|| (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion)
 		|| fh.headerBytes != sizeof(FileHeader) || fh.flags != 0
 		|| fh.dirOffset != sizeof(FileHeader) || fh.dataOffset < sizeof(FileHeader)
 		|| fh.dataOffset > fh.fileBytes || fh.fileBytes != size) return false;
@@ -4222,15 +4224,23 @@ static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t 
 	uint64_t gbytes = 0;
 	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
 	ParsedFileShardRecord rec;
-	if (!parseFileShardRecord(data + (size_t)offset, size - (size_t)offset, rec)) return false;
-	if (doubleOf(bitsOf(basePos)) != basePos || rec.meta.basePos != basePos) return false;
+	if (fh.ver == kLegacyFileVersion) {
+		if (!parseFileShardRecordV9(data + (size_t)offset, size - (size_t)offset, rec)) return false;
+		rec.meta.basePos = basePos;
+		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
+		rec.meta.endPos = basePos + (double)rec.meta.spanUnits * kShardUnitSeconds;
+	} else {
+		if (!parseFileShardRecord(data + (size_t)offset, size - (size_t)offset, rec)) return false;
+		if (rec.meta.basePos != basePos) return false;
+	}
+	if (doubleOf(bitsOf(basePos)) != basePos) return false;
 	if (!decodeFileShardBody(rec, basePos, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
 	if (info) {
 		DirEntry e{};
 		e.firstPosBits = bitsOf(rec.meta.basePos);
 		e.dataOffset = offset;
 		e.spanUnits = rec.meta.spanUnits;
-		e.recordVersion = kFileVersion;
+		e.recordVersion = fh.ver;
 		e.compressedBytes = rec.meta.recordBytes;
 		e.noteCount = rec.noteCount;
 		e.scaleExp = rec.meta.scaleExp;
@@ -4256,13 +4266,15 @@ static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, doubl
 	if (!data || size < sizeof(FileHeader)) return false;
 	FileHeader h;
 	std::memcpy(&h, data, sizeof(h));
-	if (std::memcmp(h.magic, "FVC6", 4) != 0 || h.ver != kFileVersion
+	if (std::memcmp(h.magic, "FVC6", 4) != 0
+		|| (h.ver != kFileVersion && h.ver != kLegacyFileVersion)
 		|| h.headerBytes != sizeof(FileHeader) || h.flags != 0
 		|| h.dirOffset != sizeof(FileHeader)) return false;
 	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes
 		|| h.fileBytes != (uint64_t)size) return false;
-	if (((h.dataOffset - sizeof(FileHeader)) % 8u) != 0) return false;
-	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 8u;
+	const uint32_t entrySize = h.ver == kLegacyFileVersion ? 4u : 8u;
+	if (((h.dataOffset - sizeof(FileHeader)) % entrySize) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / entrySize;
 	if (seekCount == 0) return false;
 	int64_t baseSecond = 0;
 	std::memcpy(&baseSecond, &h.reserved, 8);
@@ -4270,7 +4282,9 @@ static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, doubl
 	if (!secondOfPos(pos, sec) || sec < baseSecond) return false;
 	const uint64_t b = (uint64_t)(sec - baseSecond);
 	if (b >= seekCount) return false;
-	const uint64_t off = readLE64(data + sizeof(FileHeader) + (size_t)b * 8u);
+	const uint64_t off = entrySize == 4u
+		? (uint64_t)readLE32(data + sizeof(FileHeader) + (size_t)b * 4u)
+		: readLE64(data + sizeof(FileHeader) + (size_t)b * 8u);
 	if (off != 0 && (off < h.dataOffset || off >= (uint64_t)size)) return false;
 	outOffset = off;
 	return true;
@@ -4284,13 +4298,38 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 	if (off == 0) return true;
 	int64_t sec = 0;
 	if (!secondOfPos(pos, sec)) return false;
-	ParsedFileShardRecord rec;
-	if (!parseFileShardRecord(data + (size_t)off, size - (size_t)off, rec)) return false;
-	std::vector<Note> shardNotes;
-	if (!decodeFileShardAt(data, size, off, rec.meta.basePos, shardNotes)) return false;
-	out.reserve(shardNotes.size());
-	for (const Note& q : shardNotes) {
-		if (std::floor(q.pos) == (double)sec) out.push_back(q);
+	FileHeader fh;
+	std::memcpy(&fh, data, sizeof(fh));
+	if (fh.ver == kLegacyFileVersion) {
+		std::vector<Note> shardNotes;
+		if (!decodeFileShardAt(data, size, off, (double)sec, shardNotes)) return false;
+		for (const Note& q : shardNotes) {
+			if (std::floor(q.pos) == (double)sec) out.push_back(q);
+		}
+		return true;
+	}
+	if (fh.ver != kFileVersion) return false;
+	std::vector<uint64_t> gdur;
+	uint64_t gbytes = 0;
+	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
+	const uint64_t* gp = gdur.empty() ? nullptr : gdur.data();
+	const double secStart = (double)sec;
+	const double secEnd = secStart + 1.0;
+	uint64_t at = off;
+	while (at < (uint64_t)size) {
+		ParsedFileShardRecord rec;
+		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return false;
+		if (rec.meta.basePos >= secEnd) break;
+		if (rec.meta.endPos > secStart) {
+			std::vector<Note> shardNotes;
+			if (!decodeFileShardBody(rec, rec.meta.basePos, gp, gdur.size(), shardNotes)) return false;
+			for (const Note& q : shardNotes) {
+				if (std::floor(q.pos) == secStart) out.push_back(q);
+			}
+		}
+		if (rec.meta.endPos >= secEnd) break;
+		if (rec.meta.recordBytes == 0 || rec.meta.recordBytes > (uint64_t)size - at) return false;
+		at += rec.meta.recordBytes;
 	}
 	return true;
 }
@@ -4313,9 +4352,10 @@ static inline bool decodeFileShardRange(const uint8_t* payload, size_t bytes, co
 // Adaptive shard planning
 //
 // Shards sit on a 1/8 s grid with spans of 1..32 units (0.125..4 s).
-// Repetitive sections are kept together in longer shards; sparse or
-// gappy sections can use shorter shards where that saves bytes. Exact
-// encoded-size selection happens in encodeFile.
+// Repetitive sections are measured on the grid. A shorter repeated span
+// is kept when the section ends inside the 4 s window; when notes continue,
+// longer spans measured smaller on ordinary and heterogeneous charts.
+// Density caps shrink very dense sections to short spans where that pays.
 // ============================================================
 struct ShardSpan {
 	size_t begin;

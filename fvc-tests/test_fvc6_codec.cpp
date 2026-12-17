@@ -694,7 +694,7 @@ static void testTickEdgePaths() {
 
 static void testTickPositions() {
 	// Tick-exact decimal positions with a periodic gap pattern, mixed row
-	// counts, and a second constant-gap shard. The tick/LZP position form
+	// counts, and a second constant-gap section. The tick/LZP position form
 	// must be selected and round-trip bit-exactly in file and shard modes.
 	std::vector<fvc6::Note> notes;
 	const int64_t pat[8] = { 2244971264LL, 2244971265LL, 2244971264LL, 2244971265LL,
@@ -1211,6 +1211,84 @@ static void testAdaptiveAnd63Bit() {
 		std::vector<fvc6::Note> decoded;
 		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 		CHECK(sameNotes(notes, decoded));
+		// One second holds two adaptive shards; the lazy 1 s read must return
+		// notes from every overlapping shard, not just the first.
+		std::vector<fvc6::Note> secNotes;
+		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 0.75, secNotes));
+		CHECK(secNotes.size() == 100000);
+		for (const fvc6::Note& q : secNotes) CHECK(std::floor(q.pos) == 0.0);
+		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 1.75, secNotes));
+		CHECK(secNotes.size() == 100000);
+		for (const fvc6::Note& q : secNotes) CHECK(std::floor(q.pos) == 1.0);
+	}
+	// Legacy v9 fast-read APIs: build a small v9 file from a v10 record body
+	// and check seek, direct shard decode, and 1 s decode.
+	{
+		std::vector<fvc6::Note> vn;
+		vn.push_back(fvc6::makeNote(0.25, 0.0, 1, 0, 1));
+		vn.push_back(fvc6::makeNote(0.5, 0.0, 2, 0, 1));
+		std::vector<uint8_t> v10blob;
+		fvc6::FileShardMeta vm{};
+		CHECK(fvc6::encodeFileShard(vn.data(), vn.size(), 0.0, nullptr, 0,
+			v10blob, vm, 1.0, 8));
+		fvc6::ParsedFileShardRecord v10rec;
+		CHECK(fvc6::parseFileShardRecord(v10blob.data(), v10blob.size(), v10rec));
+		std::vector<uint8_t> v9rec;
+		v9rec.push_back(v10blob[0]);
+		v9rec.push_back(v10blob[1]);
+		fvc6::putVar(v9rec, v10rec.noteCount);
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		const uint64_t sizes[5] = { v10rec.meta.posBytes, v10rec.meta.durBytes,
+			v10rec.meta.idxBytes, v10rec.meta.laneBytes, v10rec.meta.typeBytes };
+		for (int k = 0; k < 5; ++k) {
+			if (constBits[k] && (v10rec.meta.constMask & constBits[k])) continue;
+			fvc6::putVar(v9rec, sizes[k]);
+		}
+		std::vector<uint8_t> body(v10rec.body, v10rec.body + v10rec.bodyBytes);
+		uint16_t vcrc = fvc6::crc16Update(0xFFFFu, v9rec.data(), v9rec.size());
+		vcrc = fvc6::crc16Update(vcrc, body.data(), body.size());
+		fvc6::appendLE16(v9rec, vcrc);
+		v9rec.insert(v9rec.end(), body.begin(), body.end());
+		std::vector<uint8_t> gb;
+		gb.insert(gb.end(), { 'F', 'G', 'D', '1' });
+		fvc6::putVar(gb, 0);
+		fvc6::appendLE16(gb, fvc6::crc16ccitt(gb.data(), gb.size()));
+		const uint64_t dataOffset = sizeof(fvc6::FileHeader) + 4u;
+		const uint64_t recOff = dataOffset + gb.size();
+		const uint64_t fileBytes = recOff + v9rec.size();
+		std::vector<uint8_t> file((size_t)fileBytes, 0);
+		file[sizeof(fvc6::FileHeader)] = (uint8_t)(recOff & 0xFFu);
+		file[sizeof(fvc6::FileHeader) + 1] = (uint8_t)((recOff >> 8) & 0xFFu);
+		file[sizeof(fvc6::FileHeader) + 2] = (uint8_t)((recOff >> 16) & 0xFFu);
+		file[sizeof(fvc6::FileHeader) + 3] = (uint8_t)((recOff >> 24) & 0xFFu);
+		std::memcpy(file.data() + dataOffset, gb.data(), gb.size());
+		std::memcpy(file.data() + recOff, v9rec.data(), v9rec.size());
+		fvc6::FileHeader fh{};
+		std::memcpy(fh.magic, "FVC6", 4);
+		fh.ver = fvc6::kLegacyFileVersion;
+		fh.headerBytes = sizeof(fvc6::FileHeader);
+		fh.shardCount = 1;
+		fh.noteCount = vn.size();
+		fh.dirOffset = sizeof(fvc6::FileHeader);
+		fh.dataOffset = dataOffset;
+		fh.fileBytes = fileBytes;
+		fh.bodyHash = fvc6::fnv1a(file.data() + sizeof(fvc6::FileHeader),
+			file.size() - sizeof(fvc6::FileHeader));
+		std::memcpy(file.data(), &fh, sizeof(fh));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(file.data(), file.size(), pf));
+		CHECK(pf.hdr.ver == fvc6::kLegacyFileVersion && pf.hdr.shardCount == 1);
+		CHECK(pf.dir[0].recordVersion == fvc6::kLegacyFileVersion);
+		uint64_t off = 0;
+		CHECK(fvc6::findSeekOffsetForTime(file.data(), file.size(), 0.25, off));
+		CHECK(off == recOff);
+		std::vector<fvc6::Note> got;
+		CHECK(fvc6::decodeFileShardAt(file.data(), file.size(), recOff, 0.0, got));
+		CHECK(sameNotes(vn, got));
+		CHECK(fvc6::decodeFileShardAtTime(file.data(), file.size(), 0.25, got));
+		CHECK(sameNotes(vn, got));
+		CHECK(fvc6::decodeFile(file.data(), file.size(), got));
+		CHECK(sameNotes(vn, got));
 	}
 	// Gappy rollback: 1 s gaps measured much larger with short shards, so
 	// the planner keeps multi-second spans and the file stays small.
