@@ -2065,7 +2065,7 @@ static std::vector<uint8_t> chart_encode_shard_image(const std::vector<ChartNote
 		fvc6::encodeShard(notes.data(), notes.size(), out);
 	}
 	else {
-		fvc6::encodeFile(notes.data(), notes.size(), out, chart_threads());
+		fvc6::encodeFile(notes.data(), notes.size(), out, fvc6::encodeThreads());
 	}
 	return out;
 }
@@ -4960,7 +4960,7 @@ public:
 			std::stable_sort(all.begin(), all.end(),
 				[](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
 		}
-		return fvc6::encodeFile(all.data(), all.size(), out, chart_threads());
+		return fvc6::encodeFile(all.data(), all.size(), out, fvc6::encodeThreads());
 	}
 
 	bool isSorted() {
@@ -5679,7 +5679,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			[](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
 		chart_router_reset();
 		std::vector<uint8_t> file;
-		if (!fvc6::encodeFile(collected.data(), collected.size(), file, chart_threads())) {
+		if (!fvc6::encodeFile(collected.data(), collected.size(), file, fvc6::encodeThreads())) {
 			out.close();
 			std::remove(fvcPath.c_str());
 			return;

@@ -1530,7 +1530,8 @@ static inline bool bwtGetGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem,
 	z = v - 1u;
 	return true;
 }
-static bool bwtBuildGapRanks(const std::vector<uint32_t>& syms, uint32_t K,
+template <typename Sym>
+static bool bwtBuildGapRanks(const std::vector<Sym>& syms, uint32_t K,
 							 uint64_t& primary, std::vector<uint8_t>& ranks) {
 	const size_t n = syms.size();
 	if (n == 0 || K < 2 || K > 64 || (uint64_t)n > kMaxNoteCount - 1u) return false;
@@ -1683,15 +1684,45 @@ static inline void posBitsOfTickPair(int64_t t0, int64_t t1, uint64_t& b0, uint6
 	b1 = bitsOf(posOfTick(t1));
 #endif
 }
-// Worker count for large shard decodes. Two threads by default; set
-// FVC6_THREADS=1 to force single-thread decode.
+// Worker counts for encode/decode. Encode uses every hardware thread by
+// default. Decode also allows every hardware thread, but a shard only grows
+// past one thread when it has at least 100,000 notes for each extra worker.
+// FVC6_THREADS caps decode; FVC6_ENCODE_THREADS caps encode.
+static inline int encodeThreads() {
+	if (const char* e = std::getenv("FVC6_ENCODE_THREADS")) {
+		const int v = std::atoi(e);
+		if (v > 0 && v <= 64) return v;
+	}
+	const unsigned hw = std::thread::hardware_concurrency();
+	if (hw == 0) return 1;
+	return (int)(hw > 64u ? 64u : hw);
+}
 static inline int decodeThreads() {
 	if (const char* e = std::getenv("FVC6_THREADS")) {
 		const int v = std::atoi(e);
 		if (v > 0 && v <= 64) return v;
 	}
-	if (std::thread::hardware_concurrency() == 1) return 1;
-	return 2;
+	const unsigned hw = std::thread::hardware_concurrency();
+	if (hw == 0) return 1;
+	return (int)(hw > 64u ? 64u : hw);
+}
+static constexpr size_t kDecodeThreadNotes = 100000;
+// Shard intensity levels: one thread for under 100,000 notes, then one extra
+// thread for each full 100,000-note level, capped by maxThreads. Ordinary
+// charts stay single-threaded and do not pay for worker startup or extra
+// wakeups; large shards use all available threads.
+static inline int decodeThreadsForNotes(size_t notes, int maxThreads = 0) {
+	if (notes < kDecodeThreadNotes) return 1;
+	if (maxThreads <= 0) maxThreads = decodeThreads();
+	if (maxThreads <= 1) return 1;
+	const size_t levels = notes / kDecodeThreadNotes;
+	if (levels <= 1) return 1;
+	return (int)std::min<size_t>((size_t)maxThreads, levels);
+}
+// Maximum notes assigned to one worker for a shard split across `threads`.
+static inline size_t decodeMaxNotesPerThread(size_t notes, int threads) {
+	if (threads <= 1 || notes == 0) return notes;
+	return notes / (size_t)threads + (notes % (size_t)threads != 0 ? 1u : 0u);
 }
 static inline size_t countEqualBytesSimd(const uint8_t* a, const uint8_t* b, size_t n) {
 	size_t i = 0;
@@ -1715,6 +1746,23 @@ static inline size_t countEqualBytesSimd(const uint8_t* a, const uint8_t* b, siz
 	return (size_t)eq;
 }
 template <typename Sym>
+static inline size_t countEqualRange(const Sym* a, const Sym* b, size_t n) {
+	if constexpr (sizeof(Sym) == 1) {
+		return countEqualBytesSimd(reinterpret_cast<const uint8_t*>(a),
+			reinterpret_cast<const uint8_t*>(b), n);
+	} else {
+		size_t same = 0;
+		for (size_t i = 0; i < n; ++i) same += (a[i] == b[i]);
+		return same;
+	}
+}
+static inline double lagEstimate(size_t mis, size_t tot, double lagCost) {
+	const double p = (double)mis / (double)tot;
+	const double H = (p <= 0.0 || p >= 1.0) ? 0.0
+		: (-p * std::log2(p) - (1.0 - p) * std::log2(1.0 - p));
+	return H * (double)tot + (double)mis * 2.0 + lagCost;
+}
+template <typename Sym>
 static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen) {
 	const size_t len = syms.size();
 	if (len < minLen || K < 2) return 0;
@@ -1723,31 +1771,41 @@ static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLa
 	const double logK = std::log2((double)K);
 	double bestEst = 1e300;
 	size_t bestLag = 0;
+	const Sym* p = syms.data();
+	constexpr size_t kBlock = 4096;
 	for (size_t lag = 1; lag <= lim; ++lag) {
-		size_t same = 0;
-		if constexpr (sizeof(Sym) == 1) {
-			const uint8_t* p = reinterpret_cast<const uint8_t*>(syms.data());
-			same = countEqualBytesSimd(p + lag, p, len - lag);
-		} else {
-			for (size_t i = lag; i < len; ++i) same += (syms[i] == syms[i - lag]);
-		}
 		const size_t tot = len - lag;
+		const double lagCost = (double)lag * logK * 0.4;
+		size_t same = 0;
+		size_t done = 0;
+		bool worse = false;
+		while (done < tot) {
+			const size_t chunk = std::min(kBlock, tot - done);
+			same += countEqualRange(p + lag + done, p + done, chunk);
+			done += chunk;
+			if (bestLag != 0 && done < tot) {
+				const size_t mis = done - same;
+				const size_t maxMis = mis + (tot - done);
+				const double lo = lagEstimate(mis, tot, lagCost);
+				const double hi = lagEstimate(maxMis, tot, lagCost);
+				const double eps = 1e-9 * (1.0 + std::fabs(bestEst));
+				if (std::min(lo, hi) > bestEst + eps) { worse = true; break; }
+			}
+		}
+		if (worse) continue;
 		const size_t mis = tot - same;
-		const double p = (double)mis / (double)tot;
-		const double H = (p <= 0.0 || p >= 1.0) ? 0.0 : (-p * std::log2(p) - (1.0 - p) * std::log2(1.0 - p));
-		const double est = H * (double)tot + (double)mis * 2.0 + (double)lag * logK * 0.4;
+		const double est = lagEstimate(mis, tot, lagCost);
 		if (est < bestEst) { bestEst = est; bestLag = lag; }
 	}
 	return bestLag;
 }
-static size_t findBestTickLag(const std::vector<uint32_t>& syms, uint32_t K, size_t maxLag) {
+static size_t findBestTickLag(const std::vector<uint8_t>& syms, uint32_t K, size_t maxLag) {
 	return findBestLag(syms, K, maxLag, 8);
 }
-static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out) {
-	out.clear();
-	if (n == 0) return false;
-	std::vector<int64_t> rowTick;
-	std::vector<uint64_t> rowCnt;
+static bool collectTickRows(const Note* notes, size_t n, std::vector<int64_t>& rowTick,
+							std::vector<uint64_t>& rowCnt) {
+	rowTick.clear();
+	rowCnt.clear();
 	rowTick.reserve(n);
 	rowCnt.reserve(n);
 	for (size_t i = 0; i < n;) {
@@ -1760,71 +1818,132 @@ static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out
 		rowCnt.push_back((uint64_t)(j - i));
 		i = j;
 	}
-	const size_t r = rowTick.size();
-	if (r == 0 || r > n) return false;
-	std::vector<uint64_t> cntPal(rowCnt.begin(), rowCnt.end());
-	std::sort(cntPal.begin(), cntPal.end());
-	cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
-	const bool allSameCnt = cntPal.size() == 1;
-	uint8_t countMode = 3;
-	std::vector<uint32_t> cntIds;
-	std::vector<std::pair<uint64_t, uint32_t>> cntRuns;
-	if (!allSameCnt) {
-		if (cntPal.size() <= 64) {
-			cntIds.resize(r);
-			for (size_t i = 0; i < r; ++i)
-				cntIds[i] = (uint32_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[i]) - cntPal.begin());
-			for (size_t i = 0; i < r;) {
-				size_t j = i + 1;
-				while (j < r && cntIds[j] == cntIds[i]) ++j;
-				cntRuns.emplace_back((uint64_t)(j - i), cntIds[i]);
-				i = j;
-			}
-			uint64_t rleExtra = varBytes((uint64_t)cntRuns.size());
-			for (const auto& run : cntRuns) rleExtra += varBytes(run.first) + varBytes(run.second);
-			std::vector<uint8_t> tmp;
-			ArithCoder tac;
-			tac.encInit(tmp);
-			Tree16 ct;
-			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
-			uint32_t prev = 0;
-			for (uint32_t id : cntIds) { ct.put(tac, prev, id); prev = id; }
-			tac.encFlush();
-			const uint64_t arithExtra = tmp.size() > 5u ? (uint64_t)tmp.size() - 5u : 0u;
-			countMode = (rleExtra <= arithExtra) ? 2u : 0u;
-		} else {
-			bool all32 = true;
-			for (uint64_t c : cntPal) if (c > 0xFFFFFFFFull) { all32 = false; break; }
-			countMode = all32 ? 1u : 4u;
+	return true;
+}
+struct TickCountPlan {
+	uint8_t mode = 3;
+	std::vector<uint64_t> pal;
+	std::vector<uint32_t> ids;
+	std::vector<std::pair<uint64_t, uint32_t>> runs;
+};
+static bool buildTickCountPlan(const std::vector<uint64_t>& rowCnt, TickCountPlan& cp) {
+	cp = TickCountPlan();
+	const size_t r = rowCnt.size();
+	// Gather the sorted distinct counts without copying and sorting the
+	// whole row array. Most shards have one or very few distinct counts.
+	uint64_t pal[64];
+	size_t palK = 0;
+	bool overflow = false;
+	bool all32 = true;
+	uint64_t lastC = 0;
+	size_t lastIdx = 0;
+	bool haveLast = false;
+	for (size_t i = 0; i < r; ++i) {
+		const uint64_t c = rowCnt[i];
+		if (c > 0xFFFFFFFFull) all32 = false;
+		if (overflow) continue;
+		if (haveLast && c == lastC) continue;
+		size_t lo = 0, hi = palK;
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (pal[mid] < c) lo = mid + 1;
+			else hi = mid;
 		}
+		if (lo == palK || pal[lo] != c) {
+			if (palK >= 64) { overflow = true; continue; }
+			for (size_t j = palK; j > lo; --j) pal[j] = pal[j - 1];
+			pal[lo] = c;
+			++palK;
+		}
+		lastC = c;
+		lastIdx = lo;
+		haveLast = true;
 	}
-	std::vector<uint64_t> gapPal;
-	std::vector<uint32_t> gapSyms;
-	if (r > 1) {
-		uint64_t palArr[64];
-		size_t palK = 0;
-		for (size_t k = 1; k < r; ++k) {
-			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			if (g == 0 || g > (uint64_t)INT64_MAX) return false;
-			size_t idx = 0;
+	if (!overflow && palK == 1) { cp.mode = 3; return true; }
+	if (overflow) { cp.mode = all32 ? 1u : 4u; return true; }
+	cp.pal.assign(pal, pal + palK);
+	cp.ids.resize(r);
+	for (size_t i = 0; i < r; ++i)
+		cp.ids[i] = (uint32_t)(std::lower_bound(cp.pal.begin(), cp.pal.end(), rowCnt[i]) - cp.pal.begin());
+	for (size_t i = 0; i < r;) {
+		size_t j = i + 1;
+		while (j < r && cp.ids[j] == cp.ids[i]) ++j;
+		cp.runs.emplace_back((uint64_t)(j - i), cp.ids[i]);
+		i = j;
+	}
+	uint64_t rleExtra = varBytes((uint64_t)cp.runs.size());
+	for (const auto& run : cp.runs) rleExtra += varBytes(run.first) + varBytes(run.second);
+	std::vector<uint8_t> tmp;
+	ArithCoder tac;
+	tac.encInit(tmp);
+	Tree16 ct;
+	ct.init((uint32_t)cp.pal.size(), (uint32_t)cp.pal.size());
+	uint32_t prev = 0;
+	for (uint32_t id : cp.ids) { ct.put(tac, prev, id); prev = id; }
+	tac.encFlush();
+	const uint64_t arithExtra = tmp.size() > 5u ? (uint64_t)tmp.size() - 5u : 0u;
+	cp.mode = (rleExtra <= arithExtra) ? 2u : 0u;
+	return true;
+}
+static bool buildTickGapPlan(const std::vector<int64_t>& rowTick, std::vector<uint64_t>& gapPal,
+							 std::vector<uint8_t>& gapSyms) {
+	gapPal.clear();
+	gapSyms.clear();
+	const size_t r = rowTick.size();
+	if (r <= 1) return true;
+	uint64_t palArr[64];
+	size_t palK = 0;
+	uint64_t lastG = UINT64_MAX;
+	size_t lastIdx = 0;
+	for (size_t k = 1; k < r; ++k) {
+		const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+		if (g == 0 || g > (uint64_t)INT64_MAX) return false;
+		size_t idx = 0;
+		if (g == lastG) idx = lastIdx;
+		else {
 			while (idx < palK && palArr[idx] != g) ++idx;
 			if (idx == palK) {
 				if (palK >= 64) return false;
 				palArr[palK++] = g;
 			}
-		}
-		gapPal.assign(palArr, palArr + palK);
-		std::sort(gapPal.begin(), gapPal.end());
-		if (gapPal.empty() || gapPal.size() > 64) return false;
-		gapSyms.resize(r - 1);
-		for (size_t k = 1; k < r; ++k) {
-			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			size_t idx = 0;
-			while (idx < gapPal.size() && gapPal[idx] != g) ++idx;
-			if (idx >= gapPal.size()) return false;
-			gapSyms[k - 1] = (uint32_t)idx;
+			lastG = g;
+			lastIdx = idx;
 		}
 	}
+	gapPal.assign(palArr, palArr + palK);
+	std::sort(gapPal.begin(), gapPal.end());
+	if (gapPal.empty() || gapPal.size() > 64) return false;
+	gapSyms.resize(r - 1);
+	lastG = UINT64_MAX;
+	lastIdx = 0;
+	for (size_t k = 1; k < r; ++k) {
+		const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+		if (g != lastG) {
+			lastIdx = (size_t)(std::lower_bound(gapPal.begin(), gapPal.end(), g) - gapPal.begin());
+			if (lastIdx >= gapPal.size() || gapPal[lastIdx] != g) return false;
+			lastG = g;
+		}
+		gapSyms[k - 1] = (uint8_t)lastIdx;
+	}
+	return true;
+}
+static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	out.clear();
+	if (n == 0) return false;
+	std::vector<int64_t> rowTick;
+	std::vector<uint64_t> rowCnt;
+	if (!collectTickRows(notes, n, rowTick, rowCnt)) return false;
+	const size_t r = rowTick.size();
+	if (r == 0 || r > n) return false;
+	TickCountPlan countPlan;
+	if (!buildTickCountPlan(rowCnt, countPlan)) return false;
+	const uint8_t countMode = countPlan.mode;
+	const std::vector<uint64_t>& cntPal = countPlan.pal;
+	const std::vector<uint32_t>& cntIds = countPlan.ids;
+	const std::vector<std::pair<uint64_t, uint32_t>>& cntRuns = countPlan.runs;
+	std::vector<uint64_t> gapPal;
+	std::vector<uint8_t> gapSyms;
+	if (!buildTickGapPlan(rowTick, gapPal, gapSyms)) return false;
 	const size_t gapLen = gapSyms.size();
 	size_t bestLag = 0;
 	if (gapLen >= 8 && gapPal.size() >= 2)
@@ -1926,18 +2045,7 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 	if (!tickOfPos(basePos, baseTick)) return false;
 	std::vector<int64_t> rowTick;
 	std::vector<uint64_t> rowCnt;
-	rowTick.reserve(n);
-	rowCnt.reserve(n);
-	for (size_t i = 0; i < n;) {
-		size_t j = i + 1;
-		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
-		int64_t t = 0;
-		if (!tickOfPos(notes[i].pos, t)) return false;
-		if (!rowTick.empty() && t <= rowTick.back()) return false;
-		rowTick.push_back(t);
-		rowCnt.push_back((uint64_t)(j - i));
-		i = j;
-	}
+	if (!collectTickRows(notes, n, rowTick, rowCnt)) return false;
 	const size_t r = rowTick.size();
 	if (r == 0 || r > n || r < minRows) return false;
 	int64_t firstDelta = 0;
@@ -1945,69 +2053,15 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 			|| (baseTick < 0 && rowTick[0] > INT64_MAX + baseTick)) return false;
 	firstDelta = rowTick[0] - baseTick;
 
-	std::vector<uint64_t> cntPal(rowCnt.begin(), rowCnt.end());
-	std::sort(cntPal.begin(), cntPal.end());
-	cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
-	const bool allSameCnt = cntPal.size() == 1;
-	uint8_t countMode = 3;
-	std::vector<uint32_t> cntIds;
-	std::vector<std::pair<uint64_t, uint32_t>> cntRuns;
-	if (!allSameCnt) {
-		if (cntPal.size() <= 64) {
-			cntIds.resize(r);
-			for (size_t i = 0; i < r; ++i)
-				cntIds[i] = (uint32_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[i]) - cntPal.begin());
-			for (size_t i = 0; i < r;) {
-				size_t j = i + 1;
-				while (j < r && cntIds[j] == cntIds[i]) ++j;
-				cntRuns.emplace_back((uint64_t)(j - i), cntIds[i]);
-				i = j;
-			}
-			uint64_t rleExtra = varBytes((uint64_t)cntRuns.size());
-			for (const auto& run : cntRuns) rleExtra += varBytes(run.first) + varBytes(run.second);
-			std::vector<uint8_t> tmp;
-			ArithCoder tac;
-			tac.encInit(tmp);
-			Tree16 ct;
-			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
-			uint32_t prev = 0;
-			for (uint32_t id : cntIds) { ct.put(tac, prev, id); prev = id; }
-			tac.encFlush();
-			const uint64_t arithExtra = tmp.size() > 5u ? (uint64_t)tmp.size() - 5u : 0u;
-			countMode = (rleExtra <= arithExtra) ? 2u : 0u;
-		} else {
-			bool all32 = true;
-			for (uint64_t c : cntPal) if (c > 0xFFFFFFFFull) { all32 = false; break; }
-			countMode = all32 ? 1u : 4u;
-		}
-	}
+	TickCountPlan countPlan;
+	if (!buildTickCountPlan(rowCnt, countPlan)) return false;
+	const uint8_t countMode = countPlan.mode;
+	const std::vector<uint64_t>& cntPal = countPlan.pal;
+	const std::vector<uint32_t>& cntIds = countPlan.ids;
+	const std::vector<std::pair<uint64_t, uint32_t>>& cntRuns = countPlan.runs;
 	std::vector<uint64_t> gapPal;
-	std::vector<uint32_t> gapSyms;
-	if (r > 1) {
-		uint64_t palArr[64];
-		size_t palK = 0;
-		for (size_t k = 1; k < r; ++k) {
-			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			if (g == 0 || g > (uint64_t)INT64_MAX) return false;
-			size_t idx = 0;
-			while (idx < palK && palArr[idx] != g) ++idx;
-			if (idx == palK) {
-				if (palK >= 64) return false;
-				palArr[palK++] = g;
-			}
-		}
-		gapPal.assign(palArr, palArr + palK);
-		std::sort(gapPal.begin(), gapPal.end());
-		if (gapPal.empty() || gapPal.size() > 64) return false;
-		gapSyms.resize(r - 1);
-		for (size_t k = 1; k < r; ++k) {
-			const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
-			size_t idx = 0;
-			while (idx < gapPal.size() && gapPal[idx] != g) ++idx;
-			if (idx >= gapPal.size()) return false;
-			gapSyms[k - 1] = (uint32_t)idx;
-		}
-	}
+	std::vector<uint8_t> gapSyms;
+	if (!buildTickGapPlan(rowTick, gapPal, gapSyms)) return false;
 	const size_t K = gapPal.size();
 	const size_t gapLen = gapSyms.size();
 	const bool gapBwt = gapLen > 0 && K > 1;
@@ -2364,9 +2418,9 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 	E = 0;
 	plan = PosPlan();
 	anyEscape = false;
-	if (n > 0) {
-		std::vector<uint8_t> bwt;
-		if (encodePosTickBwt(notes, n, basePos, 256, bwt) && bwt.size() <= n * 8u) {
+			if (n >= 256) {
+			std::vector<uint8_t> bwt;
+			if (encodePosTickBwt(notes, n, basePos, 256, bwt) && bwt.size() <= n * 8u) {
 			out = std::move(bwt);
 			plan.rowForm = true;
 			plan.tickForm = true;
@@ -2659,21 +2713,24 @@ static inline bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, in
 // else -> per-shard dictionary bitstream (same-as-previous / known / raw)
 // A raw duration plane is selected when the packed form is not smaller.
 // ============================================================
-static void buildDurDict(const Note* notes, size_t n, std::vector<uint64_t>& dict) {
-	std::unordered_map<uint64_t, uint32_t> freq;
-	for (size_t i = 0; i < n; ++i) {
-		if (!(notes[i].dur > 0.0)) continue;
-		++freq[bitsOf(notes[i].dur)];
-	}
+static void buildDurDict(const std::unordered_map<uint64_t, uint32_t>& freq,
+						 std::vector<uint64_t>& dict) {
 	std::vector<std::pair<uint32_t, uint64_t>> v;
 	v.reserve(freq.size());
-	for (auto& kv : freq) v.emplace_back(kv.second, kv.first);
-	std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+	for (const auto& kv : freq) {
+		if (!(doubleOf(kv.first) > 0.0)) continue;
+		v.emplace_back(kv.second, kv.first);
+	}
+	auto less = [](const auto& a, const auto& b) {
 		if (a.first != b.first) return a.first > b.first;
 		return a.second < b.second;
-	});
+	};
+	const size_t keep = std::min<size_t>(v.size(), 63u);
+	if (keep < v.size()) std::partial_sort(v.begin(), v.begin() + (ptrdiff_t)keep, v.end(), less);
+	else std::sort(v.begin(), v.end(), less);
 	dict.clear();
-	for (size_t i = 0; i < v.size() && i < 63; ++i) dict.push_back(v[i].second);
+	dict.reserve(keep);
+	for (size_t i = 0; i < keep; ++i) dict.push_back(v[i].second);
 }
 
 static inline bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
@@ -2689,10 +2746,29 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 // back exactly to a 32-bit integer grid; otherwise the dictionary path
 // below is used. Common musical durations (0.125, 0.25, 0.375, 0.5...) fit.
 static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	// Derive the smallest common dyadic scale in one pass. The old loop
+	// retried every scale from 0 upward and re-scanned all notes each time.
+	int needE = 0;
+	for (size_t i = 0; i < n; ++i) {
+		const double d = notes[i].dur;
+		if (d == 0.0) continue;
+		int e = 0;
+		const double frac = std::frexp(d, &e);
+		uint64_t mant = (uint64_t)std::llround(std::ldexp(frac, 53));
+		if (mant == 0) return false;
+		int tz = 0;
+		while ((mant & 1u) == 0) { mant >>= 1; ++tz; }
+		const int shift = e - 53 + tz;
+		const int req = shift < 0 ? -shift : 0;
+		if (req > needE) needE = req;
+		if (needE > 62) return false;
+	}
 	int bestE = -1;
-	for (int E = 0; E <= 62; ++E) {
+	uint32_t G = 0;
+	for (int E = needE; E <= 62; ++E) {
 		const double scale = std::ldexp(1.0, E);
 		bool ok = true;
+		uint32_t g = 0;
 		for (size_t i = 0; i < n; ++i) {
 			const double d = notes[i].dur;
 			if (d == 0.0) continue;
@@ -2700,23 +2776,18 @@ static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>
 			if (!(scaled > 0.0) || scaled > 4294967295.0 || !std::isfinite(scaled)) { ok = false; break; }
 			const int64_t k = std::llround(scaled);
 			if (k <= 0 || k > (int64_t)UINT32_MAX || posOfK(k, E) != d) { ok = false; break; }
+			uint32_t x = (uint32_t)k;
+			while (x) { const uint32_t t = g % x; g = x; x = t; }
 		}
-		if (ok) { bestE = E; break; }
+		if (ok) { bestE = E; G = g; break; }
 	}
-	if (bestE < 0) return false;
-	std::vector<uint32_t> k(n, 0);
-	uint32_t G = 0;
-	for (size_t i = 0; i < n; ++i) {
-		if (notes[i].dur == 0.0) continue;
-		const uint32_t v = (uint32_t)std::llround(notes[i].dur * std::ldexp(1.0, bestE));
-		k[i] = v;
-		uint32_t g = G, x = v;
-		while (x) { const uint32_t t = g % x; g = x; x = t; }
-		G = g;
-	}
-	if (G == 0) return false;
+	if (bestE < 0 || G == 0) return false;
+	const double scale = std::ldexp(1.0, bestE);
 	std::vector<uint32_t> q(n);
-	for (size_t i = 0; i < n; ++i) q[i] = k[i] / G;
+	for (size_t i = 0; i < n; ++i) {
+		const double d = notes[i].dur;
+		q[i] = d == 0.0 ? 0u : (uint32_t)std::llround(d * scale) / G;
+	}
 	std::vector<uint8_t> plane;
 	encodePlane(q.data(), n, 0, plane);
 	out.clear();
@@ -2726,28 +2797,39 @@ static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>
 	return true;
 }
 
-static bool tryEncodeDurRle(const Note* notes, size_t n, std::vector<uint8_t>& out) {
-	if (n == 0) return false;
-	std::unordered_map<uint64_t, uint32_t> freq;
-	for (size_t i = 0; i < n; ++i) ++freq[bitsOf(notes[i].dur)];
-	if (freq.size() > 63) return false;
+static bool tryEncodeDurRle(const Note* notes, size_t n,
+							const std::unordered_map<uint64_t, uint32_t>& freq,
+							std::vector<uint8_t>& out) {
+	if (n == 0 || freq.size() > 63) return false;
 	std::vector<std::pair<uint32_t, uint64_t>> vals;
 	vals.reserve(freq.size());
-	for (auto& kv : freq) vals.emplace_back(kv.second, kv.first);
+	for (const auto& kv : freq) vals.emplace_back(kv.second, kv.first);
 	std::sort(vals.begin(), vals.end(), [](const auto& a, const auto& b) {
 		if (a.first != b.first) return a.first > b.first;
 		return a.second < b.second;
 	});
 	std::vector<uint64_t> dict;
 	dict.reserve(vals.size());
-	for (auto& kv : vals) dict.push_back(kv.second);
+	for (const auto& kv : vals) dict.push_back(kv.second);
+	std::vector<std::pair<uint64_t, uint8_t>> lookup;
+	lookup.reserve(dict.size());
+	for (size_t i = 0; i < dict.size(); ++i) lookup.emplace_back(dict[i], (uint8_t)i);
+	std::sort(lookup.begin(), lookup.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 	std::vector<uint8_t> ids(n);
+	uint64_t lastBits = 0;
+	uint8_t lastId = 0;
+	bool haveLast = false;
 	for (size_t i = 0; i < n; ++i) {
 		const uint64_t b = bitsOf(notes[i].dur);
-		size_t di = 0;
-		for (; di < dict.size(); ++di) if (dict[di] == b) break;
-		if (di >= dict.size()) return false;
-		ids[i] = (uint8_t)di;
+		if (!haveLast || b != lastBits) {
+			auto it = std::lower_bound(lookup.begin(), lookup.end(), b,
+				[](const std::pair<uint64_t, uint8_t>& e, uint64_t v) { return e.first < v; });
+			if (it == lookup.end() || it->first != b) return false;
+			lastBits = b;
+			lastId = it->second;
+			haveLast = true;
+		}
+		ids[i] = lastId;
 	}
 	out.clear();
 	out.push_back(0x60u);
@@ -2775,10 +2857,13 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 		if (bitsOf(notes[i].dur) != constBits) { allSame = false; break; }
 	if (allSame && n) { out.clear(); raw = false; return; }
 
+	std::unordered_map<uint64_t, uint32_t> freq;
+	freq.reserve(64);
+	for (size_t i = 0; i < n; ++i) ++freq[bitsOf(notes[i].dur)];
 	std::vector<uint8_t> dyadic;
 	const bool haveDyadic = tryEncodeDurDyadic(notes, n, dyadic);
 	std::vector<uint8_t> rle;
-	const bool haveRle = tryEncodeDurRle(notes, n, rle);
+	const bool haveRle = tryEncodeDurRle(notes, n, freq, rle);
 	std::vector<uint8_t> globalStream;
 	bool haveGlobal = false;
 	if (globalDur && globalDurCount > 0 && globalDurCount <= kMaxNoteCount) {
@@ -2812,7 +2897,11 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 		haveGlobal = true;
 	}
 	std::vector<uint64_t> dict;
-	buildDurDict(notes, n, dict);
+	buildDurDict(freq, dict);
+	std::vector<std::pair<uint64_t, uint8_t>> lookup;
+	lookup.reserve(dict.size());
+	for (size_t i = 0; i < dict.size(); ++i) lookup.emplace_back(dict[i], (uint8_t)i);
+	std::sort(lookup.begin(), lookup.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 	BitWriter w;
 	w.put((uint32_t)dict.size(), 8);
 	for (uint64_t d : dict) w.put64(d);
@@ -2829,11 +2918,11 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 			w.put(1, 1);
 		} else {
 			w.put(0, 1);
-			size_t di = 0;
-			for (; di < dict.size(); ++di) if (dict[di] == b) break;
-			if (di < dict.size()) {
+			auto it = std::lower_bound(lookup.begin(), lookup.end(), b,
+				[](const std::pair<uint64_t, uint8_t>& e, uint64_t v) { return e.first < v; });
+			if (it != lookup.end() && it->first == b) {
 				w.put(1, 1);
-				w.put((uint32_t)di, idBits);
+				w.put((uint32_t)it->second, idBits);
 			} else {
 				w.put(0, 1);
 				w.put64(b);
@@ -3872,7 +3961,9 @@ struct FusedShardDecoder {
 	// index and lane planes on two threads (separate destination arrays).
 	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
 			size_t laneBytes, size_t count, DecodeScratch* sc) {
-		const bool parallel = decodeThreads() > 1 && count >= (size_t)(1u << 20);
+		// There are two planes, so at most two workers can help here. The
+		// same shard-intensity rule keeps small shards on one thread.
+		const bool parallel = decodeThreadsForNotes(count) > 1;
 		if (!parallel) {
 			return decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())
 				&& decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
@@ -4280,17 +4371,20 @@ struct FusedShardDecoder {
 	}
 
 	// Split a large dense shard into contiguous note ranges decoded on
-	// separate threads. Output bytes are identical to decodeAllImpl.
+	// separate threads. Each worker gets at most maxNotesPerThread notes so
+	// the current shard frame slice stays balanced. Output bytes are
+	// identical to decodeAllImpl.
 	bool decodeAllParallel(Note* dst, int threads) {
-		static constexpr size_t kMinParallelNotes = 262144;
-		const int T = threads > 8 ? 8 : threads;
-		if (T <= 1 || n < kMinParallelNotes) return decodeAllImpl<true>(dst);
+		const int T = decodeThreadsForNotes(n, threads);
+		if (T <= 1) return decodeAllImpl<true>(dst);
+		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
 		std::vector<size_t> bounds((size_t)T + 1, 0);
 		bounds[(size_t)T] = n;
 		for (int t = 1; t < T; ++t)
-			bounds[(size_t)t] = (((size_t)n * (size_t)t) / (size_t)T) & ~(size_t)1;
+			bounds[(size_t)t] = (size_t)t * maxNotes;
 		for (int t = 1; t < T; ++t)
-			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]) return decodeAllImpl<true>(dst);
+			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
+					|| bounds[(size_t)t] >= n) return decodeAllImpl<true>(dst);
 		std::vector<char> okv((size_t)T, 1);
 		auto runRange = [&](int t) {
 			const size_t begin = bounds[(size_t)t];
@@ -4342,12 +4436,10 @@ struct FusedShardDecoder {
 
 	bool decodeAll(Note* dst) {
 		if (!ok || at != 0) return false;
-		const int threads = decodeThreads();
+		const int threads = decodeThreadsForNotes(n);
+		if (threads > 1) return decodeAllParallel(dst, threads);
 #if defined(FVC6_HAVE_SSE2)
-		if (n >= (4u * 1024u * 1024u / sizeof(Note))) {
-			if (threads > 1 && n >= 262144u) return decodeAllParallel(dst, threads);
-			return decodeAllImpl<true>(dst);
-		}
+		if (n >= (4u * 1024u * 1024u / sizeof(Note))) return decodeAllImpl<true>(dst);
 #endif
 		return decodeAllImpl<false>(dst);
 	}
@@ -4787,22 +4879,27 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 	if (rows.size() < 3) return 0;
 	std::vector<int64_t> gaps(rows.size() - 1);
 	for (size_t k = 1; k < rows.size(); ++k) gaps[k - 1] = rows[k] - rows[k - 1];
+	// Precompute the per-gap rounding tolerance once. The inner lag scan
+	// otherwise divides every reference gap by 1000 on every comparison.
+	std::vector<int64_t> gapTol(gaps.size());
+	for (size_t k = 0; k < gaps.size(); ++k) {
+		const int64_t t = gaps[k] / 1000;
+		gapTol[k] = t > 2 ? t : 2;
+	}
 	uint8_t bestUnits = 0;
 	uint64_t bestTicks = 0;
 	const size_t maxLag = std::min<size_t>(gaps.size() / 2, 128);
 	for (size_t lag = 1; lag <= maxLag; ++lag) {
 		// Tolerate rare tick-rounding mismatches so a long repeating
 		// pattern is not cut short by one off-by-one gap.
-		size_t k = lag, matches = 0, total = 0, lastEnd = lag;
+		size_t k = lag, matches = 0, lastEnd = lag;
 		while (k < gaps.size()) {
-			++total;
 			const int64_t ref = gaps[k - lag];
 			const int64_t cur = gaps[k];
 			if (cur == ref) { ++matches; lastEnd = k + 1; }
 			else {
 				const int64_t diff = cur > ref ? cur - ref : ref - cur;
-				const int64_t tol = ref / 1000 > 2 ? ref / 1000 : 2;
-				if (diff > tol) break;
+				if (diff > gapTol[k - lag]) break;
 			}
 			++k;
 		}
@@ -4815,6 +4912,10 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 		if (units < (int)kShardUnitsLongMin) units = (int)kShardUnitsLongMin;
 		if (units > (int)kShardUnitsLongMax) units = (int)kShardUnitsLongMax;
 		bestUnits = (uint8_t)units;
+		// No later lag can extend past the full section, and the maximum
+		// span is already final. Subtle tie order cannot change the result.
+		if (bestUnits == (uint8_t)kShardUnitsLongMax
+				|| (uint64_t)spanTicks == (uint64_t)(rows.back() - rows[0])) break;
 	}
 	return bestUnits;
 }
@@ -4874,7 +4975,7 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 // Shard records encode in parallel; the literal 64-bit seek table is
 // patched with each record's final absolute file offset once sizes are known.
 // ============================================================
-static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 1) {
+static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 0) {
 	out.clear();
 	std::vector<uint64_t> globalDur;
 	if (n > 0) {
@@ -4937,7 +5038,7 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 			}
 		}
 	};
-	const int T = threads > 1 ? threads : 1;
+	const int T = threads > 0 ? threads : encodeThreads();
 	if (T <= 1 || spans.size() <= 1) {
 		work();
 	} else {
@@ -5360,7 +5461,7 @@ public:
 	bool saveAs(const std::string& path) {
 		if (path.empty()) return false;
 		std::vector<uint8_t> bytes;
-		if (!encodeFile(notes_.data(), notes_.size(), bytes, 1)) return false;
+		if (!encodeFile(notes_.data(), notes_.size(), bytes)) return false;
 		if (!writeFileAtomic(path, bytes)) return false;
 		path_ = path;
 		shardCount_ = planShards(notes_.data(), notes_.size()).size();

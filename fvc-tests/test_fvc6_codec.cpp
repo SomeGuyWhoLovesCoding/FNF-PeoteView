@@ -821,15 +821,82 @@ static void testCompressionBudget() {
 
 static void testDeterministicOutput() {
 	std::vector<fvc6::Note> notes = makeChart(12000, 0.075, true);
-	std::vector<uint8_t> one, four;
+	std::vector<uint8_t> one, four, all;
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), one, 1));
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), four, 4));
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), all));
 	CHECK(one == four);
+	CHECK(one == all);
 	CHECK(one.size() == 23841);
 	CHECK(fvc6::fnv1a(one.data(), one.size()) == 0x700407c8d7a1f224ull);
 	std::vector<fvc6::Note> decoded;
 	CHECK(fvc6::decodeFile(one.data(), one.size(), decoded));
 	CHECK(sameNotes(notes, decoded));
+}
+
+static void testAdaptiveDecodeThreads() {
+	// Power-saving policy: a shard under 100,000 notes never adds a worker.
+	// Larger shards get one thread per full 100,000-note intensity level.
+	CHECK(fvc6::decodeThreadsForNotes(0, 6) == 1);
+	CHECK(fvc6::decodeThreadsForNotes(99999, 6) == 1);
+	CHECK(fvc6::decodeThreadsForNotes(100000, 6) == 1);
+	CHECK(fvc6::decodeThreadsForNotes(199999, 6) == 1);
+	CHECK(fvc6::decodeThreadsForNotes(200000, 6) == 2);
+	CHECK(fvc6::decodeThreadsForNotes(599999, 6) == 5);
+	CHECK(fvc6::decodeThreadsForNotes(600000, 6) == 6);
+	CHECK(fvc6::decodeThreadsForNotes(600000, 4) == 4);
+	CHECK(fvc6::decodeThreadsForNotes(600000, 1) == 1);
+	CHECK(fvc6::decodeMaxNotesPerThread(600000, 6) == 100000);
+	CHECK(fvc6::decodeMaxNotesPerThread(250001, 2) == 125001);
+	CHECK(fvc6::decodeThreads() >= 1 && fvc6::decodeThreads() <= 64);
+	CHECK(fvc6::encodeThreads() >= 1 && fvc6::encodeThreads() <= 64);
+
+	// One dense 600,000-note shard: serial and six-thread decodes must
+	// produce identical Note bytes, including every slice boundary.
+	std::vector<fvc6::Note> notes;
+	const size_t count = 600000;
+	notes.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		const double pos = fvc6::posOfTick((int64_t)i * 1600000LL);
+		const double dur = ((i / 512) % 2) ? (1.0 / 3.0) : 0.0;
+		notes.push_back(fvc6::makeNote(pos, dur, (uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
+	}
+	std::vector<uint8_t> blob;
+	fvc6::FileShardMeta meta;
+	CHECK(fvc6::encodeFileShard(notes.data(), notes.size(), 0.0, nullptr, 0,
+		blob, meta, 0.125, 1));
+	fvc6::ParsedFileShardRecord rec;
+	CHECK(fvc6::parseFileShardRecord(blob.data(), blob.size(), rec));
+	auto decodeWith = [&](int threads, std::vector<fvc6::Note>& out) -> bool {
+		fvc6::FusedShardDecoder dec;
+		fvc6::DecodeScratch scratch;
+		if (fvc6::initFusedFileShard(rec, 0.0, dec, &scratch) != 1) return false;
+		out.resize(notes.size());
+		std::memset(out.data(), 0xA5, out.size() * sizeof(fvc6::Note));
+		return dec.decodeAllParallel(out.data(), threads);
+	};
+	std::vector<fvc6::Note> serial, parallel;
+	CHECK(decodeWith(1, serial));
+	CHECK(decodeWith(6, parallel));
+	CHECK(sameNotes(notes, serial));
+	CHECK(sameNotes(notes, parallel));
+	CHECK(sameNotes(serial, parallel));
+
+	// The whole-file streaming path must hit the same dense shard and use
+	// the same adaptive thread policy.
+	std::vector<uint8_t> fileBytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), fileBytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(fileBytes.data(), fileBytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 1);
+	std::vector<fvc6::Note> streamed;
+	auto visitor = [](const fvc6::Note* in, size_t inCount, uint32_t, void* user) -> bool {
+		std::vector<fvc6::Note>* out = (std::vector<fvc6::Note>*)user;
+		out->insert(out->end(), in, in + inCount);
+		return true;
+	};
+	CHECK(fvc6::decodeFileStream(fileBytes.data(), fileBytes.size(), visitor, &streamed));
+	CHECK(sameNotes(notes, streamed));
 }
 
 static void testCorruption() {
@@ -1470,6 +1537,7 @@ int main() {
 	testTickPositions();
 	testTickEdgePaths();
 	testDeterministicOutput();
+	testAdaptiveDecodeThreads();
 	testCompressionBudget();
 	testCorruption();
 	testEmpty();
