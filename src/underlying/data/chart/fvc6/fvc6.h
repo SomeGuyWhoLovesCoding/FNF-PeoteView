@@ -179,7 +179,7 @@ struct Crc16Table {
 		}
 	}
 };
-static constexpr Crc16Table kCrc16Table{};
+inline constexpr Crc16Table kCrc16Table{};
 static inline uint16_t crc16Update(uint16_t crc, const uint8_t* p, size_t n) {
 	for (size_t i = 0; i < n; ++i)
 		crc = (uint16_t)((crc << 8) ^ kCrc16Table.entries[((crc >> 8) ^ p[i]) & 0xFFu]);
@@ -4720,7 +4720,7 @@ static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* d
 static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* data, size_t size,
 										 uint32_t index, std::vector<Note>& out) {
 	out.clear();
-	if (!pf.ok || !data || size < sizeof(FileHeader) || pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (!pf.ok || !data || pf.hdr.fileBytes != (uint64_t)size) return false;
 	if (index >= pf.hdr.shardCount || index >= pf.dirOwned.size()) return false;
 	ParsedFileShardRecord rec;
 	if (!fileShardRecordFromDir(pf, data, index, rec)) return false;

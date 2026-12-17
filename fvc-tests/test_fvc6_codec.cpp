@@ -1292,6 +1292,13 @@ static void testAdaptiveAnd63Bit() {
 		CHECK(sameNotes(vn, got));
 		CHECK(fvc6::decodeFile(file.data(), file.size(), got));
 		CHECK(sameNotes(vn, got));
+		CHECK(fvc6::decodeFileShardTrusted(pf, file.data(), file.size(), 0, got));
+		CHECK(sameNotes(vn, got));
+		// A corrupt v9 record is rejected through the direct seek path too.
+		std::vector<uint8_t> badV9 = file;
+		badV9[(size_t)recOff + v9rec.size() - 1] ^= 0x01;
+		CHECK(!fvc6::decodeFileShardAtTime(badV9.data(), badV9.size(), 0.25, got));
+		CHECK(got.empty());
 	}
 	// Gappy rollback: 1 s gaps measured much larger with short shards, so
 	// the planner keeps multi-second spans and the file stays small.
@@ -1305,6 +1312,28 @@ static void testAdaptiveAnd63Bit() {
 		CHECK(pf.hdr.shardCount < 40);
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i)
 			CHECK(pf.dir[i].spanUnits >= fvc6::kShardUnitsLongMin);
+	}
+	// One 4 s shard with notes before, inside, and after the requested second:
+	// the seek path must compact only the middle range and keep exact bits.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(0.25, 0.0, 0, 0, 0));
+		notes.push_back(fvc6::makeNote(1.25, 0.25, 1, 0, 1));
+		notes.push_back(fvc6::makeNote(1.75, 0.0, 2, 1, 0));
+		notes.push_back(fvc6::makeNote(3.25, 0.5, 3, 0, 1));
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == 1);
+		std::vector<fvc6::Note> middle;
+		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 1.5, middle));
+		std::vector<fvc6::Note> expect;
+		expect.push_back(notes[1]);
+		expect.push_back(notes[2]);
+		CHECK(sameNotes(middle, expect));
+		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 2.5, middle));
+		CHECK(middle.empty());
 	}
 	// 63-bit varints and gamma lengths.
 	{
