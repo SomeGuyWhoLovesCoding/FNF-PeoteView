@@ -208,6 +208,12 @@ public:
 		put((uint32_t)(v & 0xFFFFFFFFu), 32);
 		put((uint32_t)(v >> 32), 32);
 	}
+	inline void putWide(uint64_t v, int n) {
+		if (n <= 0) return;
+		if (n <= 32) { put((uint32_t)v, n); return; }
+		put((uint32_t)(v & 0xFFFFFFFFu), 32);
+		put((uint32_t)(v >> 32), n - 32);
+	}
 	inline void putU(uint64_t v) {
 		while (v >= 0x80) {
 			put((uint32_t)((v & 0x7F) | 0x80), 8);
@@ -258,6 +264,13 @@ public:
 	inline uint64_t get64() {
 		const uint64_t lo = get(32);
 		const uint64_t hi = get(32);
+		return lo | (hi << 32);
+	}
+	inline uint64_t getWide(int nb) {
+		if (nb <= 0) return 0;
+		if (nb <= 32) return get(nb);
+		const uint64_t lo = get(32);
+		const uint64_t hi = get(nb - 32);
 		return lo | (hi << 32);
 	}
 	inline uint64_t getU() {
@@ -549,7 +562,7 @@ struct DirEntry {
 	uint32_t payloadHash;
 	// RAM-only view of the file-level duration dictionary (positive double bits).
 	const uint64_t* globalDurBits = nullptr;
-	uint32_t globalDurCount = 0;
+	uint64_t globalDurCount = 0;
 	double basePos() const { return doubleOf(firstPosBits); }
 	double spanSeconds() const { return (double)spanUnits * kShardUnitSeconds; }
 	double endPos() const { return basePos() + spanSeconds(); }
@@ -730,6 +743,7 @@ static inline bool parseGlobalDurBlock(const uint8_t* data, size_t size, const F
 	uint64_t count = 0;
 	if (!getVar(p, end, count) || count > kMaxNoteCount) return false;
 	if (count > (uint64_t)(end - p) / sizeof(uint64_t)) return false;
+	if (count > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
 	if ((uint64_t)(end - p) < count * sizeof(uint64_t) + 2u) return false;
 	out.resize((size_t)count);
 	for (size_t i = 0; i < (size_t)count; ++i) {
@@ -973,7 +987,7 @@ static inline bool parseFileV9(const uint8_t* data, size_t size, ParsedFile& out
 		e.payloadHash = parsed.meta.payloadHash;
 		if (!out.globalDurBits.empty()) {
 			e.globalDurBits = out.globalDurBits.data();
-			e.globalDurCount = (uint32_t)out.globalDurBits.size();
+			e.globalDurCount = (uint64_t)out.globalDurBits.size();
 		}
 		out.dirOwned.push_back(e);
 		out.offsets.push_back(off);
@@ -1057,7 +1071,7 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 		e.payloadHash = parsed.meta.payloadHash;
 		if (!out.globalDurBits.empty()) {
 			e.globalDurBits = out.globalDurBits.data();
-			e.globalDurCount = (uint32_t)out.globalDurBits.size();
+			e.globalDurCount = (uint64_t)out.globalDurBits.size();
 		}
 		out.dirOwned.push_back(e);
 		out.offsets.push_back(cursor);
@@ -2713,9 +2727,10 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 	const bool haveRle = tryEncodeDurRle(notes, n, rle);
 	std::vector<uint8_t> globalStream;
 	bool haveGlobal = false;
-	if (globalDur && globalDurCount > 0 && globalDurCount <= 0xFFFFFFFFull) {
-		const uint32_t gcount = (uint32_t)globalDurCount;
-		const int gidBits = ceilLog2(gcount);
+	if (globalDur && globalDurCount > 0 && globalDurCount <= kMaxNoteCount) {
+		const uint64_t gcount = (uint64_t)globalDurCount;
+		int gidBits = 0;
+		while (gidBits < 63 && ((uint64_t)1u << gidBits) < gcount) ++gidBits;
 		BitWriter gw;
 		gw.put(0x40u, 8);
 		uint64_t prev = bitsOf(0.0);
@@ -2730,7 +2745,7 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 				const uint64_t* it = std::lower_bound(globalDur, globalDur + globalDurCount, b);
 				if (it != globalDur + globalDurCount && *it == b) {
 					gw.put(1, 1);
-					gw.put((uint32_t)(it - globalDur), gidBits);
+					gw.putWide((uint64_t)(it - globalDur), gidBits);
 				} else {
 					gw.put(0, 1);
 					gw.put64(b);
@@ -2802,20 +2817,21 @@ static bool decodeDurIntoTarget(const uint8_t* data, size_t bytes, size_t n, uin
 		return true;
 	}
 	if (!raw && data && bytes > 0 && data[0] == 0x40u) {
-		if (!globalDur || globalDurCount == 0 || globalDurCount > 0xFFFFFFFFull) return false;
+		if (!globalDur || globalDurCount == 0 || globalDurCount > kMaxNoteCount) return false;
 		BitReader r(data, bytes);
 		if (r.get(8) != 0x40u) return false;
-		const uint32_t gcount = (uint32_t)globalDurCount;
-		const int idBits = ceilLog2(gcount);
+		const uint64_t gcount = (uint64_t)globalDurCount;
+		int idBits = 0;
+		while (idBits < 63 && ((uint64_t)1u << idBits) < gcount) ++idBits;
 		uint64_t prev = bitsOf(0.0);
 		for (size_t i = 0; i < n; ++i) {
 			uint64_t b;
 			if (r.get(1)) b = prev;
 			else if (r.get(1)) b = bitsOf(0.0);
 			else if (r.get(1)) {
-				const uint32_t id = r.get(idBits);
+				const uint64_t id = r.getWide(idBits);
 				if (!r.ok || id >= gcount) return false;
-				b = globalDur[id];
+				b = globalDur[(size_t)id];
 			} else b = r.get64();
 			const double d = doubleOf(b);
 			if (!std::isfinite(d) || d < 0.0) return false;
@@ -4186,7 +4202,7 @@ static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const D
 		|| rec.meta.idxBytes != e.idxBytes || rec.meta.laneBytes != e.laneBytes
 		|| rec.meta.typeBytes != e.typeBytes || rec.meta.payloadHash != e.payloadHash
 		|| rec.meta.spanUnits != e.spanUnits) return false;
-	return decodeFileShardBody(rec, e.basePos(), e.globalDurBits, e.globalDurCount, out);
+	return decodeFileShardBody(rec, e.basePos(), e.globalDurBits, (size_t)e.globalDurCount, out);
 }
 
 // Decode a shard record directly at its literal absolute file offset. The
