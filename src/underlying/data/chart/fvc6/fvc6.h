@@ -4344,29 +4344,42 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 	// no repeated gap pattern keep the 4 s maximum (longer shards measure
 	// smaller on ordinary charts; encodeFile caps note density separately).
 	const double unit = kShardUnitSeconds;
-	const double end4 = base + (double)kShardUnitsLongMax * unit;
+	const double end4 = base + (double)(kShardUnitsLongMax + 1) * unit;
 	const size_t lim = lowerBoundPos(notes, n, i, end4);
-	if (lim <= i + 2) return (uint8_t)kShardUnitsLongMax;
+	if (lim <= i + 2) return 0;
 	std::vector<int64_t> rows;
 	rows.reserve(lim - i);
 	for (size_t k = i; k < lim;) {
 		int64_t t = 0;
-		if (!tickOfPos(notes[k].pos, t)) return (uint8_t)kShardUnitsLongMax;
+		if (!tickOfPos(notes[k].pos, t)) return 0;
 		if (rows.empty() || rows.back() != t) rows.push_back(t);
 		const size_t k0 = k++;
 		while (k < lim && bitsOf(notes[k].pos) == bitsOf(notes[k0].pos)) ++k;
 	}
-	if (rows.size() < 3) return (uint8_t)kShardUnitsLongMax;
+	if (rows.size() < 3) return 0;
 	std::vector<int64_t> gaps(rows.size() - 1);
 	for (size_t k = 1; k < rows.size(); ++k) gaps[k - 1] = rows[k] - rows[k - 1];
-	uint8_t bestUnits = (uint8_t)kShardUnitsLongMax;
+	uint8_t bestUnits = 0;
 	uint64_t bestTicks = 0;
 	const size_t maxLag = std::min<size_t>(gaps.size() / 2, 128);
 	for (size_t lag = 1; lag <= maxLag; ++lag) {
-		size_t k = lag;
-		while (k < gaps.size() && gaps[k] == gaps[k - lag]) ++k;
-		if (k < lag + 1) continue;
-		const int64_t spanTicks = rows[k] - rows[0];
+		// Tolerate rare tick-rounding mismatches so a long repeating
+		// pattern is not cut short by one off-by-one gap.
+		size_t k = lag, matches = 0, total = 0, lastEnd = lag;
+		while (k < gaps.size()) {
+			++total;
+			const int64_t ref = gaps[k - lag];
+			const int64_t cur = gaps[k];
+			if (cur == ref) { ++matches; lastEnd = k + 1; }
+			else {
+				const int64_t diff = cur > ref ? cur - ref : ref - cur;
+				const int64_t tol = ref / 1000 > 2 ? ref / 1000 : 2;
+				if (diff > tol) break;
+			}
+			++k;
+		}
+		if (matches < 3 || lastEnd < lag + 2) continue;
+		const int64_t spanTicks = rows[lastEnd] - rows[0];
 		if (spanTicks <= 0 || (uint64_t)spanTicks <= bestTicks) continue;
 		bestTicks = (uint64_t)spanTicks;
 		const double sec = (double)spanTicks * 1e-13;
@@ -4378,7 +4391,7 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 	return bestUnits;
 }
 
-static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
+static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n, bool measure = true) {
 	// Maximum notes in one shard before splitting finer. Dense charts cut
 	// entropy when a shard gets very large (200k notes over 2 s measured
 	// smaller at 0.5 s than at 2 s); ordinary charts stay far below this.
@@ -4389,25 +4402,37 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 		const double unit = kShardUnitSeconds;
 		const double base = shardGridFloor(notes[i].pos, unit);
 		uint8_t units = repeatedSectionUnits(notes, n, i, base);
-		// Shrink the span if the section is too dense. A note count cap is
-		// also the safe rollback for the short-gap heuristic: sections with
-		// gaps over 10 ms measured 2-8x larger at 0.125-0.5 s, so short
-		// shards are only used where density actually pays for them.
+		// No repeated gap pattern: keep the 4 s maximum (longer shards
+		// measured smaller on ordinary and irregular charts). The short-gap
+		// rule was measured harmful: sections with gaps over 10 ms were
+		// 2-8x larger at 0.125-0.5 s, so it was rolled back. Short shards
+		// remain in use only where the density cap below proves they pay.
+		if (units == 0) units = (uint8_t)kShardUnitsLongMax;
+		// A shorter repeated span is kept only when it actually encodes
+		// smaller than the 4 s span. On ordinary and heterogeneous charts
+		// the 4 s span measured smaller, so this guards against regressions.
+		if (measure && units < (uint8_t)kShardUnitsLongMax) {
+			const double endCand = base + (double)units * unit;
+			const double endLong = base + (double)kShardUnitsLongMax * unit;
+			const size_t idxCand = lowerBoundPos(notes, n, i, endCand);
+			const size_t idxLong = lowerBoundPos(notes, n, i, endLong);
+			if (idxLong > idxCand) {
+				std::vector<uint8_t> bCand, bLong;
+				FileShardMeta mCand{}, mLong{};
+				if (encodeFileShard(notes + i, idxCand - i, base, nullptr, 0,
+						bCand, mCand, endCand, units)
+					&& encodeFileShard(notes + i, idxLong - i, base, nullptr, 0,
+						bLong, mLong, endLong, (uint8_t)kShardUnitsLongMax)
+					&& (uint64_t)bLong.size() * (uint64_t)(idxCand - i) * 100ull
+						< (uint64_t)bCand.size() * (uint64_t)(idxLong - i) * 98ull) {
+					units = (uint8_t)kShardUnitsLongMax;
+				}
+			}
+		}
+		// Shrink the span if the section is too dense. Dense charts cut
+		// entropy when a shard gets very large (200k notes over 2 s measured
+		// smaller at 0.5 s than at 2 s).
 		{
-			const size_t probe = lowerBoundPos(notes, n, i, base + unit);
-			double maxGap = 0.0;
-			for (size_t k = i + 1; k < probe && k < i + 256; ++k) {
-				const double g = notes[k].pos - notes[k - 1].pos;
-				if (g > maxGap) maxGap = g;
-			}
-			if (probe > i && probe < n) {
-				const double g = notes[probe].pos - notes[probe - 1].pos;
-				if (g > maxGap) maxGap = g;
-			}
-			if (maxGap > kShortGapSeconds) {
-				// Gappy section: keep a long span unless note density is high.
-				units = (uint8_t)kShardUnitsLongMax;
-			}
 			uint8_t lo = 1, hi = units, best = 1;
 			while (lo <= hi) {
 				const uint8_t mid = (uint8_t)(lo + (hi - lo) / 2);
@@ -4935,14 +4960,14 @@ public:
 			[](double pos, const Note& m) { return pos < m.pos; });
 		const int64_t id = (int64_t)(it - notes_.begin());
 		notes_.insert(it, n);
-		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		shardCount_ = planShards(notes_.data(), notes_.size(), false).size();
 		return id;
 	}
 
 	bool removeNote(int64_t id) {
 		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
 		notes_.erase(notes_.begin() + (long)id);
-		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		shardCount_ = planShards(notes_.data(), notes_.size(), false).size();
 		return true;
 	}
 
