@@ -3974,6 +3974,11 @@ struct Fvc6HasTargetThreadCap : std::false_type {};
 template <class T>
 struct Fvc6HasTargetThreadCap<T, std::void_t<decltype(std::declval<const T&>().decodeThreadCap())>>
 		: std::true_type {};
+template <class T, class = void>
+struct Fvc6HasTargetWorkerReport : std::false_type {};
+template <class T>
+struct Fvc6HasTargetWorkerReport<T, std::void_t<decltype(std::declval<T&>().decodeTargetWorkers(1))>>
+		: std::true_type {};
 
 // Pull-based fused one-pass shard decoder. It decodes the implicit LZP
 // id planes into reusable scratch arrays, then emits notes on demand.
@@ -4212,10 +4217,21 @@ struct FusedShardDecoder {
 	}
 
 	template <class Target>
+	static void reportTargetWorkers(Target& out, int workers) {
+		if constexpr (Fvc6HasTargetWorkerReport<Target>::value)
+			out.decodeTargetWorkers(workers);
+	}
+
+	template <class Target>
 	bool decodeTargetParallel(Target& out, int threads) {
-		if (threads <= 1) return decodeTargetSequential(out);
+		auto fallback = [&]() {
+			const bool r = decodeTargetSequential(out);
+			reportTargetWorkers(out, 1);
+			return r;
+		};
+		if (threads <= 1) return fallback();
 		const int T = decodeThreadsForNotes(n, threads);
-		if (T <= 1) return decodeTargetSequential(out);
+		if (T <= 1) return fallback();
 		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
 		std::vector<size_t> bounds((size_t)T + 1, 0);
 		bounds[(size_t)T] = n;
@@ -4223,13 +4239,12 @@ struct FusedShardDecoder {
 			bounds[(size_t)t] = (size_t)t * maxNotes;
 		for (int t = 1; t < T; ++t)
 			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
-					|| bounds[(size_t)t] >= n) return decodeTargetSequential(out);
+					|| bounds[(size_t)t] >= n) return fallback();
 		std::vector<DecodeCursor> cursors((size_t)T);
 		cursors[0] = initialCursor();
 		for (int t = 1; t < T; ++t) {
 			cursors[(size_t)t] = cursors[(size_t)t - 1];
-			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
-				return decodeTargetSequential(out);
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t])) return fallback();
 		}
 		std::vector<char> okv((size_t)T, 1);
 		auto runRange = [&](int t) {
@@ -4272,7 +4287,9 @@ struct FusedShardDecoder {
 		runLeft = 0;
 		dp = dend;
 		this->tick = tick + (int64_t)lastOff;
-		return finish();
+		const bool finished = finish();
+		reportTargetWorkers(out, 1 + spawned);
+		return finished;
 	}
 
 	template <class Target>
@@ -4282,7 +4299,9 @@ struct FusedShardDecoder {
 		if constexpr (Fvc6HasTargetThreadCap<Target>::value) cap = out.decodeThreadCap();
 		const int T = decodeThreadsForNotes(n, cap);
 		if (T > 1) return decodeTargetParallel(out, T);
-		return decodeTargetSequential(out);
+		const bool r = decodeTargetSequential(out);
+		reportTargetWorkers(out, 1);
+		return r;
 	}
 
 	// Fill up to `maxOut` notes into separate field arrays (compact leaf

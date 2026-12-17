@@ -3992,6 +3992,11 @@ struct Fvc6HasTargetThreadCap : std::false_type {};
 template <class T>
 struct Fvc6HasTargetThreadCap<T, std::void_t<decltype(std::declval<const T&>().decodeThreadCap())>>
 		: std::true_type {};
+template <class T, class = void>
+struct Fvc6HasTargetWorkerReport : std::false_type {};
+template <class T>
+struct Fvc6HasTargetWorkerReport<T, std::void_t<decltype(std::declval<T&>().decodeTargetWorkers(1))>>
+		: std::true_type {};
 
 
 
@@ -4230,10 +4235,21 @@ struct FusedShardDecoder {
 	}
 
 	template <class Target>
+	static void reportTargetWorkers(Target& out, int workers) {
+		if constexpr (Fvc6HasTargetWorkerReport<Target>::value)
+			out.decodeTargetWorkers(workers);
+	}
+
+	template <class Target>
 	bool decodeTargetParallel(Target& out, int threads) {
-		if (threads <= 1) return decodeTargetSequential(out);
+		auto fallback = [&]() {
+			const bool r = decodeTargetSequential(out);
+			reportTargetWorkers(out, 1);
+			return r;
+		};
+		if (threads <= 1) return fallback();
 		const int T = decodeThreadsForNotes(n, threads);
-		if (T <= 1) return decodeTargetSequential(out);
+		if (T <= 1) return fallback();
 		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
 		std::vector<size_t> bounds((size_t)T + 1, 0);
 		bounds[(size_t)T] = n;
@@ -4241,13 +4257,12 @@ struct FusedShardDecoder {
 			bounds[(size_t)t] = (size_t)t * maxNotes;
 		for (int t = 1; t < T; ++t)
 			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
-					|| bounds[(size_t)t] >= n) return decodeTargetSequential(out);
+					|| bounds[(size_t)t] >= n) return fallback();
 		std::vector<DecodeCursor> cursors((size_t)T);
 		cursors[0] = initialCursor();
 		for (int t = 1; t < T; ++t) {
 			cursors[(size_t)t] = cursors[(size_t)t - 1];
-			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
-				return decodeTargetSequential(out);
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t])) return fallback();
 		}
 		std::vector<char> okv((size_t)T, 1);
 		auto runRange = [&](int t) {
@@ -4290,7 +4305,9 @@ struct FusedShardDecoder {
 		runLeft = 0;
 		dp = dend;
 		this->tick = tick + (int64_t)lastOff;
-		return finish();
+		const bool finished = finish();
+		reportTargetWorkers(out, 1 + spawned);
+		return finished;
 	}
 
 	template <class Target>
@@ -4300,7 +4317,9 @@ struct FusedShardDecoder {
 		if constexpr (Fvc6HasTargetThreadCap<Target>::value) cap = out.decodeThreadCap();
 		const int T = decodeThreadsForNotes(n, cap);
 		if (T > 1) return decodeTargetParallel(out, T);
-		return decodeTargetSequential(out);
+		const bool r = decodeTargetSequential(out);
+		reportTargetWorkers(out, 1);
+		return r;
 	}
 
 
@@ -8819,11 +8838,14 @@ private:
 				return u && u->prepareLeaves(n, mask, cIdx, cType, cLane, cDur);
 			}
 			int decodeThreadCap() const {
-				const int t = fvc6::decodeThreadsForNotes(targetNotes);
+				return fvc6::decodeThreadsForNotes(targetNotes);
+			}
+			void decodeTargetWorkers(int workers) {
 #ifdef CHART_FILE_TEST
-				if (u) u->debugDecodeThreads = t;
+				if (u) u->debugDecodeThreads = workers;
+#else
+				(void)workers;
 #endif
-				return t;
 			}
 			fvc6::Note* flatNotePtr() { return nullptr; }
 			size_t leafIndex(size_t i) const { return i / HLQT_LEAF_CAP; }
@@ -8854,9 +8876,29 @@ private:
 		bool quadLoadFused(fvc6::FusedShardDecoder& dec) {
 			if (!dec.ok || dec.n < 2) return false;
 			const size_t n = (size_t)dec.n;
+			if (!prepareLeaves(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
+			if (fvc6::decodeThreadsForNotes(n) <= 1) {
+				const size_t streamMin = (4u * 1024u * 1024u)
+					/ (sizeof(double) * 2u + sizeof(uint32_t) + sizeof(uint8_t));
+				const bool stream = n >= streamMin;
+				for (size_t li = 0; li < leaves.size(); ++li) {
+					Leaf& lf = leaves[li];
+					const size_t take = lf.pos.size();
+					const size_t got = stream
+						? dec.decodeRangeStream(lf.pos.data(), lf.dur.data(),
+							lf.idx.data(), lf.lane.data(), take)
+						: dec.decodeRange(lf.pos.data(), lf.dur.data(),
+							lf.idx.data(), lf.lane.data(), take);
+					if (got != take) return false;
+				}
+#if defined(FVC6_HAVE_SSE2)
+				if (stream) _mm_sfence();
+#endif
+				return dec.finish();
+			}
 			LeafTarget target;
 			target.u = this;
-			if (!target.configure(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
+			target.targetNotes = n;
 			return dec.decodeTarget(target);
 		}
 
@@ -8919,9 +8961,55 @@ private:
 		}
 
 		bool materializeAllLeaves() {
-			for (size_t li = 0; li < leaves.size(); ++li) {
-				if (leaves[li].lazyCount && !ensureLeaf(li)) return false;
+			const size_t leafN = leaves.size();
+			const int T = fvc6::decodeThreadsForNotes(lazyN);
+			int actualWorkers = 1;
+			bool ok = true;
+			if (T > 1 && leafN > 1) {
+				const size_t maxNotes = fvc6::decodeMaxNotesPerThread(lazyN, T);
+				size_t maxLeaves = (maxNotes + HLQT_LEAF_CAP - 1u) / HLQT_LEAF_CAP;
+				if (maxLeaves == 0) maxLeaves = 1;
+				const size_t chunks = (leafN + maxLeaves - 1u) / maxLeaves;
+				const int active = (int)std::min<size_t>((size_t)T, chunks);
+				if (active > 1) {
+					std::atomic<int> nextChunk{ 0 };
+					std::atomic<bool> failed{ false };
+					auto work = [&]() {
+						for (;;) {
+							const int k = nextChunk.fetch_add(1);
+							if (k >= active) break;
+							const size_t begin = (size_t)k * maxLeaves;
+							const size_t end = std::min(leafN, begin + maxLeaves);
+							for (size_t li = begin; li < end; ++li) {
+								if (leaves[li].lazyCount && !ensureLeaf(li)) {
+									failed.store(true);
+									break;
+								}
+							}
+							if (failed.load()) break;
+						}
+					};
+					std::vector<std::thread> ts;
+					int spawned = 0;
+					try { ts.reserve((size_t)(active - 1)); } catch (...) {}
+					for (int t = 1; t < active; ++t) {
+						try { ts.emplace_back(work); ++spawned; } catch (...) { break; }
+					}
+					work();
+					for (std::thread& th : ts) th.join();
+					ok = !failed.load();
+					actualWorkers = 1 + spawned;
+				}
 			}
+			if (ok && actualWorkers <= 1) {
+				for (size_t li = 0; li < leafN; ++li) {
+					if (leaves[li].lazyCount && !ensureLeaf(li)) { ok = false; break; }
+				}
+			}
+#ifdef CHART_FILE_TEST
+			debugDecodeThreads = ok ? actualWorkers : 0;
+#endif
+			if (!ok) return false;
 			lazyFused = false;
 			std::vector<uint8_t>().swap(lazyIdx);
 			std::vector<uint8_t>().swap(lazyLane);
@@ -9531,6 +9619,18 @@ public:
 	}
 	int debugUnitDecodeThreads(size_t ui) const {
 		return ui < units.size() ? units[ui].debugDecodeThreads : 0;
+	}
+	bool debugEnsureOpen(size_t ui) {
+		if (ui >= units.size()) return false;
+		ensureOpen(ui);
+		return units[ui].open;
+	}
+	bool debugDecodeUnitLeavesNoLazy(size_t ui) {
+		if (ui >= units.size()) return false;
+		units[ui].freeWarm();
+		if (!decodeUnitLeaves(ui, false)) return false;
+		units[ui].warm = true;
+		return true;
 	}
 #endif
 private:

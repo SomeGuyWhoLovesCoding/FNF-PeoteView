@@ -394,10 +394,22 @@ static void testDenseProfileStreaming() {
 	std::remove(path.c_str());
 }
 
+static bool verifyDenseNotes(const std::vector<fvc6::Note>& notes) {
+	for (size_t i = 0; i < notes.size(); ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		if (!core_getNoteFields((int64_t)i, p, d, k)
+				|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
+				|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
+				|| k != kindOf(notes[i].idx, 7u, (uint32_t)(i % 2))) return false;
+	}
+	return true;
+}
+
 static void testLargeDenseTargetStreaming() {
 	const std::string path = "core_fvc6_large_target.fvc";
 	std::remove(path.c_str());
-	const size_t count = 200001;
+	const size_t count = 300001;
 	std::vector<fvc6::Note> notes;
 	notes.reserve(count);
 	for (size_t i = 0; i < count; ++i) {
@@ -414,25 +426,56 @@ static void testLargeDenseTargetStreaming() {
 	CHECK(pf.dir[0].constMask == 0x02);
 	writeFile(path, bytes);
 
-	EnvGuard env("FVC6_THREADS", "2");
+	EnvGuard env("FVC6_THREADS", "4");
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == (int64_t)count);
 	ShardedNoteStore* st = core_testStore();
 	CHECK(st != nullptr);
-	if (st) CHECK(st->debugUnitDecodeThreads(0) == 2);
-	bool same = true;
-	for (size_t i = 0; i < count; ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		if (!core_getNoteFields((int64_t)i, p, d, k)
-				|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
-				|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
-				|| k != kindOf(notes[i].idx, 7u, (uint32_t)(i % 2))) {
-			same = false;
-			break;
-		}
+	if (st) CHECK(st->debugUnitDecodeThreads(0) == 3);
+	CHECK(verifyDenseNotes(notes));
+	if (st) {
+		CHECK(st->debugDecodeUnitLeavesNoLazy(0));
+		CHECK(st->debugUnitDecodeThreads(0) == 3);
 	}
-	CHECK(same);
+	CHECK(core_getLength() == (int64_t)count);
+	CHECK(verifyDenseNotes(notes));
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testLargeLazyStoreStreaming() {
+	const std::string path = "core_fvc6_large_lazy.fvc";
+	std::remove(path.c_str());
+	const size_t count = 600001;
+	std::vector<fvc6::Note> notes;
+	notes.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		const double pos = fvc6::posOfTick((int64_t)i * 1600000LL);
+		const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
+		notes.push_back(fvc6::makeNote(pos, dur, (uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
+	}
+	std::vector<uint8_t> bytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 1);
+	CHECK(pf.dir[0].flags == 0x30);
+	CHECK(pf.dir[0].constMask == 0x02);
+	writeFile(path, bytes);
+
+	EnvGuard env("FVC6_THREADS", "4");
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)count);
+	double p = 0.0, d = 0.0;
+	uint64_t k = 0;
+	CHECK(core_getNoteFields(0, p, d, k));
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) {
+		CHECK(st->debugEnsureOpen(0));
+		CHECK(st->debugUnitDecodeThreads(0) == 4);
+	}
+	CHECK(verifyDenseNotes(notes));
 	core_destroyChart();
 	std::remove(path.c_str());
 }
@@ -709,6 +752,7 @@ int main() {
 	testLegacyFvc5Load();
 	testDenseProfileStreaming();
 	testLargeDenseTargetStreaming();
+	testLargeLazyStoreStreaming();
 	testLargeShardImageStreaming();
 	testNonFusedOwnedImageStreaming();
 	testShardNoteCountCapRemoved();
