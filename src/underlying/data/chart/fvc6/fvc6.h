@@ -38,6 +38,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -3968,6 +3969,12 @@ static inline bool parseConstTickSingleRows(const uint8_t* data, size_t bytes, s
 	return true;
 }
 
+template <class T, class = void>
+struct Fvc6HasTargetThreadCap : std::false_type {};
+template <class T>
+struct Fvc6HasTargetThreadCap<T, std::void_t<decltype(std::declval<const T&>().decodeThreadCap())>>
+		: std::true_type {};
+
 // Pull-based fused one-pass shard decoder. It decodes the implicit LZP
 // id planes into reusable scratch arrays, then emits notes on demand.
 // Call initProfile() first: it returns 1 when ready, 0 when the shard is
@@ -3995,6 +4002,15 @@ struct FusedShardDecoder {
 	double firstPos = 0.0;
 	double lastPos = 0.0;
 	bool ok = false;
+
+	struct DecodeCursor {
+		const uint8_t* dp = nullptr;
+		uint64_t runsRead = 0;
+		uint64_t runLeft = 0;
+		double runDur = 0.0;
+		size_t at = 0;
+		int64_t tick = 0;
+	};
 
 	// Decode the two implicit-palette id planes. Large shards decode the
 	// index and lane planes on two threads (separate destination arrays).
@@ -4116,9 +4132,11 @@ struct FusedShardDecoder {
 	}
 
 	// Stream all notes into a field target (the chart store's shared leaf
-	// builder). No flat shard Note buffer is allocated.
+	// builder). No flat shard Note buffer is allocated. A target can opt in
+	// to adaptive range threads with decodeThreadCap(); targets without that
+	// method stay sequential.
 	template <class Target>
-	bool decodeTarget(Target& out) {
+	bool decodeTargetSequential(Target& out) {
 		if (!ok || at != 0) return false;
 		firstPos = posOfTick(tick);
 		for (uint64_t ri = 0; ri < runCount; ++ri) {
@@ -4144,6 +4162,127 @@ struct FusedShardDecoder {
 		lastPos = posOfTick(tick);
 		runLeft = 0;
 		return finish();
+	}
+
+	template <class Target>
+	bool decodeTargetRange(Target& out, DecodeCursor& cur, size_t end) const {
+		while (cur.at < end) {
+			if (cur.runLeft == 0) {
+				if (cur.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(cur.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - cur.at) || cur.dp >= dend) return false;
+				const uint8_t id = *cur.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				cur.runDur = d;
+				cur.runLeft = len;
+				++cur.runsRead;
+			}
+			uint64_t take = (uint64_t)(end - cur.at);
+			if (take > cur.runLeft) take = cur.runLeft;
+			const size_t stop = cur.at + (size_t)take;
+			const double d = cur.runDur;
+			size_t k = cur.at;
+			for (; k + 1 < stop; k += 2) {
+				double p0 = 0.0, p1 = 0.0;
+				posOfTickPair(cur.tick, cur.tick + gap, p0, p1);
+				out.setPos(k, p0);
+				out.setDur(k, d);
+				out.setIdx(k, (uint32_t)idxIds[k]);
+				out.setLane(k, (uint32_t)laneIds[k]);
+				out.setPos(k + 1, p1);
+				out.setDur(k + 1, d);
+				out.setIdx(k + 1, (uint32_t)idxIds[k + 1]);
+				out.setLane(k + 1, (uint32_t)laneIds[k + 1]);
+				if (k + 2 < n) { cur.tick += gap; cur.tick += gap; }
+			}
+			for (; k < stop; ++k) {
+				out.setPos(k, posOfTick(cur.tick));
+				out.setDur(k, d);
+				out.setIdx(k, (uint32_t)idxIds[k]);
+				out.setLane(k, (uint32_t)laneIds[k]);
+				if (k + 1 < n) cur.tick += gap;
+			}
+			cur.at = stop;
+			cur.runLeft -= take;
+		}
+		return true;
+	}
+
+	template <class Target>
+	bool decodeTargetParallel(Target& out, int threads) {
+		if (threads <= 1) return decodeTargetSequential(out);
+		const int T = decodeThreadsForNotes(n, threads);
+		if (T <= 1) return decodeTargetSequential(out);
+		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
+		std::vector<size_t> bounds((size_t)T + 1, 0);
+		bounds[(size_t)T] = n;
+		for (int t = 1; t < T; ++t)
+			bounds[(size_t)t] = (size_t)t * maxNotes;
+		for (int t = 1; t < T; ++t)
+			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
+					|| bounds[(size_t)t] >= n) return decodeTargetSequential(out);
+		std::vector<DecodeCursor> cursors((size_t)T);
+		cursors[0] = initialCursor();
+		for (int t = 1; t < T; ++t) {
+			cursors[(size_t)t] = cursors[(size_t)t - 1];
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
+				return decodeTargetSequential(out);
+		}
+		std::vector<char> okv((size_t)T, 1);
+		auto runRange = [&](int t) {
+			DecodeCursor c = cursors[(size_t)t];
+			const size_t end = bounds[(size_t)t + 1];
+			if (!decodeTargetRange(out, c, end) || c.at != end) {
+				okv[(size_t)t] = 0;
+				return;
+			}
+			if (t == T - 1
+					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend))
+				okv[(size_t)t] = 0;
+		};
+		std::vector<std::thread> ts;
+		int spawned = 0;
+		try { ts.reserve((size_t)(T - 1)); } catch (...) {}
+		for (int t = 1; t < T; ++t) {
+			try {
+				ts.emplace_back([&, t]() { runRange(t); });
+				++spawned;
+			} catch (...) {
+				break;
+			}
+		}
+		runRange(0);
+		for (std::thread& th : ts) th.join();
+		for (int t = 1 + spawned; t < T; ++t) runRange(t);
+		for (int t = 0; t < T; ++t) {
+			if (!okv[(size_t)t]) { ok = false; return false; }
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return finish();
+	}
+
+	template <class Target>
+	bool decodeTarget(Target& out) {
+		if (!ok || at != 0) return false;
+		int cap = 1;
+		if constexpr (Fvc6HasTargetThreadCap<Target>::value) cap = out.decodeThreadCap();
+		const int T = decodeThreadsForNotes(n, cap);
+		if (T > 1) return decodeTargetParallel(out, T);
+		return decodeTargetSequential(out);
 	}
 
 	// Fill up to `maxOut` notes into separate field arrays (compact leaf
@@ -4253,15 +4392,6 @@ struct FusedShardDecoder {
 					 size_t maxOut) {
 		return decodeRangeImpl<true>(posOut, durOut, idxOut, laneOut, maxOut);
 	}
-
-	struct DecodeCursor {
-		const uint8_t* dp = nullptr;
-		uint64_t runsRead = 0;
-		uint64_t runLeft = 0;
-		double runDur = 0.0;
-		size_t at = 0;
-		int64_t tick = 0;
-	};
 
 	DecodeCursor initialCursor() const {
 		DecodeCursor c;

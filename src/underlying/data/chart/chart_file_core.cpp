@@ -15,8 +15,8 @@
 #include <thread>
 #include <condition_variable>
 
-// chart_file_core.cpp ships with no third-party ordered container: the
-// shard store is fully self-contained (see the F18 quad-tree below).
+
+
 #include <atomic>
 #include <exception>
 #ifdef _WIN32
@@ -40,10 +40,5714 @@
 #include "./include/rapidjson/error/en.h"
 #endif
 
-// FVC6: time-sharded, structure-of-arrays chart format. The core keeps
-// the same 24-byte ChartNote record and public API; only the on-disk
-// codec and the closed-shard image change.
-#include "./fvc6/fvc6.h"
+
+
+
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <string>
+#include <thread>
+#include <type_traits>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
+#include <emmintrin.h>
+#define FVC6_HAVE_SSE2 1
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#else
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+namespace fvc6 {
+
+
+
+
+static constexpr uint32_t kMaxShardNotes = 65535;
+static constexpr uint64_t kMaxNoteCount = 0x7FFFFFFFFFFFFFFFull;
+static constexpr double   kShardSeconds = 1.0;
+static constexpr double   kShardUnitSeconds = 0.125;
+static constexpr uint32_t kShardUnitsPerSecond = 8;
+static constexpr uint32_t kShardUnitsMin = 1;
+static constexpr uint32_t kShardUnitsLongMin = 8;
+static constexpr uint32_t kShardUnitsLongMax = 32;
+static constexpr uint16_t kFileVersion = 10;
+static constexpr uint16_t kLegacyFileVersion = 9;
+static constexpr double   kMaxSeekSecond = 9007199254740992.0;
+static constexpr uint32_t kShardNotes = 32768;
+static constexpr uint32_t kShardMinNotes = 8192;
+static constexpr uint32_t kBlockShards = 256;
+static constexpr double   kSkipSeconds = 0.00003;
+static constexpr size_t   kDefaultOpenBytes = 64ull * 1024ull * 1024ull;
+
+
+
+
+#pragma pack(push, 1)
+struct Note {
+	double   pos;
+	double   dur;
+	uint32_t idx;
+	uint32_t kindLo;
+};
+#pragma pack(pop)
+static_assert(sizeof(Note) == 24, "FVC6 note must stay 24 bytes");
+
+static inline uint32_t typeOf(const Note& n) { return (n.kindLo >> 8) & 0xFFFFFFu; }
+static inline uint32_t laneOf(const Note& n) { return n.kindLo & 0xFFu; }
+static inline Note makeNote(double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
+	Note n;
+	n.pos = pos;
+	n.dur = dur > 0.0 ? dur : 0.0;
+	n.idx = idx;
+	n.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+	return n;
+}
+static inline uint64_t bitsOf(double d) { uint64_t b; std::memcpy(&b, &d, 8); return b; }
+static inline double doubleOf(uint64_t b) { double d; std::memcpy(&d, &b, 8); return d; }
+static inline bool secondOfPos(double pos, int64_t& second) {
+	if (!std::isfinite(pos)) return false;
+	const double f = std::floor(pos);
+	if (f < -kMaxSeekSecond || f > kMaxSeekSecond) return false;
+	second = (int64_t)f;
+	return true;
+}
+static inline uint32_t clampLaneOf(uint32_t lane, uint32_t laneCount) {
+	if (laneCount == 0) return lane;
+	return lane >= laneCount ? laneCount - 1 : lane;
+}
+static inline bool validNote(const Note& n) {
+	return std::isfinite(n.pos) && std::isfinite(n.dur) && n.dur >= 0.0;
+}
+static inline bool validSortedNotes(const Note* notes, size_t n) {
+	for (size_t i = 0; i < n; ++i) {
+		if (!validNote(notes[i])) return false;
+		if (i && notes[i].pos < notes[i - 1].pos) return false;
+	}
+	return true;
+}
+
+
+
+
+struct FlatNoteTarget {
+	Note* out = nullptr;
+	bool configure(size_t n, uint8_t, uint32_t, uint32_t, uint32_t, double) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo = 0;
+		return true;
+	}
+	Note* flatNotePtr() { return out; }
+	void setPos(size_t i, double v) { out[i].pos = v; }
+	double getPos(size_t i) const { return out[i].pos; }
+	void setDur(size_t i, double v) { out[i].dur = v; }
+	void setIdx(size_t i, uint32_t v) { out[i].idx = v; }
+	void setLane(size_t i, uint32_t v) {
+		out[i].kindLo = (out[i].kindLo & 0xFFFFFF00u) | (v & 0xFFu);
+	}
+	void setType(size_t i, uint32_t v) {
+		out[i].kindLo = (out[i].kindLo & 0xFFu) | ((v & 0xFFFFFFu) << 8);
+	}
+	void fillConstDur(size_t n, double v) { for (size_t i = 0; i < n; ++i) out[i].dur = v; }
+	void fillConstIdx(size_t n, uint32_t v) { for (size_t i = 0; i < n; ++i) out[i].idx = v; }
+	void fillConstLane(size_t n, uint32_t v) {
+		for (size_t i = 0; i < n; ++i) setLane(i, v);
+	}
+	void fillConstType(size_t n, uint32_t v) {
+		for (size_t i = 0; i < n; ++i) setType(i, v);
+	}
+};
+
+static inline uint64_t fnv1a(const uint8_t* p, size_t n, uint64_t h = 0xcbf29ce484222325ull) {
+	for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 0x100000001b3ull; }
+	return h;
+}
+static inline uint32_t fnv1a32(const uint8_t* p, size_t n) {
+	const uint64_t h = fnv1a(p, n);
+	return (uint32_t)(h ^ (h >> 32));
+}
+
+
+struct Crc16Table {
+	uint16_t entries[256];
+	constexpr Crc16Table() : entries{} {
+		for (uint32_t i = 0; i < 256; ++i) {
+			uint16_t c = (uint16_t)(i << 8);
+			for (int b = 0; b < 8; ++b)
+				c = (c & 0x8000u) ? (uint16_t)((c << 1) ^ 0x1021u) : (uint16_t)(c << 1);
+			entries[i] = c;
+		}
+	}
+};
+inline constexpr Crc16Table kCrc16Table{};
+static inline uint16_t crc16Update(uint16_t crc, const uint8_t* p, size_t n) {
+	for (size_t i = 0; i < n; ++i)
+		crc = (uint16_t)((crc << 8) ^ kCrc16Table.entries[((crc >> 8) ^ p[i]) & 0xFFu]);
+	return crc;
+}
+static inline uint16_t crc16ccitt(const uint8_t* p, size_t n) {
+	return crc16Update(0xFFFFu, p, n);
+}
+
+static inline int ceilLog2(uint32_t v);
+
+
+
+
+class BitWriter {
+public:
+	std::vector<uint8_t> out;
+	uint64_t acc = 0;
+	int bits = 0;
+
+	inline void put(uint32_t v, int n) {
+		if (n <= 0) return;
+		const uint64_t mask = n >= 32 ? 0xFFFFFFFFull : ((1ull << n) - 1ull);
+		acc |= ((uint64_t)v & mask) << bits;
+		bits += n;
+		while (bits >= 8) {
+			out.push_back((uint8_t)(acc & 0xFFu));
+			acc >>= 8;
+			bits -= 8;
+		}
+	}
+	inline void put64(uint64_t v) {
+		put((uint32_t)(v & 0xFFFFFFFFu), 32);
+		put((uint32_t)(v >> 32), 32);
+	}
+	inline void putWide(uint64_t v, int n) {
+		if (n <= 0) return;
+		if (n <= 32) { put((uint32_t)v, n); return; }
+		put((uint32_t)(v & 0xFFFFFFFFu), 32);
+		put((uint32_t)(v >> 32), n - 32);
+	}
+	inline void putU(uint64_t v) {
+		while (v >= 0x80) {
+			put((uint32_t)((v & 0x7F) | 0x80), 8);
+			v >>= 7;
+		}
+		put((uint32_t)v, 8);
+	}
+	inline void putI(int64_t v) { putU((uint64_t)((v << 1) ^ (v >> 63))); }
+	void flush() {
+		if (bits > 0) {
+			out.push_back((uint8_t)(acc & 0xFFu));
+			acc = 0;
+			bits = 0;
+		}
+	}
+};
+
+class BitReader {
+public:
+	const uint8_t* p = nullptr;
+	size_t n = 0;
+	uint64_t bit = 0;
+	bool ok = true;
+
+	BitReader() = default;
+	BitReader(const uint8_t* data, size_t bytes) : p(data), n(bytes) {}
+
+	inline uint64_t wordAt(size_t byte) const {
+		uint64_t w = 0;
+		if (byte + 8 <= n) {
+			std::memcpy(&w, p + byte, 8);
+		} else {
+			const size_t avail = n - byte;
+			for (size_t i = 0; i < avail && i < 8; ++i) w |= (uint64_t)p[byte + i] << (8 * i);
+		}
+		return w;
+	}
+	inline uint32_t get(int nb) {
+		if (nb <= 0) return 0;
+		if (bit + (uint64_t)nb > (uint64_t)n * 8u) { ok = false; return 0; }
+		const size_t byte = (size_t)(bit >> 3);
+		const int off = (int)(bit & 7u);
+		const uint64_t w = wordAt(byte) >> off;
+		bit += (uint64_t)nb;
+		const uint64_t mask = nb >= 32 ? 0xFFFFFFFFull : ((1ull << nb) - 1ull);
+		return (uint32_t)(w & mask);
+	}
+	inline uint64_t get64() {
+		const uint64_t lo = get(32);
+		const uint64_t hi = get(32);
+		return lo | (hi << 32);
+	}
+	inline uint64_t getWide(int nb) {
+		if (nb <= 0) return 0;
+		if (nb <= 32) return get(nb);
+		const uint64_t lo = get(32);
+		const uint64_t hi = get(nb - 32);
+		return lo | (hi << 32);
+	}
+	inline uint64_t getU() {
+		uint64_t v = 0;
+		int shift = 0;
+		for (;;) {
+			if (bit + 8 > (uint64_t)n * 8u) { ok = false; return 0; }
+			const uint32_t b = get(8);
+			v |= (uint64_t)(b & 0x7F) << shift;
+			if ((b & 0x80) == 0) return v;
+			shift += 7;
+			if (shift > 63) { ok = false; return 0; }
+		}
+	}
+	inline int64_t getI() {
+		const uint64_t u = getU();
+		return (int64_t)((u >> 1) ^ (~(u & 1) + 1));
+	}
+	inline bool done() const { return bit <= (uint64_t)n * 8u; }
+};
+
+
+
+
+
+struct ArithCoder {
+	std::vector<uint8_t>* out = nullptr;
+	const uint8_t* in = nullptr;
+	const uint8_t* inEnd = nullptr;
+	uint64_t low = 0;
+	uint32_t range = 0xFFFFFFFFu;
+	uint8_t cache = 0;
+	uint64_t cacheSize = 1;
+	uint32_t code = 0;
+	bool decBad = false;
+	bool encodeMode = false;
+
+	void encInit(std::vector<uint8_t>& o) {
+		out = &o;
+		low = 0;
+		range = 0xFFFFFFFFu;
+		cache = 0;
+		cacheSize = 1;
+		encodeMode = true;
+	}
+	void decInit(const uint8_t* p, const uint8_t* end) {
+		in = p;
+		inEnd = end;
+		low = 0;
+		range = 0xFFFFFFFFu;
+		code = 0;
+		decBad = false;
+		encodeMode = false;
+		for (int i = 0; i < 5 && p < end; ++i) code = (code << 8) | (*p++);
+		if (p - in < 5) decBad = true;
+		in = p;
+	}
+	void shiftLow() {
+		if ((uint32_t)low < 0xFF000000u || (int)(low >> 32) != 0) {
+			const uint8_t carry = (uint8_t)(low >> 32);
+			out->push_back((uint8_t)(cache + carry));
+			while (--cacheSize) out->push_back((uint8_t)(0xFF + carry));
+			cache = (uint8_t)(low >> 24);
+		}
+		cacheSize++;
+		low = (uint32_t)((uint32_t)low << 8);
+	}
+	void encFlush() { for (int i = 0; i < 5; ++i) shiftLow(); }
+	uint8_t nextByte() {
+		if (in >= inEnd) { decBad = true; return 0; }
+		return (*in++);
+	}
+	void bit(uint16_t& p, uint32_t b) {
+		const uint32_t bound = (range >> 11) * p;
+		if (b == 0) { range = bound; p = (uint16_t)(p + ((2048 - p) >> 5)); }
+		else { low += bound; range -= bound; p = (uint16_t)(p - (p >> 5)); }
+		while ((range >> 24) == 0) {
+			if (encodeMode) { shiftLow(); range <<= 8; }
+			else { range <<= 8; code = (code << 8) | nextByte(); }
+		}
+	}
+	uint32_t decBit(uint16_t& p) {
+		if (decBad) return 0;
+		const uint32_t bound = (range >> 11) * p;
+		uint32_t b;
+		if (code < bound) { range = bound; p = (uint16_t)(p + ((2048 - p) >> 5)); b = 0; }
+		else { code -= bound; range -= bound; p = (uint16_t)(p - (p >> 5)); b = 1; }
+		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
+		return b;
+	}
+
+
+
+	static inline void upProb16(uint16_t& p, uint32_t b) {
+		if (b == 0) {
+			uint32_t d = ((uint32_t)(65535u - p) + 7u) >> 3;
+			if (d == 0) d = 1;
+			const uint32_t np = (uint32_t)p + d;
+			p = (uint16_t)(np > 65534u ? 65534u : np);
+		} else {
+			uint32_t d = ((uint32_t)p + 7u) >> 3;
+			if (d == 0) d = 1;
+			p = (uint16_t)((uint32_t)p > d ? (uint32_t)p - d : 1u);
+		}
+	}
+	void bit16(uint16_t& p, uint32_t b) {
+		const uint32_t bound = (range >> 16) * (uint32_t)p;
+		if (b == 0) { range = bound; upProb16(p, 0); }
+		else { low += bound; range -= bound; upProb16(p, 1); }
+		while ((range >> 24) == 0) {
+			if (encodeMode) { shiftLow(); range <<= 8; }
+			else { range <<= 8; code = (code << 8) | nextByte(); }
+		}
+	}
+	uint32_t decBit16(uint16_t& p) {
+		if (decBad) return 0;
+		const uint32_t bound = (range >> 16) * (uint32_t)p;
+		uint32_t b;
+		if (code < bound) { range = bound; upProb16(p, 0); b = 0; }
+		else { code -= bound; range -= bound; upProb16(p, 1); b = 1; }
+		while ((range >> 24) == 0) { range <<= 8; code = (code << 8) | nextByte(); }
+		return b;
+	}
+	bool bad() const { return decBad; }
+};
+
+static inline void arithRawPut(ArithCoder& ac, uint64_t v, int bits) {
+	for (int i = bits - 1; i >= 0; --i) {
+		uint16_t p = 1024;
+		ac.bit(p, (uint32_t)((v >> i) & 1u));
+	}
+}
+static inline uint64_t arithRawGet(ArithCoder& ac, int bits) {
+	uint64_t v = 0;
+	for (int i = 0; i < bits; ++i) {
+		uint16_t p = 1024;
+		v = (v << 1) | ac.decBit(p);
+	}
+	return v;
+}
+
+
+struct Order1Tree {
+	int bits = 0;
+	uint32_t contexts = 0;
+	uint32_t stride = 1;
+	std::vector<uint16_t> probs;
+
+	void init(uint32_t alphabet) {
+		contexts = alphabet ? alphabet : 1u;
+		bits = 0;
+		while ((1u << bits) < alphabet) ++bits;
+		stride = 1u << bits;
+		probs.assign((size_t)contexts * (size_t)stride, 1024u);
+	}
+	void put(ArithCoder& ac, uint32_t& prev, uint32_t sym) {
+		uint16_t* ctx = probs.data() + (size_t)prev * stride;
+		uint32_t m = 1;
+		for (int b = bits - 1; b >= 0; --b) {
+			const uint32_t bit = (sym >> b) & 1u;
+			ac.bit(ctx[m], bit);
+			m = (m << 1) | bit;
+		}
+		prev = sym;
+	}
+	bool get(ArithCoder& ac, uint32_t& prev, uint32_t& sym) {
+		uint16_t* ctx = probs.data() + (size_t)prev * stride;
+		uint32_t m = 1;
+		for (int b = 0; b < bits; ++b) {
+			const uint32_t bit = ac.decBit(ctx[m]);
+			m = (m << 1) | bit;
+		}
+		sym = m - stride;
+		if (sym >= contexts) return false;
+		prev = sym;
+		return true;
+	}
+};
+
+
+struct ContextTree {
+	int bits = 0;
+	uint32_t alphabet = 0;
+	uint32_t stride = 1;
+	std::vector<uint16_t> probs;
+
+	void init(uint32_t contextCount, uint32_t alphabet_) {
+		alphabet = alphabet_ ? alphabet_ : 1u;
+		bits = 0;
+		while ((1u << bits) < alphabet) ++bits;
+		stride = 1u << bits;
+		probs.assign((size_t)contextCount * (size_t)stride, 1024u);
+	}
+	void put(ArithCoder& ac, uint32_t context, uint32_t sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = bits - 1; b >= 0; --b) {
+			const uint32_t bit = (sym >> b) & 1u;
+			ac.bit(ctx[m], bit);
+			m = (m << 1) | bit;
+		}
+	}
+	bool get(ArithCoder& ac, uint32_t context, uint32_t& sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = 0; b < bits; ++b) {
+			const uint32_t bit = ac.decBit(ctx[m]);
+			m = (m << 1) | bit;
+		}
+		sym = m - stride;
+		return sym < alphabet;
+	}
+};
+
+
+
+struct Tree16 {
+	int bits = 0;
+	uint32_t alphabet = 0;
+	uint32_t stride = 1;
+	std::vector<uint16_t> probs;
+
+	void init(uint32_t contextCount, uint32_t alphabet_) {
+		alphabet = alphabet_ ? alphabet_ : 1u;
+		bits = 0;
+		while ((1u << bits) < alphabet) ++bits;
+		stride = 1u << bits;
+		probs.assign((size_t)contextCount * (size_t)stride, 32768u);
+	}
+	void put(ArithCoder& ac, uint32_t context, uint32_t sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = bits - 1; b >= 0; --b) {
+			const uint32_t bit = (sym >> b) & 1u;
+			ac.bit16(ctx[m], bit);
+			m = (m << 1) | bit;
+		}
+	}
+	bool get(ArithCoder& ac, uint32_t context, uint32_t& sym) {
+		uint16_t* ctx = probs.data() + (size_t)context * stride;
+		uint32_t m = 1;
+		for (int b = 0; b < bits; ++b) {
+			const uint32_t bit = ac.decBit16(ctx[m]);
+			m = (m << 1) | bit;
+		}
+		sym = m - stride;
+		return sym < alphabet;
+	}
+};
+
+
+
+
+#pragma pack(push, 1)
+struct FileHeader {
+	char     magic[4];
+	uint16_t ver;
+	uint16_t headerBytes;
+	uint32_t shardCount;
+	uint32_t flags;
+	uint64_t noteCount;
+	uint64_t dirOffset;
+	uint64_t dataOffset;
+	uint64_t fileBytes;
+	uint64_t bodyHash;
+	uint64_t reserved;
+};
+static_assert(sizeof(FileHeader) == 64, "FVC6 file header is 64 bytes");
+
+
+
+
+
+struct DirEntry {
+	uint64_t firstPosBits;
+	uint64_t dataOffset;
+	uint64_t compressedBytes;
+	uint64_t noteCount;
+	int16_t  scaleExp;
+	uint8_t  spanUnits;
+	uint8_t  constMask;
+	uint8_t  flags;
+	uint16_t recordVersion = kFileVersion;
+	uint64_t posBytes;
+	uint64_t durBytes;
+	uint64_t idxBytes;
+	uint64_t laneBytes;
+	uint64_t typeBytes;
+	uint32_t payloadHash;
+
+	const uint64_t* globalDurBits = nullptr;
+	uint64_t globalDurCount = 0;
+	double basePos() const { return doubleOf(firstPosBits); }
+	double spanSeconds() const { return (double)spanUnits * kShardUnitSeconds; }
+	double endPos() const { return basePos() + spanSeconds(); }
+};
+
+struct ShardHeader {
+	char     magic[4];
+	uint16_t ver;
+	uint16_t flags;
+	uint16_t noteCount;
+	int16_t  scaleExp;
+	uint8_t  reserved0;
+	uint8_t  constMask;
+	uint16_t reserved;
+	uint32_t posBytes;
+	uint32_t durBytes;
+	uint32_t idxBytes;
+	uint32_t laneBytes;
+	uint32_t typeBytes;
+	uint32_t payloadHash;
+};
+static_assert(sizeof(ShardHeader) == 40, "FVC6 shard header is 40 bytes");
+#pragma pack(pop)
+
+enum : uint16_t {
+	kFlagPosEscapes = 1u << 0,
+	kFlagPosRaw     = 1u << 1,
+	kFlagDurRaw     = 1u << 2,
+	kFlagShardRaw   = 1u << 3,
+
+
+	kFlagPosRow     = 1u << 4,
+
+
+	kFlagPosTick    = 1u << 5,
+};
+
+
+
+
+struct ParsedFile {
+	FileHeader hdr{};
+	std::vector<DirEntry> dirOwned;
+	const DirEntry* dir = nullptr;
+	std::vector<uint64_t> offsets;
+	std::vector<uint64_t> seekOffsets;
+	std::vector<uint64_t> globalDurBits;
+	int64_t seekBaseSecond = 0;
+	bool ok = false;
+	uint64_t shardOffset(uint32_t i) const { return offsets[i]; }
+
+
+	uint64_t seekOffsetForPosition(double pos) const {
+		if (seekOffsets.empty()) return 0;
+		int64_t sec = 0;
+		if (!secondOfPos(pos, sec)) return 0;
+		if (sec < seekBaseSecond) return 0;
+		const uint64_t b = (uint64_t)(sec - seekBaseSecond);
+		if (b >= seekOffsets.size()) return 0;
+		return seekOffsets[(size_t)b];
+	}
+
+
+
+
+	uint32_t shardForPosition(double pos) const {
+		if (hdr.shardCount == 0) return 0;
+		uint32_t lo = 0, hi = hdr.shardCount;
+		while (lo < hi) {
+			const uint32_t mid = lo + (hi - lo) / 2;
+			if (doubleOf(dir[mid].firstPosBits) <= pos) lo = mid + 1;
+			else hi = mid;
+		}
+		const uint32_t last = lo == 0 ? 0 : lo - 1;
+		const uint64_t literal = seekOffsetForPosition(pos);
+		if (literal != 0) {
+			auto it = std::lower_bound(offsets.begin(), offsets.end(), literal);
+			if (it != offsets.end() && *it == literal) {
+				const uint32_t idx = (uint32_t)(it - offsets.begin());
+				if (idx <= last && pos >= dir[idx].basePos() && pos < dir[idx].endPos())
+					return idx;
+			}
+		}
+		return last;
+	}
+};
+
+static inline void putVar(std::vector<uint8_t>& v, uint64_t x) {
+	while (x >= 0x80) {
+		v.push_back((uint8_t)((x & 0x7F) | 0x80));
+		x >>= 7;
+	}
+	v.push_back((uint8_t)x);
+}
+static inline bool getVar(const uint8_t*& p, const uint8_t* end, uint64_t& x) {
+	x = 0;
+	int shift = 0;
+	while (p < end) {
+		const uint8_t b = *p++;
+		x |= (uint64_t)(b & 0x7F) << shift;
+		if ((b & 0x80) == 0) return true;
+		shift += 7;
+		if (shift > 63) return false;
+	}
+	return false;
+}
+static inline void putSVar(std::vector<uint8_t>& v, int64_t x) {
+	const uint64_t u = (uint64_t)x;
+	putVar(v, (u << 1) ^ (x < 0 ? ~0ull : 0ull));
+}
+static inline bool getSVar(const uint8_t*& p, const uint8_t* end, int64_t& x) {
+	uint64_t z = 0;
+	if (!getVar(p, end, z)) return false;
+	const uint64_t mag = (z >> 1) ^ ((z & 1u) ? ~0ull : 0ull);
+	x = (int64_t)mag;
+	return true;
+}
+static inline size_t varBytes(uint64_t x) {
+	size_t n = 1;
+	while (x >= 0x80) { x >>= 7; ++n; }
+	return n;
+}
+
+static inline size_t constMetaBytes(uint8_t mask) {
+	return (mask & 1u ? 4u : 0u) + (mask & 2u ? 3u : 0u)
+		+ (mask & 4u ? 1u : 0u) + (mask & 8u ? 8u : 0u);
+}
+
+static inline uint32_t readLE32(const uint8_t* p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline uint16_t readLE16(const uint8_t* p) {
+	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static inline uint64_t readLE64(const uint8_t* p) {
+	return (uint64_t)readLE32(p) | ((uint64_t)readLE32(p + 4) << 32);
+}
+
+struct FileShardMeta {
+	uint64_t posBytes = 0, durBytes = 0, idxBytes = 0, laneBytes = 0, typeBytes = 0;
+	uint64_t recordBytes = 0;
+	uint32_t payloadHash = 0;
+	int16_t scaleExp = 0;
+	double basePos = 0.0;
+	double endPos = 0.0;
+	uint8_t flags = 0;
+	uint8_t constMask = 0;
+	uint8_t spanUnits = 0;
+};
+
+struct ParsedFileShardRecord {
+	FileShardMeta meta;
+	uint64_t noteCount = 0;
+	const uint8_t* body = nullptr;
+	uint64_t bodyBytes = 0;
+};
+
+
+
+
+
+
+
+
+
+
+
+static inline bool parseGlobalDurBlock(const uint8_t* data, size_t size, const FileHeader& h,
+		std::vector<uint64_t>& out, uint64_t& blockBytes) {
+	out.clear();
+	blockBytes = 0;
+	if (!data || h.dataOffset > size || (uint64_t)h.dataOffset + 6 > size) return false;
+	const uint8_t* const base = data + (size_t)h.dataOffset;
+	const uint8_t* p = base;
+	const uint8_t* const end = data + size;
+	if (std::memcmp(p, "FGD1", 4) != 0) return false;
+	p += 4;
+	uint64_t count = 0;
+	if (!getVar(p, end, count) || count > kMaxNoteCount) return false;
+	if (count > (uint64_t)(end - p) / sizeof(uint64_t)) return false;
+	if (count > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
+	if ((uint64_t)(end - p) < count * sizeof(uint64_t) + 2u) return false;
+	out.resize((size_t)count);
+	for (size_t i = 0; i < (size_t)count; ++i) {
+		uint64_t bits = 0;
+		std::memcpy(&bits, p + i * 8u, 8);
+		const double d = doubleOf(bits);
+		if (!std::isfinite(d) || !(d > 0.0)) return false;
+		if (i && bits <= out[i - 1]) return false;
+		out[i] = bits;
+	}
+	const uint8_t* const crcAt = p + (size_t)count * 8u;
+	const uint16_t stored = readLE16(crcAt);
+	const uint16_t calc = crc16Update(0xFFFFu, base, (size_t)(crcAt - base));
+	if (stored != calc) return false;
+	blockBytes = (uint64_t)(crcAt - base) + 2u;
+	return true;
+}
+
+
+static inline bool parseFileShardRecordV9(const uint8_t* rec, size_t avail, ParsedFileShardRecord& out) {
+	out = ParsedFileShardRecord();
+	if (!rec || avail < 2) return false;
+	const uint8_t* p = rec;
+	const uint8_t* const end = rec + avail;
+	const uint8_t kind = *p++;
+	const uint8_t scaleRaw = *p++;
+	out.meta.constMask = (uint8_t)(kind & 0x0Fu);
+	out.meta.flags = (uint8_t)((kind >> 4) & 0x0Fu);
+	if (out.meta.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	const bool posRow = (scaleRaw & 0x80u) != 0;
+	const bool posTick = (scaleRaw & 0x40u) != 0;
+	if (posRow && posTick) return false;
+	const uint8_t scale = (uint8_t)(scaleRaw & 0x3Fu);
+	uint64_t nc = 0;
+	if (!getVar(p, end, nc) || nc == 0 || nc > kMaxNoteCount) return false;
+	out.noteCount = nc;
+	uint64_t sizes[5] = { 0, 0, 0, 0, 0 };
+	const bool raw = (out.meta.flags & kFlagShardRaw) != 0;
+	if (raw) {
+		if (out.meta.constMask != 0 || out.meta.flags != kFlagShardRaw || scaleRaw != 0) return false;
+	}
+	else {
+		if (scale > 62) return false;
+		if ((posRow || posTick) && (out.meta.flags & kFlagPosRaw)) return false;
+		if (posTick) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow | kFlagPosTick);
+		else if (posRow) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow);
+		out.meta.scaleExp = (int16_t)scale;
+		if (!getVar(p, end, sizes[0]) || sizes[0] == 0 || sizes[0] > 0xFFFFFFFFull) return false;
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		for (int k = 1; k < 5; ++k) {
+			if (out.meta.constMask & constBits[k]) { sizes[k] = 0; continue; }
+			if (!getVar(p, end, sizes[k]) || sizes[k] == 0 || sizes[k] > 0xFFFFFFFFull) return false;
+		}
+	}
+	if (p + 2 > end) return false;
+	const size_t prefixLen = (size_t)(p - rec);
+	out.meta.payloadHash = readLE16(p);
+	p += 2;
+	const uint64_t headerLen = (uint64_t)(p - rec);
+	uint64_t bodyBytes = 0;
+	if (raw) {
+		if (out.noteCount > kMaxNoteCount / sizeof(Note)) return false;
+		bodyBytes = out.noteCount * sizeof(Note);
+	}
+	else {
+		uint64_t planeSum = 0;
+		for (int k = 0; k < 5; ++k) {
+			if (sizes[k] > kMaxNoteCount - planeSum) return false;
+			planeSum += sizes[k];
+		}
+		bodyBytes = constMetaBytes(out.meta.constMask) + planeSum;
+	}
+	if (headerLen > kMaxNoteCount || bodyBytes > kMaxNoteCount) return false;
+	if (headerLen > UINT64_MAX - bodyBytes) return false;
+	if (bodyBytes > avail || headerLen > avail - bodyBytes) return false;
+	out.meta.recordBytes = headerLen + bodyBytes;
+	out.meta.posBytes = sizes[0];
+	out.meta.durBytes = sizes[1];
+	out.meta.idxBytes = sizes[2];
+	out.meta.laneBytes = sizes[3];
+	out.meta.typeBytes = sizes[4];
+	out.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
+	out.body = rec + (size_t)headerLen;
+	out.bodyBytes = bodyBytes;
+	uint16_t crc = crc16Update(0xFFFFu, rec, prefixLen);
+	crc = crc16Update(crc, out.body, (size_t)out.bodyBytes);
+	if (crc != (uint16_t)out.meta.payloadHash) return false;
+	return true;
+}
+
+
+
+
+
+static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, ParsedFileShardRecord& out) {
+	out = ParsedFileShardRecord();
+	if (!rec || avail < 13) return false;
+	const uint8_t* p = rec;
+	const uint8_t* const end = rec + avail;
+	const uint8_t kind = *p++;
+	const uint8_t scaleRaw = *p++;
+	const uint64_t baseBits = readLE64(p);
+	p += 8;
+	const double basePos = doubleOf(baseBits);
+	const uint8_t spanUnits = *p++;
+	if (!std::isfinite(basePos)) return false;
+	if (spanUnits < kShardUnitsMin || spanUnits > kShardUnitsLongMax) return false;
+	const double endPos = basePos + (double)spanUnits * kShardUnitSeconds;
+	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
+	out.meta.basePos = basePos;
+	out.meta.endPos = endPos;
+	out.meta.spanUnits = spanUnits;
+	out.meta.constMask = (uint8_t)(kind & 0x0Fu);
+	out.meta.flags = (uint8_t)((kind >> 4) & 0x0Fu);
+	if (out.meta.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw)) return false;
+	const bool posRow = (scaleRaw & 0x80u) != 0;
+	const bool posTick = (scaleRaw & 0x40u) != 0;
+	if (posRow && posTick) return false;
+	const uint8_t scale = (uint8_t)(scaleRaw & 0x3Fu);
+	uint64_t nc = 0;
+	if (!getVar(p, end, nc) || nc == 0 || nc > kMaxNoteCount) return false;
+	out.noteCount = nc;
+	uint64_t sizes[5] = { 0, 0, 0, 0, 0 };
+	const bool raw = (out.meta.flags & kFlagShardRaw) != 0;
+	if (raw) {
+		if (out.meta.constMask != 0 || out.meta.flags != kFlagShardRaw || scaleRaw != 0) return false;
+	}
+	else {
+		if (scale > 62) return false;
+		if ((posRow || posTick) && (out.meta.flags & kFlagPosRaw)) return false;
+		if (posTick) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow | kFlagPosTick);
+		else if (posRow) out.meta.flags = (uint8_t)(out.meta.flags | kFlagPosRow);
+		out.meta.scaleExp = (int16_t)scale;
+		if (!getVar(p, end, sizes[0]) || sizes[0] == 0 || sizes[0] > kMaxNoteCount) return false;
+		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+		for (int k = 1; k < 5; ++k) {
+			if (out.meta.constMask & constBits[k]) { sizes[k] = 0; continue; }
+			if (!getVar(p, end, sizes[k]) || sizes[k] == 0 || sizes[k] > kMaxNoteCount) return false;
+		}
+	}
+	if (p + 2 > end) return false;
+	const size_t prefixLen = (size_t)(p - rec);
+	out.meta.payloadHash = readLE16(p);
+	p += 2;
+	const uint64_t headerLen = (uint64_t)(p - rec);
+	uint64_t bodyBytes = 0;
+	if (raw) {
+		if (out.noteCount > kMaxNoteCount / sizeof(Note)) return false;
+		bodyBytes = out.noteCount * sizeof(Note);
+	}
+	else {
+		uint64_t planeSum = 0;
+		for (int k = 0; k < 5; ++k) {
+			if (sizes[k] > kMaxNoteCount - planeSum) return false;
+			planeSum += sizes[k];
+		}
+		bodyBytes = constMetaBytes(out.meta.constMask) + planeSum;
+	}
+	if (bodyBytes > kMaxNoteCount || headerLen > kMaxNoteCount) return false;
+	if (headerLen > UINT64_MAX - bodyBytes) return false;
+	if (bodyBytes > avail || headerLen > avail - bodyBytes) return false;
+	out.meta.recordBytes = headerLen + bodyBytes;
+	out.meta.posBytes = sizes[0];
+	out.meta.durBytes = sizes[1];
+	out.meta.idxBytes = sizes[2];
+	out.meta.laneBytes = sizes[3];
+	out.meta.typeBytes = sizes[4];
+	out.body = rec + (size_t)headerLen;
+	out.bodyBytes = bodyBytes;
+	uint16_t crc = crc16Update(0xFFFFu, rec, prefixLen);
+	crc = crc16Update(crc, out.body, (size_t)out.bodyBytes);
+	if (crc != (uint16_t)out.meta.payloadHash) return false;
+	return true;
+}
+
+
+
+static inline bool parseFileV9(const uint8_t* data, size_t size, ParsedFile& out) {
+	out = ParsedFile();
+	FileHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (h.ver != kLegacyFileVersion || h.headerBytes != sizeof(FileHeader)) return false;
+	if (h.flags != 0 || h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
+	if (h.fileBytes > 0xFFFFFFFFull) return false;
+	if (((h.dataOffset - sizeof(FileHeader)) % 4u) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 4u;
+	if (seekCount > 0xFFFFFFFFull) return false;
+	int64_t baseSecond = 0;
+	std::memcpy(&baseSecond, &h.reserved, 8);
+	if (fnv1a(data + sizeof(FileHeader), size - sizeof(FileHeader)) != h.bodyHash) return false;
+	if (h.shardCount == 0) {
+		if (h.noteCount != 0 || seekCount != 0 || h.dataOffset != sizeof(FileHeader)
+			|| h.fileBytes != sizeof(FileHeader) || baseSecond != 0) return false;
+		out.hdr = h;
+		out.ok = true;
+		return true;
+	}
+	if (seekCount == 0 || (uint64_t)h.shardCount > seekCount) return false;
+	if (h.noteCount > kMaxNoteCount) return false;
+	const int64_t kMaxSecond = (int64_t)9007199254740992LL;
+	if (baseSecond < -kMaxSecond || baseSecond > kMaxSecond) return false;
+	if (seekCount - 1 > (uint64_t)(kMaxSecond - baseSecond)) return false;
+	out.seekBaseSecond = baseSecond;
+	out.seekOffsets.resize((size_t)seekCount);
+	for (size_t b = 0; b < (size_t)seekCount; ++b)
+		out.seekOffsets[b] = readLE32(data + sizeof(FileHeader) + b * 4u);
+	if (out.seekOffsets.front() == 0 || out.seekOffsets.back() == 0) return false;
+	uint64_t globalBytes = 0;
+	if (!parseGlobalDurBlock(data, size, h, out.globalDurBits, globalBytes)) return false;
+	if (globalBytes == 0 || h.dataOffset + globalBytes >= h.fileBytes) return false;
+
+	out.dirOwned.reserve(h.shardCount);
+	out.offsets.reserve(h.shardCount);
+	uint64_t cursor = h.dataOffset + globalBytes;
+	uint64_t sum = 0;
+	uint32_t count = 0;
+	for (size_t b = 0; b < (size_t)seekCount; ++b) {
+		const uint64_t off = out.seekOffsets[b];
+		if (off == 0) continue;
+		if (off != cursor || off < h.dataOffset || off >= size) return false;
+		const uint8_t* rec = data + (size_t)off;
+		ParsedFileShardRecord parsed;
+		if (!parseFileShardRecordV9(rec, size - (size_t)off, parsed)) return false;
+		DirEntry e{};
+		const int64_t sec = baseSecond + (int64_t)b;
+		e.firstPosBits = bitsOf((double)sec);
+		e.dataOffset = off;
+		e.compressedBytes = parsed.meta.recordBytes;
+		e.noteCount = parsed.noteCount;
+		e.scaleExp = parsed.meta.scaleExp;
+		e.constMask = parsed.meta.constMask;
+		e.spanUnits = (uint8_t)kShardUnitsPerSecond;
+		e.flags = parsed.meta.flags;
+		e.recordVersion = kLegacyFileVersion;
+		e.posBytes = parsed.meta.posBytes;
+		e.durBytes = parsed.meta.durBytes;
+		e.idxBytes = parsed.meta.idxBytes;
+		e.laneBytes = parsed.meta.laneBytes;
+		e.typeBytes = parsed.meta.typeBytes;
+		e.payloadHash = parsed.meta.payloadHash;
+		if (!out.globalDurBits.empty()) {
+			e.globalDurBits = out.globalDurBits.data();
+			e.globalDurCount = (uint64_t)out.globalDurBits.size();
+		}
+		out.dirOwned.push_back(e);
+		out.offsets.push_back(off);
+		if (parsed.meta.recordBytes > kMaxNoteCount - cursor) return false;
+		cursor += parsed.meta.recordBytes;
+		if (cursor > size) return false;
+		if (parsed.noteCount > kMaxNoteCount - sum) return false;
+		sum += parsed.noteCount;
+		++count;
+	}
+	if (count != h.shardCount || sum != h.noteCount || cursor != h.fileBytes) return false;
+	out.hdr = h;
+	out.dir = out.dirOwned.data();
+	out.ok = true;
+	return true;
+}
+
+static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) {
+	out = ParsedFile();
+	if (!data || size < sizeof(FileHeader)) return false;
+	FileHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "FVC6", 4) != 0) return false;
+	if (h.ver == kLegacyFileVersion) return parseFileV9(data, size, out);
+	if (h.ver != kFileVersion || h.headerBytes != sizeof(FileHeader)) return false;
+	if (h.flags != 0 || h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
+	if (h.fileBytes > kMaxNoteCount) return false;
+	if (((h.dataOffset - sizeof(FileHeader)) % 8u) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / 8u;
+	if (seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
+	int64_t baseSecond = 0;
+	std::memcpy(&baseSecond, &h.reserved, 8);
+	if (fnv1a(data + sizeof(FileHeader), size - sizeof(FileHeader)) != h.bodyHash) return false;
+	if (h.shardCount == 0) {
+		if (h.noteCount != 0 || seekCount != 0 || h.dataOffset != sizeof(FileHeader)
+			|| h.fileBytes != sizeof(FileHeader) || baseSecond != 0) return false;
+		out.hdr = h;
+		out.ok = true;
+		return true;
+	}
+	if (seekCount == 0) return false;
+	if (h.noteCount == 0 || h.noteCount > kMaxNoteCount) return false;
+	const int64_t kMaxSecond = (int64_t)9007199254740992LL;
+	if (baseSecond < -kMaxSecond || baseSecond > kMaxSecond) return false;
+	if (seekCount - 1 > (uint64_t)(kMaxSecond - baseSecond)) return false;
+	out.seekBaseSecond = baseSecond;
+	out.seekOffsets.resize((size_t)seekCount);
+	for (size_t b = 0; b < (size_t)seekCount; ++b)
+		out.seekOffsets[b] = readLE64(data + sizeof(FileHeader) + b * 8u);
+	if (out.seekOffsets.front() == 0 || out.seekOffsets.back() == 0) return false;
+	uint64_t globalBytes = 0;
+	if (!parseGlobalDurBlock(data, size, h, out.globalDurBits, globalBytes)) return false;
+	if (globalBytes == 0 || h.dataOffset + globalBytes >= h.fileBytes) return false;
+
+	out.dirOwned.reserve(h.shardCount);
+	out.offsets.reserve(h.shardCount);
+	uint64_t cursor = h.dataOffset + globalBytes;
+	uint64_t sum = 0;
+	double prevEnd = -std::numeric_limits<double>::infinity();
+	for (uint32_t s = 0; s < h.shardCount; ++s) {
+		if (cursor >= size) return false;
+		const uint8_t* rec = data + (size_t)cursor;
+		ParsedFileShardRecord parsed;
+		if (!parseFileShardRecord(rec, size - (size_t)cursor, parsed)) return false;
+		if (s && parsed.meta.basePos < prevEnd) return false;
+		DirEntry e{};
+		e.firstPosBits = bitsOf(parsed.meta.basePos);
+		e.dataOffset = cursor;
+		e.compressedBytes = parsed.meta.recordBytes;
+		e.noteCount = parsed.noteCount;
+		e.scaleExp = parsed.meta.scaleExp;
+		e.constMask = parsed.meta.constMask;
+		e.spanUnits = parsed.meta.spanUnits;
+		e.flags = parsed.meta.flags;
+		e.recordVersion = kFileVersion;
+		e.posBytes = parsed.meta.posBytes;
+		e.durBytes = parsed.meta.durBytes;
+		e.idxBytes = parsed.meta.idxBytes;
+		e.laneBytes = parsed.meta.laneBytes;
+		e.typeBytes = parsed.meta.typeBytes;
+		e.payloadHash = parsed.meta.payloadHash;
+		if (!out.globalDurBits.empty()) {
+			e.globalDurBits = out.globalDurBits.data();
+			e.globalDurCount = (uint64_t)out.globalDurBits.size();
+		}
+		out.dirOwned.push_back(e);
+		out.offsets.push_back(cursor);
+		if (parsed.meta.recordBytes > kMaxNoteCount - cursor) return false;
+		cursor += parsed.meta.recordBytes;
+		if (cursor > size) return false;
+		if (parsed.noteCount > kMaxNoteCount - sum) return false;
+		sum += parsed.noteCount;
+		prevEnd = parsed.meta.endPos;
+	}
+	if (out.dirOwned.size() != h.shardCount || sum != h.noteCount || cursor != h.fileBytes) return false;
+
+
+	size_t sCursor = 0;
+	for (size_t b = 0; b < (size_t)seekCount; ++b) {
+		const double sec = (double)(baseSecond + (int64_t)b);
+		const double secEnd = sec + 1.0;
+		while (sCursor < out.dirOwned.size() && out.dirOwned[sCursor].endPos() <= sec) ++sCursor;
+		const bool overlaps = sCursor < out.dirOwned.size()
+			&& out.dirOwned[sCursor].basePos() < secEnd && out.dirOwned[sCursor].endPos() > sec;
+		const uint64_t off = out.seekOffsets[b];
+		if (off == 0) {
+			if (overlaps) return false;
+			continue;
+		}
+		if (!overlaps || off != out.offsets[sCursor]) return false;
+	}
+	out.hdr = h;
+	out.dir = out.dirOwned.data();
+	out.ok = true;
+	return true;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+struct PosPlan {
+	int scaleExp = 0;
+	bool rowForm = false;
+	bool tickForm = false;
+	uint64_t gridG = 1;
+	uint64_t gridR = 0;
+	std::vector<uint64_t> gapDict;
+	std::vector<int64_t> k;
+	std::vector<uint64_t> q;
+};
+
+static inline int64_t kOfPos(double pos, int E) {
+	return (int64_t)std::llround(pos * std::ldexp(1.0, E));
+}
+static inline double posOfK(int64_t k, int E) {
+	return (double)k * std::ldexp(1.0, -E);
+}
+
+static void chooseScale(const Note* notes, size_t n, double basePos, int& E, bool& anyEscape, PosPlan& plan) {
+
+
+
+
+
+	const double base = basePos;
+	double maxOffset = 0.0;
+	int need = 0;
+	for (size_t i = 0; i < n; ++i) {
+		const double d = notes[i].pos - base;
+		if (d > maxOffset) maxOffset = d;
+		if (d == 0.0) continue;
+		int e = 0;
+		const double frac = std::frexp(d, &e);
+		uint64_t mant = (uint64_t)std::llround(std::ldexp(frac, 53));
+		if (mant == 0) continue;
+		int tz = 0;
+		while ((mant & 1u) == 0) { mant >>= 1; ++tz; }
+		int want = 53 - e - tz;
+		if (want < 0) want = 0;
+		if (want > need) need = want;
+	}
+	if (need < 0) need = 0;
+	int cap = 62;
+	if (maxOffset > 0.0) {
+		int e = 0;
+		std::frexp(maxOffset, &e);
+		cap = 62 - e;
+		if (cap > 62) cap = 62;
+		if (cap < 0) cap = 0;
+	}
+	if (need > cap) need = cap;
+	E = need;
+	for (; E <= cap; ++E) {
+		bool exact = true;
+		for (size_t i = 0; i < n; ++i) {
+			const int64_t k = kOfPos(notes[i].pos - base, E);
+			if (base + posOfK(k, E) != notes[i].pos) { exact = false; break; }
+		}
+		if (exact) break;
+	}
+	if (E > cap) E = need;
+
+	plan.k.resize(n);
+	plan.q.resize(n);
+	plan.scaleExp = E;
+	anyEscape = false;
+	for (size_t i = 0; i < n; ++i) {
+		const int64_t k = kOfPos(notes[i].pos - base, E);
+		plan.k[i] = k;
+		if (base + posOfK(k, E) != notes[i].pos) anyEscape = true;
+	}
+	uint64_t G = 0;
+	for (size_t i = 1; i < n; ++i) {
+		uint64_t d = (uint64_t)(plan.k[i] >= plan.k[i - 1] ? plan.k[i] - plan.k[i - 1] : plan.k[i - 1] - plan.k[i]);
+		while (d) {
+			const uint64_t t = G % d;
+			G = d;
+			d = t;
+		}
+	}
+	if (G == 0) G = 1;
+	plan.gridG = G;
+	plan.gridR = n ? (uint64_t)(plan.k[0] % (int64_t)G) : 0;
+	for (size_t i = 0; i < n; ++i)
+		plan.q[i] = ((uint64_t)plan.k[i] - plan.gridR) / G;
+}
+
+static void buildGapDict(const PosPlan& plan, std::vector<uint64_t>& dict) {
+	dict.clear();
+	if (plan.q.size() < 2) return;
+	struct Ent { uint64_t v; uint32_t c; } top[8];
+	size_t tc = 0;
+	for (size_t i = 1; i < plan.q.size(); ++i) {
+		const uint64_t g = plan.q[i] - plan.q[i - 1];
+		size_t j = 0;
+		for (; j < tc; ++j) if (top[j].v == g) { ++top[j].c; break; }
+		if (j == tc && tc < 8) { top[tc].v = g; top[tc].c = 1; ++tc; }
+	}
+	std::sort(top, top + tc, [](const Ent& a, const Ent& b) {
+		if (a.c != b.c) return a.c > b.c;
+		return a.v < b.v;
+	});
+	for (size_t i = 0; i < tc; ++i) dict.push_back(top[i].v);
+}
+
+
+
+
+static inline void encodePosCompact(const Note* notes, size_t n, int E, PosPlan& plan,
+									bool anyEscape, std::vector<uint8_t>& out) {
+	buildGapDict(plan, plan.gapDict);
+	BitWriter w;
+	w.putU(plan.q.empty() ? 0 : plan.q[0]);
+	w.putU(plan.gridG);
+	w.putU(plan.gridR);
+	const uint64_t firstGap = n > 1 ? plan.q[1] - plan.q[0] : 0;
+	if (n > 1) w.putU(firstGap);
+	w.put((uint32_t)plan.gapDict.size(), 4);
+	for (uint64_t g : plan.gapDict)
+		w.putI((int64_t)g - (int64_t)firstGap);
+	const int gapBits = ceilLog2((uint32_t)plan.gapDict.size());
+	uint64_t prev = firstGap;
+	for (size_t i = 2; i < n; ++i) {
+		const uint64_t g = plan.q[i] - plan.q[i - 1];
+		if (g == prev) {
+			w.put(1, 1);
+		} else {
+			w.put(0, 1);
+			size_t di = 0;
+			for (; di < plan.gapDict.size(); ++di) if (plan.gapDict[di] == g) break;
+			if (di < plan.gapDict.size()) {
+				w.put(1, 1);
+				w.put((uint32_t)di, gapBits);
+			} else {
+				w.put(0, 1);
+				w.putI((int64_t)g - (int64_t)prev);
+			}
+		}
+		prev = g;
+	}
+	if (anyEscape) {
+		for (size_t i = 0; i < n; ++i)
+			w.put(posOfK(plan.k[i], E) == notes[i].pos ? 0 : 1, 1);
+		for (size_t i = 0; i < n; ++i)
+			if (posOfK(plan.k[i], E) != notes[i].pos) w.put64(bitsOf(notes[i].pos));
+	}
+	w.flush();
+	out = std::move(w.out);
+}
+
+template <class Target>
+static inline bool decodePosCompactIntoTarget(const uint8_t* data, size_t bytes, size_t n, int E,
+									   uint16_t flags, double basePos, Target& out) {
+	if (E < 0 || E > 62) return false;
+	BitReader r(data, bytes);
+	const uint64_t q0 = r.getU();
+	const uint64_t G = r.getU();
+	const uint64_t R = r.getU();
+	uint64_t firstGap = 0;
+	if (n > 1) firstGap = r.getU();
+	if (firstGap > (uint64_t)INT64_MAX) return false;
+	const uint32_t dictCount = r.get(4);
+	if (dictCount > 8 || G == 0) return false;
+	uint64_t dict[8];
+	const int64_t fg = (int64_t)firstGap;
+	for (uint32_t i = 0; i < dictCount; ++i) {
+		const int64_t d = r.getI();
+		if ((d > 0 && fg > INT64_MAX - d) || (d < 0 && fg < INT64_MIN - d)) return false;
+		const int64_t v = fg + d;
+		if (v < 0) return false;
+		dict[i] = (uint64_t)v;
+	}
+	auto writeAt = [&](size_t i, uint64_t q) -> bool {
+		if (q > (UINT64_MAX - R) / G) return false;
+		const uint64_t uk = q * G + R;
+		if (uk > (uint64_t)INT64_MAX) return false;
+		out.setPos(i, basePos + posOfK((int64_t)uk, E));
+		return true;
+	};
+	if (!writeAt(0, q0)) return false;
+	if (n > 1) {
+		if (q0 > UINT64_MAX - firstGap) return false;
+		uint64_t q = q0 + firstGap;
+		uint64_t prevGap = firstGap;
+		if (!writeAt(1, q)) return false;
+		const int gapBits = ceilLog2(dictCount);
+		for (size_t i = 2; i < n; ++i) {
+			uint64_t g;
+			if (r.get(1)) g = prevGap;
+			else if (r.get(1)) {
+				const uint32_t id = r.get(gapBits);
+				if (id >= dictCount) return false;
+				g = dict[id];
+			} else {
+				const int64_t d = r.getI();
+				g = (uint64_t)((int64_t)prevGap + d);
+			}
+			if (q > UINT64_MAX - g) return false;
+			q += g;
+			if (!writeAt(i, q)) return false;
+			prevGap = g;
+		}
+	}
+	if (flags & kFlagPosEscapes) {
+		std::vector<uint8_t> esc(n);
+		for (size_t i = 0; i < n; ++i) esc[i] = (uint8_t)r.get(1);
+		for (size_t i = 0; i < n; ++i)
+			if (esc[i]) out.setPos(i, doubleOf(r.get64()));
+	}
+	return r.ok && r.done();
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+template <typename Idx>
+static void saisNaive(const std::vector<Idx>& s, std::vector<Idx>& sa) {
+	const Idx n = (Idx)s.size();
+	sa.resize((size_t)n);
+	for (Idx i = 0; i < n; ++i) sa[(size_t)i] = i;
+	std::sort(sa.begin(), sa.end(), [&](Idx a, Idx b) {
+		if (a == b) return false;
+		while (a < n && b < n) {
+			if (s[(size_t)a] != s[(size_t)b]) return s[(size_t)a] < s[(size_t)b];
+			++a; ++b;
+		}
+		return a == n;
+	});
+}
+template <typename Idx>
+static void saisRec(const std::vector<Idx>& s, Idx upper, std::vector<Idx>& sa) {
+	const Idx n = (Idx)s.size();
+	if (n == 0) { sa.clear(); return; }
+	if (n == 1) { sa.assign(1, 0); return; }
+	if (n == 2) {
+		sa.resize(2);
+		if (s[0] < s[1]) { sa[0] = 0; sa[1] = 1; }
+		else { sa[0] = 1; sa[1] = 0; }
+		return;
+	}
+	if (n < 32) { saisNaive(s, sa); return; }
+	std::vector<uint8_t> ls((size_t)n, 0);
+	for (Idx i = n - 2; i >= 0; --i)
+		ls[(size_t)i] = (uint8_t)(s[(size_t)i] == s[(size_t)(i + 1)] ? ls[(size_t)(i + 1)]
+				: (s[(size_t)i] < s[(size_t)(i + 1)]));
+	std::vector<Idx> sum_l((size_t)upper + 2u, 0), sum_s((size_t)upper + 2u, 0);
+	for (Idx i = 0; i < n; ++i) {
+		if (!ls[(size_t)i]) ++sum_s[(size_t)s[(size_t)i]];
+		else ++sum_l[(size_t)s[(size_t)i] + 1u];
+	}
+	for (Idx i = 0; i <= upper; ++i) {
+		sum_s[(size_t)i] += sum_l[(size_t)i];
+		if (i < upper) sum_l[(size_t)i + 1u] += sum_s[(size_t)i];
+	}
+	auto induce = [&](const std::vector<Idx>& lms) {
+		sa.assign((size_t)n, -1);
+		std::vector<Idx> buf((size_t)upper + 2u);
+		std::copy(sum_s.begin(), sum_s.end(), buf.begin());
+		for (Idx d : lms) {
+			if (d < 0 || d >= n) continue;
+			sa[(size_t)buf[(size_t)s[(size_t)d]]++] = d;
+		}
+		std::copy(sum_l.begin(), sum_l.end(), buf.begin());
+		sa[(size_t)buf[(size_t)s[(size_t)(n - 1)]]++] = n - 1;
+		for (Idx i = 0; i < n; ++i) {
+			const Idx v = sa[(size_t)i];
+			if (v >= 1 && !ls[(size_t)(v - 1)]) {
+				sa[(size_t)buf[(size_t)s[(size_t)(v - 1)]]++] = v - 1;
+			}
+		}
+		std::copy(sum_l.begin(), sum_l.end(), buf.begin());
+		for (Idx i = n - 1; i >= 0; --i) {
+			const Idx v = sa[(size_t)i];
+			if (v >= 1 && ls[(size_t)(v - 1)]) {
+				sa[(size_t)--buf[(size_t)s[(size_t)(v - 1)] + 1u]] = v - 1;
+			}
+		}
+	};
+	std::vector<Idx> lms_map((size_t)n + 1u, -1);
+	Idx m = 0;
+	for (Idx i = 1; i < n; ++i) {
+		if (!ls[(size_t)(i - 1)] && ls[(size_t)i]) lms_map[(size_t)i] = m++;
+	}
+	std::vector<Idx> lms;
+	lms.reserve((size_t)m);
+	for (Idx i = 1; i < n; ++i) {
+		if (!ls[(size_t)(i - 1)] && ls[(size_t)i]) lms.push_back(i);
+	}
+	induce(lms);
+	if (m > 0) {
+		std::vector<Idx> sorted_lms;
+		sorted_lms.reserve((size_t)m);
+		for (Idx v : sa) {
+			if (v >= 0 && lms_map[(size_t)v] != -1) sorted_lms.push_back(v);
+		}
+		if ((Idx)sorted_lms.size() != m) { sa.clear(); return; }
+		std::vector<Idx> rec_s((size_t)m);
+		Idx rec_upper = 0;
+		rec_s[(size_t)lms_map[(size_t)sorted_lms[0]]] = 0;
+		for (Idx i = 1; i < m; ++i) {
+			Idx l = sorted_lms[(size_t)(i - 1)], r = sorted_lms[(size_t)i];
+			const Idx end_l = (lms_map[(size_t)l] + 1 < m)
+				? lms[(size_t)(lms_map[(size_t)l] + 1)] : n;
+			const Idx end_r = (lms_map[(size_t)r] + 1 < m)
+				? lms[(size_t)(lms_map[(size_t)r] + 1)] : n;
+			bool same = true;
+			if (end_l - l != end_r - r) same = false;
+			else {
+				while (l < end_l) {
+					if (s[(size_t)l] != s[(size_t)r]) break;
+					++l; ++r;
+				}
+				if (l == n || r == n || s[(size_t)l] != s[(size_t)r]) same = false;
+			}
+			if (!same) ++rec_upper;
+			rec_s[(size_t)lms_map[(size_t)sorted_lms[(size_t)i]]] = rec_upper;
+		}
+		std::vector<Idx> rec_sa;
+		saisRec(rec_s, rec_upper, rec_sa);
+		if ((Idx)rec_sa.size() != m) { sa.clear(); return; }
+		for (Idx i = 0; i < m; ++i) sorted_lms[(size_t)i] = lms[(size_t)rec_sa[(size_t)i]];
+		induce(sorted_lms);
+	}
+}
+static bool bwtEncodeCyclic(const std::vector<uint8_t>& x, std::vector<uint8_t>& L,
+							uint64_t& primary) {
+	const size_t m = x.size();
+	if (m < 2 || (uint64_t)m > kMaxNoteCount - 1u) return false;
+	std::vector<uint8_t> tmpL(m);
+	uint64_t tmpPrimary = 0;
+	if (m <= 0x7FFFFFFFull) {
+		std::vector<int32_t> s(m);
+		int32_t upper = 0;
+		for (size_t i = 0; i < m; ++i) {
+			s[i] = x[i];
+			if (s[i] > upper) upper = s[i];
+		}
+		std::vector<int32_t> sa;
+		saisRec(s, upper, sa);
+		if (sa.size() != m) return false;
+		for (size_t i = 0; i < m; ++i) {
+			const int32_t v = sa[i];
+			if (v < 0 || (size_t)v >= m) return false;
+			tmpL[i] = x[v == 0 ? m - 1u : (size_t)v - 1u];
+			if (v == 0) tmpPrimary = i;
+		}
+	} else {
+		std::vector<int64_t> s(m);
+		int64_t upper = 0;
+		for (size_t i = 0; i < m; ++i) {
+			s[i] = x[i];
+			if (s[i] > upper) upper = s[i];
+		}
+		std::vector<int64_t> sa;
+		saisRec(s, upper, sa);
+		if (sa.size() != m) return false;
+		for (size_t i = 0; i < m; ++i) {
+			const int64_t v = sa[i];
+			if (v < 0 || (uint64_t)v >= (uint64_t)m) return false;
+			tmpL[i] = x[v == 0 ? m - 1u : (size_t)v - 1u];
+			if (v == 0) tmpPrimary = i;
+		}
+	}
+	L = std::move(tmpL);
+	primary = tmpPrimary;
+	return true;
+}
+static inline void bwtPutGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem, uint64_t z) {
+	const uint64_t v = z + 1u;
+	int k = 0;
+	while (k < 63 && ((uint64_t)1u << (k + 1)) <= v) ++k;
+	for (int j = 0; j < k; ++j) ac.bit16(pUnary[j], 1);
+	ac.bit16(pUnary[k], 0);
+	const uint64_t rem = v - ((uint64_t)1u << k);
+	for (int j = k - 1; j >= 0; --j) ac.bit16(pRem[j], (uint32_t)((rem >> j) & 1u));
+}
+static inline bool bwtGetGamma(ArithCoder& ac, uint16_t* pUnary, uint16_t* pRem, uint64_t& z) {
+	int k = 0;
+	while (k <= 63) {
+		if (ac.decBit16(pUnary[k]) == 0) break;
+		++k;
+	}
+	if (k > 63) return false;
+	uint64_t rem = 0;
+	for (int j = k - 1; j >= 0; --j) rem = (rem << 1) | ac.decBit16(pRem[j]);
+	const uint64_t v = ((uint64_t)1u << k) + rem;
+	if (v == 0 || v - 1u > kMaxNoteCount) return false;
+	z = v - 1u;
+	return true;
+}
+template <typename Sym>
+static bool bwtBuildGapRanks(const std::vector<Sym>& syms, uint32_t K,
+							 uint64_t& primary, std::vector<uint8_t>& ranks) {
+	const size_t n = syms.size();
+	if (n == 0 || K < 2 || K > 64 || (uint64_t)n > kMaxNoteCount - 1u) return false;
+	std::vector<uint8_t> x(n + 1);
+	for (size_t i = 0; i < n; ++i) {
+		if (syms[i] >= K) return false;
+		x[i] = (uint8_t)(syms[i] + 1u);
+	}
+	x[n] = 0;
+	std::vector<uint8_t> L;
+	if (!bwtEncodeCyclic(x, L, primary)) return false;
+	uint8_t mtf[66];
+	for (uint32_t i = 0; i <= K; ++i) mtf[i] = (uint8_t)i;
+	ranks.resize(L.size());
+	for (size_t i = 0; i < L.size(); ++i) {
+		const uint8_t v = L[i];
+		uint32_t j = 0;
+		while (j <= K && mtf[j] != v) ++j;
+		if (j > K) return false;
+		ranks[i] = (uint8_t)j;
+		if (j) {
+			for (uint32_t q = j; q > 0; --q) mtf[q] = mtf[q - 1];
+			mtf[0] = v;
+		}
+	}
+	return true;
+}
+static void bwtWriteGapRanks(ArithCoder& ac, const std::vector<uint8_t>& ranks, uint32_t K) {
+	uint16_t pUnary[64], pRem[64];
+	for (int i = 0; i < 64; ++i) { pUnary[i] = 32768u; pRem[i] = 32768u; }
+	Tree16 nz;
+	nz.init(1, K);
+	uint64_t run = 0;
+	for (uint8_t r : ranks) {
+		if (r == 0) ++run;
+		else {
+			bwtPutGamma(ac, pUnary, pRem, run);
+			run = 0;
+			nz.put(ac, 0, (uint32_t)r - 1u);
+		}
+	}
+	bwtPutGamma(ac, pUnary, pRem, run);
+}
+static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t primary,
+							std::vector<uint32_t>& syms) {
+	if (K < 2 || K > 64) return false;
+	if ((uint64_t)gapLen > kMaxNoteCount - 1u) return false;
+	const size_t m = gapLen + 1u;
+	if (primary >= (uint64_t)m || m < 2) return false;
+	uint16_t pUnary[64], pRem[64];
+	for (int i = 0; i < 64; ++i) { pUnary[i] = 32768u; pRem[i] = 32768u; }
+	Tree16 nz;
+	nz.init(1, K);
+	static thread_local std::vector<uint8_t> Lbuf;
+	static thread_local std::vector<uint64_t> nextBuf;
+	Lbuf.resize(m);
+	uint8_t mtf[66];
+	for (uint32_t i = 0; i <= K; ++i) mtf[i] = (uint8_t)i;
+	size_t at = 0;
+	while (at < m) {
+		uint64_t run = 0;
+		if (!bwtGetGamma(ac, pUnary, pRem, run)) return false;
+		if (run > (uint64_t)(m - at)) return false;
+		if (run) {
+			std::memset(Lbuf.data() + at, mtf[0], (size_t)run);
+			at += (size_t)run;
+		}
+		if (at == m) break;
+		uint32_t nzSym = 0;
+		if (!nz.get(ac, 0, nzSym) || nzSym >= K) return false;
+		const uint32_t j = nzSym + 1u;
+		if (j > K) return false;
+		const uint8_t v = mtf[j];
+		for (uint32_t q = j; q > 0; --q) mtf[q] = mtf[q - 1];
+		mtf[0] = v;
+		Lbuf[at++] = v;
+	}
+	if (ac.bad()) return false;
+	uint64_t count[68] = {};
+	for (size_t i = 0; i < m; ++i) {
+		const uint8_t v = Lbuf[i];
+		if (v > K) return false;
+		++count[v];
+	}
+	uint64_t sum = 0;
+	for (uint32_t c = 0; c <= K; ++c) {
+		const uint64_t t = count[c];
+		count[c] = sum;
+		sum += t;
+	}
+	nextBuf.resize(m);
+	for (size_t i = 0; i < m; ++i) nextBuf[i] = count[Lbuf[i]]++;
+	syms.resize(gapLen);
+	uint64_t row = primary;
+	for (size_t k = m; k-- > 0;) {
+		if (row >= (uint64_t)m) return false;
+		const uint8_t v = Lbuf[(size_t)row];
+		if (k == m - 1) {
+			if (v != 0) return false;
+		} else {
+			if (v == 0 || v > K) return false;
+			syms[k] = (uint32_t)v - 1u;
+		}
+		row = nextBuf[(size_t)row];
+	}
+	return true;
+}
+static inline bool tickOfPos(double pos, int64_t& t) {
+	if (!std::isfinite(pos)) return false;
+	const double scaled = pos * 1e13;
+	if (!(scaled >= -9.0e18 && scaled <= 9.0e18)) return false;
+	const int64_t tv = (int64_t)std::llround(scaled);
+	const double back = ((double)tv / 1e10) / 1000.0;
+	if (bitsOf(back) != bitsOf(pos)) return false;
+	t = tv;
+	return true;
+}
+static inline double posOfTick(int64_t t) {
+	return ((double)t / 1e10) / 1000.0;
+}
+
+
+
+static inline void posOfTickPair(int64_t t0, int64_t t1, double& p0, double& p1) {
+#if defined(FVC6_HAVE_SSE2)
+	const __m128d x = _mm_set_pd((double)t1, (double)t0);
+	const __m128d y = _mm_div_pd(x, _mm_set1_pd(1e10));
+	const __m128d z = _mm_div_pd(y, _mm_set1_pd(1000.0));
+	double out[2];
+	_mm_storeu_pd(out, z);
+	p0 = out[0];
+	p1 = out[1];
+#else
+	p0 = posOfTick(t0);
+	p1 = posOfTick(t1);
+#endif
+}
+
+
+static inline void posBitsOfTickPair(int64_t t0, int64_t t1, uint64_t& b0, uint64_t& b1) {
+#if defined(FVC6_HAVE_SSE2)
+	const __m128d x = _mm_set_pd((double)t1, (double)t0);
+	const __m128d y = _mm_div_pd(x, _mm_set1_pd(1e10));
+	const __m128d z = _mm_div_pd(y, _mm_set1_pd(1000.0));
+	const __m128i zi = _mm_castpd_si128(z);
+	b0 = (uint64_t)_mm_cvtsi128_si64(zi);
+	b1 = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(zi, zi));
+#else
+	b0 = bitsOf(posOfTick(t0));
+	b1 = bitsOf(posOfTick(t1));
+#endif
+}
+
+
+
+
+static inline int envThreadCap(const char* name) {
+	if (const char* e = std::getenv(name)) {
+		const int v = std::atoi(e);
+		if (v > 0 && v <= 64) return v;
+	}
+	return 0;
+}
+static inline int hardwareThreadCap() {
+	const unsigned hw = std::thread::hardware_concurrency();
+	if (hw == 0) return 1;
+	return (int)(hw > 64u ? 64u : hw);
+}
+static inline int encodeThreads() {
+	const int v = envThreadCap("FVC6_ENCODE_THREADS");
+	return v > 0 ? v : hardwareThreadCap();
+}
+static inline int decodeThreads() {
+	const int v = envThreadCap("FVC6_THREADS");
+	return v > 0 ? v : hardwareThreadCap();
+}
+static constexpr size_t kEncodeThreadNotes = 100000;
+static constexpr size_t kDecodeThreadNotes = 100000;
+
+
+
+
+static inline int decodeThreadsForNotes(size_t notes, int maxThreads = 0) {
+	if (notes < kDecodeThreadNotes) return 1;
+	if (maxThreads <= 0) maxThreads = decodeThreads();
+	if (maxThreads <= 1) return 1;
+	const size_t levels = notes / kDecodeThreadNotes;
+	if (levels <= 1) return 1;
+	return (int)std::min<size_t>((size_t)maxThreads, levels);
+}
+
+static inline size_t decodeMaxNotesPerThread(size_t notes, int threads) {
+	if (threads <= 1 || notes == 0) return notes;
+	return notes / (size_t)threads + (notes % (size_t)threads != 0 ? 1u : 0u);
+}
+static inline size_t countEqualBytesSimd(const uint8_t* a, const uint8_t* b, size_t n) {
+	size_t i = 0;
+	uint64_t eq = 0;
+#if defined(FVC6_HAVE_SSE2)
+	const __m128i zero = _mm_setzero_si128();
+	const __m128i ones = _mm_set1_epi8(1);
+	__m128i acc = zero;
+	for (; i + 16 <= n; i += 16) {
+		const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + i));
+		const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + i));
+		const __m128i cm = _mm_cmpeq_epi8(va, vb);
+		const __m128i eqb = _mm_and_si128(cm, ones);
+		acc = _mm_add_epi64(acc, _mm_sad_epu8(eqb, zero));
+	}
+	uint64_t tmp[2];
+	_mm_storeu_si128(reinterpret_cast<__m128i*>(tmp), acc);
+	eq = tmp[0] + tmp[1];
+#endif
+	for (; i < n; ++i) eq += (a[i] == b[i]);
+	return (size_t)eq;
+}
+template <typename Sym>
+static inline size_t countEqualRange(const Sym* a, const Sym* b, size_t n) {
+	if constexpr (sizeof(Sym) == 1) {
+		return countEqualBytesSimd(reinterpret_cast<const uint8_t*>(a),
+			reinterpret_cast<const uint8_t*>(b), n);
+	} else {
+		size_t same = 0;
+		for (size_t i = 0; i < n; ++i) same += (a[i] == b[i]);
+		return same;
+	}
+}
+static inline double lagEstimate(size_t mis, size_t tot, double lagCost) {
+	const double p = (double)mis / (double)tot;
+	const double H = (p <= 0.0 || p >= 1.0) ? 0.0
+		: (-p * std::log2(p) - (1.0 - p) * std::log2(1.0 - p));
+	return H * (double)tot + (double)mis * 2.0 + lagCost;
+}
+template <typename Sym>
+static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen) {
+	const size_t len = syms.size();
+	if (len < minLen || K < 2) return 0;
+	const size_t lim = std::min(maxLag, len / 2);
+	if (lim == 0) return 0;
+	const double logK = std::log2((double)K);
+	double bestEst = 1e300;
+	size_t bestLag = 0;
+	const Sym* p = syms.data();
+	constexpr size_t kBlock = 4096;
+	for (size_t lag = 1; lag <= lim; ++lag) {
+		const size_t tot = len - lag;
+		const double lagCost = (double)lag * logK * 0.4;
+		size_t same = 0;
+		size_t done = 0;
+		bool worse = false;
+		while (done < tot) {
+			const size_t chunk = std::min(kBlock, tot - done);
+			same += countEqualRange(p + lag + done, p + done, chunk);
+			done += chunk;
+			if (bestLag != 0 && done < tot) {
+				const size_t mis = done - same;
+				const size_t maxMis = mis + (tot - done);
+				const double lo = lagEstimate(mis, tot, lagCost);
+				const double hi = lagEstimate(maxMis, tot, lagCost);
+				const double eps = 1e-9 * (1.0 + std::fabs(bestEst));
+				if (std::min(lo, hi) > bestEst + eps) { worse = true; break; }
+			}
+		}
+		if (worse) continue;
+		const size_t mis = tot - same;
+		const double est = lagEstimate(mis, tot, lagCost);
+		if (est < bestEst) { bestEst = est; bestLag = lag; }
+	}
+	return bestLag;
+}
+static size_t findBestTickLag(const std::vector<uint8_t>& syms, uint32_t K, size_t maxLag) {
+	return findBestLag(syms, K, maxLag, 8);
+}
+static bool collectTickRows(const Note* notes, size_t n, std::vector<int64_t>& rowTick,
+							std::vector<uint64_t>& rowCnt) {
+	rowTick.clear();
+	rowCnt.clear();
+	rowTick.reserve(n);
+	rowCnt.reserve(n);
+	for (size_t i = 0; i < n;) {
+		size_t j = i + 1;
+		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
+		int64_t t = 0;
+		if (!tickOfPos(notes[i].pos, t)) return false;
+		if (!rowTick.empty() && t <= rowTick.back()) return false;
+		rowTick.push_back(t);
+		rowCnt.push_back((uint64_t)(j - i));
+		i = j;
+	}
+	return true;
+}
+struct TickCountPlan {
+	uint8_t mode = 3;
+	std::vector<uint64_t> pal;
+	std::vector<uint32_t> ids;
+	std::vector<std::pair<uint64_t, uint32_t>> runs;
+};
+static bool buildTickCountPlan(const std::vector<uint64_t>& rowCnt, TickCountPlan& cp) {
+	cp = TickCountPlan();
+	const size_t r = rowCnt.size();
+
+
+	uint64_t pal[64];
+	size_t palK = 0;
+	bool overflow = false;
+	bool all32 = true;
+	uint64_t lastC = 0;
+	bool haveLast = false;
+	for (size_t i = 0; i < r; ++i) {
+		const uint64_t c = rowCnt[i];
+		if (c > 0xFFFFFFFFull) all32 = false;
+		if (overflow) continue;
+		if (haveLast && c == lastC) continue;
+		size_t lo = 0, hi = palK;
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (pal[mid] < c) lo = mid + 1;
+			else hi = mid;
+		}
+		if (lo == palK || pal[lo] != c) {
+			if (palK >= 64) { overflow = true; continue; }
+			for (size_t j = palK; j > lo; --j) pal[j] = pal[j - 1];
+			pal[lo] = c;
+			++palK;
+		}
+		lastC = c;
+		haveLast = true;
+	}
+	if (!overflow && palK == 1) { cp.mode = 3; return true; }
+	if (overflow) { cp.mode = all32 ? 1u : 4u; return true; }
+	cp.pal.assign(pal, pal + palK);
+	cp.ids.resize(r);
+	for (size_t i = 0; i < r; ++i)
+		cp.ids[i] = (uint32_t)(std::lower_bound(cp.pal.begin(), cp.pal.end(), rowCnt[i]) - cp.pal.begin());
+	for (size_t i = 0; i < r;) {
+		size_t j = i + 1;
+		while (j < r && cp.ids[j] == cp.ids[i]) ++j;
+		cp.runs.emplace_back((uint64_t)(j - i), cp.ids[i]);
+		i = j;
+	}
+	uint64_t rleExtra = varBytes((uint64_t)cp.runs.size());
+	for (const auto& run : cp.runs) rleExtra += varBytes(run.first) + varBytes(run.second);
+	std::vector<uint8_t> tmp;
+	ArithCoder tac;
+	tac.encInit(tmp);
+	Tree16 ct;
+	ct.init((uint32_t)cp.pal.size(), (uint32_t)cp.pal.size());
+	uint32_t prev = 0;
+	for (uint32_t id : cp.ids) { ct.put(tac, prev, id); prev = id; }
+	tac.encFlush();
+	const uint64_t arithExtra = tmp.size() > 5u ? (uint64_t)tmp.size() - 5u : 0u;
+	cp.mode = (rleExtra <= arithExtra) ? 2u : 0u;
+	return true;
+}
+static bool buildTickGapPlan(const std::vector<int64_t>& rowTick, std::vector<uint64_t>& gapPal,
+							 std::vector<uint8_t>& gapSyms) {
+	gapPal.clear();
+	gapSyms.clear();
+	const size_t r = rowTick.size();
+	if (r <= 1) return true;
+	uint64_t palArr[64];
+	size_t palK = 0;
+	uint64_t lastG = UINT64_MAX;
+	size_t lastIdx = 0;
+	for (size_t k = 1; k < r; ++k) {
+		const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+		if (g == 0 || g > (uint64_t)INT64_MAX) return false;
+		size_t idx = 0;
+		if (g == lastG) idx = lastIdx;
+		else {
+			while (idx < palK && palArr[idx] != g) ++idx;
+			if (idx == palK) {
+				if (palK >= 64) return false;
+				palArr[palK++] = g;
+			}
+			lastG = g;
+			lastIdx = idx;
+		}
+	}
+	gapPal.assign(palArr, palArr + palK);
+	std::sort(gapPal.begin(), gapPal.end());
+	if (gapPal.empty() || gapPal.size() > 64) return false;
+	gapSyms.resize(r - 1);
+	lastG = UINT64_MAX;
+	lastIdx = 0;
+	for (size_t k = 1; k < r; ++k) {
+		const uint64_t g = (uint64_t)rowTick[k] - (uint64_t)rowTick[k - 1];
+		if (g != lastG) {
+			lastIdx = (size_t)(std::lower_bound(gapPal.begin(), gapPal.end(), g) - gapPal.begin());
+			if (lastIdx >= gapPal.size() || gapPal[lastIdx] != g) return false;
+			lastG = g;
+		}
+		gapSyms[k - 1] = (uint8_t)lastIdx;
+	}
+	return true;
+}
+static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	out.clear();
+	if (n == 0) return false;
+	std::vector<int64_t> rowTick;
+	std::vector<uint64_t> rowCnt;
+	if (!collectTickRows(notes, n, rowTick, rowCnt)) return false;
+	const size_t r = rowTick.size();
+	if (r == 0 || r > n) return false;
+	TickCountPlan countPlan;
+	if (!buildTickCountPlan(rowCnt, countPlan)) return false;
+	const uint8_t countMode = countPlan.mode;
+	const std::vector<uint64_t>& cntPal = countPlan.pal;
+	const std::vector<uint32_t>& cntIds = countPlan.ids;
+	const std::vector<std::pair<uint64_t, uint32_t>>& cntRuns = countPlan.runs;
+	std::vector<uint64_t> gapPal;
+	std::vector<uint8_t> gapSyms;
+	if (!buildTickGapPlan(rowTick, gapPal, gapSyms)) return false;
+	const size_t gapLen = gapSyms.size();
+	size_t bestLag = 0;
+	if (gapLen >= 8 && gapPal.size() >= 2)
+		bestLag = findBestTickLag(gapSyms, (uint32_t)gapPal.size(), 1024);
+	auto build = [&](size_t useLag) -> std::vector<uint8_t> {
+		std::vector<uint8_t> v;
+		putSVar(v, rowTick[0]);
+		putVar(v, (uint64_t)r);
+		v.push_back(countMode);
+		if (countMode == 3) {
+			putVar(v, rowCnt[0]);
+		} else if (countMode == 0 || countMode == 2) {
+			putVar(v, cntPal.size());
+			for (uint64_t c : cntPal) putVar(v, c);
+			if (countMode == 2) {
+				putVar(v, cntRuns.size());
+				for (const auto& run : cntRuns) { putVar(v, run.first); putVar(v, run.second); }
+			}
+		}
+		putVar(v, gapPal.size());
+		for (size_t i = 0; i < gapPal.size(); ++i) {
+			if (i == 0) putVar(v, gapPal[i]);
+			else putVar(v, gapPal[i] - gapPal[i - 1]);
+		}
+		putVar(v, (uint64_t)useLag);
+		const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
+		const bool gapArith = (gapLen > 0 && gapPal.size() > 1);
+		if (countArith || gapArith) {
+			std::vector<uint8_t> stream;
+			ArithCoder ac;
+			ac.encInit(stream);
+			if (countMode == 0) {
+				Tree16 ct;
+				ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+				uint32_t prev = 0;
+				for (uint32_t id : cntIds) { ct.put(ac, prev, id); prev = id; }
+			} else if (countMode == 1) {
+				for (uint64_t c : rowCnt) arithRawPut(ac, c, 32);
+			} else if (countMode == 4) {
+				for (uint64_t c : rowCnt) arithRawPut(ac, c, 63);
+			}
+			if (gapArith) {
+				const uint32_t K = (uint32_t)gapPal.size();
+				if (useLag == 0) {
+					Tree16 gt;
+					gt.init(K, K);
+					uint32_t prevSym = 0;
+					for (uint32_t sym : gapSyms) { gt.put(ac, prevSym, sym); prevSym = sym; }
+				} else {
+					Tree16 initTree;
+					initTree.init(K, K);
+					uint32_t prevSym = 0;
+					for (size_t i = 0; i < useLag; ++i) {
+						initTree.put(ac, prevSym, gapSyms[i]);
+						prevSym = gapSyms[i];
+					}
+					Tree16 deltaTree;
+					deltaTree.init(K, 2 * K - 1);
+					std::vector<uint16_t> flagP((size_t)K * 4u, 32768u);
+					uint32_t fctx = 0;
+					for (size_t i = useLag; i < gapLen; ++i) {
+						const uint32_t pred = gapSyms[i - useLag];
+						const bool mis = gapSyms[i] != pred;
+						uint16_t& fp = flagP[(size_t)pred * 4u + fctx];
+						ac.bit16(fp, mis ? 1u : 0u);
+						fctx = ((fctx << 1) | (mis ? 1u : 0u)) & 3u;
+						if (mis) {
+							const int32_t d = (int32_t)gapSyms[i] - (int32_t)pred;
+							const uint32_t ds = d > 0 ? (uint32_t)(2 * d - 1) : (uint32_t)(-2 * d);
+							deltaTree.put(ac, pred, ds);
+						}
+					}
+				}
+			}
+			ac.encFlush();
+			v.insert(v.end(), stream.begin(), stream.end());
+		}
+		return v;
+	};
+	out = build(bestLag);
+	if (bestLag != 0) {
+		std::vector<uint8_t> ord = build(0);
+		if (ord.size() < out.size()) out.swap(ord);
+	}
+	return true;
+}
+
+
+
+
+
+
+
+
+static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t minRows, std::vector<uint8_t>& out) {
+	out.clear();
+	if (n == 0) return false;
+	int64_t baseTick = 0;
+	if (!tickOfPos(basePos, baseTick)) return false;
+	std::vector<int64_t> rowTick;
+	std::vector<uint64_t> rowCnt;
+	if (!collectTickRows(notes, n, rowTick, rowCnt)) return false;
+	const size_t r = rowTick.size();
+	if (r == 0 || r > n || r < minRows) return false;
+	int64_t firstDelta = 0;
+	if ((baseTick > 0 && rowTick[0] < INT64_MIN + baseTick)
+			|| (baseTick < 0 && rowTick[0] > INT64_MAX + baseTick)) return false;
+	firstDelta = rowTick[0] - baseTick;
+
+	TickCountPlan countPlan;
+	if (!buildTickCountPlan(rowCnt, countPlan)) return false;
+	const uint8_t countMode = countPlan.mode;
+	const std::vector<uint64_t>& cntPal = countPlan.pal;
+	const std::vector<uint32_t>& cntIds = countPlan.ids;
+	const std::vector<std::pair<uint64_t, uint32_t>>& cntRuns = countPlan.runs;
+	std::vector<uint64_t> gapPal;
+	std::vector<uint8_t> gapSyms;
+	if (!buildTickGapPlan(rowTick, gapPal, gapSyms)) return false;
+	const size_t K = gapPal.size();
+	const size_t gapLen = gapSyms.size();
+	const bool gapBwt = gapLen > 0 && K > 1;
+	std::vector<uint8_t> ranks;
+	uint64_t primary = 0;
+	if (gapBwt && !bwtBuildGapRanks(gapSyms, (uint32_t)K, primary, ranks)) return false;
+
+	putSVar(out, firstDelta);
+	putVar(out, (uint64_t)r);
+	out.push_back((uint8_t)(0x80u | countMode));
+	if (countMode == 3) {
+		putVar(out, rowCnt[0]);
+	} else if (countMode == 0 || countMode == 2) {
+		putVar(out, cntPal.size());
+		for (uint64_t c : cntPal) putVar(out, c);
+		if (countMode == 2) {
+			putVar(out, cntRuns.size());
+			for (const auto& run : cntRuns) { putVar(out, run.first); putVar(out, run.second); }
+		}
+	}
+	putVar(out, gapPal.size());
+	for (size_t i = 0; i < gapPal.size(); ++i) {
+		if (i == 0) putVar(out, gapPal[i]);
+		else putVar(out, gapPal[i] - gapPal[i - 1]);
+	}
+	if (gapBwt) putVar(out, primary);
+	const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
+	if (countArith || gapBwt) {
+		std::vector<uint8_t> stream;
+		ArithCoder ac;
+		ac.encInit(stream);
+		if (countMode == 0) {
+			Tree16 ct;
+			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (uint32_t id : cntIds) { ct.put(ac, prev, id); prev = id; }
+		} else if (countMode == 1) {
+			for (uint64_t c : rowCnt) arithRawPut(ac, c, 32);
+		} else if (countMode == 4) {
+			for (uint64_t c : rowCnt) arithRawPut(ac, c, 63);
+		}
+		if (gapBwt) bwtWriteGapRanks(ac, ranks, (uint32_t)K);
+		ac.encFlush();
+		out.insert(out.end(), stream.begin(), stream.end());
+	}
+	return true;
+}
+
+template <class Target>
+static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int64_t firstDelta,
+								 size_t r, size_t n, uint8_t countMode, double basePos, Target& out) {
+	if (countMode > 4) return false;
+	int64_t baseTick = 0;
+	if (!tickOfPos(basePos, baseTick)) return false;
+	if ((firstDelta > 0 && baseTick > INT64_MAX - firstDelta)
+			|| (firstDelta < 0 && baseTick < INT64_MIN - firstDelta)) return false;
+	const int64_t firstTick = baseTick + firstDelta;
+	std::vector<uint64_t> cntPal;
+	std::vector<uint64_t> counts(r, 0);
+	if (countMode == 3) {
+		uint64_t c = 0;
+		if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+		for (size_t k = 0; k < r; ++k) counts[k] = c;
+	} else if (countMode == 0 || countMode == 2) {
+		uint64_t pc = 0;
+		if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
+		cntPal.resize((size_t)pc);
+		for (size_t i = 0; i < (size_t)pc; ++i) {
+			uint64_t c = 0;
+			if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+			if (i && c <= cntPal[i - 1]) return false;
+			cntPal[i] = c;
+		}
+		if (countMode == 2) {
+			uint64_t runs = 0;
+			if (!getVar(p, end, runs) || runs == 0 || runs > (uint64_t)r) return false;
+			size_t at = 0;
+			for (uint64_t ri = 0; ri < runs; ++ri) {
+				uint64_t len = 0, id = 0;
+				if (!getVar(p, end, len) || !getVar(p, end, id)) return false;
+				if (len == 0 || id >= cntPal.size() || len > (uint64_t)(r - at)) return false;
+				for (uint64_t t = 0; t < len; ++t) counts[at++] = cntPal[(size_t)id];
+			}
+			if (at != r) return false;
+		}
+	}
+	uint64_t kv = 0;
+	if (!getVar(p, end, kv) || kv > 64) return false;
+	const size_t K = (size_t)kv;
+	if (r == 1) { if (K != 0) return false; }
+	else if (K == 0) return false;
+	std::vector<uint64_t> gapPal(K);
+	uint64_t prevGap = 0;
+	for (size_t i = 0; i < K; ++i) {
+		uint64_t dv = 0;
+		if (!getVar(p, end, dv)) return false;
+		uint64_t val = 0;
+		if (i == 0) val = dv;
+		else {
+			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			val = prevGap + dv;
+		}
+		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
+		gapPal[i] = val;
+		prevGap = val;
+	}
+	const size_t gapLen = r > 1 ? r - 1 : 0;
+	const bool gapBwt = gapLen > 0 && K > 1;
+	uint64_t primaryv = 0;
+	if (gapBwt) {
+		if (!getVar(p, end, primaryv) || primaryv > (uint64_t)gapLen) return false;
+	}
+	const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
+	const bool needArith = countArith || gapBwt;
+	std::vector<uint32_t> gapSyms(gapLen, 0);
+	if (!needArith) {
+		if (p != end) return false;
+	} else {
+		ArithCoder ac;
+		ac.decInit(p, end);
+		if (countMode == 0) {
+			Tree16 ct;
+			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (size_t k = 0; k < r; ++k) {
+				uint32_t id = 0;
+				if (!ct.get(ac, prev, id) || id >= cntPal.size()) return false;
+				counts[k] = cntPal[id];
+				prev = id;
+			}
+		} else if (countMode == 1) {
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, 32);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = c;
+			}
+		} else if (countMode == 4) {
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, 63);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = c;
+			}
+		}
+		if (gapBwt) {
+			if (!bwtReadGapRanks(ac, gapLen, (uint32_t)K, primaryv, gapSyms)) return false;
+		}
+		if (ac.bad()) return false;
+	}
+	uint64_t total = 0;
+	for (uint64_t c : counts) {
+		if (c == 0) return false;
+		total += c;
+		if (total > n) return false;
+	}
+	if (total != n) return false;
+	size_t ni = 0;
+	int64_t tick = firstTick;
+	for (size_t k = 0; k < r; ++k) {
+		if (counts[k] > n - ni) return false;
+		const double rowPos = posOfTick(tick);
+		for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos);
+		if (k + 1 < r) {
+			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			if (tick > INT64_MAX - (int64_t)g) return false;
+			tick += (int64_t)g;
+		}
+	}
+	return ni == n;
+}
+
+template <class Target>
+static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n, double basePos, Target& out) {
+	if (!data || n == 0 || bytes == 0) return false;
+	const uint8_t* p = data;
+	const uint8_t* const end = data + bytes;
+	int64_t firstTick = 0;
+	uint64_t rv = 0;
+	if (!getSVar(p, end, firstTick) || !getVar(p, end, rv)) return false;
+	if (rv == 0 || rv > (uint64_t)n) return false;
+	const size_t r = (size_t)rv;
+	if (p >= end) return false;
+	const uint8_t modeByte = *p++;
+	if (modeByte & 0x80u) {
+		const uint8_t bwtCountMode = (uint8_t)(modeByte & 0x7Fu);
+		return decodePosTickBwtIntoTarget(p, end, firstTick, r, n, bwtCountMode, basePos, out);
+	}
+	const uint8_t countMode = modeByte;
+	if (countMode > 4) return false;
+	std::vector<uint64_t> cntPal;
+	std::vector<uint64_t> counts(r, 0);
+	if (countMode == 3) {
+		uint64_t c = 0;
+		if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+		for (size_t k = 0; k < r; ++k) counts[k] = c;
+	} else if (countMode == 0 || countMode == 2) {
+		uint64_t pc = 0;
+		if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
+		cntPal.resize((size_t)pc);
+		for (size_t i = 0; i < (size_t)pc; ++i) {
+			uint64_t c = 0;
+			if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+			if (i && c <= cntPal[i - 1]) return false;
+			cntPal[i] = c;
+		}
+		if (countMode == 2) {
+			uint64_t runs = 0;
+			if (!getVar(p, end, runs) || runs == 0 || runs > (uint64_t)r) return false;
+			size_t at = 0;
+			for (uint64_t ri = 0; ri < runs; ++ri) {
+				uint64_t len = 0, id = 0;
+				if (!getVar(p, end, len) || !getVar(p, end, id)) return false;
+				if (len == 0 || id >= cntPal.size() || len > (uint64_t)(r - at)) return false;
+				for (uint64_t t = 0; t < len; ++t) counts[at++] = cntPal[(size_t)id];
+			}
+			if (at != r) return false;
+		}
+	}
+	uint64_t kv = 0;
+	if (!getVar(p, end, kv) || kv > 64) return false;
+	const size_t K = (size_t)kv;
+	if (r == 1) { if (K != 0) return false; }
+	else if (K == 0) return false;
+	std::vector<uint64_t> gapPal(K);
+	uint64_t prevGap = 0;
+	for (size_t i = 0; i < K; ++i) {
+		uint64_t dv = 0;
+		if (!getVar(p, end, dv)) return false;
+		uint64_t val = 0;
+		if (i == 0) val = dv;
+		else {
+			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			val = prevGap + dv;
+		}
+		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
+		gapPal[i] = val;
+		prevGap = val;
+	}
+	uint64_t lagv = 0;
+	if (!getVar(p, end, lagv)) return false;
+	if (lagv > 1024) return false;
+	const size_t lag = (size_t)lagv;
+	const size_t gapLen = r > 1 ? r - 1 : 0;
+	if (lag > 0 && (gapLen == 0 || K < 2 || lag > gapLen)) return false;
+	if (gapLen > 0 && K == 1 && lag != 0) return false;
+	const bool needArith = (countMode == 0 || countMode == 1 || countMode == 4) || (gapLen > 0 && K > 1);
+	std::vector<uint32_t> gapSyms(gapLen, 0);
+	if (!needArith) {
+		if (p != end) return false;
+	} else {
+		ArithCoder ac;
+		ac.decInit(p, end);
+		if (countMode == 0) {
+			Tree16 ct;
+			ct.init((uint32_t)cntPal.size(), (uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (size_t k = 0; k < r; ++k) {
+				uint32_t id = 0;
+				if (!ct.get(ac, prev, id) || id >= cntPal.size()) return false;
+				counts[k] = cntPal[id];
+				prev = id;
+			}
+		} else if (countMode == 1) {
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, 32);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = c;
+			}
+		} else if (countMode == 4) {
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, 63);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = c;
+			}
+		}
+		if (gapLen > 0 && K > 1) {
+			const uint32_t Ku = (uint32_t)K;
+			if (lag == 0) {
+				Tree16 gt;
+				gt.init(Ku, Ku);
+				uint32_t prevSym = 0;
+				for (size_t i = 0; i < gapLen; ++i) {
+					uint32_t sym = 0;
+					if (!gt.get(ac, prevSym, sym) || sym >= Ku) return false;
+					gapSyms[i] = sym;
+					prevSym = sym;
+				}
+			} else {
+				Tree16 initTree;
+				initTree.init(Ku, Ku);
+				uint32_t prevSym = 0;
+				for (size_t i = 0; i < lag; ++i) {
+					uint32_t sym = 0;
+					if (!initTree.get(ac, prevSym, sym) || sym >= Ku) return false;
+					gapSyms[i] = sym;
+					prevSym = sym;
+				}
+				Tree16 deltaTree;
+				deltaTree.init(Ku, 2 * Ku - 1);
+				std::vector<uint16_t> flagP((size_t)Ku * 4u, 32768u);
+				uint32_t fctx = 0;
+				const uint32_t dAlpha = 2 * Ku - 1;
+				for (size_t i = lag; i < gapLen; ++i) {
+					const uint32_t pred = gapSyms[i - lag];
+					uint16_t& fp = flagP[(size_t)pred * 4u + fctx];
+					const uint32_t mis = ac.decBit16(fp);
+					fctx = ((fctx << 1) | (mis ? 1u : 0u)) & 3u;
+					uint32_t sym = pred;
+					if (mis) {
+						uint32_t ds = 0;
+						if (!deltaTree.get(ac, pred, ds) || ds == 0 || ds >= dAlpha) return false;
+						const int32_t d = (ds & 1u) ? (int32_t)((ds + 1u) / 2u) : -(int32_t)(ds / 2u);
+						const int64_t sv = (int64_t)pred + d;
+						if (sv < 0 || sv >= (int64_t)Ku) return false;
+						sym = (uint32_t)sv;
+					}
+					gapSyms[i] = sym;
+				}
+			}
+		}
+		if (ac.bad()) return false;
+	}
+	uint64_t total = 0;
+	for (uint64_t c : counts) {
+		if (c == 0) return false;
+		total += c;
+		if (total > n) return false;
+	}
+	if (total != n) return false;
+	size_t ni = 0;
+	int64_t tick = firstTick;
+	for (size_t k = 0; k < r; ++k) {
+		if (counts[k] > n - ni) return false;
+		const double rowPos = posOfTick(tick);
+		for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos);
+		if (k + 1 < r) {
+			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			if (tick > INT64_MAX - (int64_t)g) return false;
+			tick += (int64_t)g;
+		}
+	}
+	return ni == n;
+}
+
+
+
+
+
+
+
+
+static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPlan& plan,
+							  std::vector<uint8_t>& out, bool& anyEscape) {
+	out.clear();
+	E = 0;
+	plan = PosPlan();
+	anyEscape = false;
+			if (n >= 256) {
+			std::vector<uint8_t> bwt;
+			if (encodePosTickBwt(notes, n, basePos, 256, bwt) && bwt.size() <= n * 8u) {
+			out = std::move(bwt);
+			plan.rowForm = true;
+			plan.tickForm = true;
+			return true;
+		}
+	}
+	chooseScale(notes, n, basePos, E, anyEscape, plan);
+	out.clear();
+	if (n == 0) return true;
+
+	std::vector<size_t> rowStart;
+	std::vector<uint64_t> rowCnt;
+	rowStart.reserve(n);
+	rowCnt.reserve(n);
+	for (size_t i = 0; i < n;) {
+		size_t j = i + 1;
+		while (j < n && bitsOf(notes[j].pos) == bitsOf(notes[i].pos)) ++j;
+		rowStart.push_back(i);
+		rowCnt.push_back((uint64_t)(j - i));
+		i = j;
+	}
+	const size_t r = rowStart.size();
+	std::vector<uint64_t> rowQ(r);
+	for (size_t k = 0; k < r; ++k) rowQ[k] = plan.q[rowStart[k]];
+
+	anyEscape = false;
+	for (size_t k = 0; k < r; ++k)
+		if (basePos + posOfK(plan.k[rowStart[k]], E) != notes[rowStart[k]].pos)
+			anyEscape = true;
+
+
+	std::vector<uint64_t> gaps;
+	gaps.reserve(r > 1 ? r - 1 : 0);
+	for (size_t k = 1; k < r; ++k) {
+		const uint64_t g = rowQ[k] >= rowQ[k - 1] ? rowQ[k] - rowQ[k - 1] : 0;
+		gaps.push_back(g);
+	}
+	std::unordered_map<uint64_t, uint32_t> gfreq;
+	for (uint64_t g : gaps) ++gfreq[g];
+	std::vector<std::pair<uint64_t, uint32_t>> gv;
+	gv.reserve(gfreq.size());
+	for (const auto& kv : gfreq) gv.emplace_back(kv.first, kv.second);
+	std::sort(gv.begin(), gv.end(), [](const auto& a, const auto& b) {
+		if (a.second != b.second) return a.second > b.second;
+		return a.first < b.first;
+	});
+	const size_t K = std::min<size_t>(gv.size(), 64);
+	std::vector<uint64_t> gapPal;
+	gapPal.reserve(K);
+	std::unordered_map<uint64_t, uint32_t> gapId;
+	gapId.reserve(K * 2 + 1);
+	for (size_t i = 0; i < K; ++i) {
+		gapPal.push_back(gv[i].first);
+		gapId.emplace(gv[i].first, (uint32_t)i);
+	}
+
+	std::vector<uint64_t> cntPal(rowCnt.begin(), rowCnt.end());
+	std::sort(cntPal.begin(), cntPal.end());
+	cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
+	const bool countPal = cntPal.size() <= 64;
+
+	putVar(out, rowQ[0]);
+	putVar(out, plan.gridG);
+	putVar(out, plan.gridR);
+	putVar(out, (uint64_t)r);
+	bool all32 = true;
+	if (!countPal) for (uint64_t c : cntPal) if (c > 0xFFFFFFFFull) { all32 = false; break; }
+	out.push_back(countPal ? 0u : (all32 ? 1u : 2u));
+	if (countPal) {
+		putVar(out, cntPal.size());
+		for (uint64_t c : cntPal) putVar(out, c);
+	}
+	putVar(out, gapPal.size());
+	for (uint64_t g : gapPal) putVar(out, g);
+
+	std::vector<uint8_t> stream;
+	ArithCoder ac;
+	ac.encInit(stream);
+	if (countPal) {
+		Order1Tree tree;
+		tree.init((uint32_t)cntPal.size());
+		uint32_t prev = 0;
+		for (size_t k = 0; k < r; ++k) {
+			const uint32_t id = (uint32_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[k]) - cntPal.begin());
+			if (tree.bits) tree.put(ac, prev, id);
+			else prev = id;
+		}
+	} else {
+		for (size_t k = 0; k < r; ++k) arithRawPut(ac, rowCnt[k], all32 ? 32 : 63);
+	}
+
+	if (r > 1) {
+		const uint32_t alphabet = (uint32_t)gapPal.size() + 1u;
+		const bool order2 = alphabet <= 16u;
+		const uint32_t ctxCount = order2 ? alphabet * alphabet : alphabet;
+		ContextTree gapTree;
+		gapTree.init(ctxCount, alphabet);
+		uint32_t prev1 = 0, prev2 = 0;
+		for (uint64_t g : gaps) {
+			const auto it = gapId.find(g);
+			const uint32_t sym = (it != gapId.end()) ? it->second : (uint32_t)gapPal.size();
+			const uint32_t context = order2 ? (prev2 * alphabet + prev1) : prev1;
+			gapTree.put(ac, context, sym);
+			if (sym == gapPal.size()) arithRawPut(ac, g, 64);
+			prev2 = prev1;
+			prev1 = sym;
+		}
+	}
+
+	if (anyEscape) {
+		uint16_t escP = 1024;
+		for (size_t k = 0; k < r; ++k) {
+			const bool esc = basePos + posOfK(plan.k[rowStart[k]], E) != notes[rowStart[k]].pos;
+			ac.bit(escP, esc ? 1u : 0u);
+			if (esc) arithRawPut(ac, bitsOf(notes[rowStart[k]].pos), 64);
+		}
+	}
+	ac.encFlush();
+	out.insert(out.end(), stream.begin(), stream.end());
+
+	std::vector<uint8_t> compact;
+	encodePosCompact(notes, n, E, plan, anyEscape, compact);
+	plan.rowForm = true;
+	plan.tickForm = false;
+	if (compact.size() < out.size()) {
+		out = std::move(compact);
+		plan.rowForm = false;
+	}
+	std::vector<uint8_t> tick;
+	const bool tickOk = encodePosTick(notes, n, tick);
+	const size_t rawBytes = n * 8u;
+	if (tickOk && tick.size() < out.size() && tick.size() <= rawBytes) {
+		out = std::move(tick);
+		plan.rowForm = true;
+		plan.tickForm = true;
+		anyEscape = false;
+		return true;
+	}
+	if (out.size() <= rawBytes) return true;
+	plan.rowForm = false;
+	plan.tickForm = false;
+	BitWriter rw;
+	for (size_t i = 0; i < n; ++i) rw.put64(bitsOf(notes[i].pos));
+	rw.flush();
+	out = std::move(rw.out);
+	return false;
+}
+
+template <class Target>
+static bool decodePosIntoTarget(const uint8_t* data, size_t bytes, size_t n, int E,
+						  uint16_t flags, double basePos, Target& out) {
+	if (n == 0) return true;
+	if ((flags & kFlagPosTick) && ((flags & kFlagPosRaw) || !(flags & kFlagPosRow))) return false;
+	if (flags & kFlagPosRaw) {
+		if (bytes != n * 8u) return false;
+		BitReader r(data, bytes);
+		for (size_t i = 0; i < n; ++i) out.setPos(i, doubleOf(r.get64()));
+		if (!r.ok || !r.done()) return false;
+	} else if (flags & kFlagPosTick) {
+		if (!decodePosTickIntoTarget(data, bytes, n, basePos, out)) return false;
+	} else if (!(flags & kFlagPosRow)) {
+		if (!data || bytes == 0) return false;
+		if (!decodePosCompactIntoTarget(data, bytes, n, E, flags, basePos, out)) return false;
+	} else {
+		if (E < 0 || E > 62 || !data || bytes < 2) return false;
+		const uint8_t* p = data;
+		const uint8_t* const end = data + bytes;
+		uint64_t q0 = 0, G = 0, R = 0, rv = 0;
+		if (!getVar(p, end, q0) || !getVar(p, end, G) || !getVar(p, end, R)
+			|| !getVar(p, end, rv) || G == 0) return false;
+		if (rv == 0 || rv > (uint64_t)n) return false;
+		const size_t r = (size_t)rv;
+		if (p >= end) return false;
+		const uint8_t countMode = *p++;
+		if (countMode > 2) return false;
+		std::vector<uint64_t> cntPal;
+		if (countMode == 0) {
+			uint64_t pc = 0;
+			if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
+			cntPal.resize((size_t)pc);
+			for (size_t i = 0; i < (size_t)pc; ++i) {
+				uint64_t c = 0;
+				if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
+				cntPal[i] = c;
+			}
+		}
+		uint64_t kc = 0;
+		if (!getVar(p, end, kc) || kc > 64) return false;
+		std::vector<uint64_t> gapPal((size_t)kc);
+		for (size_t i = 0; i < (size_t)kc; ++i)
+			if (!getVar(p, end, gapPal[i])) return false;
+
+		ArithCoder ac;
+		ac.decInit(p, end);
+		std::vector<uint64_t> counts(r);
+		if (countMode == 0) {
+			Order1Tree ct;
+			ct.init((uint32_t)cntPal.size());
+			uint32_t prev = 0;
+			for (size_t k = 0; k < r; ++k) {
+				uint32_t id = 0;
+				if (ct.bits && !ct.get(ac, prev, id)) return false;
+				if (id >= cntPal.size()) return false;
+				counts[k] = cntPal[id];
+			}
+		} else {
+			const int countBits = countMode == 1 ? 32 : (countMode == 2 ? 63 : 0);
+			if (countBits == 0) return false;
+			for (size_t k = 0; k < r; ++k) {
+				const uint64_t c = arithRawGet(ac, countBits);
+				if (c == 0 || c > (uint64_t)n) return false;
+				counts[k] = c;
+			}
+		}
+		uint64_t totalRows = 0;
+		for (uint64_t c : counts) {
+			if (c == 0) return false;
+			totalRows += c;
+			if (totalRows > n) return false;
+		}
+		if (totalRows != n) return false;
+
+		std::vector<uint64_t> rowQ(r);
+		rowQ[0] = q0;
+		if (r > 1) {
+			if (gapPal.empty()) return false;
+			const uint32_t alphabet = (uint32_t)gapPal.size() + 1u;
+			const bool order2 = alphabet <= 16u;
+			const uint32_t ctxCount = order2 ? alphabet * alphabet : alphabet;
+			ContextTree gapTree;
+			gapTree.init(ctxCount, alphabet);
+			uint32_t prev1 = 0, prev2 = 0;
+			uint64_t q = q0;
+			for (size_t i = 1; i < r; ++i) {
+				const uint32_t context = order2 ? (prev2 * alphabet + prev1) : prev1;
+				uint32_t sym = 0;
+				if (!gapTree.get(ac, context, sym)) return false;
+				if (sym > gapPal.size()) return false;
+				const uint64_t g = (sym < gapPal.size()) ? gapPal[sym] : arithRawGet(ac, 64);
+				if (q > UINT64_MAX - g) return false;
+				q += g;
+				rowQ[i] = q;
+				prev2 = prev1;
+				prev1 = sym;
+			}
+		}
+		if (ac.bad()) return false;
+		std::vector<double> rowPos(r);
+		for (size_t k = 0; k < r; ++k) {
+			if (rowQ[k] > (UINT64_MAX - R) / G) return false;
+			const uint64_t uk = rowQ[k] * G + R;
+			if (uk > (uint64_t)INT64_MAX) return false;
+			rowPos[k] = basePos + posOfK((int64_t)uk, E);
+		}
+		if (flags & kFlagPosEscapes) {
+			uint16_t escP = 1024;
+			for (size_t k = 0; k < r; ++k) {
+				if (ac.decBit(escP)) rowPos[k] = doubleOf(arithRawGet(ac, 64));
+			}
+		}
+		if (ac.bad()) return false;
+		size_t ni = 0;
+		for (size_t k = 0; k < r; ++k) {
+			if (counts[k] > (uint64_t)(n - ni)) return false;
+			for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos[k]);
+		}
+		if (ni != n) return false;
+	}
+	if (!(flags & kFlagPosTick)) {
+		for (size_t i = 0; i < n; ++i)
+			if (!std::isfinite(out.getPos(i))) return false;
+		for (size_t i = 1; i < n; ++i)
+			if (out.getPos(i) < out.getPos(i - 1)) return false;
+	}
+	return true;
+}
+
+static inline bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, int E,
+						  uint16_t flags, double basePos, Note* out) {
+	if (!out) return false;
+	FlatNoteTarget target{ out };
+	return decodePosIntoTarget(data, bytes, n, E, flags, basePos, target);
+}
+
+
+
+
+
+
+
+
+
+static void buildDurDict(const std::unordered_map<uint64_t, uint32_t>& freq,
+						 std::vector<uint64_t>& dict) {
+	std::vector<std::pair<uint32_t, uint64_t>> v;
+	v.reserve(freq.size());
+	for (const auto& kv : freq) {
+		if (!(doubleOf(kv.first) > 0.0)) continue;
+		v.emplace_back(kv.second, kv.first);
+	}
+	auto less = [](const auto& a, const auto& b) {
+		if (a.first != b.first) return a.first > b.first;
+		return a.second < b.second;
+	};
+	const size_t keep = std::min<size_t>(v.size(), 63u);
+	if (keep < v.size()) std::partial_sort(v.begin(), v.begin() + (ptrdiff_t)keep, v.end(), less);
+	else std::sort(v.begin(), v.end(), less);
+	dict.clear();
+	dict.reserve(keep);
+	for (size_t i = 0; i < keep; ++i) dict.push_back(v[i].second);
+}
+
+static inline bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
+							size_t offset, size_t stride, int shift, uint32_t mask,
+							int expectedFb);
+template <int Field, class Target>
+static bool decodePlaneIntoTarget(const uint8_t* data, size_t bytes, size_t n,
+								 Target& out, int expectedFb);
+static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out);
+
+
+
+
+
+static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+
+
+	int needE = 0;
+	for (size_t i = 0; i < n; ++i) {
+		const double d = notes[i].dur;
+		if (d == 0.0) continue;
+		int e = 0;
+		const double frac = std::frexp(d, &e);
+		uint64_t mant = (uint64_t)std::llround(std::ldexp(frac, 53));
+		if (mant == 0) return false;
+		int tz = 0;
+		while ((mant & 1u) == 0) { mant >>= 1; ++tz; }
+		const int shift = e - 53 + tz;
+		const int req = shift < 0 ? -shift : 0;
+		if (req > needE) needE = req;
+		if (needE > 62) return false;
+	}
+	int bestE = -1;
+	uint32_t G = 0;
+	for (int E = needE; E <= 62; ++E) {
+		const double scale = std::ldexp(1.0, E);
+		bool ok = true;
+		uint32_t g = 0;
+		for (size_t i = 0; i < n; ++i) {
+			const double d = notes[i].dur;
+			if (d == 0.0) continue;
+			const double scaled = d * scale;
+			if (!(scaled > 0.0) || scaled > 4294967295.0 || !std::isfinite(scaled)) { ok = false; break; }
+			const int64_t k = std::llround(scaled);
+			if (k <= 0 || k > (int64_t)UINT32_MAX || posOfK(k, E) != d) { ok = false; break; }
+			uint32_t x = (uint32_t)k;
+			while (x) { const uint32_t t = g % x; g = x; x = t; }
+		}
+		if (ok) { bestE = E; G = g; break; }
+	}
+	if (bestE < 0 || G == 0) return false;
+	const double scale = std::ldexp(1.0, bestE);
+	std::vector<uint32_t> q(n);
+	for (size_t i = 0; i < n; ++i) {
+		const double d = notes[i].dur;
+		q[i] = d == 0.0 ? 0u : (uint32_t)std::llround(d * scale) / G;
+	}
+	std::vector<uint8_t> plane;
+	encodePlane(q.data(), n, 0, plane);
+	out.clear();
+	out.push_back((uint8_t)(0x80u | (uint32_t)bestE));
+	putVar(out, G);
+	out.insert(out.end(), plane.begin(), plane.end());
+	return true;
+}
+
+static bool tryEncodeDurRle(const Note* notes, size_t n,
+							const std::unordered_map<uint64_t, uint32_t>& freq,
+							std::vector<uint8_t>& out) {
+	if (n == 0 || freq.size() > 63) return false;
+	std::vector<std::pair<uint32_t, uint64_t>> vals;
+	vals.reserve(freq.size());
+	for (const auto& kv : freq) vals.emplace_back(kv.second, kv.first);
+	std::sort(vals.begin(), vals.end(), [](const auto& a, const auto& b) {
+		if (a.first != b.first) return a.first > b.first;
+		return a.second < b.second;
+	});
+	std::vector<uint64_t> dict;
+	dict.reserve(vals.size());
+	for (const auto& kv : vals) dict.push_back(kv.second);
+	std::vector<std::pair<uint64_t, uint8_t>> lookup;
+	lookup.reserve(dict.size());
+	for (size_t i = 0; i < dict.size(); ++i) lookup.emplace_back(dict[i], (uint8_t)i);
+	std::sort(lookup.begin(), lookup.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	std::vector<uint8_t> ids(n);
+	uint64_t lastBits = 0;
+	uint8_t lastId = 0;
+	bool haveLast = false;
+	for (size_t i = 0; i < n; ++i) {
+		const uint64_t b = bitsOf(notes[i].dur);
+		if (!haveLast || b != lastBits) {
+			auto it = std::lower_bound(lookup.begin(), lookup.end(), b,
+				[](const std::pair<uint64_t, uint8_t>& e, uint64_t v) { return e.first < v; });
+			if (it == lookup.end() || it->first != b) return false;
+			lastBits = b;
+			lastId = it->second;
+			haveLast = true;
+		}
+		ids[i] = lastId;
+	}
+	out.clear();
+	out.push_back(0x60u);
+	out.push_back((uint8_t)dict.size());
+	for (uint64_t b : dict)
+		for (int k = 0; k < 8; ++k) out.push_back((uint8_t)(b >> (8 * k)));
+	size_t runs = 1;
+	for (size_t i = 1; i < n; ++i) if (ids[i] != ids[i - 1]) ++runs;
+	putVar(out, (uint64_t)runs);
+	for (size_t i = 0; i < n; ) {
+		size_t j = i + 1;
+		while (j < n && ids[j] == ids[i]) ++j;
+		putVar(out, (uint64_t)(j - i));
+		out.push_back(ids[i]);
+		i = j;
+	}
+	return true;
+}
+
+static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bool& raw, uint64_t& constBits,
+		const uint64_t* globalDur, size_t globalDurCount) {
+	constBits = n ? bitsOf(notes[0].dur) : 0;
+	bool allSame = true;
+	for (size_t i = 1; i < n; ++i)
+		if (bitsOf(notes[i].dur) != constBits) { allSame = false; break; }
+	if (allSame && n) { out.clear(); raw = false; return; }
+
+	std::unordered_map<uint64_t, uint32_t> freq;
+	freq.reserve(64);
+	for (size_t i = 0; i < n; ++i) ++freq[bitsOf(notes[i].dur)];
+	std::vector<uint8_t> dyadic;
+	const bool haveDyadic = tryEncodeDurDyadic(notes, n, dyadic);
+	std::vector<uint8_t> rle;
+	const bool haveRle = tryEncodeDurRle(notes, n, freq, rle);
+	std::vector<uint8_t> globalStream;
+	bool haveGlobal = false;
+	if (globalDur && globalDurCount > 0 && globalDurCount <= kMaxNoteCount) {
+		const uint64_t gcount = (uint64_t)globalDurCount;
+		int gidBits = 0;
+		while (gidBits < 63 && ((uint64_t)1u << gidBits) < gcount) ++gidBits;
+		BitWriter gw;
+		gw.put(0x40u, 8);
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			const uint64_t b = bitsOf(notes[i].dur);
+			if (b == prev) { gw.put(1, 1); continue; }
+			gw.put(0, 1);
+			if (notes[i].dur <= 0.0) {
+				gw.put(1, 1);
+			} else {
+				gw.put(0, 1);
+				const uint64_t* it = std::lower_bound(globalDur, globalDur + globalDurCount, b);
+				if (it != globalDur + globalDurCount && *it == b) {
+					gw.put(1, 1);
+					gw.putWide((uint64_t)(it - globalDur), gidBits);
+				} else {
+					gw.put(0, 1);
+					gw.put64(b);
+				}
+			}
+			prev = b;
+		}
+		gw.flush();
+		globalStream = std::move(gw.out);
+		haveGlobal = true;
+	}
+	std::vector<uint64_t> dict;
+	buildDurDict(freq, dict);
+	std::vector<std::pair<uint64_t, uint8_t>> lookup;
+	lookup.reserve(dict.size());
+	for (size_t i = 0; i < dict.size(); ++i) lookup.emplace_back(dict[i], (uint8_t)i);
+	std::sort(lookup.begin(), lookup.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	BitWriter w;
+	w.put((uint32_t)dict.size(), 8);
+	for (uint64_t d : dict) w.put64(d);
+	const int idBits = ceilLog2((uint32_t)dict.size());
+	uint64_t prev = bitsOf(0.0);
+	for (size_t i = 0; i < n; ++i) {
+		const uint64_t b = bitsOf(notes[i].dur);
+		if (b == prev) {
+			w.put(1, 1);
+			continue;
+		}
+		w.put(0, 1);
+		if (notes[i].dur <= 0.0) {
+			w.put(1, 1);
+		} else {
+			w.put(0, 1);
+			auto it = std::lower_bound(lookup.begin(), lookup.end(), b,
+				[](const std::pair<uint64_t, uint8_t>& e, uint64_t v) { return e.first < v; });
+			if (it != lookup.end() && it->first == b) {
+				w.put(1, 1);
+				w.put((uint32_t)it->second, idBits);
+			} else {
+				w.put(0, 1);
+				w.put64(b);
+			}
+		}
+		prev = b;
+	}
+	w.flush();
+
+	std::vector<uint8_t> best;
+	if (haveDyadic) best = std::move(dyadic);
+	if (haveRle && (best.empty() || rle.size() < best.size())) best = std::move(rle);
+	if (best.empty() || w.out.size() < best.size()) best = std::move(w.out);
+	if (haveGlobal && (best.empty() || globalStream.size() < best.size())) best = std::move(globalStream);
+	if (!best.empty() && best.size() < n * 8) {
+		out = std::move(best);
+		raw = false;
+		return;
+	}
+	BitWriter r;
+	for (size_t i = 0; i < n; ++i) r.put64(bitsOf(notes[i].dur));
+	r.flush();
+	out = std::move(r.out);
+	raw = true;
+}
+
+template <class Target>
+static bool decodeDurIntoTarget(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
+						  bool isConst, bool raw, const uint64_t* globalDur, size_t globalDurCount,
+						  Target& out) {
+	if (isConst) {
+		const double d = doubleOf(constBits);
+		if (!std::isfinite(d) || d < 0.0) return false;
+		out.fillConstDur(n, d);
+		return true;
+	}
+	if (!raw && data && bytes > 0 && data[0] == 0x40u) {
+		if (!globalDur || globalDurCount == 0 || globalDurCount > kMaxNoteCount) return false;
+		BitReader r(data, bytes);
+		if (r.get(8) != 0x40u) return false;
+		const uint64_t gcount = (uint64_t)globalDurCount;
+		int idBits = 0;
+		while (idBits < 63 && ((uint64_t)1u << idBits) < gcount) ++idBits;
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t b;
+			if (r.get(1)) b = prev;
+			else if (r.get(1)) b = bitsOf(0.0);
+			else if (r.get(1)) {
+				const uint64_t id = r.getWide(idBits);
+				if (!r.ok || id >= gcount) return false;
+				b = globalDur[(size_t)id];
+			} else b = r.get64();
+			const double d = doubleOf(b);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out.setDur(i, d);
+			prev = b;
+		}
+		return r.ok && r.done();
+	}
+	if (!raw && data && bytes > 0 && data[0] == 0x60u) {
+		if (bytes < 2) return false;
+		const uint8_t dc = data[1];
+		if (dc == 0 || dc > 63) return false;
+		const uint8_t* p = data + 2;
+		const uint8_t* const end = data + bytes;
+		if ((size_t)(end - p) < (size_t)dc * 8u) return false;
+		uint64_t dict[63];
+		for (uint32_t i = 0; i < dc; ++i) {
+			uint64_t b = 0;
+			for (int k = 0; k < 8; ++k) b |= (uint64_t)(*p++) << (8 * k);
+			dict[i] = b;
+		}
+		uint64_t runCount = 0;
+		if (!getVar(p, end, runCount) || runCount == 0 || runCount > n) return false;
+		size_t at = 0;
+		for (uint64_t ri = 0; ri < runCount; ++ri) {
+			uint64_t len = 0;
+			if (!getVar(p, end, len) || len == 0 || len > (uint64_t)(n - at) || p >= end) return false;
+			const uint8_t id = *p++;
+			if (id >= dc) return false;
+			const double d = doubleOf(dict[id]);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			for (uint64_t k = 0; k < len; ++k) out.setDur(at + (size_t)k, d);
+			at += (size_t)len;
+		}
+		return at == n && p == end;
+	}
+	if (!raw && data && bytes > 0 && (data[0] & 0x80u)) {
+		const int E = (int)(data[0] & 0x7Fu);
+		if (E > 62) return false;
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		uint64_t G64 = 0;
+		if (!getVar(p, end, G64) || G64 == 0 || G64 > 0xFFFFFFFFull) return false;
+		const uint32_t G = (uint32_t)G64;
+		const size_t planeBytes = (size_t)(end - p);
+		if (planeBytes == 0) return false;
+		struct DyadicDurTarget {
+			Target* out = nullptr;
+			uint32_t G = 0;
+			int E = 0;
+			bool ok = true;
+			void setIdx(size_t i, uint32_t v) {
+				if (!ok) return;
+				if ((uint64_t)v > (uint64_t)INT64_MAX / G) { ok = false; return; }
+				const uint64_t k = (uint64_t)v * G;
+				const double d = posOfK((int64_t)k, E);
+				if (!std::isfinite(d) || d < 0.0) { ok = false; return; }
+				out->setDur(i, d);
+			}
+		};
+		DyadicDurTarget dyadic{ &out, G, E, true };
+		if (!decodePlaneIntoTarget<0>(p, planeBytes, n, dyadic, 4) || !dyadic.ok) return false;
+		return true;
+	}
+	BitReader r(data, bytes);
+	if (raw) {
+		for (size_t i = 0; i < n; ++i) {
+			const double d = doubleOf(r.get64());
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out.setDur(i, d);
+		}
+	} else {
+		const uint32_t dictCount = r.get(8);
+		if (dictCount > 63) return false;
+		uint64_t dict[63];
+		for (uint32_t i = 0; i < dictCount; ++i) dict[i] = r.get64();
+		const int idBits = ceilLog2(dictCount);
+		uint64_t prev = bitsOf(0.0);
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t b;
+			if (r.get(1)) b = prev;
+			else if (r.get(1)) b = bitsOf(0.0);
+			else if (r.get(1)) {
+				const uint32_t id = r.get(idBits);
+				if (id >= dictCount) return false;
+				b = dict[id];
+			} else b = r.get64();
+			const double d = doubleOf(b);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			out.setDur(i, d);
+			prev = b;
+		}
+	}
+	return r.ok && r.done();
+}
+
+static inline bool decodeDurInto(const uint8_t* data, size_t bytes, size_t n, uint64_t constBits,
+						  bool isConst, bool raw, const uint64_t* globalDur, size_t globalDurCount,
+						  Note* out) {
+	if (!out) return false;
+	FlatNoteTarget target{ out };
+	return decodeDurIntoTarget(data, bytes, n, constBits, isConst, raw, globalDur, globalDurCount, target);
+}
+
+
+
+
+
+
+
+
+
+static inline int fieldBytes(int field) {
+	return field == 2 ? 1 : (field == 1 ? 3 : 4);
+}
+static inline int ceilLog2(uint32_t v) {
+	int b = 0;
+	while ((1ull << b) < (uint64_t)v) ++b;
+	return b;
+}
+static inline int bitsFor(uint32_t v) {
+	int b = 0;
+	while (v) { ++b; v >>= 1; }
+	return b ? b : 1;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+static constexpr uint8_t kPlaneLzpMode = 0x10u;
+
+static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
+	uint32_t maxV = 0;
+	for (size_t i = 0; i < n; ++i) if (v[i] > maxV) maxV = v[i];
+	std::vector<uint32_t> distinct;
+	if (maxV <= 255u) {
+		bool seen[256] = {};
+		for (size_t i = 0; i < n; ++i) seen[v[i]] = true;
+		distinct.reserve((size_t)maxV + 1u);
+		for (uint32_t x = 0; x <= maxV; ++x) if (seen[x]) distinct.push_back(x);
+	} else {
+		distinct.assign(v, v + n);
+		std::sort(distinct.begin(), distinct.end());
+		distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+	}
+	const int rawBits = bitsFor(maxV);
+	const int fb = fieldBytes(field);
+
+	auto bitSize = [&](int bits) { return (size_t)((n * (uint64_t)bits + 7) / 8); };
+	const size_t paletteBytes = 1 + distinct.size() * 4 + bitSize(ceilLog2((uint32_t)distinct.size()));
+	const size_t fixedBytes = 1 + bitSize(rawBits);
+	const size_t rawBytes = 1 + n * (size_t)fb;
+
+	const bool paletted = distinct.size() > 1 && distinct.size() <= 64;
+	std::vector<uint8_t> ids;
+	if (paletted) {
+		ids.resize(n);
+		if (maxV <= 255u) {
+			uint8_t lut[256];
+			for (uint32_t x = 0; x <= maxV; ++x) lut[x] = 0xFFu;
+			for (size_t i = 0; i < distinct.size(); ++i) lut[distinct[i]] = (uint8_t)i;
+			for (size_t i = 0; i < n; ++i) ids[i] = lut[v[i]];
+		} else {
+			for (size_t i = 0; i < n; ++i)
+				ids[i] = (uint8_t)(std::lower_bound(distinct.begin(), distinct.end(), v[i]) - distinct.begin());
+		}
+	}
+
+
+
+	std::vector<uint8_t> lzpOut;
+	bool haveLzp = false;
+	if (paletted && n >= 2) {
+		const uint32_t K = (uint32_t)distinct.size();
+		const size_t lag = findBestLag(ids, K, 64, 2);
+		if (lag > 0) {
+			bool implicit = true;
+			for (size_t i = 0; i < distinct.size(); ++i)
+				if (distinct[i] != (uint32_t)i) { implicit = false; break; }
+			const uint8_t palMode = implicit ? 0u : 1u;
+			uint64_t mis = 0;
+			for (size_t i = lag; i < n; ++i) mis += (ids[i] != ids[i - lag]);
+			lzpOut.push_back(kPlaneLzpMode);
+			lzpOut.push_back((uint8_t)((palMode << 6) | (K - 1u)));
+			if (!implicit) {
+				putVar(lzpOut, distinct[0]);
+				for (size_t i = 1; i < distinct.size(); ++i)
+					putVar(lzpOut, distinct[i] - distinct[i - 1]);
+			}
+			putVar(lzpOut, (uint64_t)lag);
+			putVar(lzpOut, mis);
+			const int pbits = ceilLog2(K);
+			BitWriter w;
+			for (size_t i = 0; i < lag; ++i) w.put(ids[i], pbits);
+			size_t run = 0;
+			for (size_t i = lag; i < n; ++i) {
+				if (ids[i] == ids[i - lag]) ++run;
+				else {
+					w.putU(run);
+					w.put(ids[i], pbits);
+					run = 0;
+				}
+			}
+			w.flush();
+			lzpOut.insert(lzpOut.end(), w.out.begin(), w.out.end());
+			haveLzp = true;
+		}
+	}
+
+	uint8_t mode;
+	size_t bestBytes = rawBytes;
+	if (paletted && paletteBytes <= fixedBytes && paletteBytes <= rawBytes) {
+		mode = 0; bestBytes = paletteBytes;
+	}
+	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
+	else mode = 2;
+
+
+
+	if (haveLzp && lzpOut.size() <= bestBytes && lzpOut.size() <= 512u) {
+		out = std::move(lzpOut);
+		return;
+	}
+
+
+
+	std::vector<uint8_t> rangeOut;
+	if (paletted) {
+		rangeOut.push_back(0x60u);
+		putVar(rangeOut, distinct.size());
+		for (uint32_t d : distinct) putVar(rangeOut, d);
+		std::vector<uint8_t> stream;
+		ArithCoder ac;
+		ac.encInit(stream);
+		Order1Tree tree;
+		tree.init((uint32_t)distinct.size());
+		uint32_t prev = 0;
+		for (size_t i = 0; i < n; ++i) {
+			tree.put(ac, prev, ids[i]);
+			prev = ids[i];
+		}
+		ac.encFlush();
+		rangeOut.insert(rangeOut.end(), stream.begin(), stream.end());
+	}
+	if (haveLzp && lzpOut.size() <= bestBytes
+			&& (rangeOut.empty() || lzpOut.size() <= rangeOut.size())) {
+		out = std::move(lzpOut);
+		return;
+	}
+	if (!rangeOut.empty() && rangeOut.size() <= bestBytes) {
+		out = std::move(rangeOut);
+		return;
+	}
+
+	BitWriter w;
+	if (mode == 0) {
+		w.put((uint32_t)(0x80u | (distinct.size() - 1)), 8);
+		for (uint32_t d : distinct) w.put(d, 32);
+		const int bits = ceilLog2((uint32_t)distinct.size());
+		for (size_t i = 0; i < n; ++i) w.put(ids[i], bits);
+	} else if (mode == 1) {
+		w.put((uint32_t)(0x40u | (rawBits - 1)), 8);
+		for (size_t i = 0; i < n; ++i) w.put(v[i], rawBits);
+	} else {
+		w.put(0x20u, 8);
+		for (size_t i = 0; i < n; ++i)
+			for (int b = 0; b < fb; ++b) w.put((v[i] >> (8 * b)) & 0xFFu, 8);
+	}
+	w.flush();
+	out = std::move(w.out);
+}
+
+template <class Setter>
+static bool decodePlaneSink(const uint8_t* data, size_t bytes, size_t n, Setter& set, int expectedFb) {
+	uint32_t pal[64];
+	if (data && bytes >= 2 && data[0] == kPlaneLzpMode) {
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		if (p >= end) return false;
+		const uint8_t meta = *p++;
+		const uint32_t palMode = (uint32_t)(meta >> 6);
+		const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+		if (count < 2 || count > 64 || palMode > 1) return false;
+		if (palMode == 0) {
+			for (uint32_t i = 0; i < count; ++i) pal[i] = i;
+		} else {
+			uint64_t v = 0;
+			if (!getVar(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[0] = (uint32_t)v;
+			for (uint32_t i = 1; i < count; ++i) {
+				uint64_t d = 0;
+				if (!getVar(p, end, d) || d == 0 || (uint64_t)pal[i - 1] + d > 0xFFFFFFFFull) return false;
+				pal[i] = (uint32_t)((uint64_t)pal[i - 1] + d);
+			}
+		}
+		uint64_t lagv = 0, misv = 0;
+		if (!getVar(p, end, lagv) || !getVar(p, end, misv)) return false;
+		if (lagv < 1 || lagv > 64 || lagv > (uint64_t)n) return false;
+		if (misv > (uint64_t)n - lagv) return false;
+		const size_t lag = (size_t)lagv;
+		const size_t misCount = (size_t)misv;
+		const int pbits = ceilLog2(count);
+		BitReader r(p, (size_t)(end - p));
+		uint32_t window[64] = {};
+		for (size_t i = 0; i < lag; ++i) {
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count || !set(i, pal[id])) return false;
+			window[i] = id;
+		}
+		size_t pos = lag;
+		size_t wi = 0;
+		for (size_t e = 0; e < misCount; ++e) {
+			const uint64_t run = r.getU();
+			if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+			for (uint64_t k = 0; k < run; ++k) {
+				const uint32_t pred = window[wi];
+				if (!set(pos, pal[pred])) return false;
+				++pos;
+				if (++wi == lag) wi = 0;
+			}
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count || !set(pos, pal[id])) return false;
+			window[wi] = id;
+			++pos;
+			if (++wi == lag) wi = 0;
+		}
+		while (pos < n) {
+			const uint32_t pred = window[wi];
+			if (!set(pos, pal[pred])) return false;
+			++pos;
+			if (++wi == lag) wi = 0;
+		}
+		if (!r.ok) return false;
+		return (r.bit + 7u) / 8u == (uint64_t)(end - p);
+	}
+	if (data && bytes >= 2 && data[0] == 0x60u) {
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		uint64_t count = 0;
+		if (!getVar(p, end, count) || count < 2 || count > 64) return false;
+		for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+			uint64_t v = 0;
+			if (!getVar(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[i] = (uint32_t)v;
+		}
+		ArithCoder ac;
+		ac.decInit(p, end);
+		Order1Tree tree;
+		tree.init((uint32_t)count);
+		uint32_t prev = 0;
+		for (size_t i = 0; i < n; ++i) {
+			uint32_t id = 0;
+			if (!tree.get(ac, prev, id)) return false;
+			if (id >= count) return false;
+			if (!set(i, pal[id])) return false;
+		}
+		return !ac.bad();
+	}
+	BitReader r(data, bytes);
+	const uint32_t mode = r.get(8);
+	if (mode & 0x80u) {
+		if (mode & 0x40u) return false;
+		const uint32_t count = (mode & 0x3Fu) + 1u;
+		if (count == 0 || count > 64) return false;
+		for (uint32_t i = 0; i < count; ++i) pal[i] = r.get(32);
+		const int bits = ceilLog2(count);
+		for (size_t i = 0; i < n; ++i) {
+			const uint32_t id = r.get(bits);
+			if (id >= count) return false;
+			if (!set(i, pal[id])) return false;
+		}
+	} else if (mode & 0x40u) {
+		const uint32_t bits = (mode & 0x3Fu) + 1u;
+		if (bits == 0 || bits > (uint32_t)expectedFb * 8u) return false;
+		for (size_t i = 0; i < n; ++i)
+			if (!set(i, r.get((int)bits))) return false;
+	} else if (mode == 0x20u) {
+		const uint32_t fb = (uint32_t)expectedFb;
+		for (size_t i = 0; i < n; ++i) {
+			uint32_t v = 0;
+			for (uint32_t b = 0; b < fb; ++b) v |= (uint32_t)r.get(8) << (8 * b);
+			if (!set(i, v)) return false;
+		}
+	} else return false;
+	return r.ok && r.done();
+}
+
+static bool decodePlaneInto(const uint8_t* data, size_t bytes, size_t n, char* base,
+							size_t offset, size_t stride, int shift, uint32_t mask,
+							int expectedFb) {
+	const bool fullWord = (shift == 0 && mask == 0xFFFFFFFFu);
+	auto set = [&](size_t i, uint32_t v) -> bool {
+		char* p = base + i * stride + offset;
+		if (fullWord) {
+			std::memcpy(p, &v, 4);
+			return true;
+		}
+		if ((((uint64_t)v << shift) & 0xFFFFFFFFull & ~(uint64_t)mask) != 0) return false;
+		uint32_t cur;
+		std::memcpy(&cur, p, 4);
+		cur = (cur & ~mask) | ((v << shift) & mask);
+		std::memcpy(p, &cur, 4);
+		return true;
+	};
+	return decodePlaneSink(data, bytes, n, set, expectedFb);
+}
+
+
+
+template <int Field, class Target>
+static bool decodePlaneIntoTarget(const uint8_t* data, size_t bytes, size_t n,
+								 Target& out, int expectedFb) {
+	auto set = [&](size_t i, uint32_t v) -> bool {
+		if constexpr (Field == 0) {
+			out.setIdx(i, v);
+			return true;
+		} else if constexpr (Field == 1) {
+			if (v > 0xFFu) return false;
+			out.setLane(i, v);
+			return true;
+		} else if constexpr (Field == 2) {
+			out.setType(i, v & 0xFFFFFFu);
+			return true;
+		} else {
+			return false;
+		}
+	};
+	return decodePlaneSink(data, bytes, n, set, expectedFb);
+}
+
+
+
+
+static inline void appendLE32(std::vector<uint8_t>& v, uint32_t x) {
+	for (int i = 0; i < 4; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+static inline void appendLE16(std::vector<uint8_t>& v, uint16_t x) {
+	v.push_back((uint8_t)(x & 0xFFu));
+	v.push_back((uint8_t)((x >> 8) & 0xFFu));
+}
+static inline void appendLE24(std::vector<uint8_t>& v, uint32_t x) {
+	for (int i = 0; i < 3; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+static inline void appendLE64(std::vector<uint8_t>& v, uint64_t x) {
+	for (int i = 0; i < 8; ++i) v.push_back((uint8_t)(x >> (8 * i)));
+}
+
+static inline bool encodeShard(const Note* notes, size_t n, std::vector<uint8_t>& out) {
+	out.clear();
+	if (n > kMaxShardNotes) return false;
+	if (!validSortedNotes(notes, n)) return false;
+
+	ShardHeader h{};
+	std::memcpy(h.magic, "F6S6", 4);
+	h.ver = 6;
+	h.noteCount = (uint16_t)n;
+	h.reserved0 = 0;
+	h.scaleExp = 0;
+
+	if (n == 0) {
+		h.payloadHash = fnv1a32(nullptr, 0);
+		out.resize(sizeof(ShardHeader));
+		std::memcpy(out.data(), &h, sizeof(h));
+		return true;
+	}
+
+	uint32_t cIdx = notes[0].idx, cType = typeOf(notes[0]), cLane = laneOf(notes[0]);
+	bool idxConst = true, typeConst = true, laneConst = true;
+	uint64_t constDur = bitsOf(notes[0].dur);
+	bool durConst = true;
+	for (size_t i = 1; i < n && (idxConst || typeConst || laneConst || durConst); ++i) {
+		const Note& q = notes[i];
+		if (idxConst && q.idx != cIdx) idxConst = false;
+		if (typeConst && typeOf(q) != cType) typeConst = false;
+		if (laneConst && laneOf(q) != cLane) laneConst = false;
+		if (durConst && bitsOf(q.dur) != constDur) durConst = false;
+	}
+
+	std::vector<uint8_t> durStream;
+	bool durRaw = false;
+	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur, nullptr, 0);
+
+	PosPlan plan;
+	int E = 0;
+	bool posEscapes = false;
+	std::vector<uint8_t> posStream;
+	const bool posPacked = encodePos(notes, n, notes[0].pos, E, plan, posStream, posEscapes);
+	h.scaleExp = (int16_t)E;
+	h.flags = (uint16_t)((posPacked ? 0 : kFlagPosRaw)
+		| (posEscapes ? kFlagPosEscapes : 0)
+		| (durRaw ? kFlagDurRaw : 0)
+		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0)
+		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
+
+	std::vector<uint8_t> idxStream, laneStream, typeStream;
+	static thread_local std::vector<uint32_t> planeScratch;
+	if (!idxConst) {
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
+		encodePlane(planeScratch.data(), n, 0, idxStream);
+	}
+	if (!laneConst) {
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 2, laneStream);
+	}
+	if (!typeConst) {
+		planeScratch.resize(n);
+		for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
+		encodePlane(planeScratch.data(), n, 1, typeStream);
+	}
+
+	h.constMask = 0;
+	if (idxConst) h.constMask |= 1u;
+	if (typeConst) h.constMask |= 2u;
+	if (laneConst) h.constMask |= 4u;
+	if (durConst) h.constMask |= 8u;
+
+	std::vector<uint8_t> meta;
+	appendLE64(meta, bitsOf(notes[0].pos));
+	if (idxConst) appendLE32(meta, cIdx);
+	if (typeConst) appendLE24(meta, cType);
+	if (laneConst) meta.push_back((uint8_t)cLane);
+	if (durConst) appendLE64(meta, constDur);
+
+	std::vector<uint8_t> payload;
+	payload.reserve(meta.size() + posStream.size() + durStream.size()
+		+ idxStream.size() + laneStream.size() + typeStream.size());
+	payload.insert(payload.end(), meta.begin(), meta.end());
+	payload.insert(payload.end(), posStream.begin(), posStream.end());
+	payload.insert(payload.end(), durStream.begin(), durStream.end());
+	payload.insert(payload.end(), idxStream.begin(), idxStream.end());
+	payload.insert(payload.end(), laneStream.begin(), laneStream.end());
+	payload.insert(payload.end(), typeStream.begin(), typeStream.end());
+
+	if (payload.size() >= n * sizeof(Note)) {
+		payload.resize(n * sizeof(Note));
+		std::memcpy(payload.data(), notes, payload.size());
+		h.flags = kFlagShardRaw;
+		h.constMask = 0;
+		h.posBytes = h.durBytes = h.idxBytes = h.laneBytes = h.typeBytes = 0;
+	} else {
+		h.posBytes = (uint32_t)posStream.size();
+		h.durBytes = (uint32_t)durStream.size();
+		h.idxBytes = (uint32_t)idxStream.size();
+		h.laneBytes = (uint32_t)laneStream.size();
+		h.typeBytes = (uint32_t)typeStream.size();
+	}
+	h.payloadHash = fnv1a32(payload.data(), payload.size());
+
+	out.resize(sizeof(ShardHeader) + payload.size());
+	std::memcpy(out.data(), &h, sizeof(h));
+	if (!payload.empty()) std::memcpy(out.data() + sizeof(h), payload.data(), payload.size());
+	return true;
+}
+
+static inline std::vector<uint8_t> encodeShard(const Note* notes, size_t n) {
+	std::vector<uint8_t> out;
+	encodeShard(notes, n, out);
+	return out;
+}
+
+static inline bool decodeShard(const uint8_t* blob, size_t bytes, uint32_t expectCount,
+							   std::vector<Note>& out) {
+	out.clear();
+	if (!blob || bytes < sizeof(ShardHeader)) return false;
+	ShardHeader h;
+	std::memcpy(&h, blob, sizeof(h));
+	const bool magicV6 = std::memcmp(h.magic, "F6S6", 4) == 0 && h.ver == 6;
+	const bool magicV5 = std::memcmp(h.magic, "F6S5", 4) == 0 && h.ver == 5;
+	const bool magicV4 = std::memcmp(h.magic, "F6S4", 4) == 0 && h.ver == 4;
+	const bool magicV3 = std::memcmp(h.magic, "F6S3", 4) == 0 && h.ver == 3;
+	if (!magicV6 && !magicV5 && !magicV4 && !magicV3) return false;
+	if (h.noteCount != expectCount || h.noteCount > kMaxShardNotes) return false;
+	if (h.reserved0 != 0) return false;
+	if (h.flags & ~(uint16_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow | kFlagPosTick)) return false;
+	if ((h.flags & kFlagPosRaw) && (h.flags & (kFlagPosRow | kFlagPosTick))) return false;
+	if ((h.flags & kFlagPosTick) && !(h.flags & kFlagPosRow)) return false;
+	if ((h.flags & kFlagShardRaw) && h.flags != kFlagShardRaw) return false;
+	if (h.constMask & ~(uint8_t)0x0F) return false;
+	const uint8_t* p = blob + sizeof(h);
+	const size_t payloadBytes = bytes - sizeof(h);
+	if (fnv1a32(p, payloadBytes) != h.payloadHash) return false;
+	const size_t n = h.noteCount;
+	if (n == 0) return payloadBytes == 0;
+	if (h.flags & kFlagShardRaw) {
+		if (payloadBytes != n * sizeof(Note)) return false;
+		out.resize(n);
+		std::memcpy(out.data(), p, payloadBytes);
+		for (size_t i = 0; i < n; ++i)
+			if (!validNote(out[i])) return false;
+		for (size_t i = 1; i < n; ++i)
+			if (out[i].pos < out[i - 1].pos) return false;
+		return true;
+	}
+
+	size_t metaBytes = 8;
+	if (h.constMask & 1u) metaBytes += 4;
+	if (h.constMask & 2u) metaBytes += 3;
+	if (h.constMask & 4u) metaBytes += 1;
+	if (h.constMask & 8u) metaBytes += 8;
+	if (metaBytes > payloadBytes) return false;
+	uint64_t baseBits = 0;
+	std::memcpy(&baseBits, p, 8);
+	const double basePos = doubleOf(baseBits);
+	if (!std::isfinite(basePos)) return false;
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	{
+		size_t mo = 8;
+		if (h.constMask & 1u) { std::memcpy(&cIdx, p + mo, 4); mo += 4; }
+		if (h.constMask & 2u) {
+			cType = (uint32_t)p[mo] | ((uint32_t)p[mo + 1] << 8) | ((uint32_t)p[mo + 2] << 16);
+			mo += 3;
+		}
+		if (h.constMask & 4u) { cLane = p[mo]; mo += 1; }
+		if (h.constMask & 8u) { std::memcpy(&cDur, p + mo, 8); mo += 8; }
+	}
+
+	const uint32_t sizes[5] = { h.posBytes, h.durBytes, h.idxBytes, h.laneBytes, h.typeBytes };
+	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+	uint64_t planeSum = 0;
+	for (int i = 0; i < 5; ++i) {
+		if (constBits[i] && (h.constMask & constBits[i])) {
+			if (sizes[i] != 0) return false;
+		} else if (sizes[i] == 0) {
+			return false;
+		}
+		planeSum += sizes[i];
+	}
+	if (planeSum != payloadBytes - metaBytes) return false;
+
+	const uint8_t* ps = p + metaBytes;
+	const uint8_t* ds = ps + h.posBytes;
+	const uint8_t* is = ds + h.durBytes;
+	const uint8_t* ls = is + h.idxBytes;
+	const uint8_t* ts = ls + h.laneBytes;
+
+	out.resize(n);
+	std::memset(out.data(), 0, n * sizeof(Note));
+	if (!decodePosInto(ps, h.posBytes, n, h.scaleExp, h.flags, basePos, out.data())) return false;
+		if (!decodeDurInto(ds, h.durBytes, n, cDur, (h.constMask & 8u) != 0,
+						   (h.flags & kFlagDurRaw) != 0, nullptr, 0, out.data())) return false;
+	if (h.constMask & 1u) {
+		for (size_t i = 0; i < n; ++i) out[i].idx = cIdx;
+	} else if (!decodePlaneInto(is, h.idxBytes, n, (char*)out.data(), offsetof(Note, idx),
+								sizeof(Note), 0, 0xFFFFFFFFu, 4)) return false;
+	if (h.constMask & 4u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= cLane & 0xFFu;
+	} else if (!decodePlaneInto(ls, h.laneBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+								sizeof(Note), 0, 0xFFu, 1)) return false;
+	if (h.constMask & 2u) {
+		for (size_t i = 0; i < n; ++i) out[i].kindLo |= (cType & 0xFFFFFFu) << 8;
+	} else if (!decodePlaneInto(ts, h.typeBytes, n, (char*)out.data(), offsetof(Note, kindLo),
+								sizeof(Note), 8, 0xFFFFFF00u, 3)) return false;
+	return true;
+}
+
+static inline bool decodeShard(const uint8_t* blob, size_t bytes, std::vector<Note>& out) {
+	if (!blob || bytes < sizeof(ShardHeader)) return false;
+	ShardHeader h;
+	std::memcpy(&h, blob, sizeof(h));
+	return decodeShard(blob, bytes, h.noteCount, out);
+}
+
+
+
+
+
+
+
+
+static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
+								   const uint64_t* globalDur, size_t globalDurCount,
+								   std::vector<uint8_t>& out, FileShardMeta& meta,
+								   double endPos = 0.0, uint8_t spanUnits = (uint8_t)kShardUnitsPerSecond,
+								   int threads = 0) {
+	out.clear();
+	meta = FileShardMeta();
+	if (n == 0 || (uint64_t)n > kMaxNoteCount || n > SIZE_MAX / sizeof(Note)) return false;
+	if (!std::isfinite(basePos)) return false;
+	if (spanUnits < kShardUnitsMin || spanUnits > kShardUnitsLongMax) return false;
+	endPos = basePos + (double)spanUnits * kShardUnitSeconds;
+	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
+	if (!(notes[0].pos >= basePos) || !(notes[n - 1].pos < endPos)) return false;
+	meta.basePos = basePos;
+	meta.endPos = endPos;
+	meta.spanUnits = spanUnits;
+
+	uint32_t cIdx = notes[0].idx, cType = typeOf(notes[0]), cLane = laneOf(notes[0]);
+	bool idxConst = true, typeConst = true, laneConst = true;
+	uint64_t constDur = bitsOf(notes[0].dur);
+	bool durConst = true;
+	for (size_t i = 1; i < n && (idxConst || typeConst || laneConst || durConst); ++i) {
+		const Note& q = notes[i];
+		if (idxConst && q.idx != cIdx) idxConst = false;
+		if (typeConst && typeOf(q) != cType) typeConst = false;
+		if (laneConst && laneOf(q) != cLane) laneConst = false;
+		if (durConst && bitsOf(q.dur) != constDur) durConst = false;
+	}
+
+	std::vector<uint8_t> durStream, posStream, idxStream, laneStream, typeStream;
+	bool durRaw = false;
+	PosPlan plan;
+	int E = 0;
+	bool posEscapes = false;
+	bool posPacked = false;
+	static thread_local std::vector<uint32_t> planeScratch;
+	int order[5];
+	int taskCount = 0;
+	order[taskCount++] = 0;
+	if (!durConst) order[taskCount++] = 1;
+	if (!idxConst) order[taskCount++] = 2;
+	if (!laneConst) order[taskCount++] = 3;
+	if (!typeConst) order[taskCount++] = 4;
+	auto runStage = [&](int task) {
+		switch (task) {
+		case 0:
+			posPacked = encodePos(notes, n, basePos, E, plan, posStream, posEscapes);
+			break;
+		case 1:
+			encodeDur(notes, n, durStream, durRaw, constDur, globalDur, globalDurCount);
+			break;
+		case 2:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
+			encodePlane(planeScratch.data(), n, 0, idxStream);
+			break;
+		case 3:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
+			encodePlane(planeScratch.data(), n, 2, laneStream);
+			break;
+		default:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
+			encodePlane(planeScratch.data(), n, 1, typeStream);
+			break;
+		}
+	};
+	const int T = threads > 0 ? threads : encodeThreads();
+	int spawn = 0;
+	if (T > 1 && n >= kEncodeThreadNotes && taskCount > 1)
+		spawn = std::min(T - 1, taskCount - 1);
+	if (spawn > 0) {
+		std::atomic<int> nextTask{ 0 };
+		std::atomic<bool> stageFailed{ false };
+		auto stageWorker = [&]() {
+			for (;;) {
+				const int i = nextTask.fetch_add(1);
+				if (i >= taskCount) break;
+				try { runStage(order[i]); } catch (...) { stageFailed.store(true); break; }
+			}
+		};
+		std::vector<std::thread> ts;
+		try { ts.reserve((size_t)spawn); } catch (...) {}
+		for (int t = 0; t < spawn; ++t) {
+			try { ts.emplace_back(stageWorker); } catch (...) { break; }
+		}
+		stageWorker();
+		for (std::thread& th : ts) th.join();
+		if (stageFailed.load()) return false;
+	} else {
+		for (int i = 0; i < taskCount; ++i) runStage(order[i]);
+	}
+	meta.flags = (uint8_t)((posPacked ? 0 : kFlagPosRaw)
+		| (posEscapes ? kFlagPosEscapes : 0)
+		| (durRaw ? kFlagDurRaw : 0)
+		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0)
+		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
+
+	meta.constMask = 0;
+	if (idxConst) meta.constMask |= 1u;
+	if (typeConst) meta.constMask |= 2u;
+	if (laneConst) meta.constMask |= 4u;
+	if (durConst) meta.constMask |= 8u;
+
+	std::vector<uint8_t> metaBytes;
+	if (idxConst) appendLE32(metaBytes, cIdx);
+	if (typeConst) appendLE24(metaBytes, cType);
+	if (laneConst) metaBytes.push_back((uint8_t)cLane);
+	if (durConst) appendLE64(metaBytes, constDur);
+
+	std::vector<uint8_t> body;
+	body.reserve(metaBytes.size() + posStream.size() + durStream.size()
+		+ idxStream.size() + laneStream.size() + typeStream.size());
+	body.insert(body.end(), metaBytes.begin(), metaBytes.end());
+	body.insert(body.end(), posStream.begin(), posStream.end());
+	body.insert(body.end(), durStream.begin(), durStream.end());
+	body.insert(body.end(), idxStream.begin(), idxStream.end());
+	body.insert(body.end(), laneStream.begin(), laneStream.end());
+	body.insert(body.end(), typeStream.begin(), typeStream.end());
+
+	if ((uint64_t)posStream.size() > kMaxNoteCount || (uint64_t)durStream.size() > kMaxNoteCount
+			|| (uint64_t)idxStream.size() > kMaxNoteCount || (uint64_t)laneStream.size() > kMaxNoteCount
+			|| (uint64_t)typeStream.size() > kMaxNoteCount || (uint64_t)body.size() > kMaxNoteCount) return false;
+	const bool raw = body.size() >= n * sizeof(Note);
+	if (raw) {
+		body.resize(n * sizeof(Note));
+		std::memcpy(body.data(), notes, body.size());
+		meta.flags = kFlagShardRaw;
+		meta.constMask = 0;
+		meta.scaleExp = 0;
+		meta.posBytes = meta.durBytes = meta.idxBytes = meta.laneBytes = meta.typeBytes = 0;
+	}
+	else {
+		meta.scaleExp = (int16_t)E;
+		meta.posBytes = posStream.size();
+		meta.durBytes = durStream.size();
+		meta.idxBytes = idxStream.size();
+		meta.laneBytes = laneStream.size();
+		meta.typeBytes = typeStream.size();
+	}
+	const uint64_t baseBits = bitsOf(basePos);
+	out.reserve(27 + body.size());
+	out.push_back((uint8_t)((meta.constMask & 0x0Fu) | ((meta.flags & 0x0Fu) << 4)));
+	uint8_t scaleByte = (uint8_t)(meta.scaleExp & 0x3Fu);
+	if (meta.flags & kFlagPosTick) scaleByte |= 0x40u;
+	else if (meta.flags & kFlagPosRow) scaleByte |= 0x80u;
+	out.push_back(scaleByte);
+	appendLE64(out, baseBits);
+	out.push_back(meta.spanUnits);
+	putVar(out, (uint64_t)n);
+	if (!raw) {
+		putVar(out, meta.posBytes);
+		if (!(meta.constMask & 8u)) putVar(out, meta.durBytes);
+		if (!(meta.constMask & 1u)) putVar(out, meta.idxBytes);
+		if (!(meta.constMask & 4u)) putVar(out, meta.laneBytes);
+		if (!(meta.constMask & 2u)) putVar(out, meta.typeBytes);
+	}
+	uint16_t recCrc = crc16Update(0xFFFFu, out.data(), out.size());
+	recCrc = crc16Update(recCrc, body.data(), body.size());
+	meta.payloadHash = recCrc;
+	appendLE16(out, recCrc);
+	if ((uint64_t)out.size() > kMaxNoteCount - (uint64_t)body.size()) return false;
+	out.insert(out.end(), body.begin(), body.end());
+	if ((uint64_t)out.size() > kMaxNoteCount) return false;
+	meta.recordBytes = out.size();
+	return true;
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+struct DecodeScratch {
+	std::unique_ptr<uint8_t[]> idxIds;
+	std::unique_ptr<uint8_t[]> laneIds;
+	size_t capacity = 0;
+
+	bool ensure(size_t n) {
+		if (n <= capacity) return true;
+		try {
+			std::unique_ptr<uint8_t[]> a(new uint8_t[n]);
+			std::unique_ptr<uint8_t[]> b(new uint8_t[n]);
+			idxIds = std::move(a);
+			laneIds = std::move(b);
+			capacity = n;
+		} catch (...) {
+			return false;
+		}
+		return true;
+	}
+};
+
+
+
+static inline bool decodeLzpImplicitIds(const uint8_t* data, size_t bytes, size_t n,
+										uint8_t* ids) {
+	if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+	const uint8_t* p = data + 1;
+	const uint8_t* const end = data + bytes;
+	const uint8_t meta = *p++;
+	const uint32_t palMode = (uint32_t)(meta >> 6);
+	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+	if (palMode != 0 || count < 2 || count > 64) return false;
+	uint64_t lagv = 0, misv = 0;
+	if (!getVar(p, end, lagv) || !getVar(p, end, misv)) return false;
+	if (lagv < 1 || lagv > 64 || lagv > (uint64_t)n) return false;
+	if (misv > (uint64_t)n - lagv) return false;
+	const size_t lag = (size_t)lagv;
+	const size_t misCount = (size_t)misv;
+	const int pbits = ceilLog2(count);
+	BitReader r(p, (size_t)(end - p));
+	uint8_t window[64] = {};
+	for (size_t i = 0; i < lag; ++i) {
+		const uint32_t id = r.get(pbits);
+		if (!r.ok || id >= count) return false;
+		window[i] = (uint8_t)id;
+		ids[i] = (uint8_t)id;
+	}
+	size_t pos = lag;
+	size_t wi = 0;
+	uint8_t seq[256];
+	for (size_t e = 0; e < misCount; ++e) {
+		const uint64_t run = r.getU();
+		if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+		if (lag == 1 && run >= 16) {
+			std::memset(ids + pos, window[0], (size_t)run);
+			pos += (size_t)run;
+		} else if (lag != 1 && run >= 256) {
+			const size_t block = (sizeof(seq) / lag) * lag;
+			size_t w = wi;
+			for (size_t k = 0; k < block; ++k) {
+				seq[k] = window[w];
+				if (++w == lag) w = 0;
+			}
+			size_t left = (size_t)run;
+			size_t off = 0;
+			while (left >= block) {
+				std::memcpy(ids + pos + off, seq, block);
+				off += block;
+				left -= block;
+			}
+			if (left) std::memcpy(ids + pos + off, seq, left);
+			pos += (size_t)run;
+			wi = (wi + (size_t)(run % lag)) % lag;
+		} else {
+			for (uint64_t k = 0; k < run; ++k) {
+				ids[pos++] = window[wi];
+				if (++wi == lag) wi = 0;
+			}
+		}
+		const uint32_t id = r.get(pbits);
+		if (!r.ok || id >= count || pos >= n) return false;
+		ids[pos++] = (uint8_t)id;
+		window[wi] = (uint8_t)id;
+		if (++wi == lag) wi = 0;
+	}
+	while (pos < n) {
+		ids[pos++] = window[wi];
+		if (++wi == lag) wi = 0;
+	}
+	return r.ok && (r.bit + 7u) / 8u == (uint64_t)(end - p);
+}
+
+static inline bool isImplicitLzpPlane(const uint8_t* data, size_t bytes) {
+	if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+	const uint8_t meta = data[1];
+	const uint32_t palMode = (uint32_t)(meta >> 6);
+	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+	return palMode == 0 && count >= 2 && count <= 64;
+}
+
+
+
+static inline bool parseConstTickSingleRows(const uint8_t* data, size_t bytes, size_t n,
+										int64_t& firstDelta, uint64_t& gap) {
+	if (!data || bytes == 0 || n < 2) return false;
+	const uint8_t* p = data;
+	const uint8_t* const end = data + bytes;
+	int64_t fd = 0;
+	uint64_t rows = 0, cnt = 0, kc = 0, g = 0;
+	if (!getSVar(p, end, fd) || !getVar(p, end, rows) || p >= end) return false;
+	if (*p++ != 0x83u) return false;
+	if (!getVar(p, end, cnt) || cnt != 1u) return false;
+	if (!getVar(p, end, kc) || kc != 1u) return false;
+	if (!getVar(p, end, g) || g == 0 || g > (uint64_t)INT64_MAX) return false;
+	if (rows != (uint64_t)n || p != end) return false;
+	firstDelta = fd;
+	gap = g;
+	return true;
+}
+
+template <class T, class = void>
+struct Fvc6HasTargetThreadCap : std::false_type {};
+template <class T>
+struct Fvc6HasTargetThreadCap<T, std::void_t<decltype(std::declval<const T&>().decodeThreadCap())>>
+		: std::true_type {};
+
+
+
+
+
+
+struct FusedShardDecoder {
+	DecodeScratch ownedScratch;
+	const uint8_t* idxIds = nullptr;
+	const uint8_t* laneIds = nullptr;
+	const uint8_t* dp = nullptr;
+	const uint8_t* dend = nullptr;
+	uint64_t dictBits[63] = {};
+	uint32_t dc = 0;
+	uint32_t typeKind = 0;
+	size_t n = 0;
+	size_t at = 0;
+	uint64_t runCount = 0;
+	uint64_t runsRead = 0;
+	uint64_t runLeft = 0;
+	double runDur = 0.0;
+	int64_t tick = 0;
+	int64_t gap = 0;
+	double basePos = 0.0;
+	double endPos = 0.0;
+	double firstPos = 0.0;
+	double lastPos = 0.0;
+	bool ok = false;
+
+	struct DecodeCursor {
+		const uint8_t* dp = nullptr;
+		uint64_t runsRead = 0;
+		uint64_t runLeft = 0;
+		double runDur = 0.0;
+		size_t at = 0;
+		int64_t tick = 0;
+	};
+
+
+
+	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
+			size_t laneBytes, size_t count, DecodeScratch* sc, int maxThreads = 0) {
+
+
+		const bool parallel = decodeThreadsForNotes(count, maxThreads) > 1;
+		if (!parallel) {
+			return decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())
+				&& decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+		}
+		bool laneOk = false;
+		std::thread worker;
+		bool spawned = false;
+		try {
+			worker = std::thread([&]() {
+				laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+			});
+			spawned = true;
+		} catch (...) {
+			spawned = false;
+		}
+		const bool idxOk = decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get());
+		if (spawned) worker.join();
+		else laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+		return idxOk && laneOk;
+	}
+
+	bool positionsInBounds(double first, double last) const {
+		return first >= basePos && last >= basePos && first < endPos && last < endPos;
+	}
+
+	int initProfile(const uint8_t* ps, size_t posBytes, const uint8_t* ds, size_t durBytes,
+			const uint8_t* is, size_t idxBytes, const uint8_t* ls, size_t laneBytes,
+			size_t count, uint32_t cType, double base, DecodeScratch* scratch = nullptr,
+			double end = 0.0, int maxThreads = 0) {
+		ok = false;
+		if (count < 2) return 0;
+		int64_t firstDelta = 0;
+		uint64_t gapValue = 0;
+		if (!parseConstTickSingleRows(ps, posBytes, count, firstDelta, gapValue)) return 0;
+		if (!ds || durBytes < 2 || ds[0] != 0x60u) return 0;
+		const uint32_t dcount = ds[1];
+		if (dcount == 0 || dcount > 63) return 0;
+		const uint8_t* durp = ds + 2;
+		const uint8_t* const durend = ds + durBytes;
+		if ((size_t)(durend - durp) < (size_t)dcount * 8u) return 0;
+		for (uint32_t k = 0; k < dcount; ++k) {
+			uint64_t b = 0;
+			for (int q = 0; q < 8; ++q)
+				b |= (uint64_t)durp[(size_t)k * 8u + (size_t)q] << (8 * q);
+			dictBits[k] = b;
+		}
+		durp += (size_t)dcount * 8u;
+		uint64_t rcount = 0;
+		if (!getVar(durp, durend, rcount) || rcount == 0 || rcount > (uint64_t)count) return 0;
+		if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
+		DecodeScratch* sc = scratch ? scratch : &ownedScratch;
+		if (!sc->ensure(count)) return -1;
+		if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads)) return 0;
+
+		int64_t baseTick = 0;
+		if (!tickOfPos(base, baseTick)) return -1;
+		if ((firstDelta > 0 && baseTick > INT64_MAX - firstDelta)
+				|| (firstDelta < 0 && baseTick < INT64_MIN - firstDelta)) return -1;
+		idxIds = sc->idxIds.get();
+		laneIds = sc->laneIds.get();
+		dp = durp;
+		dend = durend;
+		dc = dcount;
+		typeKind = (cType & 0xFFFFFFu) << 8;
+		n = count;
+		at = 0;
+		runCount = rcount;
+		runsRead = 0;
+		runLeft = 0;
+		runDur = 0.0;
+		if (gapValue == 0 || gapValue > (uint64_t)INT64_MAX) return -1;
+		gap = (int64_t)gapValue;
+		tick = baseTick + firstDelta;
+		if (count > 1) {
+			const uint64_t steps = (uint64_t)(count - 1);
+
+
+			if (gapValue > (uint64_t)INT64_MAX / steps) return -1;
+			const int64_t lastDelta = (int64_t)(gapValue * steps);
+			if (tick > INT64_MAX - lastDelta) return -1;
+		}
+		basePos = base;
+		endPos = (std::isfinite(end) && end > base) ? end
+			: base + (double)kShardUnitsPerSecond * kShardUnitSeconds;
+		firstPos = 0.0;
+		lastPos = 0.0;
+		ok = true;
+		return 1;
+	}
+
+
+
+
+	template <class Fn>
+	bool forEachRun(Fn&& fn) const {
+		if (!ok) return false;
+		const uint8_t* p = dp;
+		uint64_t runAt = 0;
+		for (uint64_t ri = 0; ri < runCount; ++ri) {
+			uint64_t len = 0;
+			if (!getVar(p, dend, len) || len == 0
+					|| len > (uint64_t)(n - runAt) || p >= dend) return false;
+			const uint8_t id = *p++;
+			if (id >= dc) return false;
+			const double d = doubleOf(dictBits[id]);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			if (!fn(runAt, len, d)) return false;
+			runAt += len;
+		}
+		return runAt == n && p == dend;
+	}
+
+
+
+
+
+	template <class Target>
+	bool decodeTargetSequential(Target& out) {
+		if (!ok || at != 0) return false;
+		firstPos = posOfTick(tick);
+		for (uint64_t ri = 0; ri < runCount; ++ri) {
+			uint64_t len = 0;
+			if (!getVar(dp, dend, len) || len == 0
+					|| len > (uint64_t)(n - at) || dp >= dend) { ok = false; return false; }
+			const uint8_t id = *dp++;
+			if (id >= dc) { ok = false; return false; }
+			const double d = doubleOf(dictBits[id]);
+			if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
+			++runsRead;
+			for (uint64_t k = 0; k < len; ++k) {
+				const double p = posOfTick(tick);
+				out.setPos(at, p);
+				out.setDur(at, d);
+				out.setIdx(at, (uint32_t)idxIds[at]);
+				out.setLane(at, (uint32_t)laneIds[at]);
+				++at;
+				if (at < n) tick += gap;
+			}
+		}
+		if (at != n || dp != dend) { ok = false; return false; }
+		lastPos = posOfTick(tick);
+		runLeft = 0;
+		return finish();
+	}
+
+	template <class Target>
+	bool decodeTargetRange(Target& out, DecodeCursor& cur, size_t end) const {
+		while (cur.at < end) {
+			if (cur.runLeft == 0) {
+				if (cur.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(cur.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - cur.at) || cur.dp >= dend) return false;
+				const uint8_t id = *cur.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				cur.runDur = d;
+				cur.runLeft = len;
+				++cur.runsRead;
+			}
+			uint64_t take = (uint64_t)(end - cur.at);
+			if (take > cur.runLeft) take = cur.runLeft;
+			const size_t stop = cur.at + (size_t)take;
+			const double d = cur.runDur;
+			size_t k = cur.at;
+			for (; k + 1 < stop; k += 2) {
+				double p0 = 0.0, p1 = 0.0;
+				posOfTickPair(cur.tick, cur.tick + gap, p0, p1);
+				out.setPos(k, p0);
+				out.setDur(k, d);
+				out.setIdx(k, (uint32_t)idxIds[k]);
+				out.setLane(k, (uint32_t)laneIds[k]);
+				out.setPos(k + 1, p1);
+				out.setDur(k + 1, d);
+				out.setIdx(k + 1, (uint32_t)idxIds[k + 1]);
+				out.setLane(k + 1, (uint32_t)laneIds[k + 1]);
+				if (k + 2 < n) { cur.tick += gap; cur.tick += gap; }
+			}
+			for (; k < stop; ++k) {
+				out.setPos(k, posOfTick(cur.tick));
+				out.setDur(k, d);
+				out.setIdx(k, (uint32_t)idxIds[k]);
+				out.setLane(k, (uint32_t)laneIds[k]);
+				if (k + 1 < n) cur.tick += gap;
+			}
+			cur.at = stop;
+			cur.runLeft -= take;
+		}
+		return true;
+	}
+
+	template <class Target>
+	bool decodeTargetParallel(Target& out, int threads) {
+		if (threads <= 1) return decodeTargetSequential(out);
+		const int T = decodeThreadsForNotes(n, threads);
+		if (T <= 1) return decodeTargetSequential(out);
+		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
+		std::vector<size_t> bounds((size_t)T + 1, 0);
+		bounds[(size_t)T] = n;
+		for (int t = 1; t < T; ++t)
+			bounds[(size_t)t] = (size_t)t * maxNotes;
+		for (int t = 1; t < T; ++t)
+			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
+					|| bounds[(size_t)t] >= n) return decodeTargetSequential(out);
+		std::vector<DecodeCursor> cursors((size_t)T);
+		cursors[0] = initialCursor();
+		for (int t = 1; t < T; ++t) {
+			cursors[(size_t)t] = cursors[(size_t)t - 1];
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
+				return decodeTargetSequential(out);
+		}
+		std::vector<char> okv((size_t)T, 1);
+		auto runRange = [&](int t) {
+			DecodeCursor c = cursors[(size_t)t];
+			const size_t end = bounds[(size_t)t + 1];
+			if (!decodeTargetRange(out, c, end) || c.at != end) {
+				okv[(size_t)t] = 0;
+				return;
+			}
+			if (t == T - 1
+					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend))
+				okv[(size_t)t] = 0;
+		};
+		std::vector<std::thread> ts;
+		int spawned = 0;
+		try { ts.reserve((size_t)(T - 1)); } catch (...) {}
+		for (int t = 1; t < T; ++t) {
+			try {
+				ts.emplace_back([&, t]() { runRange(t); });
+				++spawned;
+			} catch (...) {
+				break;
+			}
+		}
+		runRange(0);
+		for (std::thread& th : ts) th.join();
+		for (int t = 1 + spawned; t < T; ++t) runRange(t);
+		for (int t = 0; t < T; ++t) {
+			if (!okv[(size_t)t]) { ok = false; return false; }
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return finish();
+	}
+
+	template <class Target>
+	bool decodeTarget(Target& out) {
+		if (!ok || at != 0) return false;
+		int cap = 1;
+		if constexpr (Fvc6HasTargetThreadCap<Target>::value) cap = out.decodeThreadCap();
+		const int T = decodeThreadsForNotes(n, cap);
+		if (T > 1) return decodeTargetParallel(out, T);
+		return decodeTargetSequential(out);
+	}
+
+
+
+
+	template <bool Stream>
+	size_t decodeRangeImpl(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		if (!ok || maxOut == 0 || at >= n) return 0;
+		const bool firstChunk = (at == 0);
+		size_t out = 0;
+		double firstP = 0.0, lastP = 0.0;
+		bool haveP = false;
+		while (out < maxOut && at < n) {
+			if (runLeft == 0) {
+				if (runsRead >= runCount) { ok = false; return out; }
+				uint64_t len = 0;
+				if (!getVar(dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - at) || dp >= dend) { ok = false; return out; }
+				const uint8_t id = *dp++;
+				if (id >= dc) { ok = false; return out; }
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) { ok = false; return out; }
+				runDur = d;
+				runLeft = len;
+				++runsRead;
+			}
+			uint64_t take = (uint64_t)(maxOut - out);
+			if (take > runLeft) take = runLeft;
+			const double d = runDur;
+			const uint64_t dBits = bitsOf(d);
+			size_t k = 0;
+			if (at + take < n) {
+				for (; k + 1 < (size_t)take; k += 2) {
+					double p0 = 0.0, p1 = 0.0;
+					posOfTickPair(tick, tick + gap, p0, p1);
+					if (!haveP) { firstP = p0; haveP = true; }
+					lastP = p1;
+					const uint32_t i0 = idxIds[at + k];
+					const uint32_t i1 = idxIds[at + k + 1];
+					const uint8_t l0 = laneIds[at + k];
+					const uint8_t l1 = laneIds[at + k + 1];
+#if defined(FVC6_HAVE_SSE2)
+					if constexpr (Stream) {
+						_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k), (long long)bitsOf(p0));
+						_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k + 1), (long long)bitsOf(p1));
+						_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k), (long long)dBits);
+						_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k + 1), (long long)dBits);
+						_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k), (int)i0);
+						_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k + 1), (int)i1);
+					} else
+#endif
+					{
+						posOut[out + k] = p0;
+						posOut[out + k + 1] = p1;
+						durOut[out + k] = d;
+						durOut[out + k + 1] = d;
+						idxOut[out + k] = i0;
+						idxOut[out + k + 1] = i1;
+					}
+					laneOut[out + k] = l0;
+					laneOut[out + k + 1] = l1;
+					tick += gap;
+					tick += gap;
+				}
+			}
+			for (; k < (size_t)take; ++k) {
+				const double p = posOfTick(tick);
+				if (!haveP) { firstP = p; haveP = true; }
+				lastP = p;
+				const uint32_t iv = idxIds[at + k];
+				const uint8_t lv = laneIds[at + k];
+#if defined(FVC6_HAVE_SSE2)
+				if constexpr (Stream) {
+					_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k), (long long)bitsOf(p));
+					_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k), (long long)dBits);
+					_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k), (int)iv);
+				} else
+#endif
+				{
+					posOut[out + k] = p;
+					durOut[out + k] = d;
+					idxOut[out + k] = iv;
+				}
+				laneOut[out + k] = lv;
+				if (at + k + 1 < n) tick += gap;
+			}
+			out += (size_t)take;
+			at += take;
+			runLeft -= take;
+		}
+		if (out > 0) {
+			if (firstChunk) firstPos = firstP;
+			lastPos = lastP;
+		}
+		return out;
+	}
+
+	size_t decodeRange(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		return decodeRangeImpl<false>(posOut, durOut, idxOut, laneOut, maxOut);
+	}
+
+
+
+	size_t decodeRangeStream(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		return decodeRangeImpl<true>(posOut, durOut, idxOut, laneOut, maxOut);
+	}
+
+	DecodeCursor initialCursor() const {
+		DecodeCursor c;
+		c.dp = dp;
+		c.at = 0;
+		c.tick = tick;
+		return c;
+	}
+
+
+
+
+	bool advanceCursorTo(DecodeCursor& c, size_t split) const {
+		if (c.at > split) return false;
+		while (c.at < split) {
+			if (c.runLeft == 0) {
+				if (c.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(c.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - c.at) || c.dp >= dend) return false;
+				const uint8_t id = *c.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				c.runDur = d;
+				c.runLeft = len;
+				++c.runsRead;
+			}
+			const uint64_t need = (uint64_t)(split - c.at);
+			const uint64_t take = need < c.runLeft ? need : c.runLeft;
+			c.at += (size_t)take;
+			c.runLeft -= take;
+			if (c.runLeft == 0) c.runDur = 0.0;
+		}
+		c.tick = tick + (int64_t)((uint64_t)split * (uint64_t)gap);
+		return true;
+	}
+
+	template <bool Stream>
+	inline void emitScalar(Note& q, size_t pos, uint64_t posBits, uint64_t durBits,
+			double d) const {
+#if defined(FVC6_HAVE_SSE2)
+		if constexpr (Stream) {
+			const uint64_t tail = (uint64_t)idxIds[pos]
+				| ((uint64_t)(typeKind | laneIds[pos]) << 32);
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.pos), (long long)posBits);
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.dur), (long long)durBits);
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.idx), (long long)tail);
+		} else
+#endif
+		{
+			q.pos = doubleOf(posBits);
+			q.dur = d;
+			q.idx = idxIds[pos];
+			q.kindLo = typeKind | laneIds[pos];
+		}
+	}
+
+
+
+	template <bool Stream>
+	bool decodeChunk(Note* dst, size_t end, DecodeCursor& cur) const {
+		while (cur.at < end) {
+			if (cur.runLeft == 0) {
+				if (cur.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(cur.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - cur.at) || cur.dp >= dend) return false;
+				const uint8_t id = *cur.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				cur.runDur = d;
+				cur.runLeft = len;
+				++cur.runsRead;
+			}
+			uint64_t take = (uint64_t)(end - cur.at);
+			if (take > cur.runLeft) take = cur.runLeft;
+			const size_t stopAt = cur.at + (size_t)take;
+			const double d = cur.runDur;
+			const uint64_t dBits = bitsOf(d);
+			size_t k = cur.at;
+			for (; k + 1 < stopAt; k += 2) {
+				uint64_t b0 = 0, b1 = 0;
+				posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
+#if defined(FVC6_HAVE_SSE2)
+				if constexpr (Stream) {
+					emitScalar<true>(dst[k], k, b0, dBits, d);
+					emitScalar<true>(dst[k + 1], k + 1, b1, dBits, d);
+				} else
+#endif
+				{
+					Note& q0 = dst[k];
+					Note& q1 = dst[k + 1];
+					q0.pos = doubleOf(b0);
+					q0.dur = d;
+					q0.idx = idxIds[k];
+					q0.kindLo = typeKind | laneIds[k];
+					q1.pos = doubleOf(b1);
+					q1.dur = d;
+					q1.idx = idxIds[k + 1];
+					q1.kindLo = typeKind | laneIds[k + 1];
+				}
+
+
+				if (k + 2 < n) {
+					cur.tick += gap;
+					cur.tick += gap;
+				}
+			}
+			for (; k < stopAt; ++k) {
+				emitScalar<Stream>(dst[k], k, bitsOf(posOfTick(cur.tick)), dBits, d);
+				if (k + 1 < n) cur.tick += gap;
+			}
+			cur.at = stopAt;
+			cur.runLeft -= take;
+		}
+#if defined(FVC6_HAVE_SSE2)
+		if constexpr (Stream) _mm_sfence();
+#endif
+		return true;
+	}
+
+	template <bool Stream>
+	bool decodeAllImpl(Note* dst) {
+		DecodeCursor c = initialCursor();
+		if (!decodeChunk<Stream>(dst, n, c) || c.at != n || c.runsRead != runCount
+				|| c.runLeft != 0 || c.dp != dend) {
+			ok = false;
+			return false;
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return true;
+	}
+
+
+
+
+
+	bool decodeAllParallel(Note* dst, int threads) {
+		const int T = decodeThreadsForNotes(n, threads);
+		if (T <= 1) return decodeAllImpl<true>(dst);
+		const size_t maxNotes = decodeMaxNotesPerThread(n, T);
+		std::vector<size_t> bounds((size_t)T + 1, 0);
+		bounds[(size_t)T] = n;
+		for (int t = 1; t < T; ++t)
+			bounds[(size_t)t] = (size_t)t * maxNotes;
+		for (int t = 1; t < T; ++t)
+			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
+					|| bounds[(size_t)t] >= n) return decodeAllImpl<true>(dst);
+		std::vector<DecodeCursor> cursors((size_t)T);
+		cursors[0] = initialCursor();
+		for (int t = 1; t < T; ++t) {
+			cursors[(size_t)t] = cursors[(size_t)t - 1];
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
+				return decodeAllImpl<true>(dst);
+		}
+		std::vector<char> okv((size_t)T, 1);
+		auto runRange = [&](int t) {
+			const size_t end = bounds[(size_t)t + 1];
+			DecodeCursor c = cursors[(size_t)t];
+			if (!decodeChunk<true>(dst, end, c) || c.at != end) {
+				okv[(size_t)t] = 0;
+				return;
+			}
+			if (t == T - 1
+					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend))
+				okv[(size_t)t] = 0;
+		};
+		std::vector<std::thread> ts;
+		int spawned = 0;
+		try { ts.reserve((size_t)(T - 1)); } catch (...) {}
+		for (int t = 1; t < T; ++t) {
+			try {
+				ts.emplace_back([&, t]() { runRange(t); });
+				++spawned;
+			} catch (...) {
+				break;
+			}
+		}
+		runRange(0);
+		for (std::thread& th : ts) th.join();
+		for (int t = 1 + spawned; t < T; ++t) runRange(t);
+		for (int t = 0; t < T; ++t) {
+			if (!okv[(size_t)t]) {
+				ok = false;
+				return false;
+			}
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return true;
+	}
+
+	bool decodeAll(Note* dst) {
+		if (!ok || at != 0) return false;
+		const int threads = decodeThreadsForNotes(n);
+		if (threads > 1) return decodeAllParallel(dst, threads);
+#if defined(FVC6_HAVE_SSE2)
+		if (n >= (4u * 1024u * 1024u / sizeof(Note))) return decodeAllImpl<true>(dst);
+#endif
+		return decodeAllImpl<false>(dst);
+	}
+
+	bool finish() const {
+		if (!ok || at != n || runsRead != runCount || runLeft != 0) return false;
+		if (dp != dend) return false;
+		return positionsInBounds(firstPos, lastPos);
+	}
+};
+
+
+
+static inline int initFusedFileShard(const ParsedFileShardRecord& r, double basePos,
+									 FusedShardDecoder& dec, DecodeScratch* scratch = nullptr,
+									 int maxThreads = 0) {
+	const size_t n = r.noteCount;
+	if (n < 2) return 0;
+	const FileShardMeta& m = r.meta;
+	if (m.flags != (uint8_t)(kFlagPosRow | kFlagPosTick) || m.constMask != 0x02u) return 0;
+	if (!std::isfinite(basePos) || m.scaleExp < 0 || m.scaleExp > 62) return 0;
+	const uint8_t* const body = r.body;
+	const size_t bytes = r.bodyBytes;
+	const size_t metaBytes = constMetaBytes(m.constMask);
+	if (metaBytes > bytes) return 0;
+	if (m.posBytes == 0 || m.durBytes == 0 || m.idxBytes == 0 || m.laneBytes == 0
+			|| m.typeBytes != 0) return 0;
+	if ((uint64_t)metaBytes + (uint64_t)m.posBytes + m.durBytes + m.idxBytes + m.laneBytes
+			!= (uint64_t)bytes) return 0;
+	const uint32_t cType = (uint32_t)body[0] | ((uint32_t)body[1] << 8)
+		| ((uint32_t)body[2] << 16);
+	const uint8_t* ps = body + metaBytes;
+	const uint8_t* ds = ps + m.posBytes;
+	const uint8_t* is = ds + m.durBytes;
+	const uint8_t* ls = is + m.idxBytes;
+	const double endPos = (m.endPos > basePos) ? m.endPos
+		: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
+			* kShardUnitSeconds;
+	return dec.initProfile(ps, m.posBytes, ds, m.durBytes, is, m.idxBytes,
+		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads);
+}
+
+
+
+
+template <class Target>
+static inline bool decodeFileShardBodyIntoTarget(const ParsedFileShardRecord& r, double basePos,
+									 const uint64_t* globalDur, size_t globalDurCount, Target& out,
+									 DecodeScratch* scratch = nullptr) {
+	if (r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	const size_t n = (size_t)r.noteCount;
+	if (n == 0) return false;
+	const FileShardMeta& m = r.meta;
+	if (m.flags & ~(uint8_t)(kFlagPosEscapes | kFlagPosRaw | kFlagDurRaw | kFlagShardRaw | kFlagPosRow | kFlagPosTick)) return false;
+	if ((m.flags & kFlagPosRaw) && (m.flags & (kFlagPosRow | kFlagPosTick))) return false;
+	if ((m.flags & kFlagPosTick) && !(m.flags & kFlagPosRow)) return false;
+	if (m.constMask & ~(uint8_t)0x0F) return false;
+	if (!std::isfinite(basePos)) return false;
+	const double endPos = (m.endPos > basePos) ? m.endPos
+		: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
+			* kShardUnitSeconds;
+	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
+	if (m.flags & kFlagShardRaw) {
+		if (m.flags != kFlagShardRaw || m.constMask != 0 || !r.body) return false;
+		if ((uint64_t)n * sizeof(Note) != (uint64_t)r.bodyBytes) return false;
+		if (!out.configure(n, 0, 0, 0, 0, 0.0)) return false;
+		Note prev{};
+		for (size_t i = 0; i < n; ++i) {
+			Note q;
+			std::memcpy(&q, r.body + i * sizeof(Note), sizeof(Note));
+			if (!validNote(q)) return false;
+			if (i && q.pos < prev.pos) return false;
+			if (!(q.pos >= basePos && q.pos < endPos)) return false;
+			prev = q;
+			out.setPos(i, q.pos);
+			out.setDur(i, q.dur);
+			out.setIdx(i, q.idx);
+			out.setLane(i, laneOf(q));
+			out.setType(i, typeOf(q));
+		}
+		return true;
+	}
+	if (m.scaleExp < 0 || m.scaleExp > 62) return false;
+	const uint8_t* const body = r.body;
+	const size_t bytes = r.bodyBytes;
+	if (!body) return false;
+	const size_t metaBytes = constMetaBytes(m.constMask);
+	if (metaBytes > bytes) return false;
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	{
+		size_t mo = 0;
+		if (m.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
+		if (m.constMask & 2u) {
+			cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8) | ((uint32_t)body[mo + 2] << 16);
+			mo += 3;
+		}
+		if (m.constMask & 4u) { cLane = body[mo]; mo += 1; }
+		if (m.constMask & 8u) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
+	}
+	const uint64_t sizes[5] = { m.posBytes, m.durBytes, m.idxBytes, m.laneBytes, m.typeBytes };
+	const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
+	uint64_t planeSum = 0;
+	for (int i = 0; i < 5; ++i) {
+		if (constBits[i] && (m.constMask & constBits[i])) {
+			if (sizes[i] != 0) return false;
+		}
+		else if (sizes[i] == 0) return false;
+		planeSum += sizes[i];
+	}
+	if (planeSum != bytes - metaBytes) return false;
+	const uint8_t* ps = body + metaBytes;
+	const uint8_t* ds = ps + m.posBytes;
+	const uint8_t* is = ds + m.durBytes;
+	const uint8_t* ls = is + m.idxBytes;
+	const uint8_t* ts = ls + m.laneBytes;
+	if (m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && m.constMask == 0x02u) {
+		FusedShardDecoder fused;
+		const int fs = fused.initProfile(ps, (size_t)m.posBytes, ds, (size_t)m.durBytes,
+				is, (size_t)m.idxBytes, ls, (size_t)m.laneBytes, n, cType, basePos, scratch, endPos);
+		if (fs < 0) return false;
+		if (fs > 0) {
+			if (Note* flat = out.flatNotePtr()) return fused.decodeAll(flat);
+			if (!out.configure(n, m.constMask, cIdx, cType, cLane, doubleOf(cDur))) return false;
+			return fused.decodeTarget(out);
+		}
+	}
+	if (!out.configure(n, m.constMask, cIdx, cType, cLane, doubleOf(cDur))) return false;
+	if (!decodePosIntoTarget(ps, (size_t)m.posBytes, n, m.scaleExp, m.flags, basePos, out)) return false;
+	{
+		const double firstPos = out.getPos(0);
+		const double lastPos = out.getPos(n - 1);
+		if (!std::isfinite(firstPos) || !std::isfinite(lastPos)) return false;
+		if (firstPos < basePos || lastPos < basePos || firstPos >= endPos || lastPos >= endPos) return false;
+	}
+	if (!decodeDurIntoTarget(ds, m.durBytes, n, cDur, (m.constMask & 8u) != 0,
+							 (m.flags & kFlagDurRaw) != 0, globalDur, globalDurCount, out)) return false;
+	if (m.constMask & 1u) out.fillConstIdx(n, cIdx);
+	else if (!decodePlaneIntoTarget<0>(is, m.idxBytes, n, out, 4)) return false;
+	if (m.constMask & 4u) out.fillConstLane(n, cLane);
+	else if (!decodePlaneIntoTarget<1>(ls, m.laneBytes, n, out, 1)) return false;
+	if (m.constMask & 2u) out.fillConstType(n, cType);
+	else if (!decodePlaneIntoTarget<2>(ts, m.typeBytes, n, out, 3)) return false;
+	return true;
+}
+
+static inline bool decodeFileShardBodyTo(const ParsedFileShardRecord& r, double basePos,
+									 const uint64_t* globalDur, size_t globalDurCount, Note* dst,
+									 DecodeScratch* scratch = nullptr) {
+	if (!dst) return false;
+	FlatNoteTarget target{ dst };
+	try {
+		return decodeFileShardBodyIntoTarget(r, basePos, globalDur, globalDurCount, target, scratch);
+	} catch (...) {
+		return false;
+	}
+}
+
+static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double basePos,
+								   const uint64_t* globalDur, size_t globalDurCount,
+								   std::vector<Note>& out) {
+	out.clear();
+	if (r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	try {
+		out.resize((size_t)r.noteCount);
+	} catch (...) {
+		out.clear();
+		return false;
+	}
+	if (!decodeFileShardBodyTo(r, basePos, globalDur, globalDurCount, out.data())) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+
+
+
+
+static inline bool decodeFileShardBodyFilterSecond(const ParsedFileShardRecord& r, double basePos,
+										 const uint64_t* globalDur, size_t globalDurCount,
+										 double secStart, std::vector<Note>& out,
+										 DecodeScratch* scratch = nullptr) {
+	if (r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	const size_t n = (size_t)r.noteCount;
+	if (out.size() > SIZE_MAX - n) return false;
+	const size_t oldSize = out.size();
+	try {
+		out.resize(oldSize + n);
+	} catch (...) {
+		return false;
+	}
+	if (!decodeFileShardBodyTo(r, basePos, globalDur, globalDurCount, out.data() + oldSize, scratch)) {
+		out.resize(oldSize);
+		return false;
+	}
+	const Note* notes = out.data() + oldSize;
+	size_t lo = 0, hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (std::floor(notes[mid].pos) < secStart) lo = mid + 1;
+		else hi = mid;
+	}
+	const size_t first = lo;
+	hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (std::floor(notes[mid].pos) <= secStart) lo = mid + 1;
+		else hi = mid;
+	}
+	const size_t last = lo;
+	const size_t count = last - first;
+	if (count == 0) {
+		out.resize(oldSize);
+		return true;
+	}
+	if (first != 0) std::memmove(out.data() + oldSize, notes + first, count * sizeof(Note));
+	out.resize(oldSize + count);
+	return true;
+}
+
+static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
+								   std::vector<Note>& out) {
+	out.clear();
+	if (!payload || (uint64_t)bytes != e.compressedBytes) return false;
+	ParsedFileShardRecord rec;
+	if (e.recordVersion == kLegacyFileVersion) {
+		if (!parseFileShardRecordV9(payload, bytes, rec)) return false;
+		rec.meta.basePos = e.basePos();
+		rec.meta.endPos = e.endPos();
+	} else {
+		if (!parseFileShardRecord(payload, bytes, rec)) return false;
+	}
+	if (rec.meta.recordBytes != bytes) return false;
+	if (rec.meta.basePos != e.basePos() || rec.meta.endPos != e.endPos()
+		|| rec.meta.spanUnits != e.spanUnits) return false;
+	if (rec.noteCount != e.noteCount || rec.meta.flags != e.flags
+		|| rec.meta.constMask != e.constMask || rec.meta.scaleExp != e.scaleExp
+		|| rec.meta.posBytes != e.posBytes || rec.meta.durBytes != e.durBytes
+		|| rec.meta.idxBytes != e.idxBytes || rec.meta.laneBytes != e.laneBytes
+		|| rec.meta.typeBytes != e.typeBytes || rec.meta.payloadHash != e.payloadHash
+		|| rec.meta.spanUnits != e.spanUnits) return false;
+	return decodeFileShardBody(rec, e.basePos(), e.globalDurBits, (size_t)e.globalDurCount, out);
+}
+
+
+
+
+static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t offset,
+								 double basePos, std::vector<Note>& out, DirEntry* info = nullptr) {
+	out.clear();
+	if (!data || offset >= (uint64_t)size || size < sizeof(FileHeader)) return false;
+	FileHeader fh;
+	std::memcpy(&fh, data, sizeof(fh));
+	if (std::memcmp(fh.magic, "FVC6", 4) != 0
+		|| (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion)
+		|| fh.headerBytes != sizeof(FileHeader) || fh.flags != 0
+		|| fh.dirOffset != sizeof(FileHeader) || fh.dataOffset < sizeof(FileHeader)
+		|| fh.dataOffset > fh.fileBytes || fh.fileBytes != size) return false;
+	std::vector<uint64_t> gdur;
+	uint64_t gbytes = 0;
+	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
+	ParsedFileShardRecord rec;
+	if (fh.ver == kLegacyFileVersion) {
+		if (!parseFileShardRecordV9(data + (size_t)offset, size - (size_t)offset, rec)) return false;
+		rec.meta.basePos = basePos;
+		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
+		rec.meta.endPos = basePos + (double)rec.meta.spanUnits * kShardUnitSeconds;
+	} else {
+		if (!parseFileShardRecord(data + (size_t)offset, size - (size_t)offset, rec)) return false;
+		if (rec.meta.basePos != basePos) return false;
+	}
+	if (doubleOf(bitsOf(basePos)) != basePos) return false;
+	if (!decodeFileShardBody(rec, basePos, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
+	if (info) {
+		DirEntry e{};
+		e.firstPosBits = bitsOf(rec.meta.basePos);
+		e.dataOffset = offset;
+		e.spanUnits = rec.meta.spanUnits;
+		e.recordVersion = fh.ver;
+		e.compressedBytes = rec.meta.recordBytes;
+		e.noteCount = rec.noteCount;
+		e.scaleExp = rec.meta.scaleExp;
+		e.constMask = rec.meta.constMask;
+		e.flags = rec.meta.flags;
+		e.posBytes = rec.meta.posBytes;
+		e.durBytes = rec.meta.durBytes;
+		e.idxBytes = rec.meta.idxBytes;
+		e.laneBytes = rec.meta.laneBytes;
+		e.typeBytes = rec.meta.typeBytes;
+		e.payloadHash = rec.meta.payloadHash;
+		*info = e;
+	}
+	return true;
+}
+
+
+
+
+
+static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, double pos, uint64_t& outOffset) {
+	outOffset = 0;
+	if (!data || size < sizeof(FileHeader)) return false;
+	FileHeader h;
+	std::memcpy(&h, data, sizeof(h));
+	if (std::memcmp(h.magic, "FVC6", 4) != 0
+		|| (h.ver != kFileVersion && h.ver != kLegacyFileVersion)
+		|| h.headerBytes != sizeof(FileHeader) || h.flags != 0
+		|| h.dirOffset != sizeof(FileHeader)) return false;
+	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes
+		|| h.fileBytes != (uint64_t)size) return false;
+	const uint32_t entrySize = h.ver == kLegacyFileVersion ? 4u : 8u;
+	if (((h.dataOffset - sizeof(FileHeader)) % entrySize) != 0) return false;
+	const uint64_t seekCount = (h.dataOffset - sizeof(FileHeader)) / entrySize;
+	if (seekCount == 0) return false;
+	int64_t baseSecond = 0;
+	std::memcpy(&baseSecond, &h.reserved, 8);
+	int64_t sec = 0;
+	if (!secondOfPos(pos, sec) || sec < baseSecond) return false;
+	const uint64_t b = (uint64_t)(sec - baseSecond);
+	if (b >= seekCount) return false;
+	const uint64_t off = entrySize == 4u
+		? (uint64_t)readLE32(data + sizeof(FileHeader) + (size_t)b * 4u)
+		: readLE64(data + sizeof(FileHeader) + (size_t)b * 8u);
+	if (off != 0 && (off < h.dataOffset || off >= (uint64_t)size)) return false;
+	outOffset = off;
+	return true;
+}
+
+static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, double pos,
+									 std::vector<Note>& out) {
+	out.clear();
+	uint64_t off = 0;
+	if (!findSeekOffsetForTime(data, size, pos, off)) return false;
+	if (off == 0) return true;
+	int64_t sec = 0;
+	if (!secondOfPos(pos, sec)) return false;
+	FileHeader fh;
+	std::memcpy(&fh, data, sizeof(fh));
+	if (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion) return false;
+	std::vector<uint64_t> gdur;
+	uint64_t gbytes = 0;
+	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
+	const uint64_t* gp = gdur.empty() ? nullptr : gdur.data();
+	const double secStart = (double)sec;
+	static thread_local DecodeScratch seekScratch;
+	if (fh.ver == kLegacyFileVersion) {
+		if (off >= (uint64_t)size) return false;
+		ParsedFileShardRecord rec;
+		if (!parseFileShardRecordV9(data + (size_t)off, size - (size_t)off, rec)) return false;
+		rec.meta.basePos = secStart;
+		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
+		rec.meta.endPos = secStart + (double)rec.meta.spanUnits * kShardUnitSeconds;
+		if (doubleOf(bitsOf(secStart)) != secStart) return false;
+		return decodeFileShardBodyFilterSecond(rec, secStart, gp, gdur.size(), secStart, out,
+			&seekScratch);
+	}
+	const double secEnd = secStart + 1.0;
+	uint64_t at = off;
+	while (at < (uint64_t)size) {
+		ParsedFileShardRecord rec;
+		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return false;
+		if (rec.meta.basePos >= secEnd) break;
+		if (rec.meta.endPos > secStart) {
+			if (!decodeFileShardBodyFilterSecond(rec, rec.meta.basePos, gp, gdur.size(),
+					secStart, out, &seekScratch)) return false;
+		}
+		if (rec.meta.endPos >= secEnd) break;
+		if (rec.meta.recordBytes == 0 || rec.meta.recordBytes > (uint64_t)size - at) return false;
+		at += rec.meta.recordBytes;
+	}
+	return true;
+}
+
+
+
+static inline bool decodeFileShardRange(const uint8_t* payload, size_t bytes, const DirEntry& e,
+		uint64_t firstNote, uint64_t count, std::vector<Note>& out) {
+	out.clear();
+	std::vector<Note> all;
+	if (!decodeFileShard(payload, bytes, e, all)) return false;
+	const uint64_t n = all.size();
+	if (firstNote > n || count > n - firstNote) return false;
+	if (count == 0) return true;
+	out.assign(all.begin() + (ptrdiff_t)firstNote, all.begin() + (ptrdiff_t)(firstNote + count));
+	return true;
+}
+
+
+
+
+
+
+
+
+
+
+struct ShardSpan {
+	size_t begin;
+	size_t count;
+	double basePos;
+	uint8_t spanUnits;
+};
+
+static inline size_t lowerBoundPos(const Note* notes, size_t n, size_t begin, double pos) {
+	size_t lo = begin, hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (notes[mid].pos < pos) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+static inline double shardGridFloor(double pos, double unit) {
+	return std::floor(pos / unit) * unit;
+}
+
+static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i, double base) {
+
+
+
+
+	const double unit = kShardUnitSeconds;
+	const double end4 = base + (double)(kShardUnitsLongMax + 1) * unit;
+	const size_t lim = lowerBoundPos(notes, n, i, end4);
+	if (lim <= i + 2) return 0;
+	std::vector<int64_t> rows;
+	rows.reserve(lim - i);
+	for (size_t k = i; k < lim;) {
+		int64_t t = 0;
+		if (!tickOfPos(notes[k].pos, t)) return 0;
+		if (rows.empty() || rows.back() != t) rows.push_back(t);
+		const size_t k0 = k++;
+		while (k < lim && bitsOf(notes[k].pos) == bitsOf(notes[k0].pos)) ++k;
+	}
+	if (rows.size() < 3) return 0;
+	std::vector<int64_t> gaps(rows.size() - 1);
+	for (size_t k = 1; k < rows.size(); ++k) gaps[k - 1] = rows[k] - rows[k - 1];
+
+
+	std::vector<int64_t> gapTol(gaps.size());
+	for (size_t k = 0; k < gaps.size(); ++k) {
+		const int64_t t = gaps[k] / 1000;
+		gapTol[k] = t > 2 ? t : 2;
+	}
+	uint8_t bestUnits = 0;
+	uint64_t bestTicks = 0;
+	const size_t maxLag = std::min<size_t>(gaps.size() / 2, 128);
+	for (size_t lag = 1; lag <= maxLag; ++lag) {
+
+
+		size_t k = lag, matches = 0, lastEnd = lag;
+		while (k < gaps.size()) {
+			const int64_t ref = gaps[k - lag];
+			const int64_t cur = gaps[k];
+			if (cur == ref) { ++matches; lastEnd = k + 1; }
+			else {
+				const int64_t diff = cur > ref ? cur - ref : ref - cur;
+				if (diff > gapTol[k - lag]) break;
+			}
+			++k;
+		}
+		if (matches < 3 || lastEnd < lag + 2) continue;
+		const int64_t spanTicks = rows[lastEnd] - rows[0];
+		if (spanTicks <= 0 || (uint64_t)spanTicks <= bestTicks) continue;
+		bestTicks = (uint64_t)spanTicks;
+		const double sec = (double)spanTicks * 1e-13;
+		int units = (int)std::ceil(sec / unit);
+		if (units < (int)kShardUnitsLongMin) units = (int)kShardUnitsLongMin;
+		if (units > (int)kShardUnitsLongMax) units = (int)kShardUnitsLongMax;
+		bestUnits = (uint8_t)units;
+
+
+		if (bestUnits == (uint8_t)kShardUnitsLongMax
+				|| (uint64_t)spanTicks == (uint64_t)(rows.back() - rows[0])) break;
+	}
+	return bestUnits;
+}
+
+static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
+
+
+
+	static constexpr uint64_t kPlanMaxShardNotes = 50000;
+	std::vector<ShardSpan> spans;
+	size_t i = 0;
+	while (i < n) {
+		const double unit = kShardUnitSeconds;
+		const double base = shardGridFloor(notes[i].pos, unit);
+		uint8_t units = repeatedSectionUnits(notes, n, i, base);
+
+
+
+
+
+		if (units == 0) units = (uint8_t)kShardUnitsLongMax;
+
+
+
+
+		if (units < (uint8_t)kShardUnitsLongMax) {
+			const double endCand = base + (double)units * unit;
+			const double endLong = base + (double)kShardUnitsLongMax * unit;
+			if (lowerBoundPos(notes, n, i, endLong) > lowerBoundPos(notes, n, i, endCand))
+				units = (uint8_t)kShardUnitsLongMax;
+		}
+
+
+
+		{
+			uint8_t lo = 1, hi = units, best = 1;
+			while (lo <= hi) {
+				const uint8_t mid = (uint8_t)(lo + (hi - lo) / 2);
+				const double end = base + (double)mid * unit;
+				const uint64_t cnt = (uint64_t)(lowerBoundPos(notes, n, i, end) - i);
+				if (cnt <= kPlanMaxShardNotes) { best = mid; lo = (uint8_t)(mid + 1); }
+				else { if (mid == 0) break; hi = (uint8_t)(mid - 1); }
+			}
+			units = best;
+		}
+		const double end = base + (double)units * unit;
+		size_t endIdx = lowerBoundPos(notes, n, i, end);
+		if (endIdx <= i) endIdx = i + 1;
+		spans.push_back(ShardSpan{ i, endIdx - i, base, units });
+		i = endIdx;
+	}
+	return spans;
+}
+
+
+
+
+
+
+static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 0) {
+	out.clear();
+	std::vector<uint64_t> globalDur;
+	if (n > 0) {
+		if (!notes || (uint64_t)n > kMaxNoteCount) return false;
+		globalDur.reserve(std::min<size_t>(n, 1024));
+		double prevPos = 0.0;
+		for (size_t i = 0; i < n; ++i) {
+			uint64_t pb = 0, db = 0;
+			std::memcpy(&pb, &notes[i].pos, 8);
+			std::memcpy(&db, &notes[i].dur, 8);
+			if ((pb & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if ((db & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if (!(notes[i].dur >= 0.0)) return false;
+			if (i && notes[i].pos < prevPos) return false;
+			prevPos = notes[i].pos;
+			if (notes[i].dur > 0.0) globalDur.push_back(db);
+		}
+		std::sort(globalDur.begin(), globalDur.end());
+		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
+	}
+	int64_t baseSecond = 0, lastSecond = 0;
+	uint64_t seekCount = 0;
+	if (n > 0) {
+		if (!secondOfPos(notes[0].pos, baseSecond) || !secondOfPos(notes[n - 1].pos, lastSecond)) return false;
+		if (lastSecond < baseSecond) return false;
+		seekCount = (uint64_t)(lastSecond - baseSecond) + 1;
+	}
+	if (seekCount > (kMaxNoteCount - sizeof(FileHeader)) / 8ull) return false;
+	if (seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
+	const uint64_t seekTableBytes = seekCount * 8ull;
+	const uint64_t dataOffset = (uint64_t)sizeof(FileHeader) + seekTableBytes;
+	if (dataOffset > kMaxNoteCount) return false;
+
+	const std::vector<ShardSpan> spans = planShards(notes, n);
+	if (spans.size() > 0xFFFFFFFFull) return false;
+	if (globalDur.size() > kMaxNoteCount) return false;
+	std::vector<uint8_t> globalBlock;
+	if (n > 0) {
+		globalBlock.insert(globalBlock.end(), { 'F', 'G', 'D', '1' });
+		putVar(globalBlock, globalDur.size());
+		for (uint64_t b : globalDur) appendLE64(globalBlock, b);
+		appendLE16(globalBlock, crc16ccitt(globalBlock.data(), globalBlock.size()));
+	}
+	if ((uint64_t)globalBlock.size() > kMaxNoteCount - dataOffset) return false;
+	std::vector<std::vector<uint8_t>> blobs(spans.size());
+	std::vector<FileShardMeta> metas(spans.size());
+	std::atomic<size_t> next{ 0 };
+	std::atomic<bool> failed{ false };
+	const int T = threads > 0 ? threads : encodeThreads();
+	const int outerWorkers = (int)std::min<size_t>((size_t)(T > 0 ? T : 1),
+		std::max<size_t>(spans.size(), 1u));
+	const int shardThreads = (T > 1 && outerWorkers > 0) ? std::max(1, T / outerWorkers) : 1;
+	auto work = [&]() {
+		for (;;) {
+			const size_t s = next.fetch_add(1);
+			if (s >= spans.size()) break;
+			const ShardSpan& sp = spans[s];
+			const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
+			if (!encodeFileShard(notes + sp.begin, sp.count, sp.basePos,
+				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(),
+				blobs[s], metas[s], endPos, sp.spanUnits, shardThreads)) {
+				failed.store(true);
+				break;
+			}
+		}
+	};
+	if (T <= 1 || spans.size() <= 1) {
+		work();
+	} else {
+		std::vector<std::thread> ts;
+		const int spawn = (int)std::min<size_t>((size_t)T - 1, spans.size() - 1);
+		try { ts.reserve((size_t)spawn); } catch (...) {}
+		for (int t = 0; t < spawn; ++t) {
+			try { ts.emplace_back(work); } catch (...) { break; }
+		}
+		work();
+		for (std::thread& th : ts) th.join();
+	}
+	if (failed.load()) return false;
+
+
+
+
+	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
+	uint64_t cursor = dataOffset + globalBlock.size();
+	for (size_t s = 0; s < spans.size(); ++s) {
+		const ShardSpan& sp = spans[s];
+		if (blobs[s].empty() || (uint64_t)blobs[s].size() > kMaxNoteCount) return false;
+		if (s && sp.basePos < spans[s - 1].basePos + (double)spans[s - 1].spanUnits * kShardUnitSeconds)
+			return false;
+		if (cursor > kMaxNoteCount - (uint64_t)blobs[s].size()) return false;
+		const uint64_t off = cursor;
+		int64_t sec = 0;
+		if (!secondOfPos(sp.basePos, sec)) return false;
+		const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
+		int guard = 0;
+		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
+			if (sec < baseSecond) continue;
+			if (sec > lastSecond) break;
+			const uint64_t bucket = (uint64_t)(sec - baseSecond);
+			if (bucket >= seekCount) return false;
+			if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = off;
+		}
+		cursor += (uint64_t)blobs[s].size();
+	}
+	if (n > 0 && (seekOffsets.front() == 0 || seekOffsets.back() == 0)) return false;
+
+	FileHeader fh{};
+	std::memcpy(fh.magic, "FVC6", 4);
+	fh.ver = kFileVersion;
+	fh.headerBytes = sizeof(FileHeader);
+	fh.shardCount = (uint32_t)spans.size();
+	fh.flags = 0;
+	fh.noteCount = n;
+	fh.dirOffset = sizeof(FileHeader);
+	fh.dataOffset = dataOffset;
+	fh.fileBytes = cursor;
+	fh.bodyHash = 0;
+	std::memcpy(&fh.reserved, &baseSecond, 8);
+	if (cursor > (uint64_t)SIZE_MAX) return false;
+	out.resize((size_t)cursor);
+	for (size_t b = 0; b < (size_t)seekCount; ++b) {
+		uint8_t* q = out.data() + sizeof(FileHeader) + b * 8u;
+		const uint64_t v = seekOffsets[b];
+		for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
+	}
+	if (!globalBlock.empty())
+		std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
+	size_t at = (size_t)(dataOffset + globalBlock.size());
+	for (size_t s = 0; s < spans.size(); ++s) {
+		std::memcpy(out.data() + at, blobs[s].data(), blobs[s].size());
+		at += blobs[s].size();
+	}
+	fh.bodyHash = fnv1a(out.data() + sizeof(FileHeader), (size_t)(cursor - sizeof(FileHeader)));
+	std::memcpy(out.data(), &fh, sizeof(fh));
+	return true;
+}
+
+
+
+static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* data,
+										  uint32_t index, ParsedFileShardRecord& rec) {
+	rec = ParsedFileShardRecord{};
+	if (!data || index >= pf.hdr.shardCount || index >= pf.dirOwned.size()
+			|| index >= pf.offsets.size()) return false;
+	const DirEntry& e = pf.dirOwned[index];
+	const uint64_t n = e.noteCount;
+	if (n == 0) return false;
+	const uint64_t offset = pf.offsets[index];
+	if (offset >= pf.hdr.fileBytes || offset > (uint64_t)SIZE_MAX) return false;
+	if ((e.flags & kFlagShardRaw) && n > kMaxNoteCount / sizeof(Note)) return false;
+	const uint64_t bodyBytes = (e.flags & kFlagShardRaw)
+		? n * sizeof(Note)
+		: (uint64_t)constMetaBytes(e.constMask) + e.posBytes + e.durBytes
+			+ e.idxBytes + e.laneBytes + e.typeBytes;
+	if (bodyBytes > e.compressedBytes || bodyBytes > kMaxNoteCount) return false;
+	if (e.compressedBytes > pf.hdr.fileBytes - offset) return false;
+	if (e.compressedBytes > (uint64_t)SIZE_MAX) return false;
+	rec.noteCount = n;
+	rec.meta.basePos = e.basePos();
+	rec.meta.endPos = e.endPos();
+	rec.meta.spanUnits = e.spanUnits;
+	rec.meta.posBytes = e.posBytes;
+	rec.meta.durBytes = e.durBytes;
+	rec.meta.idxBytes = e.idxBytes;
+	rec.meta.laneBytes = e.laneBytes;
+	rec.meta.typeBytes = e.typeBytes;
+	rec.meta.recordBytes = e.compressedBytes;
+	rec.meta.payloadHash = e.payloadHash;
+	rec.meta.scaleExp = e.scaleExp;
+	rec.meta.flags = e.flags;
+	rec.meta.constMask = e.constMask;
+	rec.bodyBytes = bodyBytes;
+	rec.body = data + (size_t)offset + (size_t)(e.compressedBytes - bodyBytes);
+	return true;
+}
+
+
+
+
+static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* data, size_t size,
+										 uint32_t index, std::vector<Note>& out) {
+	out.clear();
+	if (!pf.ok || !data || pf.hdr.fileBytes != (uint64_t)size) return false;
+	if (index >= pf.hdr.shardCount || index >= pf.dirOwned.size()) return false;
+	ParsedFileShardRecord rec;
+	if (!fileShardRecordFromDir(pf, data, index, rec)) return false;
+	const DirEntry& e = pf.dirOwned[index];
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	return decodeFileShardBody(rec, e.basePos(), gdur, pf.globalDurBits.size(), out);
+}
+
+using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);
+
+
+
+
+
+
+static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr);
+
+static inline bool decodeFileStream(const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return false;
+	return decodeFileStream(pf, data, size, visit, user, outNoteCount, outShardCount);
+}
+
+
+
+
+template <class Sink>
+static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
+		Sink& sink, uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr,
+		DecodeScratch* scratch = nullptr) {
+	if (!pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
+			|| pf.offsets.size() != pf.hdr.shardCount) return false;
+	if (pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (pf.hdr.shardCount == 0) {
+		if (pf.hdr.noteCount != 0) return false;
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		return true;
+	}
+	if (!data) return false;
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		if (n == 0) return false;
+		if (total > pf.hdr.noteCount || n > pf.hdr.noteCount - total) return false;
+		total += n;
+	}
+	if (total != pf.hdr.noteCount) return false;
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	uint64_t done = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dirOwned[i];
+		if (!sink.beginShard(i, e.noteCount)) return false;
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		try {
+			if (!decodeFileShardBodyIntoTarget(rec, e.basePos(), gdur,
+					pf.globalDurBits.size(), sink, scratch)) return false;
+		} catch (...) {
+			return false;
+		}
+		if (!sink.endShard(i)) return false;
+		done += e.noteCount;
+	}
+	if (done != total) return false;
+	if (outNoteCount) *outNoteCount = done;
+	if (outShardCount) *outShardCount = pf.hdr.shardCount;
+	return true;
+}
+
+
+
+static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileNoteVisitor visit, void* user, uint64_t* outNoteCount,
+		uint32_t* outShardCount) {
+	if (!visit || !pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
+			|| pf.offsets.size() != pf.hdr.shardCount) return false;
+	if (pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (pf.hdr.shardCount == 0) {
+		if (pf.hdr.noteCount != 0) return false;
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		return true;
+	}
+	if (!data) return false;
+	uint64_t total = 0;
+	uint64_t maxNotes = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		if (n == 0) return false;
+		if (total > pf.hdr.noteCount || n > pf.hdr.noteCount - total) return false;
+		total += n;
+		if (n > maxNotes) maxNotes = n;
+	}
+	if (total != pf.hdr.noteCount) return false;
+	if (maxNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	std::unique_ptr<Note[]> buffer;
+	try {
+		buffer.reset(new Note[(size_t)maxNotes]);
+	} catch (...) {
+		return false;
+	}
+	DecodeScratch scratch;
+	if (!scratch.ensure((size_t)maxNotes)) return false;
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	uint64_t done = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dirOwned[i];
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+				pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
+		if (!visit(buffer.get(), e.noteCount, i, user)) return false;
+		done += e.noteCount;
+	}
+	if (done != total) return false;
+	if (outNoteCount) *outNoteCount = done;
+	if (outShardCount) *outShardCount = pf.hdr.shardCount;
+	return true;
+}
+
+static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	out.clear();
+	auto fail = [&out]() { out.clear(); return false; };
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return fail();
+	const size_t totalNotes = (size_t)pf.hdr.noteCount;
+	if (pf.hdr.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return fail();
+	try {
+		out.reserve(totalNotes);
+	} catch (...) {
+		return fail();
+	}
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	DecodeScratch scratch;
+	size_t at = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dir[i];
+		if (e.noteCount == 0 || e.noteCount > totalNotes - at) return fail();
+		const size_t n = (size_t)e.noteCount;
+		try {
+			out.resize(at + n);
+		} catch (...) {
+			return fail();
+		}
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return fail();
+		if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+				pf.globalDurBits.size(), out.data() + at, &scratch)) return fail();
+		at += n;
+	}
+	if (at != totalNotes) return fail();
+	return true;
+}
+
+
+
+
+class MappedFile {
+public:
+	MappedFile() = default;
+	~MappedFile() { close(); }
+	MappedFile(const MappedFile&) = delete;
+	MappedFile& operator=(const MappedFile&) = delete;
+
+	bool open(const std::string& path) {
+		close();
+#ifdef _WIN32
+		HANDLE f = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+							   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (f == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER sz;
+		if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0) { CloseHandle(f); return false; }
+		size_ = (size_t)sz.QuadPart;
+		if (size_ == 0) { CloseHandle(f); file_ = nullptr; data_ = nullptr; return true; }
+		HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!m) { CloseHandle(f); return false; }
+		void* p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+		file_ = f;
+		map_ = m;
+		data_ = (const uint8_t*)p;
+		if (!data_) { CloseHandle(m); CloseHandle(f); file_ = map_ = nullptr; size_ = 0; return false; }
+#else
+		const int fd = ::open(path.c_str(), O_RDONLY);
+		if (fd < 0) return false;
+		struct stat st;
+		if (fstat(fd, &st) != 0 || st.st_size < 0) { ::close(fd); return false; }
+		size_ = (size_t)st.st_size;
+		fd_ = fd;
+		if (size_ == 0) { data_ = nullptr; return true; }
+		void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED) { ::close(fd); fd_ = -1; size_ = 0; return false; }
+		data_ = (const uint8_t*)p;
+#endif
+		return true;
+	}
+	void close() {
+#ifdef _WIN32
+		if (data_) UnmapViewOfFile(data_);
+		if (map_) CloseHandle(map_);
+		if (file_) CloseHandle(file_);
+		data_ = nullptr; map_ = nullptr; file_ = nullptr;
+#else
+		if (data_ && size_) munmap((void*)data_, size_);
+		if (fd_ >= 0) ::close(fd_);
+		data_ = nullptr; fd_ = -1;
+#endif
+		size_ = 0;
+	}
+	const uint8_t* data() const { return data_; }
+	size_t size() const { return size_; }
+	bool valid() const { return data_ != nullptr; }
+
+private:
+	const uint8_t* data_ = nullptr;
+	size_t size_ = 0;
+#ifdef _WIN32
+	HANDLE file_ = nullptr;
+	HANDLE map_ = nullptr;
+#else
+	int fd_ = -1;
+#endif
+};
+
+static inline bool writeFileAtomic(const std::string& path, const std::vector<uint8_t>& bytes) {
+	const std::string tmp = path + ".tmp";
+	FILE* f = std::fopen(tmp.c_str(), "wb");
+	if (!f) return false;
+	bool ok = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+	if (std::fflush(f) != 0) ok = false;
+	std::fclose(f);
+	if (!ok) { std::remove(tmp.c_str()); return false; }
+#ifdef _WIN32
+	if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+		std::remove(tmp.c_str());
+		return false;
+	}
+#else
+	if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+		std::remove(tmp.c_str());
+		return false;
+	}
+#endif
+	return true;
+}
+
+
+
+
+
+
+
+
+
+class Store {
+public:
+	Store() = default;
+	~Store() = default;
+
+	void setOpenBudget(size_t bytes) { (void)bytes; }
+
+	bool load(const std::string& path) {
+		clear();
+		MappedFile map;
+		if (!map.open(path)) return false;
+		ParsedFile pf;
+		if (!parseFile(map.data(), map.size(), pf)) return false;
+		std::vector<Note> notes;
+		if (!decodeFile(map.data(), map.size(), notes)) return false;
+		notes_ = std::move(notes);
+		path_ = path;
+		shardCount_ = pf.hdr.shardCount;
+		return true;
+	}
+
+	bool create(const std::string& path) {
+		clear();
+		path_ = path;
+		FILE* f = std::fopen(path.c_str(), "wb");
+		if (!f) return false;
+		std::fclose(f);
+		return true;
+	}
+
+	bool createFromSorted(const Note* notes, size_t n, const std::string& path) {
+		clear();
+		if (!validSortedNotes(notes, n)) return false;
+		notes_.assign(notes, notes + n);
+		path_ = path;
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		if (!path.empty()) return saveAs(path);
+		return true;
+	}
+
+	bool save() { return saveAs(path_); }
+
+	bool saveAs(const std::string& path) {
+		if (path.empty()) return false;
+		std::vector<uint8_t> bytes;
+		if (!encodeFile(notes_.data(), notes_.size(), bytes)) return false;
+		if (!writeFileAtomic(path, bytes)) return false;
+		path_ = path;
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		return true;
+	}
+
+	void clear() {
+		notes_.clear();
+		path_.clear();
+		shardCount_ = 0;
+	}
+
+	int64_t length() const { return (int64_t)notes_.size(); }
+	size_t shardCount() const { return shardCount_; }
+	size_t openShardCount() const { return notes_.empty() ? 0 : 1; }
+	size_t openBytes() const { return notes_.size() * sizeof(Note); }
+	size_t openBudget() const { return kDefaultOpenBytes; }
+	const std::string& path() const { return path_; }
+
+	bool getNote(int64_t id, Note& out) const {
+		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
+		out = notes_[(size_t)id];
+		return true;
+	}
+
+	int64_t addNote(const Note& n) {
+		if (!validNote(n)) return -1;
+		auto it = std::upper_bound(notes_.begin(), notes_.end(), n.pos,
+			[](double pos, const Note& m) { return pos < m.pos; });
+		const int64_t id = (int64_t)(it - notes_.begin());
+		notes_.insert(it, n);
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		return id;
+	}
+
+	bool removeNote(int64_t id) {
+		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
+		notes_.erase(notes_.begin() + (long)id);
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
+		return true;
+	}
+
+	int64_t lowerBoundPos(double pos) const {
+		auto it = std::lower_bound(notes_.begin(), notes_.end(), pos,
+			[](const Note& n, double p) { return n.pos < p; });
+		return (int64_t)(it - notes_.begin());
+	}
+	int64_t upperBoundPos(double pos) const {
+		auto it = std::upper_bound(notes_.begin(), notes_.end(), pos,
+			[](double p, const Note& n) { return p < n.pos; });
+		return (int64_t)(it - notes_.begin());
+	}
+
+	size_t readRun(int64_t id, double window, Note& head, uint32_t laneCount = 0) const {
+		if (id < 0 || (uint64_t)id >= notes_.size()) return 0;
+		head = notes_[(size_t)id];
+		const double headPos = head.pos;
+		const uint32_t headLane = clampLaneOf(laneOf(head), laneCount);
+		const uint32_t headType = typeOf(head);
+		const uint64_t headDur = bitsOf(head.dur);
+		size_t lo = (size_t)id, hi = notes_.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (notes_[mid].pos - headPos > window) hi = mid;
+			else lo = mid + 1;
+		}
+		const size_t winEnd = lo;
+		auto matches = [&](size_t i) {
+			const Note& m = notes_[i];
+			return bitsOf(m.dur) == headDur && typeOf(m) == headType
+				&& clampLaneOf(laneOf(m), laneCount) == headLane;
+		};
+		size_t k = (size_t)id + 1;
+		while (k < winEnd && matches(k)) ++k;
+		return k - (size_t)id;
+	}
+	size_t readRun(int64_t id, Note& head) const { return readRun(id, kSkipSeconds, head, 0); }
+
+	bool flushDirty() { return true; }
+	void closeAll() {}
+	size_t debugNoteBytes() const { return notes_.size() * sizeof(Note); }
+
+private:
+	std::vector<Note> notes_;
+	std::string path_;
+	size_t shardCount_ = 0;
+};
+
+}
+
+
 
 template <class MainFn, class WorkerFn>
 static void chart_dual_run(MainFn&& mainFn, WorkerFn&& workerFn) {
@@ -110,10 +5814,10 @@ public:
 		if (val) ++ones;
 		count = newCount;
 	}
-	// Insert n zero bits at i, shifting [i, count) up by n. The bulk
-	// editor path (insertPlanned) used to call insert() per note, which
-	// shifted the whole array m times; this shifts it once. The set-bit
-	// census is unchanged: every moved 1 gets one old copy cleared.
+
+
+
+
 	void insertRun(size_t i, size_t n) {
 		if (n == 0) return;
 		if (i > count) i = count;
@@ -128,8 +5832,8 @@ public:
 				if (was) data[d >> 3] |= mask;
 				else data[d >> 3] &= (uint8_t)~mask;
 			}
-			// Clear the old copies left at [i, i+n); the destinations
-			// start at i+n, so this never clears a moved bit.
+
+
 			for (size_t b = i; b < i + n; ++b)
 				data[b >> 3] &= (uint8_t)~(1u << (b & 7));
 		}
@@ -164,7 +5868,7 @@ public:
 			data.pop_back();
 		}
 	}
-	// Zeroes every bit in place, keeping the backing capacity.
+
 	void zero() {
 		std::fill(data.begin(), data.end(), 0);
 		ones = 0;
@@ -173,18 +5877,18 @@ public:
 	bool anySet() const { return ones != 0; }
 };
 
-// ============================================================
-// THE NOTE RECORD (v4 / FVC5 era) — 24 bytes = 192 bits = three
-// 64-bit lanes:
-//   lane 0: position  float64 seconds — the EXACT source double
-//   lane 1: duration  float64 seconds — the EXACT source double
-//            (0 = tap; negatives clamp to 0 on ingest)
-//   lane 2: idx:32 | type:24 | lane:8  (kindLo word)
-// Full 32-bit column index, 24-bit semantic type, full 8-bit
-// strumline. The 24-byte aligned record is CPU-shaped: one note
-// is three 64-bit words (pos | dur | kind), an AVX-256 load, and
-// the codec encodes/decodes whole segments on 2/4 threads.
-// ============================================================
+
+
+
+
+
+
+
+
+
+
+
+
 using ChartNote = fvc6::Note;
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
 static_assert(sizeof(ChartNote) % 8 == 0, "ChartNote stays 8-byte aligned for SIMD loads");
@@ -198,8 +5902,8 @@ static inline ChartNote packNote(double position, double duration, uint32_t inde
 	uint32_t type, uint32_t lane) {
 	return fvc6::makeNote(position, duration, index, type, lane);
 }
-// Stored lane clamped the same way the Haxe editor does. strumlineCount <= 0
-// means "raw lane"; <= 1 folds every lane to 0.
+
+
 static inline uint32_t chart_effective_lane(uint32_t lane, int32_t strumlineCount) {
 	if (strumlineCount <= 0) return lane;
 	if (strumlineCount <= 1) return 0;
@@ -207,22 +5911,22 @@ static inline uint32_t chart_effective_lane(uint32_t lane, int32_t strumlineCoun
 	return lane;
 }
 
-// ---- the ROUTER scale: an integer key domain for ordering/sharding ----
-// Live notes carry doubles; the store's sort/shard machinery wants an
-// integer key. keyOf(pos) = round(pos * 2^E), then (k - r)/G when a
-// loaded FVC5 file carries a dyadic grid — monotone in pos (a power-of-
-// two multiply never rounds, llround never inverts order), so routing is
-// exact and possible ties only merge insertion-adjacent notes. EXACTNESS
-// is preserved structurally: saves and LRU closes re-encode from the live
-// doubles with a freshly detected scale, never from router keys.
-static int    CHART_E = 49;        // dyadic scale (file-global on load)
-static int64_t CHART_GRID_R = 0;   // grid residue of the loaded FVC5
-static uint64_t CHART_GRID_G = 1;  // grid gcd of the loaded FVC5
-// Router key: round(pos * 2^E) - grid residue, clamped to int64. A
-// position beyond the loaded file's dyadic scale (or a negative/NaN
-// product) must not wrap: the high end clamps to INT64_MAX, so an
-// appended far note still routes to the last shard and orders by its
-// exact double in the tree.
+
+
+
+
+
+
+
+
+static int    CHART_E = 49;
+static int64_t CHART_GRID_R = 0;
+static uint64_t CHART_GRID_G = 1;
+
+
+
+
+
 static inline int64_t chart_scaledKey(double p) {
 	const double scaled = p * std::ldexp(1.0, CHART_E);
 	if (!(scaled > 0.0)) return 0;
@@ -238,15 +5942,15 @@ static inline uint64_t chart_keyOfPos(double pos) {
 static inline uint64_t chart_keyOf(const ChartNote& n) {
 	return chart_keyOfPos(n.pos);
 }
-// reset the router to the default scale (fresh charts / scale-lossy loads)
+
 static inline void chart_router_reset() {
 	CHART_E = 49;
 	CHART_GRID_R = 0;
 	CHART_GRID_G = 1;
 }
 static inline uint64_t chart_shardSpan() {
-	// Literally 1 s worth of router keys. FVC6 shards are constant
-	// 1-second buckets (floor(pos)) in both the file codec and the store.
+
+
 	const double scaled = fvc6::kShardSeconds * std::ldexp(1.0, CHART_E);
 	uint64_t s = scaled >= 9223372036854775807.0
 		? (uint64_t)INT64_MAX
@@ -255,8 +5959,8 @@ static inline uint64_t chart_shardSpan() {
 	return s ? s : 1;
 }
 
-// ---- radix sort on the router key (ascending chart_keyOf; double pos —
-// monotone in the key, so this is the old tick radix sort rebased) ----
+
+
 static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (n <= 1) return;
 	uint64_t maxVal = 0, prev = 0;
@@ -288,58 +5992,58 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (src != notes) std::memcpy(notes, src, n * sizeof(ChartNote));
 }
 
-// ============================================================
-// FVC5 — the v4-era chart codec (24-byte notes: pos/dur doubles +
-// idx:32|type:24|lane:8 kind word). Whole-chart file layout:
-//   [Fvc5Header][kind table][dur dict][trained state][directory][images]
-// v6: NO training pass (stateBytes=0, cold adaptive models per segment
-// — the v5 train pass cost 57% of encode time and ~22 B/note of save-RAM
-// for +2.7% size), NO FNV hash trailer / running fold (another 30% of
-// encode and 25% of decode for 0.15% of file bytes). Per-segment images encode/decode on a 2/4-thread pool
-// (chart_threads(): 2 on mobile, 4 elsewhere) — the 24-byte record is
-// three 64-bit lanes, so a segment of notes is SIMD-friendly bulk work.
-// Positions are dyadic ints (pos = k*2^-E) — bit-exact doubles both
-// directions; durations ride a frequency-ordered value dictionary with
-// 8-plane escape (lossless for arbitrary doubles).
-// ============================================================
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 #pragma pack(push, 1)
 struct Fvc5Header {
-	char     magic[4];      // "FVC5"
-	uint16_t ver;           // 3 = 24-byte notes, 4 = + shard-header constants,
-	                        // 5 = 64-bit count (see Fvc5Header5)
+	char     magic[4];
+	uint16_t ver;
+
 	uint16_t pad;
-	// ON-DISK width: the count field of the fixed 32-byte file header.
-	// Every IN-MEMORY count is 64-bit; encode() refuses a save whose
-	// count would not fit this field instead of truncating it.
+
+
+
 	uint32_t noteCount;
 	uint32_t segCount;
-	int32_t  scaleExp;      // E: pos = k * 2^-E, k integer per note
-	uint32_t dictBytes;     // duration dictionary blob size
-	uint32_t stateBytes;    // trained model state block size
-	uint32_t dirBytes;      // packed segment directory size
+	int32_t  scaleExp;
+	uint32_t dictBytes;
+	uint32_t stateBytes;
+	uint32_t dirBytes;
 };
 #pragma pack(pop)
 static_assert(sizeof(Fvc5Header) == 32, "Fvc5Header must be exactly 32 bytes!");
 
-// v5 header: identical fields, but the TOTAL note count is 64-bit so a
-// chart may hold more than 4.29G notes. 36 bytes on disk. The reader
-// still accepts v3/v4 (32-byte, 32-bit count) files unchanged.
+
+
+
 #pragma pack(push, 1)
 struct Fvc5Header5 {
-	char     magic[4];      // "FVC5"
-	uint16_t ver;           // 5 = 64-bit note count in the header
+	char     magic[4];
+	uint16_t ver;
 	uint16_t pad;
 	uint64_t noteCount;
 	uint32_t segCount;
-	int32_t  scaleExp;      // E: pos = k * 2^-E, k integer per note
-	uint32_t dictBytes;     // duration dictionary blob size
-	uint32_t stateBytes;    // trained model state block size
-	uint32_t dirBytes;      // packed segment directory size
+	int32_t  scaleExp;
+	uint32_t dictBytes;
+	uint32_t stateBytes;
+	uint32_t dirBytes;
 };
 #pragma pack(pop)
 static_assert(sizeof(Fvc5Header5) == 36, "Fvc5Header5 must be exactly 36 bytes!");
 
-// ---- varint helpers (shared blob format) ----
+
 static inline void fvc5_putu(std::vector<uint8_t>& o, uint64_t v) {
     while (v >= 0x80) { o.push_back((uint8_t)(v | 0x80)); v >>= 7; }
     o.push_back((uint8_t)v);
@@ -366,11 +6070,11 @@ static inline const uint8_t* fvc5_geti(const uint8_t* p, const uint8_t* end, int
     return p;
 }
 
-// ---- dyadic scale detection ----
-// pos = M * 2^(e-52) with 53-bit M, so pos*2^E is an integer for E >= 52-e,
-// and scaling a double by a power of two never rounds (up to int64 range).
-// E is therefore exact for every note as long as |pos|*2^E fits int64;
-// pick_scale walks E upward verifying the bit-exact round-trip as it goes.
+
+
+
+
+
 static inline int fvc5_scale_exp(const std::vector<ChartNote>& notes, double maxAbsPos) {
     int need = 0;
     for (const ChartNote& n : notes) {
@@ -395,15 +6099,15 @@ static inline int64_t fvc5_pos_to_k(double pos, int E) {
 static inline double fvc5_k_to_pos(int64_t k, int E) {
     return (double)k * std::ldexp(1.0, -E);
 }
-// Hot loops hoist the power of two: pos * 2^E is one multiply and the
-// result is bit-identical to the per-call ldexp form.
+
+
 static inline int64_t fvc5_kof(double pos, double scale) {
     return (int64_t)std::llround(pos * scale);
 }
 static inline double fvc5_posOf(int64_t k, double invScale) {
     return (double)k * invScale;
 }
-// Reused by every segment encode on this thread (no per-segment alloc).
+
 static thread_local std::vector<uint32_t> fvc5_kidScratch;
 static inline bool fvc5_scale_exact(const std::vector<ChartNote>& notes, int E) {
     for (const ChartNote& n : notes)
@@ -422,9 +6126,9 @@ static inline int fvc5_pick_scale(const std::vector<ChartNote>& notes, double ma
     }
     for (; E <= cap; ++E)
         if (fvc5_scale_exact(notes, E)) return E;
-    return E;   // no fully exact grid — position escapes cover the remainder
+    return E;
 }
-// ---- threads: 2 on mobile, 4 on anything else (FVC5_THREADS overrides) ----
+
 static inline int chart_threads() {
     if (const char* e = std::getenv("FVC5_THREADS")) {
         const int v = std::atoi(e);
@@ -443,9 +6147,9 @@ static inline int chart_threads() {
     return 4;
 #endif
 }
-// ---- tiny pull-based job pool: f(i) for i in [0,n), on T threads ----
-// The main thread participates; if spawning extra threads fails mid-way the
-// remaining jobs still run (serially on the caller's thread).
+
+
+
 template<class F>
 static void fvc5_parallel_for(size_t n, int T, F&& f) {
     if (n == 0) return;
@@ -468,7 +6172,7 @@ static void fvc5_parallel_for(size_t n, int T, F&& f) {
     for (auto& th : ts) th.join();
 }
 
-// duration dictionary ids: 0..dictCount-1 real; FVC5_DUR_ESC = escape
+
 static const uint32_t FVC5_DUR_ESC = 0xFFFFFFFFu;
 static const size_t FVC5_DICT_MAX = 65535;
 
@@ -479,25 +6183,25 @@ static inline double fvc5_dbits(uint64_t b) { double d; std::memcpy(&d, &b, 8); 
 #include <cstdlib>
 #include <unordered_map>
 
-// fvc5_ac.h — FVC5 arithmetic coder + models (warm-state, match+correction).
-// Appended by include after fvc5_codec.h. Include order:
-//   fvc5_codec.h -> fvc5_ac.h -> fvc5_full.h -> fvc5_dec.h
-//
-// v3 notes (24-byte record: pos/dur doubles + 64-bit kind word):
-//   - kinds are full 64-bit words (idx:32 | type:24 | lane:8)
-//   - durations are exact doubles, dictionary-coded: the dict lives in the
-//     file header; a sustain codes a small id (adaptive tree / varint);
-//     values outside the dict escape through 8 mantissa planes
-//   - match rows carry exact duration BITS, so hits replay bit-identical rows
-//   - the coder is the same carryless binary AC as FVC3 (range/low, 12-bit
-//     probs, shift-5 adaptation), models snapshot/restorable for warm start
+
+
+
+
+
+
+
+
+
+
+
+
 
 #ifdef FVC5_BITLOG
 #include <vector>
 static std::vector<int> fvc5_bitLogEnc, fvc5_bitLogDec;
 #endif
 struct Fvc5Ac {
-	// ---- coder core (identical math to Fvc3AcEnc/Dec) ----
+
 	std::vector<uint8_t>* out = nullptr;
 	const uint8_t* in = nullptr; const uint8_t* inEnd = nullptr;
 	uint64_t low = 0;
@@ -553,8 +6257,8 @@ struct Fvc5Ac {
 	bool bad() const { return decBad; }
 };
 
-// ---- varint-over-AC (same group scheme as FVC3) ----
-static const int FVC5_VG = 10; // groups (70 bits — covers every 64-bit value)
+
+static const int FVC5_VG = 10;
 static void fvc5_acPutU(Fvc5Ac& rc, uint16_t* probs, uint64_t v) {
 	int gi = 0;
 	for (;;) {
@@ -579,9 +6283,9 @@ static uint64_t fvc5_acGetU(Fvc5Ac& rc, uint16_t* probs) {
 	return v;
 }
 
-// ---- 8-plane byte coder for 64-bit patterns (duration escapes) ----
-// plane j (low byte first): 'byte is zero' bit + 8-bit adaptive tree.
-// Sustain escapes are rare, so the planes only ever adapt on stragglers.
+
+
+
 static inline void fvc5_putPlane64(Fvc5Ac& rc, uint16_t* planeZero, uint16_t (*planeTree)[256], uint64_t v) {
 	for (int j = 0; j < 8; ++j) {
 		const uint32_t b = (uint32_t)((v >> (8 * j)) & 0xFF);
@@ -608,38 +6312,38 @@ static inline uint64_t fvc5_getPlane64(Fvc5Ac& rc, uint16_t* planeZero, uint16_t
 	return v;
 }
 
-// ---- the model set (all probabilities; snapshot/restore-able) ----
+
 struct Fvc5Models {
 	static const int GCTX = 12;
 	uint16_t gapSame[GCTX], gapIs1[GCTX], gapIs0[GCTX];
-	// gap-delta escape planes (position block's own compression)
+
 	uint16_t planeZero[8];
 	uint16_t planeTree[8][256];
 	uint16_t cntSame[4], cntIs1[4], cntIs2[4], cntIs3[4];
 	uint16_t cntVar[FVC5_VG * 8];
-	std::vector<uint16_t> kind;        // tree(s), sized kindCount*2^kindBits
+	std::vector<uint16_t> kind;
 	uint64_t kindCount = 1;
 	int kindBits = 1;
 	bool kindCtx = false;
 	uint16_t flag[8];
-	// duration dictionary coding
-	uint32_t dictCount = 0;             // distinct sustain values in the dict
-	int dictBits = 0;                   // id bits when tree path is used
-	bool dictTree = false;              // dictCount<=256 -> adaptive tree
-	uint16_t durSame;                   // id equals previous sustain's id
-	uint16_t durInDict;                 // escape flag
-	std::vector<uint16_t> durTree;      // tree over id (dictTree path)
-	uint16_t durVar[FVC5_VG * 8];       // varint path (dictCount>256)
-	uint16_t durPlaneZero[8];           // escape planes
+
+	uint32_t dictCount = 0;
+	int dictBits = 0;
+	bool dictTree = false;
+	uint16_t durSame;
+	uint16_t durInDict;
+	std::vector<uint16_t> durTree;
+	uint16_t durVar[FVC5_VG * 8];
+	uint16_t durPlaneZero[8];
 	uint16_t durPlaneTree[8][256];
 	uint16_t tableVar[FVC5_VG * 8];
 	uint16_t matchBit[8];
-	// correction coder — per prev-corr CLASS context (order-1 conditioning
-	// cuts correction cost from ~2.5 to ~1.3 bits/hit)
+
+
 	uint16_t corrIs0[8];
 	uint16_t corrSign[8];
 	uint16_t corrMag[8][8];
-	uint16_t corrVar[FVC5_VG * 8];     // escape varint
+	uint16_t corrVar[FVC5_VG * 8];
 
 	void init(uint64_t kindCount_, uint32_t dictCount_) {
 		for (int i = 0; i < GCTX; ++i)
@@ -656,7 +6360,7 @@ struct Fvc5Models {
 		const size_t trees = kindCtx ? (size_t)kindCount : 1;
 		kind.assign(trees * ((size_t)1 << kindBits), 1024);
 		for (auto& x : flag) x = 1024;
-		// duration dict
+
 		dictCount = dictCount_;
 		dictTree = dictCount > 1 && dictCount <= 256;
 		dictBits = 0;
@@ -673,10 +6377,10 @@ struct Fvc5Models {
 		for (auto& t : corrMag) for (auto& x : t) x = 1024;
 		for (auto& x : corrVar) x = 1024;
 	}
-	// snapshot/restore (the "warm state" stored in the file)
+
 #pragma pack(push, 1)
 	struct Snap {
-		uint32_t stateVer;      // 3
+		uint32_t stateVer;
 		uint32_t kindCount;
 		uint16_t kindCtx, kindBits;
 		uint32_t kindSlots;
@@ -684,18 +6388,18 @@ struct Fvc5Models {
 		uint32_t dictTree;
 		uint32_t durSlots;
 		uint32_t pad;
-		// followed by: kind tree array, dur tree array, then fixed arrays
+
 	};
 #pragma pack(pop)
 	size_t stateBytes() const {
 		return sizeof(Snap) + (kind.size() + durTree.size()) * 2
-			+ (GCTX * 3 + 8 + 8 * 256          // gap planes
-			+ 8 * 4 + 4 * 4 + FVC5_VG * 8      // counts
-			+ 8 + 8 + 8                        // flag, durSame, durInDict
-			+ FVC5_VG * 8                      // dur varint path
-			+ 8 + 8 * 256                      // dur escape planes
-			+ FVC5_VG * 8                      // table varint
-			+ 8 + 8 * 8 + FVC5_VG * 8          // corr models
+			+ (GCTX * 3 + 8 + 8 * 256
+			+ 8 * 4 + 4 * 4 + FVC5_VG * 8
+			+ 8 + 8 + 8
+			+ FVC5_VG * 8
+			+ 8 + 8 * 256
+			+ FVC5_VG * 8
+			+ 8 + 8 * 8 + FVC5_VG * 8
 			+ 8 + 1) * 2;
 	}
 	void store(std::vector<uint8_t>& o) const {
@@ -772,38 +6476,38 @@ struct Fvc5Models {
 	}
 };
 
-// ---- the FVC5 row coder ----
-// A row = notes sharing one position. Walks the same row stream as FVC3-AC
-// but: gap is in k units (dyadic int64), a hit replays a stored row with a
-// tiny gap correction, durations come from the dictionary (or escape), and
-// the model state persists across segments (warm start).
+
+
+
+
+
 struct Fvc5RowCoder {
 	Fvc5Ac rc;
 	Fvc5Models M;
-	// kinds (64-bit words) + duration dict (exact doubles, frequency-ordered)
+
 	std::vector<uint64_t> kinds;
 	std::vector<double> durDict;
-	std::unordered_map<uint64_t, uint32_t> durId;   // dur bits -> dict id
-	// match table (dynamic; rows owned by this coder instance)
+	std::unordered_map<uint64_t, uint32_t> durId;
+
 	static const size_t MATCH_ROWS = 4096;
 	std::vector<uint64_t> rowGap, rowCnt, rowOff;
-	std::vector<uint64_t> rowKinds;                 // kind ids
-	std::vector<uint64_t> rowDurs;                  // exact duration BITS
+	std::vector<uint64_t> rowKinds;
+	std::vector<uint64_t> rowDurs;
 	std::vector<int32_t> matchTable;
-	// coder state (dynamic)
+
 	uint64_t prevGap = 0, prevCount = 1, pos = 0;
 	uint32_t prevKind = 0, prevKind2 = 0;
 	int sinceSustain = 7;
-	uint32_t prevDurId = 0;                          // dict id of last sustain
-	uint64_t prevDurBits = 0;                        // exact bits of last sustain
+	uint32_t prevDurId = 0;
+	uint64_t prevDurBits = 0;
 	int32_t prevSrc = -1;
 	bool prevWasHit = false;
 	uint64_t taken = 0, noteCount = 0;
 	uint64_t runningHash = 0xcbf29ce484222325ull;
 	bool ok = true;
-	int corrCtx = 7;   // starts in the 'other/miss' class
+	int corrCtx = 7;
 
-	// dict id of an exact duration bit pattern (or FVC5_DUR_ESC)
+
 	uint32_t durIdOfBits(uint64_t db) const {
 		const auto it = durId.find(db);
 		return it != durId.end() ? it->second : FVC5_DUR_ESC;
@@ -826,8 +6530,8 @@ struct Fvc5RowCoder {
 		runningHash = 0xcbf29ce484222325ull;
 		ok = true;
 	}
-	// duration coding: dictionary id (adaptive) or 8-plane escape.
-	// Mirrored exactly by getDur — when dictCount<=1 no id is coded at all.
+
+
 	void putDur(double d) {
 		const uint64_t db = fvc5_dbits(d);
 		prevDurBits = db;
@@ -882,8 +6586,8 @@ struct Fvc5RowCoder {
 		prevDurBits = db;
 		return fvc5_dbits(db);
 	}
-	// correction coding: corr in small alphabet {0,+-1,+-2,+-4...}, conditioned
-	// on the PREVIOUS correction's class (order-1 — ~1.2 bit saving).
+
+
 	static int corrCtxOf(int64_t c) {
 		if (c == 0) return 0;
 		const int64_t a = c < 0 ? -c : c;
@@ -939,10 +6643,10 @@ struct Fvc5RowCoder {
 	}
 };
 
-// ---- gap-delta plane codec (the position block's own compression) ----
-// The gap delta's zigzag value, 8 byte planes low-first; each plane has its
-// own zero-bit + 8-bit tree. Low planes see the rhythm jitter; high planes
-// are near-always zero.
+
+
+
+
 static inline void fvc5_putPlanes(Fvc5Ac& rc, Fvc5Models& M, int64_t dg) {
 	const uint64_t zz = (uint64_t)((dg << 1) ^ (dg >> 63));
 	for (int j = 0; j < 8; ++j) {
@@ -970,7 +6674,7 @@ static inline uint64_t fvc5_getPlanes(Fvc5Ac& rc, Fvc5Models& M) {
 	return zz;
 }
 
-// ---- warm-state cloning ----
+
 static inline void fvc5_cloneModels(Fvc5Models& dst, const Fvc5Models& src) {
 	dst.init(src.kindCount, src.dictCount);
 	dst.kind = src.kind;
@@ -999,11 +6703,11 @@ static inline void fvc5_cloneModels(Fvc5Models& dst, const Fvc5Models& src) {
 	std::memcpy(dst.corrVar, src.corrVar, sizeof(dst.corrVar));
 }
 
-// Encode one row (gap in k units, count members at notes[i..j)).
-// kid: note kind id lookup (built by the caller).
-// The MATCH model: predicts this row from (prevSrc+1 cascade or hash slot);
-// a hit allows gap = prGap + corr (correction coded); a miss codes the gap
-// through the gap models + planes.
+
+
+
+
+
 static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 	const ChartNote* notes, size_t i, size_t j,
 	const std::vector<uint32_t>& kid) {
@@ -1060,8 +6764,8 @@ static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 		}
 		return;
 	}
-	// miss: gap chain (zigzag DELTA from prevGap — rhythm jitter is small
-	// while the absolute gap can be billions)
+
+
 	{
 		const uint32_t gctx = (uint32_t)((c.prevGap == 0 ? 0u : c.prevGap <= 4 ? (uint32_t)c.prevGap : 5u)
 			+ (c.prevWasHit ? 6u : 0u));
@@ -1080,7 +6784,7 @@ static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 			}
 		}
 	}
-	// count chain
+
 	{
 		const uint64_t cnt = (uint64_t)count;
 		const uint32_t cctx = c.prevCount <= 3 ? (uint32_t)(c.prevCount - 1) : 3u;
@@ -1099,7 +6803,7 @@ static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 			}
 		}
 	}
-	// kinds + durations
+
 	for (size_t m = i; m < j; ++m) {
 		if (c.M.kindCount > 1) {
 			uint16_t* tree = c.M.kindCtx ? &c.M.kind[(size_t)c.prevKind << c.M.kindBits] : &c.M.kind[0];
@@ -1121,7 +6825,7 @@ static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 			++c.sinceSustain;
 		}
 	}
-	// row bookkeeping
+
 	for (size_t m = i; m < j; ++m) {
 		c.rowKinds.push_back(kid[m]);
 		c.rowDurs.push_back(fvc5_dbits(notes[m].dur));
@@ -1131,51 +6835,51 @@ static void fvc5_encodeRow(Fvc5RowCoder& c, int64_t gap, uint32_t count,
 	c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
 	c.prevSrc = (int32_t)c.rowGap.size() - 1;
 	c.prevWasHit = false;
-	c.corrCtx = 7;   // a miss breaks the correction-run context
+	c.corrCtx = 7;
 	c.prevGap = (uint64_t)gap; c.prevCount = count;
 }
-// fvc5_full.h — FVC5 file format: whole-chart encode with the row coder
-// from fvc5_ac.h. Include AFTER fvc5_codec.h and fvc5_ac.h.
-//
-// File layout:
-//   Fvc5Header
-//   kind table          (varints: count + delta-sorted 64-bit kinds, high part then low)
-//   dur dict            (varints: count + per-entry 8 raw bytes, frequency-ordered)
-//   trained state       (M.store() bytes; stateBytes)
-//   segment directory   (varints: segCount entries of (startK-delta, notes, imageBytes))
-//   images              (AC streams: firstK varint + rows..., hash8)
-//
-// Encode pipeline (v3):
-//   collect kinds + duration dict over the whole chart (serial, fast)
-//   -> TRAIN pass: one coder walks every segment, models adapt, output discarded
-//   -> IMAGE pass: per-segment coders clone the warm state and encode in
-//      parallel (2 threads mobile / 4 elsewhere; the 24-byte record is one
-//      AVX load, segments are independent)
-//
-// Each segment image is independently decodable AFTER the shared warm state
-// (its first-K anchor restarts position; models continue warm).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 struct Fvc5File {
-	// ---- encode ----
+
 	struct SegIn { int64_t startK; std::vector<ChartNote> notes; };
 
-	// duration dictionary: distinct sustain values, frequency-ordered.
-	// Cap at FVC5_DICT_MAX; anything past the cap (or while collecting,
-	// nonpositive/zero never enters — taps carry no duration) escapes
-	// through the 8-plane coder at coding time.
+
+
+
+
 	static void buildDurDict(const std::vector<SegIn>& segs, std::vector<double>& dict) {
-		std::unordered_map<uint64_t, uint32_t> freq;   // bits -> count
+		std::unordered_map<uint64_t, uint32_t> freq;
 		for (const SegIn& s : segs) for (const ChartNote& n : s.notes) {
-			if (!(n.dur > 0.0)) continue;               // tap or clamped
+			if (!(n.dur > 0.0)) continue;
 			const uint64_t db = fvc5_dbits(n.dur);
 			++freq[db];
 		}
-		std::vector<std::pair<uint32_t, uint64_t>> v;   // (count, bits)
+		std::vector<std::pair<uint32_t, uint64_t>> v;
 		v.reserve(freq.size());
 		for (auto& kv : freq) v.emplace_back(kv.second, kv.first);
 		std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-			if (a.first != b.first) return a.first > b.first;   // frequency desc
-			return a.second < b.second;                          // stable tie-break
+			if (a.first != b.first) return a.first > b.first;
+			return a.second < b.second;
 		});
 		dict.clear();
 		dict.reserve(v.size() < FVC5_DICT_MAX ? v.size() : FVC5_DICT_MAX);
@@ -1183,13 +6887,13 @@ struct Fvc5File {
 			dict.push_back(fvc5_dbits(v[i].second));
 	}
 
-	// Per-segment constant fields: bit0 idx, bit1 type, bit2 lane, bit3 dur.
+
 	static uint8_t segConstMask(const std::vector<ChartNote>& notes,
 		uint32_t& cIdx, uint32_t& cType, uint32_t& cLane, double& cDur) {
 		if (notes.empty()) return 0;
 		return segConstMask(notes.data(), notes.size(), cIdx, cType, cLane, cDur);
 	}
-	// array/len form (streaming encoder passes a raw segment buffer)
+
 	static uint8_t segConstMask(const ChartNote* notes, size_t n,
 		uint32_t& cIdx, uint32_t& cType, uint32_t& cLane, double& cDur) {
 		if (n == 0) return 0;
@@ -1209,7 +6913,7 @@ struct Fvc5File {
 	static std::vector<uint8_t> encode(const std::vector<SegIn>& segs,
 		int scaleExp, uint64_t& outNoteCount) {
 		const double scale = std::ldexp(1.0, scaleExp);
-		// 1) kind table (full 64-bit words) over the whole chart
+
 		std::vector<uint64_t> kinds;
 		std::unordered_map<uint64_t, uint32_t> kid;
 		{
@@ -1221,13 +6925,13 @@ struct Fvc5File {
 		std::sort(kinds.begin(), kinds.end());
 		for (size_t i = 0; i < kinds.size(); ++i) kid[kinds[i]] = (uint32_t)i;
 
-		// 1b) duration dictionary (frequency-ordered)
+
 		std::vector<double> durDict;
 		buildDurDict(segs, durDict);
 
-		// 1c) dyadic grid: G = gcd of all k-gaps; every k = k'*G + r.
-		// Coding k' keeps the gap stream compact; the reconstruction
-		// k'*G + r is the same integer, so float fidelity is untouched.
+
+
+
 		uint64_t gridG = 0;
 		int64_t gridR = 0;
 		{
@@ -1242,7 +6946,7 @@ struct Fvc5File {
 				prevK = k;
 			}
 			if (gridG == 0) gridG = 1;
-			// residue of the FIRST note's k (all k share it when G | every gap)
+
 			gridR = 0;
 			for (const SegIn& s : segs) {
 				if (!s.notes.empty()) {
@@ -1251,20 +6955,20 @@ struct Fvc5File {
 				}
 			}
 		}
-		// 2/3) v6: NO train pass, NO hash trailer. Every segment encodes from
-		// COLD adaptive models (they adapt DURING the segment — a 240K-note
-		// segment trains itself as it goes) and carries no integrity trailer
-		// (decode verifies by exact consumption: every AC bit must be consumed
-		// and the note count must match the directory).
+
+
+
+
+
 		std::vector<std::vector<uint8_t>> images(segs.size());
 		const int T = chart_threads();
 		fvc5_parallel_for(segs.size(), T, [&](size_t si) {
 			Fvc5RowCoder c;
-			c.beginEncode(kinds, durDict);   // cold
+			c.beginEncode(kinds, durDict);
 			std::vector<uint8_t>& img = images[si];
 			img.reserve(4096);
 			c.rc.encInit(img);
-			// first K anchor (grid coords): (k - r) / G
+
 			const int64_t firstK = segs[si].notes.empty() ? segs[si].startK
 				: fvc5_kof(segs[si].notes.front().pos, scale);
 			fvc5_puti(img, (firstK - gridR) / (int64_t)gridG);
@@ -1272,7 +6976,7 @@ struct Fvc5File {
 			encodeSegRows(c, segs[si].notes, scale, pos, gridG, gridR);
 			c.rc.encFlush();
 		});
-		// 4) assemble — v6 state block is EMPTY (stateBytes = 0)
+
 		std::vector<uint8_t> state;
 		std::vector<uint8_t> dir;
 		fvc5_putu(dir, (uint64_t)segs.size());
@@ -1286,8 +6990,8 @@ struct Fvc5File {
 				fvc5_putu(dir, s.notes.size());
 				total += (uint64_t)s.notes.size();
 				fvc5_putu(dir, images[si].size());
-				// v4 shard-header constants: store each field that never
-				// changes across this segment ONCE, in the directory entry.
+
+
 				uint32_t cIdx = 0, cType = 0, cLane = 0;
 				double cDur = 0.0;
 				const uint8_t cmask = segConstMask(s.notes, cIdx, cType, cLane, cDur);
@@ -1314,14 +7018,14 @@ struct Fvc5File {
 			const uint64_t b = fvc5_dbits(d);
 			for (int i = 0; i < 8; ++i) dictBlob.push_back((uint8_t)(b >> (8 * i)));
 		}
-		// grid (G, R) rides in the state snap header? No — keep it explicit:
+
 		std::vector<uint8_t> gridBlob;
 		fvc5_putu(gridBlob, gridG);
 		fvc5_puti(gridBlob, gridR);
 
 		Fvc5Header5 h{};
 		std::memcpy(h.magic, "FVC5", 4);
-		h.ver = 6;   // 64-bit count + no train state + no hash trailer
+		h.ver = 6;
 		h.noteCount = outNoteCount;
 		h.segCount = (uint32_t)segs.size();
 		h.scaleExp = scaleExp;
@@ -1338,20 +7042,20 @@ struct Fvc5File {
 		return out;
 	}
 
-	// ---- row encoding of one segment (shared by train & final) ----
-	// pos is in GRID coordinates: k' = (k - gridR) / gridG.
+
+
 	static void encodeSegRows(Fvc5RowCoder& c, const std::vector<ChartNote>& notes,
 		double scale, int64_t& pos, uint64_t gridG, int64_t gridR) {
 		if (notes.empty()) return;
 		encodeSegRows(c, notes.data(), notes.size(), scale, pos, gridG, gridR);
 	}
-	// pointer/len core (streaming encoder passes a raw segment buffer)
+
 	static void encodeSegRows(Fvc5RowCoder& c, const ChartNote* notes, size_t n,
 		double scale, int64_t& pos, uint64_t gridG, int64_t gridR) {
 		if (n == 0) return;
-		// kid lookup for this note range: c.kinds is sorted, so the id IS the
-		// index. One binary search per kind CHANGE (a one-entry cache; charts
-		// run long stretches of one kind) replaces the per-segment hash map.
+
+
+
 		std::vector<uint32_t>& kid = fvc5_kidScratch;
 		kid.resize(n);
 		{
@@ -1370,36 +7074,36 @@ struct Fvc5File {
 		const int64_t g = (int64_t)gridG;
 		size_t i = 0;
 		while (i < n) {
-			// One position conversion per note: the raw k decides the row, so
-			// the grid divide happens once per row instead of once per note.
+
+
 			const int64_t kRaw = fvc5_kof(notes[i].pos, scale);
 			const int64_t k = (kRaw - gridR) / g;
 			size_t j = i + 1;
 			while (j < n && (j - i) < 255 && fvc5_kof(notes[j].pos, scale) == kRaw) ++j;
 			const int64_t gap = k - pos;
 			pos = k;
-			// encodeRow indexes notes[i..j) ABSOLUTELY: pass the base pointer
+
 			fvc5_encodeRow(c, gap, (uint32_t)(j - i), notes, i, j, kid);
 			i = j;
 		}
 	}
 
-	// ---- v6 streaming encoder (JSON path): census passes run over SAX
-	// events in the CALLER; this class encodes segment-by-segment with
-	// only one segment's notes in RAM at a time. Models start cold per
-	// segment (no train), images carry no trailer (no hash).
+
+
+
+
 	struct StreamEncoder {
-		std::vector<uint64_t> kinds;       // sorted distinct kind words
+		std::vector<uint64_t> kinds;
 		std::unordered_map<uint64_t, uint32_t> kindId;
-		std::vector<double> durDict;      // frequency-ordered (census pass)
+		std::vector<double> durDict;
 		int scaleExp = 0;
 		uint64_t gridG = 1;
 		int64_t gridR = 0;
-		// directory + compressed images accumulate here (~0.03 B/note).
-		// Each segment's image is kept in its Entry (sorted at finish):
-		// JSON notes can arrive in arbitrary FILE order, so window flushes
-		// may produce out-of-order segments; the final sort restores the
-		// directory's monotonic startK (the layout loadFromFvc expects).
+
+
+
+
+
 		struct Entry { int64_t startK; uint64_t notes; uint32_t bytes;
 			uint8_t constMask; uint32_t constIdx, constType, constLane; double constDur;
 			std::vector<uint8_t> image; };
@@ -1419,12 +7123,12 @@ struct Fvc5File {
 			noteCount = 0;
 		}
 
-		// notes must be ASCENDING and belong to this segment alone.
+
 		bool encodeSegment(const ChartNote* notes, size_t n, int64_t startK) {
 			if (n == 0) return true;
 			const double scale = std::ldexp(1.0, scaleExp);
 			Fvc5RowCoder c;
-			c.beginEncode(kinds, durDict);   // cold models — adapt in-segment
+			c.beginEncode(kinds, durDict);
 			std::vector<uint8_t> img;
 			img.reserve(64 + n / 8);
 			c.rc.encInit(img);
@@ -1432,7 +7136,7 @@ struct Fvc5File {
 			int64_t pos = (startK - gridR) / (int64_t)gridG;
 			encodeSegRows(c, notes, n, scale, pos, gridG, gridR);
 			c.rc.encFlush();
-			// directory constants (same rule as the store's leaves)
+
 			uint32_t cIdx = 0, cType = 0, cLane = 0;
 			double cDur = 0.0;
 			const uint8_t cmask = Fvc5File::segConstMask(notes, n, cIdx, cType, cLane, cDur);
@@ -1446,8 +7150,8 @@ struct Fvc5File {
 			return true;
 		}
 
-		// finalize: sort segments by startK (JSON file order is arbitrary),
-		// then header + kinds + dict + grid + (empty state) + dir + images
+
+
 		std::vector<uint8_t> finish() {
 			std::sort(dir.begin(), dir.end(), [](const Entry& a, const Entry& b) {
 				return a.startK < b.startK;
@@ -1491,7 +7195,7 @@ struct Fvc5File {
 			h.segCount = (uint32_t)dir.size();
 			h.scaleExp = scaleExp;
 			h.dictBytes = (uint32_t)dictBlob.size();
-			h.stateBytes = 0;   // v6: no train state
+			h.stateBytes = 0;
 			h.dirBytes = (uint32_t)dirBlob.size();
 			std::vector<uint8_t> out;
 			{
@@ -1508,7 +7212,7 @@ struct Fvc5File {
 		}
 	};
 
-	// hash of one note (position as k; duration as exact bits; kind word)
+
 	static uint64_t fvc5_noteHash(const ChartNote& n, double scale) {
 		uint64_t h = 0xcbf29ce484222325ull;
 		const int64_t k = fvc5_kof(n.pos, scale);
@@ -1523,9 +7227,9 @@ struct Fvc5File {
 	}
 };
 
-// segments-flavored wrapper (whole-store save path). Walks the segments
-// directly: the old form copied every note into one flat vector first
-// (24 B/note of RAM plus a full memcpy per save) only to scan positions.
+
+
+
 static inline int fvc5_pick_scale_collected(const std::vector<Fvc5File::SegIn>& segs, double maxAbsPos) {
 	int need = 0;
 	for (const Fvc5File::SegIn& s : segs) for (const ChartNote& n : s.notes) {
@@ -1558,10 +7262,10 @@ static inline int fvc5_pick_scale_collected(const std::vector<Fvc5File::SegIn>& 
 	}
 	return E;
 }
-// fvc5_dec.h — FVC5 decode: per-segment streaming + parallel whole-file decode.
-// Include AFTER fvc5_codec.h + fvc5_ac.h + fvc5_full.h.
 
-// ---- decode one row stream into notes ----
+
+
+
 struct Fvc5Decoder {
 	Fvc5RowCoder c;
 	std::vector<uint64_t> kinds;
@@ -1572,12 +7276,12 @@ struct Fvc5Decoder {
 	bool ok = false;
 	std::vector<ChartNote> pend;
 	size_t pendHead = 0;
-	int64_t pos = 0;   // grid coords k'
+	int64_t pos = 0;
 	uint64_t gridG = 1;
 	int64_t gridR = 0;
 
-	// init from an image blob (after the shared header blobs were parsed).
-	bool trailerBytes = 8;   // v6 images carry no hash trailer
+
+	bool trailerBytes = 8;
 	bool initImage(const uint8_t* p, const uint8_t* end, int scaleExp_,
 		const std::vector<uint64_t>& kinds_, const std::vector<double>& durDict_,
 		uint64_t noteCount_, uint64_t gridG_, int64_t gridR_, uint32_t trailer_ = 8) {
@@ -1591,33 +7295,33 @@ struct Fvc5Decoder {
 		noteCount = noteCount_;
 		taken = 0;
 		pend.clear(); pendHead = 0;
-		c.beginEncode(kinds_, durDict_);   // resets dynamic state + M (cold probs replaced by restore)
+		c.beginEncode(kinds_, durDict_);
 		int64_t firstK = 0;
 		p = fvc5_geti(p, end, firstK);
 		if (!p) return false;
 		pos = firstK;
-		// v5 files still carry an 8-byte hash trailer at the end; v6
-		// images have none. The header's ver field says which (stateBytes
-		// is 0 only in v6).
+
+
+
 		if (trailerBytes) end -= trailerBytes;
 		if (p >= end) return false;
 		c.rc.decInit(p, end);
 		ok = true;
 		return true;
 	}
-	// restore warm models (from the file's state block; v6 files carry
-	// no state — models start cold and adapt during the segment)
+
+
 	bool restoreState(const uint8_t*& p, const uint8_t* end) {
 		return c.M.restore(p, end, kinds.size(), (uint32_t)durDict.size());
 	}
 
-	// pull one note
+
 	bool pull(ChartNote& out) {
 		if (!ok) return false;
 		if (pendHead < pend.size()) { out = pend[pendHead++]; ++taken; return true; }
 		if (taken >= noteCount) return false;
-		// decode next row fully
-		// match predictor state identical to encode
+
+
 		const uint32_t h = (uint32_t)((c.prevGap * 0x9E3779B97F4A7C15ull
 			+ c.prevCount * 0xC2B2AE3D27D4EB4Full
 			+ (uint64_t)c.prevKind * 0x165667B19E3779F9ull
@@ -1631,7 +7335,7 @@ struct Fvc5Decoder {
 		if (predRow >= 0) {
 			prLen = (uint32_t)c.rowCnt[(size_t)predRow];
 			if (!c.rc.decBit(c.M.matchBit[prLen < 8 ? prLen : 7])) {
-				// HIT: gap = prGap + corr; members replayed from the stored row
+
 				const int64_t prGap = (int64_t)c.rowGap[(size_t)predRow];
 				const int64_t corr = c.getCorr(c.corrCtx);
 				if (corr < -64 || corr > 64) { ok = false; return false; }
@@ -1643,7 +7347,7 @@ struct Fvc5Decoder {
 				for (uint32_t m = 0; m < prLen; ++m) {
 					const uint32_t id = (uint32_t)c.rowKinds[prBeg + m];
 					if (id >= kinds.size()) { ok = false; return false; }
-					const uint64_t du = c.rowDurs[prBeg + m];   // exact duration bits
+					const uint64_t du = c.rowDurs[prBeg + m];
 					ChartNote nn;
 					nn.pos = fvc5_posOf((int64_t)pos * (int64_t)gridG + gridR, invScale);
 					nn.dur = fvc5_dbits(du);
@@ -1651,7 +7355,7 @@ struct Fvc5Decoder {
 					nn.idx = (uint32_t)(kw >> 32);
 					nn.kindLo = (uint32_t)(kw & 0xFFFFFFFFull);
 					pend.push_back(nn);
-					// dynamic state
+
 					if (c.M.kindCount > 1) { c.prevKind2 = c.prevKind; c.prevKind = id; }
 					if (du != 0) {
 						c.sinceSustain = 0;
@@ -1672,7 +7376,7 @@ struct Fvc5Decoder {
 				return true;
 			}
 		}
-		// MISS: gap chain — zigzag delta from prevGap (see encoder comment)
+
 		int64_t gap = 0;
 		{
 			const uint32_t gctx = (uint32_t)((c.prevGap == 0 ? 0u : c.prevGap <= 4 ? (uint32_t)c.prevGap : 5u)
@@ -1751,7 +7455,7 @@ struct Fvc5Decoder {
 		c.matchTable[h] = (int32_t)c.rowGap.size() - 1;
 		c.prevSrc = (int32_t)c.rowGap.size() - 1;
 		c.prevWasHit = false;
-		c.corrCtx = 7;   // a miss breaks the correction-run context
+		c.corrCtx = 7;
 		c.prevGap = (uint64_t)gap; c.prevCount = count;
 		out = pend[pendHead++];
 		++taken;
@@ -1760,11 +7464,11 @@ struct Fvc5Decoder {
 	bool consumedAll() { return ok && taken == noteCount; }
 };
 
-// ---- parsed file ----
+
 struct Fvc5Parsed {
-	Fvc5Header hdr;          // shared header fields (v3/v4 view)
-	uint64_t noteCount = 0;  // the file's total count (64-bit since v5)
-	uint16_t ver = 0;        // the file's version (3, 4 or 5)
+	Fvc5Header hdr;
+	uint64_t noteCount = 0;
+	uint16_t ver = 0;
 	std::vector<uint64_t> kinds;
 	std::vector<double> durDict;
 	uint64_t gridG = 1;
@@ -1772,7 +7476,7 @@ struct Fvc5Parsed {
 	std::vector<uint8_t> state;
 	struct Dir {
 		int64_t startK; uint64_t notes; uint32_t bytes;
-		// v4 shard-header constants: bit0 idx, bit1 type, bit2 lane, bit3 dur.
+
 		uint8_t constMask = 0;
 		uint32_t constIdx = 0;
 		uint32_t constType = 0;
@@ -1782,7 +7486,7 @@ struct Fvc5Parsed {
 	std::vector<Dir> dir;
 	const uint8_t* images = nullptr;
 	const uint8_t* imagesEnd = nullptr;
-	std::vector<uint64_t> imgOff;   // prefix sums of Dir::bytes (one scan at load)
+	std::vector<uint64_t> imgOff;
 	bool ok = false;
 };
 
@@ -1793,8 +7497,8 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (P.hdr.ver < 3 || P.hdr.ver > 6) return false;
 	P.ver = P.hdr.ver;
 	const uint8_t* p = nullptr;
-	if (P.hdr.ver >= 5) {   // v5/v6: the total count is 64-bit. Same fields,
-		                   // 4 bytes further on than the v3/v4 header.
+	if (P.hdr.ver >= 5) {
+
 		if (size < sizeof(Fvc5Header5)) return false;
 		Fvc5Header5 h5;
 		std::memcpy(&h5, data, sizeof(h5));
@@ -1804,7 +7508,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 		P.hdr.stateBytes = h5.stateBytes;
 		P.hdr.dirBytes = h5.dirBytes;
 		P.noteCount = h5.noteCount;
-		P.hdr.noteCount = (uint32_t)h5.noteCount;   // low half, legacy view
+		P.hdr.noteCount = (uint32_t)h5.noteCount;
 		p = data + sizeof(Fvc5Header5);
 	}
 	else {
@@ -1827,7 +7531,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 			prev = k;
 		}
 	}
-	// duration dictionary
+
 	if ((size_t)(end - p) < P.hdr.dictBytes) return false;
 	{
 		const uint8_t* dp = p;
@@ -1852,11 +7556,11 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	if (!p || gG == 0) return false;
 	P.gridG = gG;
 	P.gridR = gR;
-	// state block (v6: absent — stateBytes == 0, cold models)
+
 	if ((size_t)(end - p) < P.hdr.stateBytes) return false;
 	if (P.hdr.stateBytes) P.state.assign(p, p + P.hdr.stateBytes);
 	p += P.hdr.stateBytes;
-	// directory
+
 	if ((size_t)(end - p) < P.hdr.dirBytes) return false;
 	{
 		const uint8_t* dp = p;
@@ -1921,7 +7625,7 @@ static bool fvc5_parse(const uint8_t* data, size_t size, Fvc5Parsed& P) {
 	return P.ok;
 }
 
-// ---- segment decoder init (v6-aware: trailer only in v3-v5) ----
+
 static bool fvc5_segDecoder(const Fvc5Parsed& P, size_t si, Fvc5Decoder& dec) {
 	if (si >= P.dir.size()) return false;
 	const auto& d = P.dir[si];
@@ -1929,18 +7633,18 @@ static bool fvc5_segDecoder(const Fvc5Parsed& P, size_t si, Fvc5Decoder& dec) {
 	const uint64_t off = P.imgOff[si];
 	if ((size_t)(P.imagesEnd - ip) < off + d.bytes) return false;
 	ip += off;
-	// v6 images have no 8-byte hash trailer; v3-v5 do.
+
 	const uint32_t trailer = (P.ver >= 6) ? 0u : 8u;
 	if (!dec.initImage(ip, ip + d.bytes, P.hdr.scaleExp, P.kinds, P.durDict, d.notes, P.gridG, P.gridR, trailer))
 		return false;
-	// v6 carries no state block; restoreState from an empty range leaves
-	// the cold models untouched (beginEncode already reset them).
+
+
 	if (P.state.empty()) return true;
 	const uint8_t* sp = P.state.data();
 	return dec.restoreState(sp, P.state.data() + P.state.size());
 }
 
-// ---- pull ONE note, applying the directory's shard-header constants ----
+
 static inline bool fvc5_pullConst(const Fvc5Parsed::Dir& d, Fvc5Decoder& dec, ChartNote& nn) {
 	if (!dec.pull(nn)) return false;
 	if (d.constMask & 1u) nn.idx = d.constIdx;
@@ -1950,7 +7654,7 @@ static inline bool fvc5_pullConst(const Fvc5Parsed::Dir& d, Fvc5Decoder& dec, Ch
 	return true;
 }
 
-// ---- decode ONE segment flat (legacy callers, tests, exports) ----
+
 static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote>& out) {
 	Fvc5Decoder dec;
 	if (!fvc5_segDecoder(P, si, dec)) return false;
@@ -1962,12 +7666,12 @@ static bool fvc5_decodeSeg(const Fvc5Parsed& P, size_t si, std::vector<ChartNote
 	return dec.consumedAll() && out.size() == d.notes;
 }
 
-// ---- read ONE segment's FIRST note without decoding the segment ----
-// Used at load to give every unit its exact first router key: the
-// directory's startK is written in the encoder's router scale, which can
-// be stale (a save after a load with a different dyadic scale), so it is
-// not safe to compare against chart_keyOfPos without decoding. One init
-// + one state restore + one pull per segment is microseconds.
+
+
+
+
+
+
 static bool fvc5_firstNote(const Fvc5Parsed& P, size_t si, ChartNote& out) {
 	Fvc5Decoder dec;
 	if (!fvc5_segDecoder(P, si, dec)) return false;
@@ -1975,7 +7679,7 @@ static bool fvc5_firstNote(const Fvc5Parsed& P, size_t si, ChartNote& out) {
 	return fvc5_pullConst(d, dec, out) ? true : false;
 }
 
-// ---- whole-file decode: segments are independent -> decode in parallel ----
+
 static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
 	Fvc5Parsed P;
 	if (!fvc5_parse(data, size, P)) return false;
@@ -2033,22 +7737,22 @@ static std::vector<ChartSegRange> chart_plan_segments(const std::vector<ChartSeg
 	return plan;
 }
 
-// ---- shard image: the 24-byte records verbatim + 8-byte count/hash ----
-// LRU close/reopen is the hot path (a shard scrolls out of the render
-// window and back): a raw mirror round-trips at memcpy speed with zero
-// model math, and the whole-file FVC5/FVC6 compression happens at save time.
+
+
+
+
 #pragma pack(push, 1)
 struct ChartShardImageHeader {
-	char     magic[4];      // "CU24"
+	char     magic[4];
 	uint64_t noteCount;
-	uint64_t hash;          // FNV over the raw records
+	uint64_t hash;
 };
 #pragma pack(pop)
 static_assert(sizeof(ChartShardImageHeader) == 20, "shard image header is 20 bytes (64-bit count)");
 
-// FNV over the 24-byte records, one 64-bit word per mix. CU24 images live in
-// RAM only (they are re-encoded on close), so the formula is free to change;
-// encode and decode share it.
+
+
+
 static inline uint64_t chart_records_hash(const ChartNote* n, size_t count) {
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (size_t i = 0; i < count; ++i) {
@@ -2070,10 +7774,10 @@ static std::vector<uint8_t> chart_encode_shard_image(const std::vector<ChartNote
 	return out;
 }
 
-// decode a shard image back into notes (false = corrupt). New images are
-// one FVC6 shard (or a small FVC6 file when a shard grew past 65,535
-// notes); the old CU24 raw mirror is still accepted for in-RAM images
-// written by an older build.
+
+
+
+
 static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
 	if (!data || size < 4) return false;
 	if (std::memcmp(data, "FVC6", 4) == 0) {
@@ -2115,17 +7819,17 @@ static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vect
 	return false;
 }
 
-// v6 leaf-direct: decode ONE segment straight into a store unit's
-// compact leaves (template on the unit type: ShardedNoteStore::Unit is
-// private, so the free function DEDUCES it instead of naming it).
-// Definition lives after the store (hunk Fb2).
+
+
+
+
 template <typename UnitT>
 static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u);
 
-// Allocator for leaf field arrays. resize() default-inserts elements without
-// zeroing them: every leaf array is fully written by the decoder (or by a
-// push/assign path) before any reader can see it. This removes a full
-// zero-fill pass over the leaf arrays on cold shard decode.
+
+
+
+
 template <class T>
 struct ChartNoInitAlloc {
 	using value_type = T;
@@ -2152,155 +7856,158 @@ template <class T> using ChartRawVec = std::vector<T, ChartNoInitAlloc<T>>;
 
 class ShardedNoteStore {
 public:
-	// Constant FVC6 shard width: 1 second, aligned to floor(pos).
+
 	static constexpr double SHARD_SPAN_SECONDS = fvc6::kShardSeconds;
 	static inline uint64_t SHARD_TICKS() { return chart_shardSpan(); }
 	static constexpr size_t OPEN_SHARD_BUDGET = 256;
-	// F17: the LRU used to bound ONLY the number of open shards. Segment
-	// packing is density-driven (the planner's note budget is an early-
-	// close hint, not a cap), so a chart like the 2.36M-note/90s fvc —
-	// 159 segments x ~14.8k notes each — never reaches 256 open shards:
-	// nothing ever closed and the WHOLE chart materialized in RAM (147 MB
-	// steady-state for a 1.96s render window). A note-count budget bounds
-	// memory by notes regardless of how the on-disk segments were packed.
-	// The v4 record is 24 B and the HLQT leaf stores exactly that record:
-	// no 16 B key/tie copy and no second 24 B flat cache for open units.
-	// 512K notes ~= 12 MB worst case (the old keyed+flat form was ~64 B).
-	// It must hold MORE THAN ONE unit of a dense chart: the 2.36M-note
-	// spam chart packs ~131K notes per segment, and the ~1.6 s render
-	// window can span a segment boundary. A 256K cap held only one such
-	// segment, so every judgement read alternated units and re-decoded
-	// a 131K-note segment — the notes stalled and jumped. 512K holds
-	// 3-4 of those segments while still halving the old worst case.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
-	// Editor budget: the editor HOVERS notes constantly, so the segments
-	// around the playhead must stay decoded while the cursor moves. A
-	// segment of a dense chart is up to ~261K notes; 2M notes ~= 48 MB at
-	// 24 B/note and holds the whole visible window of even a spam chart.
+
+
+
+
 	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
 
-	// The stage-level pipeline bench (scripts/bench_pipeline_stages.py)
-	// replicates the per-op members on identical types to time them in
-	// isolation — the bench's whole point is measuring the stages the
-	// store's own profile cannot split apart.
+
+
+
+
 	friend struct ChartPipelineBench;
 
 	struct Segment {
-		uint64_t startKey = 0;     // router key domain (2^-E units)
+		uint64_t startKey = 0;
 		uint64_t noteCount = 0;
-		bool imageIsFvc5 = false;  // v4.1: image is a raw FVC5 segment image
-		bool fromFile = false;     // FVC6: shard lives in the loaded file
-		uint32_t segIndex = 0;     // which segment/shard of the loaded file
-		std::vector<uint8_t> image; // FVC5-segment / FVC6-shard / raw-24B image
+		bool imageIsFvc5 = false;
+		bool fromFile = false;
+		uint32_t segIndex = 0;
+		std::vector<uint8_t> image;
 	};
 
 private:
 private:
-	// === The F18 quad-tree shard (replaces the v3.8 btree + flat cache) ===
-	// Every OPEN shard's live notes live in a shallow 4-ary position tree
-	// whose LEAVES are flat sorted vectors of (position, tie, ChartNote)
-	// — "the plain note list, quad-chunked". A leaf holds up to
-	// QUAD_LEAF_CAP (16,384) entries; when it overflows it splits at the
-	// median into TWO half-size leaves (the capacity rule), and the 4-ary
-	// interior nodes bisect their child slots the same way when they
-	// fill, so the tree grows by halving at every level. Depth stays
-	// tiny: 4M notes in one shard is 256 leaves = depth 4.
-	//
-	// Why this beats the btree + flat-cache pair it replaces:
-	//   - the old single-note insert/erase was an O(shard) double
-	//     memmove in the CACHE (flatKeys + flatData insert/erase shifted
-	//     up to the whole shard per note) — the quad-tree only ever
-	//     moves entries inside ONE leaf (<= 16,384 x 28 B), plus one
-	//     O(node pool) count/minKey recompute (a few hundred nodes at
-	//     extreme sizes, ~1 at normal shard sizes).
-	//   - the cache was a full SECOND copy of the shard rebuilt per
-	//     structural sweep (postRemoveOpenShards materialized EVERY
-	//     open shard after a bulk edit); the leaves ARE the storage now,
-	//     so that afterwork disappears entirely.
-	//   - per-open-note memory: 24 B per note (the ChartNote record)
-	//     plus vector slack, vs the btree's path PLUS the old flat cache.
-	//   - bulk runs (addNotes' insertPlanned) land in ONE leaf-vector
-	//     insert per group instead of a tree insert + two cache
-	//     memmoves per note.
-	//   - sequential reads (the render/judge hot path) carry a cursor:
-	//     thousands of consecutive ids never leave one leaf.
-	//
-	// Ordering: leaves ascend by exact position; equal positions keep
-	// their insertion order (upper-bound inserts), so addNotes' added-
-	// range exactness still holds (insertPlanned's planned-slot proof
-	// needs no changes).
-	// Id-based reads (id is the in-order RANK) walk subtree counts:
-	// O(log4 leafCount) node hops + one in-leaf lookup.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	struct Unit {
 		uint64_t startKey = 0;
 		int64_t  baseId = 0;
 		uint64_t noteCount = 0;
-		bool open = false;    // quad tree built (structural edits territory)
+		bool open = false;
 		bool dirty = false;
-		bool warm = false;    // v6: compact-LEAF cache materialized (read form)
-		// judge/hit are sized for the current live order. Gameplay allocates
-		// them WITHOUT building the tree (see ensureBits): a dense spam
-		// segment is ~131K notes, and even the 24 B/note tree would cost
-		// ~3 MB per shard just to read one judgement bit.
-		bool judgeReady = false;
-		bool imageIsFvc5 = false; // image is a raw FVC5 SEGMENT image
-		bool fromFile = false;    // FVC6: shard lives in the loaded file
-		uint32_t segIndex = 0;   // which segment/shard of the loaded file
-		std::vector<uint8_t> image;
-		// v6: a WARM closed unit keeps its notes in the SAME compact-leaf
-		// form an open unit reads (12.13 B/note on the spam chart vs the
-		// old 24 B/note flat warmCache). The leaves live in the shared tree
-		// fields below; `warm` means "leaves built from the image". The
-		// flat vector<ChartNote> warmCache is GONE.
+		bool warm = false;
+#ifdef CHART_FILE_TEST
+		int debugDecodeThreads = 0;
+#endif
 
-		// The leaf capacity rule: a leaf holding more than this splits
-		// into two halves (median cut), recursively up the tree.
+
+
+
+		bool judgeReady = false;
+		bool imageIsFvc5 = false;
+		bool fromFile = false;
+		uint32_t segIndex = 0;
+		std::vector<uint8_t> image;
+
+
+
+
+
+
+
+
 		static constexpr uint32_t QUAD_LEAF_CAP = 16384;
 
-		// ============================================================
-		// HLQT — the Linear Leaf table (v4.2 tree).
-		// Leaves are sorted note vectors held in ONE table ascending by
-		// each leaf's first position; a binary search routes a position,
-		// and a prefix-count array answers in-order ranks without walks.
-		// An over-capacity leaf splits at the median into the next table
-		// slot.
-		// ============================================================
+
+
+
+
+
+
+
+
 		static constexpr uint32_t HLQT_LEAF_CAP = 16384;
 
-		// Leaves are plain sorted note vectors, ascending by exact position.
-		// The leaf table is ascending by each leaf's FIRST position; equal
-		// positions stay inside one leaf in insertion order, so no key/tie
-		// copy is needed at all.
-		//
-		// CONSTANT-FIELD STORAGE (v4.4): a shard whose notes all share a
-		// field stores that field ONCE in the shard header (constMask +
-		// values) instead of per note. EVERY non-constant field has its
-		// own leaf array, so the memory is exactly the bytes the shard
-		// still needs:
-		//   pos  8 B, always
-		//   dur  8 B, only when durations vary
-		//   idx  4 B, only when columns vary
-		//   type 4 B, only when types vary (24 bits used)
-		//   lane 1 B, only when strumlines vary
-		// A shard of identical taps is 8 B/note. A normal chart that varies
-		// every field is 25 B/note at worst (padded per vector, not per
-		// note). This is the same mask the v4 FVC5 directory entry stores,
-		// so the file and the decompressed shard agree.
-		//
-		// A structural edit that introduces a new value for a constant
-		// field MATERIALIZES that one field: the const bit clears and the
-		// old value is filled into that leaf array for every note. Only
-		// that field grows; the others stay compact.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 		struct Leaf {
-			ChartRawVec<double> pos;      // 8 B, always present
-			ChartRawVec<double> dur;      // 8 B, only when !durConst()
-			ChartRawVec<uint32_t> idx;    // 4 B, only when !idxConst()
-			ChartRawVec<uint32_t> type;   // 4 B, only when !typeConst()
-			ChartRawVec<uint8_t> lane;    // 1 B, only when !laneConst()
-			size_t lazyCount = 0;         // >0: fused leaf not materialized yet
+			ChartRawVec<double> pos;
+			ChartRawVec<double> dur;
+			ChartRawVec<uint32_t> idx;
+			ChartRawVec<uint32_t> type;
+			ChartRawVec<uint8_t> lane;
+			size_t lazyCount = 0;
 			double lazyFirstPos = 0.0;
 			double lazyLastPos = 0.0;
 		};
@@ -2316,15 +8023,15 @@ private:
 		std::vector<uint8_t> lazyLane;
 		std::vector<LazyRun> lazyRuns;
 		std::vector<Leaf> leaves;
-		mutable std::vector<size_t> prefix;   // prefix[i] = notes in leaves[0..i)
+		mutable std::vector<size_t> prefix;
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
-		// In-flight leaf for push/pull bulk loading (one leaf, not a flat copy).
+
 		Leaf qbLeaf;
 		size_t qbTotal = 0;
 		size_t qbTaken = 0;
 
-		// Per-shard constant fields (bit0 idx, bit1 type, bit2 lane, bit3 dur).
+
 		uint8_t constMask = 0;
 		uint32_t constIdx = 0;
 		uint32_t constType = 0;
@@ -2373,8 +8080,8 @@ private:
 			n.kindLo = lazyTypeKind | (la & 0xFFu);
 			return n;
 		}
-		// Compact index/lane plane access for one leaf. Lazy leaves read the
-		// shard's byte planes directly; constant fields read from the header.
+
+
 		struct LeafPlanes {
 			const uint8_t* lanes = nullptr;
 			const uint32_t* idx32 = nullptr;
@@ -2398,11 +8105,11 @@ private:
 				p.idx8 = nullptr;
 			}
 		}
-		// Lane/index filtering kernels for one leaf slice. The target lane is
-		// already reduced to an exact byte or a >= threshold (the only forms
-		// chart_effective_lane() can produce); a nullptr plane means that
-		// field is constant and already matched. Lazy leaves pass uint8_t
-		// id planes; dense leaves pass uint32_t index arrays.
+
+
+
+
+
 		static constexpr uint32_t PLANE_LANE_EQ = 0;
 		static constexpr uint32_t PLANE_LANE_GE = 1;
 		template <typename IdxT, class Emit>
@@ -2535,9 +8242,9 @@ private:
 			}
 			return true;
 		}
-		// First/last match on the index/lane planes in a unit rank range
-		// [loRank, hiRank]. Lazy leaves stay lazy. emit(rank) returns false
-		// to stop the scan early.
+
+
+
 		template <bool Reverse, class Emit>
 		bool scanPlaneMatches(size_t loRank, size_t hiRank, int32_t strumlineCount,
 				int32_t lane, int32_t index, Emit&& emit) const {
@@ -2733,7 +8440,7 @@ private:
 			if (m == 0) return;
 			const long o = (long)off;
 			if (m == 1) {
-				// Append, then rotate the new tail element into `off`.
+
 				leafPush(lf, cns[0]);
 				std::rotate(lf.pos.begin() + o, lf.pos.end() - 1, lf.pos.end());
 				if (!durConst()) std::rotate(lf.dur.begin() + o, lf.dur.end() - 1, lf.dur.end());
@@ -2787,7 +8494,7 @@ private:
 			ChartRawVec<uint8_t>().swap(lf.lane);
 		}
 
-		// Detect the shard's constant fields from an ascending run.
+
 		void computeConstants(const ChartNote* data, size_t n) {
 			constMask = 0;
 			if (n == 0) return;
@@ -2810,10 +8517,10 @@ private:
 			constDur = f.dur;
 		}
 
-		// A structural edit introduced a value the header cannot represent:
-		// clear that ONE field's const bit and fill the old constant into
-		// its leaf array for every existing note. The other fields stay
-		// compact. (The old full expand rebuilt 24 B records for all.)
+
+
+
+
 		void materializeField(uint8_t bit) {
 			if (!(constMask & bit)) return;
 			constMask &= (uint8_t)~bit;
@@ -2839,11 +8546,11 @@ private:
 			}
 		}
 
-		// Leaf slot covering `pos`: the last leaf whose first note is at or
-		// below pos. The leaf table is sorted by first position, so this
-		// binary search is exact. (Routing by a coarse dyadic leaf base
-		// could insert a split leaf before its equal-base left sibling and
-		// invert the in-order rank once a shard crossed 16K notes.)
+
+
+
+
+
 		size_t hlqtSlotFor(double pos) const {
 			if (leaves.empty()) return SIZE_MAX;
 			size_t lo = 0, hi = leaves.size();
@@ -2878,7 +8585,7 @@ private:
 		size_t live() const { return liveCount; }
 		size_t size() const { return open ? live() : (size_t)noteCount; }
 
-		// rank -> (leaf slot, offset) via prefix binary search
+
 		void hlqtLocate(size_t r, size_t& leafOut, size_t& offOut) const {
 			if (prefixDirty) hlqtRebuildPrefix();
 			size_t lo = 0, hi = leaves.size();
@@ -2901,9 +8608,9 @@ private:
 			}
 			return a;
 		}
-		// First in-unit rank whose position is >= target, plus the leaf and
-		// offset of that rank so callers can scan straight from it. Routes to
-		// one leaf once instead of rebuilding a ChartNote per probe.
+
+
+
 		size_t lowerBoundInUnit(double target, size_t& liOut, size_t& offOut) const {
 			if (liveCount == 0 || leaves.empty()) {
 				liOut = leaves.size();
@@ -2911,10 +8618,10 @@ private:
 				return 0;
 			}
 			if (prefixDirty) hlqtRebuildPrefix();
-			// First leaf whose LAST note is at or above target. Equal
-			// positions can span a leaf boundary, so routing by first
-			// position would start in the later leaf and skip the ties
-			// that end the earlier one.
+
+
+
+
 			size_t lo = 0, hi = leaves.size();
 			while (lo < hi) {
 				const size_t mid = lo + (hi - lo) / 2;
@@ -2943,8 +8650,8 @@ private:
 			return prefix[li] + leafBoundInLeaf<true>(li, target);
 		}
 
-		// note()/setNote() keep the store-facing surface. note() returns by
-		// VALUE now: a compact leaf has no ChartNote to hand back by ref.
+
+
 		ChartNote note(size_t r) {
 			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
 			size_t li, off;
@@ -2960,8 +8667,8 @@ private:
 			leafSet(leaves[li], off, cn);
 		}
 
-		// Bulk-load an ascending run (adopt/open path). Equal positions
-		// keep the run's order; the leaf order is the tie.
+
+
 		void quadLoadSorted(const ChartNote* data, size_t n) {
 			hlqtInit();
 			computeConstants(data, n);
@@ -2979,12 +8686,12 @@ private:
 			hlqtRebuildPrefix();
 		}
 
-		// v6 LEAF-DIRECT: build compact leaves from a PUSH or PULL source
-		// without ever materializing a flat vector<ChartNote>. Constancy
-		// uses the editor path's own materialize-on-break rule: a field
-		// that breaks mid-stream gets the old constant filled into every
-		// already-built leaf. Peak RAM = final leaves + ONE in-flight leaf
-		// (~400 KB at the 16,384 leaf cap).
+
+
+
+
+
+
 		void quadLoadStart(size_t n) {
 			hlqtInit();
 			qbTotal = n;
@@ -2995,8 +8702,8 @@ private:
 		bool quadLoadPush(const ChartNote& cn) {
 			if (qbTaken >= qbTotal) return false;
 			if (qbTaken == 0) {
-				// Start fully constant with the first note's values (same rule
-				// as computeConstants / the 1-note insert path).
+
+
 				constMask = 0x0F;
 				constIdx = cn.idx;
 				constType = chart_typeOf(cn);
@@ -3064,12 +8771,12 @@ private:
 			return quadLoadFinish();
 		}
 
-		// === Shared leaf builder ===
-		// One builder for every bulk load path (prewarm, owned shard images,
-		// lazy file shards). Allocates the final compact leaf arrays up front:
-		// constant fields stay folded in constMask/const values and only
-		// non-constant fields get vectors. Decoders route field writes into
-		// these arrays directly, so no flat shard Note buffer is needed.
+
+
+
+
+
+
 		bool prepareLeaves(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
 				uint32_t cLane, double cDur) {
 			hlqtInit();
@@ -3100,14 +8807,23 @@ private:
 			return true;
 		}
 
-		// Field sink backed by the shared leaf builder. The file-shard
-		// decoder templates write directly to the leaf arrays by flat note
-		// index; no intermediate Note array exists.
+
+
+
 		struct LeafTarget {
 			Unit* u = nullptr;
+			size_t targetNotes = 0;
 			bool configure(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
 					uint32_t cLane, double cDur) {
+				targetNotes = n;
 				return u && u->prepareLeaves(n, mask, cIdx, cType, cLane, cDur);
+			}
+			int decodeThreadCap() const {
+				const int t = fvc6::decodeThreadsForNotes(targetNotes);
+#ifdef CHART_FILE_TEST
+				if (u) u->debugDecodeThreads = t;
+#endif
+				return t;
 			}
 			fvc6::Note* flatNotePtr() { return nullptr; }
 			size_t leafIndex(size_t i) const { return i / HLQT_LEAF_CAP; }
@@ -3132,37 +8848,20 @@ private:
 			void fillConstType(size_t, uint32_t) {}
 		};
 
-		// Bulk fused-profile load: type is the only constant field (the
-		// profile requires constMask 0x02), so every leaf gets dense field
-		// arrays from the shared builder filled by the decoder.
+
+
+
 		bool quadLoadFused(fvc6::FusedShardDecoder& dec) {
 			if (!dec.ok || dec.n < 2) return false;
 			const size_t n = (size_t)dec.n;
-			if (!prepareLeaves(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
-			// Bypass the cache only for shards large enough to pay for
-			// streaming stores (same 4 MiB gate as decodeAll). Small
-			// shards keep regular stores so their leaves stay in cache.
-			const size_t streamMin = (4u * 1024u * 1024u)
-				/ (sizeof(double) * 2u + sizeof(uint32_t) + sizeof(uint8_t));
-			const bool stream = n >= streamMin;
-			for (size_t li = 0; li < leaves.size(); ++li) {
-				Leaf& lf = leaves[li];
-				const size_t take = lf.pos.size();
-				const size_t got = stream
-					? dec.decodeRangeStream(lf.pos.data(), lf.dur.data(),
-						lf.idx.data(), lf.lane.data(), take)
-					: dec.decodeRange(lf.pos.data(), lf.dur.data(),
-						lf.idx.data(), lf.lane.data(), take);
-				if (got != take) return false;
-			}
-#if defined(FVC6_HAVE_SSE2)
-			if (stream) _mm_sfence();
-#endif
-			return dec.finish();
+			LeafTarget target;
+			target.u = this;
+			if (!target.configure(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
+			return dec.decodeTarget(target);
 		}
 
-		// Materialize one lazy fused leaf from the compact id arrays and run
-		// index. The leaf arrays are allocated uninitialized and fully written.
+
+
 		bool ensureLeaf(size_t li) {
 			if (li >= leaves.size()) return false;
 			Leaf& lf = leaves[li];
@@ -3230,14 +8929,14 @@ private:
 			return true;
 		}
 
-		// Contiguous ascending export (encode / save / close).
+
 		void quadExport(std::vector<ChartNote>& out) {
 			out.clear();
 			out.reserve(liveCount);
 			for (size_t li = 0; li < leaves.size(); ++li) {
 				if (leaves[li].lazyCount && !ensureLeaf(li)) {
-					// Allocation failed: emit straight from the compact lazy
-					// data so no notes are lost.
+
+
 					const size_t take = leaves[li].lazyCount;
 					for (size_t i = 0; i < take; ++i) out.push_back(lazyNoteAt(li, i));
 					continue;
@@ -3248,13 +8947,13 @@ private:
 			}
 		}
 
-		// Single insert; equal positions land AFTER existing equal
-		// positions (upper bound), so insertion order is the tie.
+
+
 		size_t quadInsert(const ChartNote& cn) {
 			if (liveCount == 0) {
-				leaves.clear();   // drop a stale empty leaf from the last erase
-				// A one-note shard is fully constant: the header carries
-				// all four fields until an edit introduces another value.
+				leaves.clear();
+
+
 				constMask = 0x0F;
 				constIdx = cn.idx;
 				constType = chart_typeOf(cn);
@@ -3274,15 +8973,15 @@ private:
 			if (li == SIZE_MAX) li = 0;
 			Leaf& lf = leaves[li];
 			if (cn.pos < leafPos(lf, 0)) {
-				// below every leaf: new leaf at the front
+
 				Leaf nl;
 				leafPush(nl, cn);
 				leaves.insert(leaves.begin(), std::move(nl));
 				++liveCount;
 				prefixDirty = true;
-				judge.insert(0, false);   // rank 0 insert
+				judge.insert(0, false);
 				hit.insert(0, false);
-				return 0;  // rank 0: it sorts below everything present
+				return 0;
 			}
 			size_t lo = 0, hi = leafCount(lf);
 			while (lo < hi) {
@@ -3292,13 +8991,13 @@ private:
 			}
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t rank = prefix[li] + lo;
-			judge.insert(rank, false);   // bits shift with the insert
+			judge.insert(rank, false);
 			hit.insert(rank, false);
 			leafInsert(lf, lo, &cn, 1);
 			++liveCount;
 			prefixDirty = true;
 			if (leafCount(lf) > HLQT_LEAF_CAP) {
-				// split: the right half becomes the next leaf
+
 				const size_t n = leafCount(lf);
 				const size_t mid = n / 2;
 				Leaf rn;
@@ -3310,12 +9009,12 @@ private:
 			return rank;
 		}
 
-		// Bulk run insert at the PLANNED in-order slot.
+
 		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
 			if (liveCount == 0) {
 				computeConstants(cns, m);
-				leaves.clear();   // drop a stale empty leaf from the last erase
+				leaves.clear();
 				Leaf lf;
 				leafReserve(lf, m);
 				for (size_t i = 0; i < m; ++i) leafPush(lf, cns[i]);
@@ -3342,14 +9041,14 @@ private:
 			}
 		}
 
-		// Erase by rank (judge/hit bits shift with it).
+
 		void quadErase(size_t r) {
 			if (liveCount == 0) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			leafErase(leaves[li], off);
 			--liveCount;
-			judge.erase(r);   // bits shift with the erase
+			judge.erase(r);
 			hit.erase(r);
 			prefixDirty = true;
 			if (leafCount(leaves[li]) == 0 && leaves.size() > 1) {
@@ -3357,8 +9056,8 @@ private:
 			}
 		}
 
-		// First in-order rank after every note at or below `pos` — the
-		// planned slot for an equal-position group (shardLowerBound).
+
+
 		size_t quadUpperBound(double pos) const {
 			if (liveCount == 0) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
@@ -3373,9 +9072,9 @@ private:
 			return prefix[s] + lo;
 		}
 
-		// Ambient-note occlusion scan: walk ONLY the lane/index planes of
-		// the requested rank range. Position and duration arrays are never
-		// touched, and constant fields are read once from the header.
+
+
+
 		void collectLaneIndex(int32_t strumlineCount, int32_t lane, int32_t index,
 				size_t loRank, size_t hiRank, int64_t idBase,
 				std::vector<int64_t>& out) const {
@@ -3408,20 +9107,20 @@ private:
 		BitArray judge;
 		BitArray hit;
 
-		// v6: drop the warm LEAF cache (the unit keeps its compressed
-		// image; reads re-warm on demand). A warm closed unit IS a
-		// leaf-built unit, so this is the same free path as close.
+
+
+
 		void freeWarm() {
 			freeBlock();
 			warm = false;
 		}
 
-		// Gameplay judgement state needs only two bit arrays — not the tree
-		// and not a flat decode. This keeps a spam segment from materializing
-		// notes just to read one judgement bit.
+
+
+
 		void ensureBits() {
 			if (judgeReady) return;
-			const size_t n = size();   // v6: warm units are leaf-built
+			const size_t n = size();
 			judge.init(n);
 			hit.init(n);
 			judgeReady = true;
@@ -3442,24 +9141,24 @@ private:
 	std::vector<size_t> lru;
 	BitArray modifiedBits;
 
-	// v4.1 WARM/COLD: the loaded FVC5 file stays referenced so a COLD
-	// unit (only its 0.107 B/note segment image in RAM) can decode its
-	// notes on first read WITHOUT re-reading disk. warmCount tracks the
-	// warm-budget LRU (independent of the open/tree LRU above).
+
+
+
+
 	bool haveFile = false;
-	std::vector<uint8_t> fileBytes;      // the whole FVC5/FVC6 file (moved in)
-	Fvc5Parsed fileParsed;               // parsed view over fileBytes (FVC5)
+	std::vector<uint8_t> fileBytes;
+	Fvc5Parsed fileParsed;
 	bool haveFile6 = false;
-	fvc6::ParsedFile fileParsed6;        // parsed view over fileBytes (FVC6)
-	// True while units still map 1:1 to the loaded FVC6 shard order, so the
-	// file's 1 s seek table can route position queries in O(1).
+	fvc6::ParsedFile fileParsed6;
+
+
 	bool fileSeekValid = false;
-	fvc6::DecodeScratch decodeScratch;   // reused fused-decode id buffers
+	fvc6::DecodeScratch decodeScratch;
 	size_t warmCount = 0;
 	std::vector<size_t> warmLru;
 
-	// Set by the editor entry (ChartFileReader::setEditorMode): hover
-	// queries then keep more decoded segments warm (see the budget above).
+
+
 	bool editorBudget = false;
 	size_t warmBudgetNotes() const {
 		return editorBudget ? EDITOR_WARM_NOTE_BUDGET : OPEN_NOTE_BUDGET;
@@ -3476,14 +9175,14 @@ private:
 		}
 		warmLru.insert(warmLru.begin(), ui);
 		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > warmBudgetNotes()) {
-			// Never free the unit the caller is about to read. A single
-			// shard larger than the budget must stay warm — over-budget
-			// is safer than returning an emptied vector.
+
+
+
 			if (warmLru.back() == ui) break;
 			Unit& u = units[warmLru.back()];
-			if (u.open) break;   // never evict a shard under live edit state
+			if (u.open) break;
 			u.freeWarm();
-			u.freeBits();   // cold again = un-judged, same as a closed shard
+			u.freeBits();
 			--warmCount;
 			warmLru.pop_back();
 		}
@@ -3492,13 +9191,13 @@ private:
 	size_t warmNoteCount() const {
 		size_t n = 0;
 		for (const Unit& u : units)
-			if (u.warm) n += u.live();   // v6: leaf counts
+			if (u.warm) n += u.live();
 		return n;
 	}
 
-	// Drop a unit's warm-LRU entry when the unit stops being warm (opened
-	// for edit). Without this a later warm eviction would decrement the
-	// warm census for an already-open unit and break the eviction loop.
+
+
+
 	void warmForget(size_t ui) {
 		for (size_t k = 0; k < warmLru.size(); ++k) {
 			if (warmLru[k] == ui) {
@@ -3508,10 +9207,10 @@ private:
 		}
 	}
 
-	// Decode a closed shard's image. FVC6 shards either reference their
-	// record in the loaded file (zero-copy) or own a single-shard image
-	// (a shard that grew past 65,535 notes owns a small FVC6 file). The
-	// legacy FVC5 path is handled by the caller.
+
+
+
+
 	bool decodeUnitImage(size_t ui, std::vector<ChartNote>& notes) {
 		Unit& u = units[ui];
 		if (u.fromFile && haveFile6) {
@@ -3525,8 +9224,8 @@ private:
 			&& notes.size() == u.noteCount;
 	}
 
-	// Prewarm sink: maps each file shard to its cold unit, streams the shard's
-	// fields directly into that unit's leaves, then marks the unit warm.
+
+
 	struct StoreLeafSink : Unit::LeafTarget {
 		ShardedNoteStore* store = nullptr;
 		bool beginShard(uint32_t idx, size_t count) {
@@ -3543,9 +9242,9 @@ private:
 		}
 	};
 
-	// Large fused shards keep only the compact id arrays and a run index;
-	// leaves are materialized on demand. This makes the first editor query
-	// on a huge shard decode one leaf instead of the whole shard.
+
+
+
 	bool initLazyFused(Unit& u, fvc6::FusedShardDecoder& dec) {
 		if (!dec.ok || dec.n < 2) return false;
 		const size_t n = dec.n;
@@ -3592,9 +9291,9 @@ private:
 		}
 	}
 
-	// Shared direct-to-leaf shard decode for loaded FVC6 file shards and
-	// non-fused owned FVC6 shard images. Fused shards use the dense pull path;
-	// every other shard decodes field arrays straight into Unit::prepareLeaves.
+
+
+
 	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
 			double basePos, const uint64_t* gdur, size_t gcount, bool allowLazy = true) {
 		fvc6::FusedShardDecoder fused;
@@ -3623,10 +9322,10 @@ private:
 		return true;
 	}
 
-	// Decode a unit straight into its compact leaf arrays. Loaded FVC6 shards
-	// and non-fused owned FVC6 shard images stream through the shared leaf
-	// builder, so no full-shard Note buffer is allocated. Other images keep
-	// the vector fallback.
+
+
+
+
 	bool decodeUnitLeaves(size_t ui, bool allowLazy = true) {
 		Unit& u = units[ui];
 		if (u.fromFile && haveFile6) {
@@ -3650,9 +9349,9 @@ private:
 				u.freeBlock();
 				return false;
 			}
-			// Owned shard images are single-shard FVC6 files. Decode that
-			// shard straight into leaves with the shared builder (fused and
-			// non-fused), with no flat shard Note buffer.
+
+
+
 			if (ipf.hdr.shardCount == 1 && ipf.dirOwned.size() == 1
 					&& ipf.hdr.noteCount == u.noteCount) {
 				fvc6::ParsedFileShardRecord rec;
@@ -3666,8 +9365,8 @@ private:
 					ipf.dirOwned[0].basePos(), gdur,
 					ipf.globalDurBits.size(), allowLazy);
 			}
-			// Defensive fallback for a multi-shard owned image: stream
-			// through the shared leaf push builder.
+
+
 			struct StreamCtx { Unit* unit; uint64_t expected; uint64_t got; bool ok; };
 			StreamCtx ctx{ &u, u.noteCount, 0, true };
 			auto visit = [](const fvc6::Note* notes, size_t count, uint32_t, void* user) -> bool {
@@ -3697,12 +9396,12 @@ private:
 		return true;
 	}
 
-	// Streaming prewarm for a loaded FVC6 file that fits inside the warm
-	// note budget: decode the whole file once through the target-streaming
-	// decodeFileStream directly into each unit's compact leaves (no flat shard
-	// Note buffer), then keep the cold file bytes for LRU re-decode. Larger
-	// files stay cold-lazy (each shard streams straight into leaves on first
-	// read).
+
+
+
+
+
+
 	void prewarmLoadedFvc6() {
 		if (!haveFile6 || totalNotes <= 0
 				|| totalNotes > (int64_t)OPEN_NOTE_BUDGET
@@ -3732,13 +9431,13 @@ private:
 		}
 	}
 
-	// CLOSED units materialize their flat decode cache here; OPEN units
-	// read the tree directly (getNoteFields) and are never warm. Returns
-	// nullptr only on a corrupt image (caller falls back).
-	// v6: a warm CLOSED unit keeps compact LEAVES (the same form an open
-	// unit reads): 12.13 B/note on the spam chart vs 24 B/note flat, and
-	// the decode never materializes the flat vector either (peak = final
-	// leaves + one in-flight leaf). Readers call u.note(slot).
+
+
+
+
+
+
+
 	bool ensureWarm(size_t ui) {
 		Unit& u = units[ui];
 		if (u.warm) {
@@ -3746,10 +9445,10 @@ private:
 			return true;
 		}
 		if (u.imageIsFvc5) {
-			// COLD FVC5: decode this unit's own segment image straight
-			// into its leaves.
+
+
 			if (!fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)) {
-				u.freeBlock();   // partial build on a corrupt image
+				u.freeBlock();
 				return false;
 			}
 			u.warm = true;
@@ -3757,8 +9456,8 @@ private:
 			warmTouch(ui);
 			return true;
 		}
-		// FVC6 shard (loaded file or post-edit close form): decode straight
-		// into compact leaves, with no flat note vector.
+
+
 		if (!decodeUnitLeaves(ui)) { u.freeBlock(); return false; }
 		u.warm = true;
 		++warmCount;
@@ -3767,10 +9466,10 @@ private:
 	}
 
 	void touch(size_t ui) {
-		// MRU fast path: the sequential read pattern (processNotes, render
-		// walks, judge/getNote loops) hits the SAME shard hundreds of times
-		// in a row — it is already the most-recently-used entry, so the old
-		// linear LRU scan + rotate per single note read was pure waste.
+
+
+
+
 		if (!lru.empty() && lru.front() == ui)
 			return;
 		for (size_t k = 0; k < lru.size(); ++k) {
@@ -3781,24 +9480,24 @@ private:
 			}
 		}
 		lru.insert(lru.begin(), ui);
-		// F17: evict to BOTH budgets — shard count AND live note count
-		// (dense charts never hit the shard budget; see OPEN_NOTE_BUDGET).
-		// Always evict from the LRU tail (least recently used), never the
-		// shard just touched. Re-scan the tail after every close: closing
-		// one shard may not be enough, and the LRU entry must be popped
-		// before its unit index is considered again.
+
+
+
+
+
+
 		while (lru.size() > OPEN_SHARD_BUDGET || openNoteCount() > OPEN_NOTE_BUDGET) {
-			// Never close the unit being opened/used: a single shard over
-			// the note budget stays open until another unit is touched.
+
+
 			if (lru.back() == ui) break;
 			closeUnit(units[lru.back()]);
 			lru.pop_back();
 		}
 	}
 
-	// F17: total live notes across OPEN shards (the eviction metric).
-	// Closed shards report noteCount (their encoded census) — only open
-	// shards hold real memory, so only their live() counts.
+
+
+
 	size_t openNoteCount() const {
 		size_t n = 0;
 		for (const Unit& u : units)
@@ -3808,8 +9507,8 @@ private:
 
 public:
 #ifdef CHART_FILE_TEST
-	// Test-only probe: bytes the OPEN shards' compact leaves occupy.
-	// Used by the core test to prove the constant-field savings.
+
+
 	size_t debugLeafBytes() const {
 		size_t b = 0;
 		for (const Unit& u : units) {
@@ -3824,11 +9523,14 @@ public:
 		}
 		return b;
 	}
-	// Test-only probe: the first OPEN shard's constant mask (0 when none).
+
 	uint8_t debugConstMask() const {
 		for (const Unit& u : units)
 			if (u.open) return u.constMask;
 		return 0;
+	}
+	int debugUnitDecodeThreads(size_t ui) const {
+		return ui < units.size() ? units[ui].debugDecodeThreads : 0;
 	}
 #endif
 private:
@@ -3836,19 +9538,19 @@ private:
 	void ensureOpen(size_t ui) {
 		Unit& u = units[ui];
 		if (u.open) {
-			// Already open: only bump the LRU when this shard is not already
-			// the most-recently-used one (the common case after the MRU fast
-			// path in touch()) — zero work for repeated sequential reads.
+
+
+
 			if (lru.empty() || lru.front() != ui)
 				touch(ui);
 			return;
 		}
 		if (u.warm) {
-			// A warm unit already holds the compact leaves. Do NOT call
-			// hlqtInit() here: that would clear the tree we are adopting.
+
+
 			if (u.lazyFused && !u.materializeAllLeaves()) {
-				// Materialization failed: decode the shard again in full
-				// from its source image instead of losing its notes.
+
+
 				u.freeBlock();
 				if (!decodeUnitLeaves(ui, false) || u.live() != u.noteCount) {
 					u.freeBlock();
@@ -3862,8 +9564,8 @@ private:
 			--warmCount;
 			warmForget(ui);
 			if (!u.fromFile && !u.imageIsFvc5 && !u.image.empty()) {
-				// The owned FVC6 image is replaced by the tree; free it and
-				// force a re-encode on close.
+
+
 				std::vector<uint8_t>().swap(u.image);
 				u.dirty = true;
 			}
@@ -3878,21 +9580,21 @@ private:
 		}
 		{
 			u.hlqtInit();
-			// F20: STREAMING open — the shard image is decoded into v4
-			// notes and loaded straight into the compact leaves. v4.1
-			// knows TWO cold forms: the CU24 raw mirror (post-edit
-			// close) and the FVC5 SEGMENT image (a loaded, untouched
-			// file — decoded through the file context). Validation
-			// (payload bounds, hash, exact consumption) still refuses
-			// a corrupt image.
+
+
+
+
+
+
+
 			bool ok = false;
 			if (u.imageIsFvc5 && haveFile) {
 				ok = fvc5_decodeSegLeaf(fileParsed, u.segIndex, u)
 					&& u.live() == u.noteCount;
 			}
 			else {
-				// Open units must hold fully materialized leaves: no lazy
-				// leaves while edits can touch the tree.
+
+
 				ok = decodeUnitLeaves(ui, false);
 			}
 			if (!ok) {
@@ -3912,8 +9614,8 @@ private:
 			u.open = true;
 			u.dirty = false;
 			if (!u.fromFile && !u.imageIsFvc5 && !u.image.empty()) {
-				// The owned FVC6 image is replaced by the tree; free it and
-				// force a re-encode on close.
+
+
 				std::vector<uint8_t>().swap(u.image);
 				u.dirty = true;
 			}
@@ -3930,8 +9632,8 @@ private:
 	void closeUnit(Unit& u) {
 		if (!u.open) return;
 		if (u.dirty) {
-			// F18: the leaves export ascending in one pass — the codec
-			// gets the same contiguous array the old flat cache handed it.
+
+
 			std::vector<ChartNote> flat;
 			u.quadExport(flat);
 			u.image = chart_encode_shard_image(flat);
@@ -3942,16 +9644,16 @@ private:
 			if (!flat.empty()) u.startKey = chart_keyOf(flat.front());
 		}
 		else if (u.warm && u.imageIsFvc5) {
-			// v4.1: closing a CLEAN FVC5 unit — the flat cache is already
-			// materialized; the segment image stays authoritative and the
-			// warm cache drops below with the tree.
+
+
+
 		}
 		if (u.warm) { u.freeWarm(); --warmCount; }
 		u.freeBlock();
-		// F16: move-assign (not copy) so the destination's backing buffer
-		// is actually freed — BitArray has no user-declared special members,
-		// so `= BitArray()` binds the COPY-assignment operator, which
-		// reuses the destination's vector storage and retains capacity.
+
+
+
+
 		u.judge = std::move(BitArray());
 		u.hit = std::move(BitArray());
 		u.judgeReady = false;
@@ -3964,8 +9666,8 @@ private:
 		for (Unit& u : units) {
 			if (u.open) closeUnit(u);
 			else {
-				// Judge-only warm units are not open; drop their flat cache
-				// and bits too so closeAll really closes everything.
+
+
 				if (u.warm) { u.freeWarm(); --warmCount; }
 				u.freeBits();
 			}
@@ -3990,8 +9692,8 @@ private:
 		return lo == 0 ? units.size() : lo - 1;
 	}
 
-	// Seek-table route for a pristine loaded FVC6 file. Returns SIZE_MAX
-	// when the seek map is stale or unavailable (caller binary-searches).
+
+
 	size_t findUnitByDoublePos(double pos, bool forInsert) const {
 		if (!fileSeekValid || !haveFile6 || units.empty()
 			|| units.size() != fileParsed6.hdr.shardCount
@@ -4018,9 +9720,9 @@ private:
 		return lastUnit;
 	}
 
-	// Legacy corrupt-unit fallback: a closed unit that cannot warm yields
-	// zeroed getNote_pos()/getNote_kind() values. Keep the pre-refactor
-	// editor behavior by matching the same global id range the same way.
+
+
+
 	static inline bool corruptKindMatches(uint64_t k, uint32_t index, uint32_t lane,
 			int32_t strumlineCount) {
 		return (uint32_t)(k >> 32) == index
@@ -4045,8 +9747,8 @@ private:
 				strumlineCount)) out.push_back(i);
 	}
 
-	// One unit's slice of a range query. Lazy leaves stay lazy; a unit that
-	// cannot warm uses the legacy fallback path when requested.
+
+
 	template <bool Reverse>
 	int64_t findUnitRangeMatch(size_t ui, int64_t fromId, int64_t toId,
 			uint32_t index, uint32_t lane, int32_t strumlineCount) {
@@ -4090,8 +9792,8 @@ private:
 			(size_t)(lo - base), (size_t)(hi - base), base, out);
 	}
 
-	// First (or last) matching note in [fromId, toId] by index/lane planes.
-	// Lazy leaves stay lazy, so editor lookups never materialize them.
+
+
 	template <bool Reverse>
 	int64_t findRangeMatch(int64_t fromId, int64_t toId, uint32_t index, uint32_t lane,
 			int32_t strumlineCount) {
@@ -4164,8 +9866,8 @@ public:
 	ShardedNoteStore(const ShardedNoteStore&) = delete;
 	ShardedNoteStore& operator=(const ShardedNoteStore&) = delete;
 
-	// v3.8: the public shard-of-id probe (used by the bulk removal's
-	// touched-shard collection). Returns SIZE_MAX when out of range.
+
+
 	size_t unitIdOf(int64_t id) const {
 		if (id < 0 || units.empty()) return SIZE_MAX;
 		const size_t ui = unitById(id);
@@ -4175,25 +9877,25 @@ public:
 		return ui;
 	}
 
-	// v3.8: the per-shard AFTERWORK of a bulk removal — the dense
-	// rebuilds that can run on TWO THREADS once the id walk is done:
-	// BitArray compaction is per-shard (disjoint state), the flat
-	// caches re-materialize per shard, and the tree stays authoritative
-	// throughout. Called after the descending remove() walk. The walk
-	// may have ERASED emptied shards from the units vector, so the
-	// touched-shard set is re-derived safely: every CURRENTLY-OPEN
-	// shard (a cache only exists for open shards; an emptied+erased
-	// shard is gone entirely, and untouched closed shards have no
-	// cache to rebuild).
-	// F18: the quad-tree HAS no derived cache — the leaves are the
-	// storage, and quadErase kept them exact during the walk. The old
-	// dual-thread re-materialization afterwork is a no-op now; the
-	// function stays (caller contract) and simply resets the read
-	// cursors the sequential sweep may have left pointing at moved
-	// entries.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	void postRemoveOpenShards() {
-		// HLQT: no read cursors to reset (locate is a prefix binary
-		// search); the surface stays for the caller contract.
+
+
 	}
 
 	int64_t size() const { return totalNotes; }
@@ -4201,21 +9903,21 @@ public:
 	size_t shardCount() const { return units.size(); }
 	size_t openShardCount() const { return openCount; }
 
-	/** The editor keeps more decoded segments warm (hover-heavy reads). */
+
 	void setEditorBudget(bool on) { editorBudget = on; }
 
-	// ================================================================
-	// POSITION BOUND SEARCHES — segment directed
-	//
-	// A plain binary search over GLOBAL ids probes ~log2(n) notes in
-	// ~log2(n) DIFFERENT shards. On a cold FVC5 chart each probe decodes
-	// its whole segment (8-130 ms on the 2.36M-note chart), so one hover
-	// query cost hundreds of ms. These direct the search through the
-	// unit directory first (router keys, no decode), so at most the ONE
-	// unit that can hold the answer is decoded.
-	// ================================================================
 
-	// Unit that can hold `pos` (by router key). Never decodes a segment.
+
+
+
+
+
+
+
+
+
+
+
 	size_t unitForPos(double pos) const {
 		if (units.empty()) return SIZE_MAX;
 		const size_t fast = findUnitByDoublePos(pos, false);
@@ -4226,7 +9928,7 @@ public:
 		return ui;
 	}
 
-	// First global id whose note position is >= `target` (or size()).
+
 	int64_t lowerBoundPos(double target) {
 		const int64_t len = (int64_t)size();
 		if (len <= 0) return 0;
@@ -4236,26 +9938,26 @@ public:
 		for (; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			// Every note in this unit sits at or after its start key:
-			// a target below that is answered by the unit's first note
-			// without decoding anything.
+
+
+
 			if (targetKey < u.startKey) return base;
 			if (!u.open && !u.warm) {
 				if (!ensureWarm(ui)) {
-					// Match getNote_pos()'s 0.0 fallback on a corrupt unit.
+
 					if (0.0 < target) continue;
 					return base;
 				}
 			}
 			const size_t slot = u.lowerBoundInUnit(target);
 			if (slot < u.size()) return base + (int64_t)slot;
-			// The whole unit is below the target (a gap between shards):
-			// the next unit continues the search.
+
+
 		}
 		return len;
 	}
 
-	// First global id whose note position is > `target` (or size()).
+
 	int64_t upperBoundPos(double target) {
 		const int64_t len = (int64_t)size();
 		if (len <= 0) return 0;
@@ -4265,8 +9967,8 @@ public:
 		for (; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			// If the target sits below this unit's start key, every note
-			// here is above it — the first id is the answer.
+
+
 			if (targetKey < u.startKey) return base;
 			if (!u.open && !u.warm) {
 				if (!ensureWarm(ui)) {
@@ -4289,9 +9991,9 @@ public:
 		bool singleUnit() const { return ui != SIZE_MAX; }
 	};
 
-	// Resolve the id window [firstId, endId) for [loPos, hiPos] and the split
-	// midId for position. If the whole window is in the first note's unit,
-	// use local leaf bounds instead of two extra global bound searches.
+
+
+
 	bool nearWindow(double loPos, double position, double hiPos,
 			bool needMid, NearWindow& w) {
 		const int64_t len = (int64_t)size();
@@ -4334,8 +10036,8 @@ public:
 		return true;
 	}
 
-	// Direct leaf/plane scans for the editor slot queries. Lazy leaves are
-	// read in place so a hover query never materializes a full leaf.
+
+
 	int64_t findNoteAt(uint32_t index, uint32_t lane, double position, int32_t strumlineCount) {
 		const int64_t len = (int64_t)size();
 		if (len <= 0) return -1;
@@ -4396,9 +10098,9 @@ public:
 				left = findRangeMatch<true>(w.firstId, w.midId - 1, (uint32_t)index,
 					(uint32_t)lane, strumlineCount);
 		}
-		// Ties keep the earlier id, matching the old ascending scan. A
-		// reverse scan finds the last id of a duplicate-position run, so
-		// move it back to the first matching id of that run.
+
+
+
 		if (left >= 0 && left > w.firstId) {
 			const double pLeft = positionAtId(left);
 			if (positionAtId(left - 1) == pLeft) {
@@ -4445,10 +10147,10 @@ public:
 		return (int64_t)out.size();
 	}
 
-	// Zeroes the judgement bits of every shard that has them in place
-	// (open trees and closed warmed/judged units alike). The hit flags
-	// stay as they are — a cleared judgement bit already makes a note
-	// fully un-judged, and every judge path rewrites both bits together.
+
+
+
+
 	void clearJudged() {
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
@@ -4476,9 +10178,9 @@ public:
 		modifiedBits = BitArray();
 	}
 
-	// READ path: open units read the HLQT leaves, closed units their flat
-	// decode cache. (These run under the READER's shared lock; the caller
-	// guarantees the store is not structurally mutated concurrently.)
+
+
+
 	double getNote_pos(int64_t id) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
@@ -4504,8 +10206,8 @@ public:
 		return chart_kindOf(u.note(slot));
 	}
 
-	// One route + one read (tree when open, flat cache when closed), all
-	// three lanes.
+
+
 	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
 		const size_t ui = unitById(id);
 		Unit& u = units[ui];
@@ -4525,10 +10227,10 @@ public:
 		return true;
 	}
 
-	// Ambient-note occlusion: every global id in [fromId, toId] whose
-	// (clamped lane, index) matches. The scan uses the SOA lane/index
-	// planes directly; no ChartNote is built and no position/duration
-	// plane is read. The index stays the full 32-bit column value.
+
+
+
+
 	void collectRangeMatches(int32_t strumlineCount, int32_t lane, int32_t index,
 			int64_t fromId, int64_t toId, std::vector<int64_t>& out, int64_t& outLen) {
 		out.clear();
@@ -4541,8 +10243,8 @@ public:
 		outLen = (int64_t)out.size();
 	}
 
-	// Gameplay judgement: bits only. No note decode and no tree build —
-	// a dense segment is judged with two bit arrays.
+
+
 	bool getJudge(int64_t id) {
 		const size_t ui = unitById(id);
 
@@ -4575,41 +10277,41 @@ public:
 		return u.hit.get((size_t)(id - u.baseId));
 	}
 
-	// === v3.8 dual-thread bulk add support (see addNotes' plan/commit
-	// split) — tree-only writes the two threads perform on DISJOINT
-	// shards, plus the routing/slot probes the plan phase uses. ===
 
-	// Routing probe: the shard a POSITION (seconds) would land in TODAY,
-	// no shard creation, no LRU traffic (the plan phase calls this).
+
+
+
+
+
 	size_t routeOf(double pos) const {
 		const size_t fast = findUnitByDoublePos(pos, true);
 		if (fast != SIZE_MAX) return fast;
 		return findUnitByPos(chart_keyOfPos(pos));
 	}
 
-	// The slot after every note at or below `pos` in a shard's CURRENT
-	// live store (no insert): the r of the exact-index proof, computed
-	// before the group's members are written. An equal-position group
-	// appends after the ties already present.
+
+
+
+
 	size_t shardLowerBound(size_t ui, double pos) {
 		ensureOpen(ui);
 		return units[ui].quadUpperBound(pos);
 	}
 
-	// Tree-only group write: inserts one equal-position group's members
-	// into their shard at the PLANNED slot run r..r+m-1, in staging
-	// order (the proof's contiguous-run requirement), WITHOUT touching
-	// any shared accounting (baseIds/totalNotes/LRU/units). The caller
-	// runs the accounting fixup once, after both threads join.
-	// F18: the whole run lands with ONE leaf-vector insert (plus the
-	// judge/hit bit shifts, which the exact ranks below cover) instead
-	// of a tree insert + two cache memmoves per note.
+
+
+
+
+
+
+
+
 	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m) {
 		fileSeekValid = false;
 		Unit& u = units[ui];
-		// One bit shift for the whole run (the old loop shifted judge/hit
-		// once per note). The notes keep their staging order; equal
-		// positions use the leaf order as the tie.
+
+
+
 		u.judge.insertRun(slot, m);
 		u.hit.insertRun(slot, m);
 		u.quadInsertRun(slot, cns, m);
@@ -4617,15 +10319,15 @@ public:
 		modifiedBits.set(ui, true);
 	}
 
-	// Post-join accounting fixup: rebuild the shard baseIds/totalNotes
-	// from the shard live counts (one ascending walk), and LRU-touch the
-	// shards the batch wrote (so a bulk paste keeps its shards warm).
+
+
+
 	void rebuildAccounting(const std::vector<size_t>& touchedShards) {
 		rebuildTotals();
 		for (size_t ui : touchedShards) touch(ui);
 	}
 
-	// A shard's current baseId (the planned-id emission in addNotes).
+
 	int64_t shardBaseId(size_t ui) const { return units[ui].baseId; }
 
 	int64_t add(const ChartNote& cn) {
@@ -4675,12 +10377,12 @@ public:
 		}
 		ensureOpen(ui);
 		Unit& u = units[ui];
-		// F18: one leaf-local insert; the slot is the in-order rank the
-		// note lands at (the returned rank IS the id offset). Ties land
-		// after every existing equal position — insertion order, the
-		// store's contract.
+
+
+
+
 		const size_t slot = u.quadInsert(cn);
-		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
+		if (u.warm) u.freeWarm();
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 		++totalNotes;
@@ -4689,11 +10391,11 @@ public:
 		return u.baseId + (int64_t)slot;
 	}
 
-	// Exact-rank insert: the note lands at the id the caller names instead
-	// of after the equal-position ties. Undo uses it so an undone delete
-	// restores every note on its ORIGINAL id — surviving ids never move,
-	// which is what the recorded id ranges of older history entries need.
-	// Callers insert ASCENDING, so each slot is the note's final rank.
+
+
+
+
+
 	int64_t insertAtId(int64_t id, const ChartNote& cn) {
 		if (id < 0 || id >= totalNotes) return add(cn);
 		fileSeekValid = false;
@@ -4701,13 +10403,13 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		// The judge/hit bits stay index-aligned with the shard's notes on
-		// an OPEN shard: a plain add() shifts them with its insert, so the
-		// undo/redo insert must do the same. ensureOpen() has already
-		// sized them to live(), so skipping the shift left an open shard
-		// one bit out of step per undo/redo for as long as it stayed open
-		// (a closed shard re-inits its bits on the next open). Bits that
-		// are already out of step are re-inited instead of shifted.
+
+
+
+
+
+
+
 		if (u.judgeReady) {
 			if (u.judge.size() == u.live() && u.hit.size() == u.live()) {
 				u.judge.insertRun(slot, 1);
@@ -4718,7 +10420,7 @@ public:
 			}
 		}
 		u.quadInsertRun(slot, &cn, 1);
-		if (u.warm) u.freeWarm();   // flat cache is stale — rebuild on read
+		if (u.warm) u.freeWarm();
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 		++totalNotes;
@@ -4727,30 +10429,30 @@ public:
 		return id;
 	}
 
-	// (v3.7) In-place column flip for ONE note: index := sum - index
-	// (the mirror axis pair's sum). Touches ONLY the 10-bit index field
-	// of last4 — position, duration, type and lane are untouched, the
-	// note stays exactly where it is in every ordering, and its shard's
-	// image is invalidated for the next save.
+
+
+
+
+
 	void mirrorIndex(int64_t id, int32_t sum) {
 		fileSeekValid = false;
 		const size_t ui = unitById(id);
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		ChartNote n = u.note(slot); // a COPY: note() returns by value
-		n.idx = (uint32_t)sum - n.idx;  // full 32-bit field, involution intact
-		u.setNote(slot, n); // rewrite the leaf entry in place
-		// v6: warm units store in their leaves directly (setNote above)
+		ChartNote n = u.note(slot);
+		n.idx = (uint32_t)sum - n.idx;
+		u.setNote(slot, n);
+
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
 
-	// (v3.8) In-place column/lane move for ONE note: the wrap-modulo
-	// shift the editor's Alt+arrow gestures use. Column wraps modulo
-	// the mania, lane modulo the strumline count — the exact landing
-	// discipline of the v3.7.1 paste. Position, duration and type are
-	// untouched, the note's orderings never change, ids never move.
+
+
+
+
+
 	void shiftNote(int64_t id, int32_t dIndex, int32_t dLane, int32_t mania,
 	    int32_t strumlineCount) {
 		fileSeekValid = false;
@@ -4758,9 +10460,9 @@ public:
 		ensureOpen(ui);
 		Unit& u = units[ui];
 		const size_t slot = (size_t)(id - u.baseId);
-		ChartNote n = u.note(slot); // copy — note() returns by value
-		// Non-negative modulo (C++ % keeps the dividend's sign; the
-		// editor's deltas can be negative — Alt+Left is dIndex -1).
+		ChartNote n = u.note(slot);
+
+
 		auto wrapMod = [](int64_t v, int64_t m) -> int64_t {
 			const int64_t r = v % m;
 			return r < 0 ? r + m : r;
@@ -4770,7 +10472,7 @@ public:
 		const uint32_t newLane = (uint32_t)wrapMod((int64_t)lane + dLane, strumlineCount);
 		n.kindLo = (n.kindLo & ~0xFFu) | newLane;
 		u.setNote(slot, n);
-		// v6: warm units store in their leaves directly (setNote above)
+
 		u.dirty = true;
 		modifiedBits.set(ui, true);
 	}
@@ -4800,7 +10502,7 @@ public:
 			}
 			if (u.warm) { u.freeWarm(); --warmCount; }
 			u.freeBlock();
-			// F16: move-assign frees the buffers (see closeUnit).
+
 			u.judge = std::move(BitArray());
 			u.hit = std::move(BitArray());
 			if (u.open) { u.open = false; --openCount; }
@@ -4832,26 +10534,26 @@ public:
 		modifiedBits.init(units.size());
 	}
 
-	// v4.1: cold adoption — the FVC5 file stays referenced; the parsed
-	// view is rebuilt over OUR buffer (the caller's P views the buffer
-	// being moved, so it is stale by the time we store it).
+
+
+
 	void adoptCold(std::vector<uint8_t>&& bytes, Fvc5Parsed& P, std::vector<Segment>&& segs) {
 		adoptSegments(std::move(segs));
 		fileBytes = std::move(bytes);
 		Fvc5Parsed fresh;
 		if (!fvc5_parse(fileBytes.data(), fileBytes.size(), fresh)) {
-			haveFile = false;   // corrupt: units fall back to CU24 path
+			haveFile = false;
 			return;
 		}
 		fileParsed = std::move(fresh);
 		haveFile = true;
-		// Normalize every unit's start key into the CURRENT router domain:
-		// read each segment's first note (no full decode) and key it with
-		// chart_keyOfPos. The directory's startK is written in the ENCODER's
-		// router scale, which is not necessarily this file's scaleExp (a
-		// save after a load with another scale wrote it off by a power of
-		// two), so using it directly made unitForPos pick the WRONG unit
-		// and the position searches returned garbage.
+
+
+
+
+
+
+
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			if (!u.imageIsFvc5 || !haveFile) continue;
@@ -4861,15 +10563,15 @@ public:
 		}
 	}
 
-	// FVC6 cold adoption: every unit references one independently
-	// compressed time shard in the loaded file. The parsed view is rebuilt
-	// over OUR buffer (the caller's P views the buffer being moved).
+
+
+
 	void adoptColdFvc6(std::vector<uint8_t>&& bytes, fvc6::ParsedFile& P, std::vector<Segment>&& segs) {
 		adoptSegments(std::move(segs));
 		fileBytes = std::move(bytes);
-		// ParsedFile holds its own owned directory vectors (no pointers into
-		// the file bytes), so the parsed view moves with the buffer without
-		// a second full-file parse.
+
+
+
 		fileParsed6 = std::move(P);
 		fileParsed6.dir = fileParsed6.dirOwned.empty() ? nullptr : fileParsed6.dirOwned.data();
 		if (!fileParsed6.ok || fileParsed6.dirOwned.size() != fileParsed6.hdr.shardCount
@@ -4899,29 +10601,29 @@ public:
 		return fout.good();
 	}
 
-	// v4: the pure half of writeTo — the whole chart to a fresh FVC5
-	// byte image WITHOUT touching disk or live unit state. One serial
-	// training pass warms the codec models; per-segment images then
-	// encode on the thread pool. Cached (undirty, still-current) unit
-	// images are irrelevant here — FVC5's file layout is global (one
-	// trained state, one dictionary), so every note is re-encoded
-	// whenever a save fires (the deferred writer does this off-thread).
+
+
+
+
+
+
+
 	bool snapshotTo(std::vector<uint8_t>& out) {
-		// v4: the whole chart to a fresh FVC5 byte image. One serial
-		// training pass warms the codec models; per-segment images then
-		// encode on the thread pool. (The deferred writer runs this off
-		// the game thread; writeTo/save() just hand it the bytes.)
+
+
+
+
 		std::vector<ChartNote> exportBuf;
 		std::vector<ChartNote> all;
-		// First note of each unit inside `all` (SIZE_MAX: the unit
-		// contributes nothing). Used to re-key the units below.
+
+
 		std::vector<size_t> unitFirst(units.size(), SIZE_MAX);
 		{
 			for (size_t ui = 0; ui < units.size(); ++ui) {
 				Unit& u = units[ui];
 				const size_t before = all.size();
 				if (u.open && u.live() > 0) {
-					// v6: open AND warm units both read the leaves
+
 					u.quadExport(exportBuf);
 					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
 				}
@@ -4930,15 +10632,15 @@ public:
 					all.insert(all.end(), exportBuf.begin(), exportBuf.end());
 				}
 				else if (u.imageIsFvc5 && haveFile) {
-					// v4.1: cold FVC5 unit — decode its segment on demand
+
 					std::vector<ChartNote> notes;
 					if (!fvc5_decodeSeg(fileParsed, u.segIndex, notes)
 						|| notes.size() != u.noteCount) return false;
 					all.insert(all.end(), notes.begin(), notes.end());
 				}
 				else if (u.noteCount > 0) {
-					// closed FVC6 shard: decode its own image (loaded-file
-					// reference or owned post-edit image).
+
+
 					std::vector<ChartNote> notes;
 					if (!decodeUnitImage(ui, notes)) return false;
 					all.insert(all.end(), notes.begin(), notes.end());
@@ -4946,9 +10648,9 @@ public:
 				if (all.size() != before) unitFirst[ui] = before;
 			}
 		}
-		// FVC6: reset the router to its default domain, re-key every unit
-		// from its first note, and encode the whole chart as adaptive time
-		// shards. There is no global scale/dictionary/segment pass.
+
+
+
 		chart_router_reset();
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			if (unitFirst[ui] == SIZE_MAX) continue;
@@ -5001,21 +10703,21 @@ public:
 		modifiedBits.set(si, true);
 	}
 
-	// debug/test introspection for the warm/cold state
+
 	struct WarmInfo { bool haveFile; size_t units, warm, open; size_t u0Count; bool u0Warm, u0IsFvc5; size_t u0ImageBytes; };
-	// v4.2 benchmark probe: raw tree timings on the REAL Unit.
+
 	bool testProbeTree(size_t ui, size_t& live, double& buildMs,
 		double& exportMs, double& insMs, double& eraMs) {
 		Unit& u = units[ui];
 		auto t0 = std::chrono::steady_clock::now();
-		// rebuild from warm cache if present (the store's own cold-open path)
+
 		if (!u.open) ensureOpen(ui);
 		auto t1 = std::chrono::steady_clock::now();
 		std::vector<ChartNote> out;
 		u.quadExport(out);
 		auto t2 = std::chrono::steady_clock::now();
 		ChartNote probe = out.size() > 2 ? out[out.size() / 2] : out[0];
-		probe.pos += 1e-9;  // a distinct new position
+		probe.pos += 1e-9;
 		const int64_t before = (int64_t)u.live();
 		const size_t r = u.quadInsert(probe);
 		auto t3 = std::chrono::steady_clock::now();
@@ -5044,11 +10746,11 @@ public:
 		return w;
 	}
 
-	// TEST HOOK: every unit's start key must be the key of its FIRST note in
-	// the CURRENT router domain, and the keys must never go backward. Note
-	// reads do not use these keys, so a stale key is invisible to them — but
-	// every position query routes through it, and the note system's whole
-	// render window is two position queries.
+
+
+
+
+
 	bool testRouterKeysOk() {
 		uint64_t prev = 0;
 		bool havePrev = false;
@@ -5061,8 +10763,8 @@ public:
 				p = fileParsed6.dir[u.segIndex].basePos();
 			}
 			else if (u.imageIsFvc5 && haveFile) {
-				// Cheap first-note read: no full segment decode (the path
-				// adoptCold uses to re-key after a load).
+
+
 				ChartNote first;
 				if (!fvc5_firstNote(fileParsed, u.segIndex, first)) return false;
 				p = first.pos;
@@ -5081,8 +10783,8 @@ public:
 	}
 };
 
-// v6 leaf-direct decode: directory shard-header constants are applied on
-// the pull (same as the flat path); no flat vector<ChartNote> is built.
+
+
 template <typename UnitT>
 static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u) {
 	Fvc5Decoder dec;
@@ -5100,14 +10802,14 @@ static bool ends_with_fvc(const std::string& str) {
 	return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// === v3.8.3: THE DEFERRED SAVER ==========================================
-// Saves never run on the game thread: save() snapshots the store to a
-// complete FVC5 byte image under the store lock (the only part that reads
-// live shard state) and queues it here. A single writer thread then writes
-// path+".tmp" and renames it over the target — an ATOMIC replace, so a
-// crash mid-write leaves the previous chart intact. A queued write to the
-// same path is replaced by the newer one; drain() blocks until everything
-// queued is on disk; shutdown() stops the writer (process exit).
+
+
+
+
+
+
+
+
 class ChartSaver {
 public:
 	struct Job {
@@ -5188,8 +10890,8 @@ private:
 		}
 		if (ok) {
 #ifdef _WIN32
-			// Atomic replace: the target is never missing between a remove
-			// and a rename (the old code could lose the chart on a crash).
+
+
 			ok = MoveFileExA(tmp.c_str(), j.path.c_str(),
 				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
@@ -5217,7 +10919,7 @@ private:
 	bool dirty = false;
 	bool editorMode = false;
 	bool applyingNotes = false;
-	mutable std::shared_mutex dataMutex;   // v4.1: reads share, writes exclude
+	mutable std::shared_mutex dataMutex;
 
 
 #ifndef CHART_FILE_NO_TRANSPILER
@@ -5370,10 +11072,10 @@ private:
 		ofs.close();
 	}
 
-	// v4 writeNote: positions and durations are EXACT source doubles — the
-	// JSON's ms values divided by 1000.0 land bit-exact in the float64
-	// lanes, and the FVC5 codec preserves them losslessly.
-public:   // v6: pure helper — public so tooling/tests can pack notes
+
+
+
+public:
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns, int noteType = 0) {
 		if (lane < 0) return false;
 		int strumline;
@@ -5388,20 +11090,20 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			strumline = gottaHitNote ? 1 : 0;
 		}
 		const int index = lane % totalColumns;
-		// The fourth Psych note field is the notetype id (0 = normal note).
+
 		const int type = (noteType >= 0 && noteType <= 0xFFFFFF) ? noteType : 0;
-		const double pos = time_ms / 1000.0;             // exact seconds double
-		const double dur = sustain_ms > 0.0 ? sustain_ms / 1000.0 : 0.0; // clamp rule
+		const double pos = time_ms / 1000.0;
+		const double dur = sustain_ms > 0.0 ? sustain_ms / 1000.0 : 0.0;
 		outNote = packNote(pos, dur, (uint32_t)index, (uint32_t)type, (uint32_t)strumline);
 		return true;
 	}
 
-	// ---- v6 SAX note walk: one state machine for both JSON flavors ----
-	// VSlice: chart.notes.<diff>[ {t, d, l} ... ]
-	// Psych:  song.notes[ {sectionNotes: [[t, lane, sus] ...], ... } ]
-	// Fires noteFn(t_ms, lane, sustain_ms, mustHit) per note in FILE
-	// order; consumers sort what they keep. State = one frame per open
-	// container (explicit stack, no path-string archaeology).
+
+
+
+
+
+
 	struct JsonNoteWalk {
 		using NoteFn = void(*)(void* ud, double t, int lane, double sus, int type, bool mustHit);
 		void* ud = nullptr;
@@ -5412,13 +11114,13 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 		enum class FrameType { Obj, Arr };
 		struct Frame {
 			FrameType type = FrameType::Obj;
-			bool inChartNotes = false;   // VSlice: array under chart.notes
-			bool inChartNotesObj = false; // VSlice: the chart.notes OBJECT (diff map)
-			bool inNoteObj = false;       // VSlice: object inside a diff array
-			bool inSongNotes = false;     // Psych: array under song.notes
-			bool inSectNotes = false;     // Psych: array that IS sectionNotes
-			bool inNoteElems = false;     // Psych: array inside sectionNotes
-			bool inSectObj = false;       // Psych: object inside song.notes
+			bool inChartNotes = false;
+			bool inChartNotesObj = false;
+			bool inNoteObj = false;
+			bool inSongNotes = false;
+			bool inSectNotes = false;
+			bool inNoteElems = false;
+			bool inSectObj = false;
 			bool keyIsT = false, keyIsD = false, keyIsL = false;
 			bool keyIsMustHit = false;
 			int noteElem = 0;
@@ -5438,15 +11140,15 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 
 		void fire() {
 			if (!noteFn) return;
-			// VSlice notes have no section state and fire immediately.
+
 			if (!psychSemantics && haveT && haveD) { noteFn(ud, t, d, l, 0, true); anyNote = true; }
 		}
 		void queuePsychNote() {
 			if (p_lane < 0) return;
 			pending.push_back(PendingPsych{ p_t, p_lane, p_sus, p_type });
 		}
-		// Psych sections can put mustHitSection after sectionNotes, so notes
-		// wait for the section object to close before their side is resolved.
+
+
 		void flushSection() {
 			if (noteFn) {
 				for (const PendingPsych& p : pending) {
@@ -5478,9 +11180,9 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			f.type = JsonNoteWalk::FrameType::Obj;
 			if (!W->psychSemantics && inDiffArr()) f.inNoteObj = true;
 			if (W->psychSemantics && inSongNotesArr()) f.inSectObj = true;
-			// chart.notes VALUE is an OBJECT: every array inside it is a
-			// diff array (easy/hard/...), so the object frame inherits the
-			// chart-notes flag the Key set
+
+
+
 			if (W->pendChartNotes && !W->psychSemantics) {
 				f.inChartNotesObj = true;
 				W->pendChartNotes = false;
@@ -5499,16 +11201,16 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			if (len == 12 && std::memcmp(s, "sectionNotes", 12) == 0) W->pendSectNotes = true;
 			if (len == 5 && std::memcmp(s, "notes", 5) == 0) {
 				if (W->psychSemantics) W->pendSongNotes = true;
-				else W->pendChartNotes = true;   // chart.notes OBJECT (diff map)
+				else W->pendChartNotes = true;
 			}
 			return true;
 		}
 		bool EndObject(SizeType) {
 			if (!W->st.empty()) {
-				if (W->st.back().inNoteObj) W->fire();   // VSlice note done
+				if (W->st.back().inNoteObj) W->fire();
 				if (W->st.back().inSectObj) {
-					W->flushSection();                // emit with the section's final side
-					W->mustHit = true;                // section default
+					W->flushSection();
+					W->mustHit = true;
 				}
 				W->st.pop_back();
 			}
@@ -5520,7 +11222,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			if (W->pendSectNotes) { f.inSectNotes = true; W->pendSectNotes = false; }
 			if (W->pendSongNotes) { f.inSongNotes = true; W->pendSongNotes = false; }
 			if (W->pendChartNotes) { f.inChartNotes = true; W->pendChartNotes = false; }
-			// array directly inside the chart.notes object = a diff array
+
 			if (!W->st.empty() && W->st.back().inChartNotesObj) f.inChartNotes = true;
 			if (W->psychSemantics) {
 				bool insideSect = false;
@@ -5540,7 +11242,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 		bool EndArray(SizeType) {
 			if (!W->st.empty()) {
 				if (W->st.back().inNoteElems && W->st.back().noteElem >= 2)
-					W->queuePsychNote();   // Psych note waits for its section's side
+					W->queuePsychNote();
 				W->st.pop_back();
 			}
 			return true;
@@ -5578,8 +11280,8 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 	};
 
 	void transpileJsonToFvc(const char* jsonPath) {
-		// Read the JSON once into memory: the DOM parse and the SAX note
-		// pass reuse the same buffer with rapidjson::MemoryStream.
+
+
 		std::ifstream ifs(jsonPath, std::ios::binary);
 		if (!ifs) {
 			return;
@@ -5635,9 +11337,9 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			return;
 		}
 
-		// Single SAX note pass: the old census/grid passes only fed the
-		// unused FVC5 stream encoder. Notes are collected, sorted once, and
-		// encoded straight to FVC6.
+
+
+
 		struct Collector {
 			ChartFileReader* self = nullptr;
 			int totalColumns = 4;
@@ -5706,8 +11408,8 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 		}
 		filename = fvcPath;
 	}
-#endif // transpiler-only members end here; loadFromFvc always compiles
-	// (open() calls it even in CHART_FILE_NO_TRANSPILER builds)
+#endif
+
 
 	bool loadFromFvc(const char* path) {
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -5724,7 +11426,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			in.seekg(0, std::ios::beg);
 		}
 
-		// ---- FVC6: adaptive time shards, SOA planes ----
+
 		if (std::memcmp(magic, "FVC6", 4) == 0) {
 			std::vector<uint8_t> fileBytes((size_t)fileSize);
 			in.read(reinterpret_cast<char*>(fileBytes.data()), fileSize);
@@ -5743,12 +11445,12 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 				seg.segIndex = i;
 				loadedSegments.push_back(std::move(seg));
 			}
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			store.adoptColdFvc6(std::move(fileBytes), P, std::move(loadedSegments));
 			return true;
 		}
 
-		// ---- FVC5 (v4 era): 24-byte records, trained-state codec ----
+
 		if (std::memcmp(magic, "FVC5", 4) == 0) {
 			std::vector<uint8_t> fileBytes((size_t)fileSize);
 			in.read(reinterpret_cast<char*>(fileBytes.data()), fileSize);
@@ -5758,14 +11460,14 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			if (!fvc5_parse(fileBytes.data(), fileBytes.size(), P)) {
 				return false;
 			}
-			// adopt the file's dyadic grid as the router domain
+
 			CHART_E = P.hdr.scaleExp;
 			CHART_GRID_G = P.gridG;
 			CHART_GRID_R = P.gridR;
-			// v4.1 COLD LOAD: keep the file bytes + parsed view; each
-			// unit carries its OWN segment image undecoded (the
-			// recompressed RAM form, 0.107 B/note) and decodes flat on
-			// first read (ensureWarm). No eager decode, no CU24 copies.
+
+
+
+
 			std::vector<ShardedNoteStore::Segment> loadedSegments;
 			loadedSegments.reserve(P.dir.size());
 			{
@@ -5775,18 +11477,18 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 					seg.startKey = (uint64_t)(d.startK * (int64_t)P.gridG + P.gridR);
 					seg.noteCount = d.notes;
 					seg.image.assign(ip, ip + d.bytes);
-					seg.imageIsFvc5 = true;   // v4.1: raw segment image
+					seg.imageIsFvc5 = true;
 					seg.segIndex = (uint32_t)(&d - P.dir.data());
 					loadedSegments.push_back(std::move(seg));
 					ip += d.bytes;
 				}
 			}
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			store.adoptCold(std::move(fileBytes), P, std::move(loadedSegments));
 			return true;
 		}
 
-		// v4.2: legacy FVC3/FVC4 support removed — FVC5-only loader.
+
 		return false;
 	}
 
@@ -5823,7 +11525,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 		if (suffix.size() > str.size()) return false;
 		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 	}
-#endif // transpiler-only members end (generateHeaderOnly above)
+#endif
 
 public:
 	bool open(const char* path) {
@@ -5851,8 +11553,8 @@ public:
 					fvcCurrent = false;
 				}
 				else if (std::memcmp(head, "FVC5", 4) == 0) {
-					// Legacy FVC5 is stale when a sibling JSON exists; only a
-					// standalone FVC5 (no JSON) is still loaded directly.
+
+
 					fvcCurrent = false;
 				}
 				else if (std::memcmp(head, "FVC6", 4) == 0) {
@@ -5895,8 +11597,8 @@ public:
 					char head[6] = { 0, 0, 0, 0, 0, 0 };
 					if (fvcHead.read(head, 6) && fvcHead.gcount() == 6) {
 						if (std::memcmp(head, "FVC5", 4) == 0) {
-							// Opening a .json path: an old FVC5 cache beside it must
-							// be replaced by fresh FVC6.
+
+
 							fvcIsCurrent = false;
 						}
 						else if (std::memcmp(head, "FVC6", 4) == 0) {
@@ -5929,12 +11631,12 @@ public:
 public:
 	ChartFileReader() = default;
 	~ChartFileReader() {
-		// v3.8.3: the destructor NEVER encodes and never blocks:
-		// unsaved edits are snapshot to bytes and queued; the writer
-		// thread lands them on disk while the game thread is already
-		// moving on (destroy and reload both drain as needed).
+
+
+
+
 		if (dirty && loadedFromDisk && !filename.empty()) {
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			std::vector<uint8_t> bytes;
 			if (store.snapshotTo(bytes)) {
 				dirty = false;
@@ -5945,8 +11647,8 @@ public:
 
 	void setEditorMode(bool enabled) {
 		editorMode = enabled;
-		// The editor hovers notes constantly: keep more decoded segments
-		// warm so a hover query does not re-decode a segment per frame.
+
+
 		store.setEditorBudget(enabled);
 	}
 	void setApplyingNotes(bool enabled) { applyingNotes = enabled; }
@@ -5973,9 +11675,9 @@ public:
 		return store.getNote_kind(index);
 	}
 
-	// v4.1: the FAST read — one shared lock, one unit route, one flat
-	// fetch, ALL THREE lanes back through out-params. Haxe builds a
-	// MetaNote from a single FFI crossing instead of three.
+
+
+
 	bool getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind) {
 		if (index < 0 || index >= store.size()) {
 			pos = 0.0; dur = 0.0; kind = 0;
@@ -5985,23 +11687,23 @@ public:
 		return store.getNoteFields(index, pos, dur, kind);
 	}
 
-	// v4 addNote: position AND duration are seconds (float64) — the exact
-	// doubles become the note's lanes 0/1 verbatim (negatives clamp to 0).
+
+
 	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t id = store.add(cn);
 		dirty = true;
 		return id;
 	}
 
-	// Undo/redo replace helper: re-insert at the id a note was removed
-	// from, so a replacement keeps the removed note's slot and no id after
-	// it moves.
+
+
+
 	int64_t insertNoteAtId(int64_t id, double position, double duration,
 		uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t got = store.insertAtId(id, cn);
 		dirty = true;
 		return got;
@@ -6013,7 +11715,7 @@ public:
 
 	void removeNote(int64_t id) {
 		if (id < 0 || id >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.remove(id);
 		dirty = true;
 	}
@@ -6026,7 +11728,7 @@ public:
 
 	void setJudgement(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.setJudge(index, value);
 	}
 
@@ -6038,102 +11740,102 @@ public:
 
 	void setHitFlag(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.setHit(index, value);
 	}
 
-	// ================================================================
-	// Judgement state — per-shard, in-RAM, flat.
-	//
-	// Every shard (Unit) of the sharded store owns its OWN flat judgement
-	// bit array: allocated freshly zeroed when the shard opens, kept
-	// index-aligned across note inserts/removes, and DESTROYED when the
-	// shard closes — so a shard that scrolls out of the LRU window and
-	// back in comes back with a clean slate automatically. No global
-	// zero-out pass is ever needed for that; clearJudgements() below only
-	// has to wipe the shards that are open RIGHT NOW.
-	// ================================================================
 
-	// Zeroes the judgement bits of every OPEN shard in place (capacity is
-	// kept). Closed shards have no judgement state at all — their arrays
-	// were destroyed on close and come back freshly zeroed on the next
-	// open — so a fresh playthrough only ever pays for the active window.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	void clearJudgements() {
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.clearJudged();
 	}
 
-	// getNotesFromRange result block: persistent, reused across calls and
-	// grown geometrically, tracking its own custom length variable below
-	// (the number of valid entries from the LAST call). The host reads
-	// entries back through getRangeNoteAt() — zero allocation per query.
+
+
+
+
 	std::vector<int64_t> rangeBlock;
 	int64_t rangeBlockLength = 0;
 
-	// Collects the global indexes inside [fromIndex .. toIndex] whose note
-	// belongs to (lane, index) — the exact member list of an ambient-
-	// occluded visual note (its head plus every chart note that folds into
-	// its sprite). `strumlineCount` clamps each note's stored lane the same
-	// way the Haxe side does, so stale 6-bit lane values route correctly.
-	// Results land in the persistent range block (see above); the return
-	// value is the block's custom length.
+
+
+
+
+
+
+
 	int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 		int64_t fromIndex, int64_t toIndex) {
 		rangeBlockLength = 0;
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0 || lane < 0 || index < 0) return 0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		store.collectRangeMatches(strumlineCount, lane, index, fromIndex, toIndex,
 			rangeBlock, rangeBlockLength);
 		return rangeBlockLength;
 	}
 
-	// Exact (index, lane, position) lookup with the lock already held.
-	// `strumlineCount` <= 0 compares the raw stored lane.
+
+
 	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
 	    int32_t strumlineCount = 0) {
 		return store.findNoteAt(index, lane, position, strumlineCount);
 	}
 
-	// Reads entry `at` of the persistent range block filled by the last
-	// getNotesFromRange call. Out-of-range reads return -1.
+
+
 	int64_t getRangeNoteAt(int32_t at) {
 		if (at < 0 || at >= rangeBlockLength) return -1;
 		return rangeBlock[(size_t)at];
 	}
 
-	// ================================================================
-	// Bulk edit API (v3.5) — stage, then commit ONE call.
-	//
-	// The editor's batch gestures (paste, delete-selection, undo/redo of
-	// either) used to cross the FFI per note: one addNote()/removeNote()
-	// call each, every one paying lock + lookup + index-shift. The bulk API
-	// collapses a whole batch into a single commit while keeping the store
-	// semantics byte-identical (each note still goes through the same
-	// add()/remove() paths — under ONE lock instead of one per note).
-	//
-	// addNotes() also computes THE EXACT FINAL GLOBAL INDEXES of the newly
-	// added notes, compressed into inclusive ranges in the persistent
-	// added-range block below — the 100%-correct undo input. The ids a
-	// per-note add() returns go stale the moment a later add lands at or
-	// below them, so they are NOT used; see the proof comment in addNotes().
-	// ================================================================
 
-	// Staging buffers (editor-thread only — the commits take the lock).
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	struct StagedNote {
-		double position;    // seconds
-		double duration;   // seconds
+		double position;
+		double duration;
 		uint32_t index, type, lane;
 	};
 	std::vector<StagedNote> stagedNotes;
 	struct StagedRange { int64_t lo, hi; };
 	std::vector<StagedRange> stagedRanges;
 
-	// The added-range result block: pairs of [lo, hi] global indexes,
-	// sorted ascending, merged-touching — read back through
-	// getAddedRangeCount()/getAddedRangeLo()/getAddedRangeHi() with zero
-	// allocation (the same persistent-block pattern as rangeBlock).
-	std::vector<int64_t> addedRanges; // flattened [lo0, hi0, lo1, hi1, ...]
+
+
+
+
+	std::vector<int64_t> addedRanges;
 	int32_t addedRangeCount = 0;
 
 	void stageNote(double position, double duration, uint32_t index,
@@ -6155,11 +11857,11 @@ public:
 		stagedRanges.push_back(sr);
 	}
 
-	// === Mirror staging (v3.7) ===
-	// The selection's id ranges, staged for the in-place column flip.
-	// Kept SEPARATE from stagedRanges: a gesture stages either a removal
-	// or a mirror, never both, and the mirror's commit semantics differ
-	// (involution — no normalization needed, see mirrorNotes).
+
+
+
+
+
 	std::vector<StagedRange> stagedMirrorRanges;
 
 	void clearStaged() {
@@ -6170,7 +11872,7 @@ public:
 		stagedClipRanges.clear();
 	}
 
-	// Stages one inclusive [lo..hi] id range for the mirror commit.
+
 	void stageMirrorRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -6179,13 +11881,13 @@ public:
 		stagedMirrorRanges.push_back(sr);
 	}
 
-	// === Shift staging (v3.8) ===
-	// The selection's id ranges, staged for the in-place column/lane
-	// move. Kept separate from the mirror ranges (same reasoning): a
-	// gesture stages exactly one kind.
+
+
+
+
 	std::vector<StagedRange> stagedShiftRanges;
 
-	// Stages one inclusive [lo..hi] id range for the shift commit.
+
 	void stageShiftRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -6194,14 +11896,14 @@ public:
 		stagedShiftRanges.push_back(sr);
 	}
 
-	// Appends one [lo, hi] pair to the added-range block, merging it with
-	// the tail when it touches or overlaps (callers emit in ascending id
-	// order, so the merge only ever looks at the last entry).
+
+
+
 	void pushAddedRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		if (addedRangeCount > 0) {
 			const int64_t lastHi = addedRanges[(size_t)(2 * (addedRangeCount - 1) + 1)];
-			if (lo <= lastHi + 1) { // touching or overlapping — fuse
+			if (lo <= lastHi + 1) {
 				if (hi > lastHi)
 					addedRanges[(size_t)(2 * (addedRangeCount - 1) + 1)] = hi;
 				return;
@@ -6212,53 +11914,53 @@ public:
 		++addedRangeCount;
 	}
 
-	// === v3.8: THE TWO-THREAD BULK ADD (plan / commit / fixup) ===
-	// === THE EXACT-INDEX PROOF (why the group ranges are final) ===
-	// The staged batch is sorted ascending by position and inserted in
-	// that order. Consider one equal-position group of m notes (ties
-	// keep staging order). The FIRST member lands at the store's
-	// lower-bound slot r for that position. Every LATER member of the
-	// group has the SAME position, so its lower bound is that same slot
-	// r (the previously inserted group members sit there): each lands
-	// at r and pushes the earlier members up by one. After all m
-	// inserts the group occupies EXACTLY [r .. r+m-1]. Notes with a
-	// strictly greater position always insert after the group (never
-	// shifting it), and notes with a strictly smaller position insert
-	// below it — so the range is final once the group is done. Groups
-	// emit ascending, disjoint, possibly touching ranges —
-	// pushAddedRange coalesces those into the minimal range array.
-	//
-	// The exact-index proof is position-local: an equal-position group
-	// of m notes, inserted as a contiguous in-order run at the store's
-	// lower-bound slot r for that position, ends up occupying exactly
-	// [r .. r+m-1]. The dual path therefore PLANS first (sequential,
-	// under the lock, no tree writes): each group's shard and its r are
-	// computed from the batch + live trees alone — r from ONE
-	// lower-bound search, adjusted by the pending inserts already
-	// planned into that shard (all of them sit at or below this group's
-	// position by the ascending walk, so the arithmetic is exact).
-	// COMMIT then writes groups on TWO THREADS (chart_dual_run) split
-	// by parity — but ONLY when no shard receives groups from BOTH
-	// halves (a shared shard would take interleaved writes; the check
-	// is a sorted-intersection of the two halves' shard sets). Each
-	// thread's writes are tree-only (insertPlanned) on shards no other
-	// thread touches: zero shared state. FIXUP (after the join) does
-	// the shared accounting once: rebuildTotals + one LRU touch per
-	// written shard. New-shard creation (an insert beyond the current
-	// range) can't be planned safely — the batch falls back to the
-	// sequential store.add() loop, identical semantics, one thread.
-	// The added-range block is emitted from the PLANNED ids (the
-	// group's final id = shard baseId + r, final and unshiftable by
-	// the proof), so undo stays 100% index-exact on either path.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 	int64_t addNotes() {
 		addedRangeCount = 0;
-		addedRanges.clear(); // persistent capacity stays; contents reset
+		addedRanges.clear();
 		if (stagedNotes.empty()) {
 			return 0;
 		}
 		std::stable_sort(stagedNotes.begin(), stagedNotes.end(),
 		    [](const StagedNote& a, const StagedNote& b) { return a.position < b.position; });
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		dirty = true;
 		struct Group { size_t begin, count; double position; };
 		std::vector<Group> groups;
@@ -6274,7 +11976,7 @@ public:
 				i = j;
 			}
 		}
-		// --- PLAN (sequential, exact; may bail to the fallback) ---
+
 		struct Plan { size_t groupIndex, shard, slot; };
 		std::vector<Plan> plan;
 		plan.reserve(groups.size());
@@ -6284,11 +11986,11 @@ public:
 			const Group& g = groups[gi];
 			const size_t ui = store.routeOf(g.position);
 			if (ui == store.shardCount()) { fallback = true; break; }
-			store.shardLowerBound(ui, g.position); // ensureOpen side effect
+			store.shardLowerBound(ui, g.position);
 			if (pendingInShard.size() <= ui) pendingInShard.resize(ui + 1, 0);
-			// r = the tree's lower bound (which already reflects every
-			// LATER position below g's) + the pending inserts planned
-			// into this shard (positions <= g.position by construction).
+
+
+
 			const size_t r = store.shardLowerBound(ui, g.position) + pendingInShard[ui];
 			Plan p;
 			p.groupIndex = gi;
@@ -6298,8 +12000,8 @@ public:
 			pendingInShard[ui] += g.count;
 		}
 		if (fallback) {
-			// The sequential path (new shard creation / any unplannable
-			// batch): the original store.add() loop.
+
+
 			size_t i = 0;
 			int64_t added = 0;
 			while (i < stagedNotes.size()) {
@@ -6322,10 +12024,10 @@ public:
 			stagedNotes.clear();
 			return (int64_t)addedRangesTotal();
 		}
-		// --- COMMIT (two threads when provably safe) ---
-		// Split the plan by parity; each half is ascending and writes
-		// only its shards' trees. Safe iff the halves' shard sets are
-		// disjoint (a shared shard would interleave tree writes).
+
+
+
+
 		bool shardShared = false;
 		{
 			std::vector<size_t> evenShards, oddShards;
@@ -6343,8 +12045,8 @@ public:
 			for (size_t which : idxs) {
 				const Plan& p = plan[which];
 				const Group& g = groups[p.groupIndex];
-				// The group's members, packed, in staging order — the
-				// contiguous-run requirement of the proof.
+
+
 				std::vector<ChartNote> cns;
 				cns.reserve(g.count);
 				for (size_t k = g.begin; k < g.begin + g.count; ++k) {
@@ -6365,8 +12067,8 @@ public:
 			for (size_t pi = 0; pi < plan.size(); ++pi) allIdx[pi] = pi;
 			commitHalf(allIdx);
 		}
-		// --- FIXUP (sequential, once): accounting + LRU. The planned
-		// ids are final (the proof), so emit the added-range block now.
+
+
 		std::vector<size_t> writtenShards;
 		for (const Plan& p : plan)
 			writtenShards.push_back(p.shard);
@@ -6382,7 +12084,7 @@ public:
 		return (int64_t)addedRangesTotal();
 	}
 
-	// Sum of the added-range block's widths — the note count it represents.
+
 	int64_t addedRangesTotal() const {
 		int64_t n = 0;
 		for (int32_t k = 0; k < addedRangeCount; ++k)
@@ -6390,21 +12092,21 @@ public:
 		return n;
 	}
 
-	// v3.8: the per-shard AFTERWORK of a bulk removal — dense per-shard
-	// rebuilds on TWO THREADS via the store's postRemoveShards (disjoint
-	// shard state = race-free halves). The reader's pass stays thin: the
-	// id walk collects touched shards, then hands them over.
 
-	// Commits EVERY staged removal range as one removal. The ranges are
-	// normalized first (sorted, overlapping/touching merged, clamped to the
-	// store bounds) so double-staging an id can never remove it twice;
-	// the pass then walks the ranges DESCENDING (highest id first), which
-	// keeps every not-yet-removed lower id valid — the same discipline the
-	// Haxe-side batch removal used, minus the per-note FFI boundary.
-	// Returns the number of notes removed.
+
+
+
+
+
+
+
+
+
+
+
 	int64_t removeNotesFromRangeArray() {
 		if (stagedRanges.empty()) return 0;
-		// Normalize: sort by lo, then merge touching/overlapping.
+
 		std::sort(stagedRanges.begin(), stagedRanges.end(),
 		    [](const StagedRange& a, const StagedRange& b) { return a.lo < b.lo; });
 		std::vector<StagedRange> merged;
@@ -6417,23 +12119,23 @@ public:
 			}
 		}
 		stagedRanges.clear();
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t removed = 0;
-		// v3.8: the id walk stays SEQUENTIAL (ids shift as notes leave;
-		// exactness demands it). The per-shard afterwork (flat-cache
-		// re-materialization) runs afterwards on TWO THREADS: a shard
-		// that the walk EMPTIED is erased from the units vector, so
-		// indexes collected DURING the walk would dangle — the safe set
-		// is the store's CURRENT open shards (any shard the walk touched
-		// is either still open now or was erased; unopened shards have
-		// no cache at all).
+
+
+
+
+
+
+
+
 		for (auto it = merged.rbegin(); it != merged.rend(); ++it) {
 			int64_t hi = it->hi;
 			int64_t lo = it->lo;
-			// Clamps read the LIVE store size: an earlier (higher) range's
-			// removals shrank the store, so a later range's clamps must not
-			// use a snapshot. Ranges walk DESCENDING, so lower ranges stay
-			// valid while the higher ones disappear.
+
+
+
+
 			if (hi >= (int64_t)store.size()) hi = (int64_t)store.size() - 1;
 			if (lo < 0) lo = 0;
 			for (int64_t id = hi; id >= lo; --id) {
@@ -6450,26 +12152,26 @@ public:
 		return (int64_t)removed;
 	}
 
-	// === Mirror commit (v3.7) — see chart_file.h for the contract ===
-	// Rewrites the column index of every note in the staged mirror
-	// ranges IN PLACE: index := indexLo + indexHi - index. An
-	// involution per note — running the commit twice restores every
-	// original column — so undo/redo literally replay this call on the
-	// same ranges. No add/remove happens: the store orders notes by
-	// position only, so ids stay put and the selection (a set of ids)
-	// needs no remap. Ranges are only clamped to the live store size;
-	// they are deliberately NOT normalized (an id staged twice flips
-	// twice = lands back on its original column — harmless), and the
-	// walk order does not matter for the same reason. Returns the number
-	// of notes flipped.
+
+
+
+
+
+
+
+
+
+
+
+
 	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
 		if (indexLo < 0) indexLo = 0;
 		if (indexHi < indexLo) { const int32_t t = indexLo; indexLo = indexHi; indexHi = t; }
-		if (indexHi < 0) indexHi = 0;  // full 32-bit column field (no cap)
+		if (indexHi < 0) indexHi = 0;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t flipped = 0;
 		const int32_t sum = indexLo + indexHi;
 		for (const StagedRange& sr : ranges) {
@@ -6486,18 +12188,18 @@ public:
 		return (int64_t)flipped;
 	}
 
-	// === Shift commit (v3.8) — the Alt+arrow column/lane move ===
-	// Rewrites every note in the staged shift ranges IN PLACE: column
-	// := wrapMod(column + dIndex, mania), lane := wrapMod(lane + dLane,
-	// strumlineCount) — the EXACT wrap discipline the v3.7.1 paste
-	// lands notes with (non-negative modulo; Haxe's % keeps the
-	// dividend's sign, so C++ % here needs the same guard — both
-	// operands arrive non-negative from the editor, but the wrap is
-	// written explicitly anyway). Positions, durations, types are
-	// untouched and no note is added or removed: ids never move, so
-	// the selection survives untouched and UNDO/REDO replay the
-	// mirrored delta (-dIndex, -dLane) on the same ranges — a shift by
-	// its own inverse. Returns the number of notes shifted.
+
+
+
+
+
+
+
+
+
+
+
+
 	int64_t shiftNotes(int32_t dIndex, int32_t dLane, int32_t mania,
 	    int32_t strumlineCount) {
 		if (stagedShiftRanges.empty()) return 0;
@@ -6505,7 +12207,7 @@ public:
 		if (strumlineCount < 1) strumlineCount = 1;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t shifted = 0;
 		for (const StagedRange& sr : ranges) {
 			int64_t lo = sr.lo < 0 ? 0 : sr.lo;
@@ -6521,27 +12223,27 @@ public:
 		return (int64_t)shifted;
 	}
 
-	// ================================================================
-	// Native editor clipboard + slot queries (v4.4)
-	// ================================================================
-	// The editor's copy/paste used to live in Haxe: copy() read every
-	// selected note through the FFI and built one EditNoteData object per
-	// note (a select-all on the 2.35M chart allocated 2.35M objects and
-	// the GC scanned them forever). The clipboard now lives here as a
-	// compact native array; copy and paste are ONE FFI crossing each.
-	//
-	// The same block holds the slot queries the editor used to answer by
-	// walking every note in the snap catchment through File.getNote()
-	// (one MetaNote allocation per note per hover frame).
+
+
+
+
+
+
+
+
+
+
+
+
 	struct ClipNote {
-		double position;   // seconds, relative to the earliest copied note
-		double duration;   // seconds
+		double position;
+		double duration;
 		uint32_t index, type, lane;
 	};
 	std::vector<ClipNote> clipboard;
 	std::vector<StagedRange> stagedClipRanges;
 
-	// Stages one inclusive [lo..hi] id range for the clipboard copy.
+
 	void stageClipboardRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -6550,9 +12252,9 @@ public:
 		stagedClipRanges.push_back(sr);
 	}
 
-	// Copies every staged range into the native clipboard, positions
-	// rebased to the earliest copied note (the paste anchor). Returns the
-	// number of notes copied. The staged ranges are consumed.
+
+
+
 	int64_t clipboardCopy() {
 		clipboard.clear();
 		if (stagedClipRanges.empty()) return 0;
@@ -6567,7 +12269,7 @@ public:
 			}
 		}
 		stagedClipRanges.clear();
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t len = (int64_t)store.size();
 		double base = 0.0;
 		bool haveBase = false;
@@ -6597,28 +12299,28 @@ public:
 	bool clipboardHas() const { return !clipboard.empty(); }
 	void clipboardClear() { clipboard.clear(); }
 
-	// === Native removal undo snapshot (v4.5) ===
-	// A delete/cut used to capture one EditNoteData per removed note on
-	// the Haxe side — a select-all delete on the 2.35M chart allocated
-	// 2.35M objects and the GC scanned them all. The snapshot now lives
-	// here as a compact native array: capture reads the staged removal
-	// ranges once (before the removal), replay re-adds them with ONE
-	// addNotes commit, and the Haxe command keeps only an int id.
-	//
-	// UndoNote is 24 bytes (kind packed), vs ~48 B per Haxe object.
+
+
+
+
+
+
+
+
+
 	struct UndoNote {
-		int64_t id;        // the id the note held BEFORE the removal
-		double position;   // seconds, ABSOLUTE (the clipboard is relative)
-		double duration;   // seconds
-		uint64_t kind;     // (idx:32 << 32) | (type:24 << 8) | lane:8
+		int64_t id;
+		double position;
+		double duration;
+		uint64_t kind;
 	};
 	std::unordered_map<int32_t, std::vector<UndoNote>> removalSnapshots;
 	int32_t nextRemovalSnapshotId = 1;
 
-	// Snapshot every note in the CURRENT staged removal ranges. The
-	// ranges are normalized exactly like removeNotesFromRangeArray, but
-	// NOT consumed — the removal that follows clears them. Returns -1
-	// when nothing is staged or the ranges are empty.
+
+
+
+
 	int32_t captureRemovalSnapshot() {
 		if (stagedRanges.empty()) return -1;
 		std::sort(stagedRanges.begin(), stagedRanges.end(),
@@ -6633,7 +12335,7 @@ public:
 		}
 		std::vector<UndoNote> snap;
 		{
-			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+			std::shared_lock<std::shared_mutex> lk(dataMutex);
 			const int64_t len = (int64_t)store.size();
 			for (const StagedRange& r : merged) {
 				int64_t lo = r.lo < 0 ? 0 : r.lo;
@@ -6661,19 +12363,19 @@ public:
 		removalSnapshots.erase(id);
 	}
 
-	// Re-adds a captured snapshot at the EXACT ids the notes were removed
-	// from, ascending. Every surviving note keeps its id, so the id ranges
-	// older history entries recorded stay valid. The old position-insert
-	// form appended the restored notes AFTER the ties at their position,
-	// which shifted ids and made later undo/redo touch the wrong notes.
-	// Fills the added-range block. Returns the number re-added.
+
+
+
+
+
+
 	int64_t replayRemovalSnapshot(int32_t id) {
 		auto it = removalSnapshots.find(id);
 		if (it == removalSnapshots.end() || it->second.empty()) return 0;
 		const std::vector<UndoNote>& snap = it->second;
 		addedRangeCount = 0;
 		addedRanges.clear();
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t reAdded = 0;
 		for (const UndoNote& un : snap) {
 			const ChartNote cn = packNote(un.position, un.duration,
@@ -6687,11 +12389,11 @@ public:
 		return reAdded;
 	}
 
-	// Pastes the native clipboard at `anchorPos` (seconds), wrapping the
-	// copied index/lane offsets around `mania`/`strumlineCount` from the
-	// anchor slot. Occupied slots are skipped exactly like the old Haxe
-	// paste. Returns the number of notes added; the added-range block
-	// holds their final ids.
+
+
+
+
+
 	int64_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
 	    int32_t mania, int32_t strumlineCount) {
 		if (clipboard.empty()) return 0;
@@ -6705,7 +12407,7 @@ public:
 		std::vector<StagedNote> toAdd;
 		toAdd.reserve(clipboard.size());
 		{
-			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+			std::shared_lock<std::shared_mutex> lk(dataMutex);
 			for (const ClipNote& cn : clipboard) {
 				const double abs = anchorPos + cn.position;
 				const uint32_t landIndex = (uint32_t)wrapMod((int64_t)originIndex + ((int64_t)cn.index - (int64_t)anchor.index), mania);
@@ -6725,47 +12427,47 @@ public:
 		return addNotes();
 	}
 
-	// Exact (index, lane, position) lookup. `strumlineCount` clamps each
-	// stored lane the same way the Haxe side does (stale 6-bit lanes).
+
+
 	int64_t findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
 		    strumlineCount);
 	}
 
-	// Exact (index, lane, position) lookup with the RAW stored lane — the
-	// paste occupancy test (the landing lane is already wrapped).
+
+
 	int64_t findNoteAtSlot(int32_t index, int32_t lane, double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position, 0);
 	}
 
-	// Nearest note of (index, lane) inside [position - tolerance, position + tolerance].
+
 	int64_t findNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.findNoteNear(index, lane, position, tolerance, strumlineCount);
 	}
 
-	// Every note of (index, lane) inside the tolerance window, ascending —
-	// fills the persistent range block (read back with getRangeNoteAt).
+
+
 	int64_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 		rangeBlockLength = 0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		rangeBlockLength = store.findNotesNear(index, lane, position, tolerance,
 			strumlineCount, rangeBlock);
 		return rangeBlockLength;
 	}
 
-	// === Position bound queries (segment directed) ===
-	// First id whose note position is >= / > `position` (seconds).
-	// One segment decode at most instead of one per binary-search probe.
+
+
+
 	int64_t lowerBoundPos(double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.lowerBoundPos(position);
 	}
 
 	int64_t upperBoundPos(double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.upperBoundPos(position);
 	}
 
@@ -6780,31 +12482,31 @@ public:
 	}
 
 	bool save() {
-		// v3.8.3 DEFERRED SAVE: snapshot the store to bytes under the
-		// lock, hand them to the background writer, and DRAIN before
-		// returning — an explicit save's contract is "the bytes are on
-		// disk when true comes back" (the editor's CTRL+S plays its
-		// confirmation sound on that true). The snapshot itself is the
-		// cheap part; the encode+write runs on the writer thread while
-		// THIS thread is free to drain without holding the store lock.
-		// The automatic paths that nobody waits on (the destructor's
-		// final save, LRU closes) queue and return immediately — that
-		// is where the deferral pays.
+
+
+
+
+
+
+
+
+
+
 		std::vector<uint8_t> bytes;
 		{
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			if (filename.empty()) return false;
 			if (!store.snapshotTo(bytes)) return false;
-			// The snapshot covers everything up to now. An edit during the
-			// drain sets dirty again and is NOT cleared on success.
+
+
 			dirty = false;
 			ChartSaver::queue(filename, std::move(bytes));
 		}
 		ChartSaver::drain();
 		if (!ChartSaver::lastWriteOk()) {
-			// A failed write keeps the chart dirty so the next save (or the
-			// destructor) retries.
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+
+
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			dirty = true;
 			return false;
 		}
@@ -6814,19 +12516,19 @@ public:
 	bool saveAs(const char* path) {
 		std::vector<uint8_t> bytes;
 		{
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			if (!store.snapshotTo(bytes)) return false;
 			dirty = false;
 			ChartSaver::queue(path, std::move(bytes));
 		}
 		ChartSaver::drain();
 		if (!ChartSaver::lastWriteOk()) {
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			dirty = true;
 			return false;
 		}
 		{
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			filename = path;
 			loadedFromDisk = true;
 		}
@@ -6835,7 +12537,7 @@ public:
 
 	void createNew(const char* path, int64_t initialCapacity = 4096) {
 		(void)initialCapacity;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.clear();
 		filename = path;
 		dirty = false;
@@ -6847,14 +12549,14 @@ public:
 static ChartFileReader* gReader = nullptr;
 
 void core_loadChart(const char* path) {
-	ChartSaver::drain(); // same-path reload must see the newest bytes
+	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
 	gReader->open(path);
 }
 
 void core_createChart(const char* path) {
-	ChartSaver::drain(); // the new chart's file may have pending bytes
+	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
 	gReader->createNew(path);
@@ -6862,7 +12564,7 @@ void core_createChart(const char* path) {
 
 void core_destroyChart() {
 	if (gReader) { delete gReader; gReader = nullptr; }
-	ChartSaver::drain(); // queued edits of the destroyed chart land
+	ChartSaver::drain();
 }
 
 bool core_saveChart() { if (!gReader) return false; return gReader->save(); }
@@ -6875,9 +12577,9 @@ bool core_getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind)
 	if (!gReader) { pos = 0.0; dur = 0.0; kind = 0; return false; }
 	return gReader->getNoteFields(index, pos, dur, kind);
 }
-// v4.1 FFI form: one call returns the kind; pos/dur land in static
-// slots the two field getters below fetch (single-threaded caller —
-// the engine reads notes from the game thread).
+
+
+
 static double gNoteScratchPos = 0.0;
 static double gNoteScratchDur = 0.0;
 static uint64_t gNoteScratchKind = 0;
@@ -6947,14 +12649,14 @@ void core_setHitFlag(int64_t globalIndex, bool value) {
 	gReader->setHitFlag(globalIndex, value);
 }
 
-// === Judgement state (per-shard, in-RAM, flat) ===
+
 
 void core_clearJudgements() {
 	if (!gReader) return;
 	gReader->clearJudgements();
 }
 
-// === getNotesFromRange (persistent result block + custom length) ===
+
 
 int64_t core_getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 	int64_t fromIndex, int64_t toIndex) {
@@ -6967,7 +12669,7 @@ int64_t core_getRangeNoteAt(int32_t at) {
 	return gReader->getRangeNoteAt(at);
 }
 
-// === Bulk edit API (v3.5) — see the ChartFileReader bulk section ===
+
 
 void core_stageNote(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 	if (!gReader) return;
@@ -6999,7 +12701,7 @@ void core_clearStaged() {
 	gReader->clearStaged();
 }
 
-// === Mirror API (v3.7) — see chart_file.h ===
+
 
 void core_stageMirrorRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -7011,7 +12713,7 @@ int64_t core_mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
 	return gReader->mirrorNotes(indexLo, indexHi);
 }
 
-// === Shift API (v3.8) — see chart_file.h for the contract ===
+
 
 void core_stageShiftRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -7039,7 +12741,7 @@ int64_t core_getAddedRangeHi(int32_t at) {
 	return gReader->getAddedRangeHi(at);
 }
 
-// === Native editor clipboard (v4.4) — see chart_file.h ===
+
 
 void core_stageClipboardRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -7072,7 +12774,7 @@ void core_clipboardClear() {
 	gReader->clipboardClear();
 }
 
-// === Native removal undo snapshot (v4.5) — see chart_file.h ===
+
 
 int32_t core_captureRemovalSnapshot() {
 	if (!gReader) return -1;
@@ -7089,7 +12791,7 @@ void core_dropRemovalSnapshot(int32_t id) {
 	gReader->dropRemovalSnapshot(id);
 }
 
-// === Native slot queries (v4.4) — see chart_file.h ===
+
 
 int64_t core_findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
 	if (!gReader) return -1;
@@ -7111,7 +12813,7 @@ int64_t core_findNotesNear(int32_t index, int32_t lane, double position, double 
 	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
 
-// === Position bound queries — see chart_file.h ===
+
 
 int64_t core_lowerBoundPos(double position) {
 	if (!gReader) return 0;
