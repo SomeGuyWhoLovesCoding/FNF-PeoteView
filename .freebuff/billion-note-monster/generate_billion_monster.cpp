@@ -17,7 +17,9 @@
 // sibling, multiplier 640. --verify decodes every written shard and checks
 // every note against the generator formula.
 
-#include "fvc6/fvc6.h"
+#define CHART_FILE_TEST
+#define CHART_FILE_NO_TRANSPILER
+#include "../../src/underlying/data/chart/chart_file_core.cpp"
 
 #include <algorithm>
 #include <chrono>
@@ -398,8 +400,10 @@ int main(int argc, char** argv) {
 	std::vector<uint8_t> blob;
 	fvc6::FileShardMeta meta;
 	size_t shardNumber = 0;
+	double prepSec = 0.0, encodeSec = 0.0, writeSec = 0.0;
 	auto lastPrint = std::chrono::steady_clock::now();
 	for (const ShardRange& range : ranges) {
+		const auto tPrep0 = std::chrono::steady_clock::now();
 		shardNotes.resize((size_t)range.count);
 		for (uint64_t j = 0; j < range.count; ++j) {
 			const uint64_t g = range.first + j;
@@ -415,6 +419,8 @@ int main(int argc, char** argv) {
 		}
 		const double basePos = (double)range.second;
 		const double endPos = basePos + 1.0;
+		const auto tEnc0 = std::chrono::steady_clock::now();
+		prepSec += std::chrono::duration<double>(tEnc0 - tPrep0).count();
 		if (!fvc6::encodeFileShard(shardNotes.data(), shardNotes.size(), basePos,
 				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(), blob, meta,
 				endPos, 8)) {
@@ -422,6 +428,8 @@ int main(int argc, char** argv) {
 				(long long)range.second);
 			return 1;
 		}
+		const auto tWrite0 = std::chrono::steady_clock::now();
+		encodeSec += std::chrono::duration<double>(tWrite0 - tEnc0).count();
 		if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount
 				|| cursor > fvc6::kMaxNoteCount
 				|| (uint64_t)blob.size() > fvc6::kMaxNoteCount - cursor) {
@@ -440,6 +448,7 @@ int main(int argc, char** argv) {
 			std::fprintf(stderr, "Write failed at second %lld.\n", (long long)range.second);
 			return 1;
 		}
+		writeSec += std::chrono::duration<double>(std::chrono::steady_clock::now() - tWrite0).count();
 		cursor += blob.size();
 		++shardNumber;
 		const auto now = std::chrono::steady_clock::now();
@@ -531,8 +540,11 @@ int main(int argc, char** argv) {
 	}
 #endif
 	partialGuard.keep = true;
+	const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 	std::printf("wrote %s: %llu bytes, %llu notes, %u shards, verified parse\n",
 		outputPath.c_str(), (unsigned long long)cursor, (unsigned long long)plan.totalNotes,
 		pf.hdr.shardCount);
+	std::printf("encode path: prep=%.3f s encodeFileShard=%.3f s write=%.3f s total=%.3f s\n",
+		prepSec, encodeSec, writeSec, totalSec);
 	return 0;
 }

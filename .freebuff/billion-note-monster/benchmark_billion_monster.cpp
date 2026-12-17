@@ -1,7 +1,7 @@
 // Benchmark decode paths for a billion-note FVC6 spam monster.
 //
 // Usage:
-//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--decodefile|--profile|--verify|--seek N]
+//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--decodefile|--profile|--verify|--seek N|--store|--encode|--all]
 //
 // --meta        print parsed file and shard-plane metadata
 // --stream      streaming full-file decode with decodeFileStream()
@@ -11,9 +11,14 @@
 //               independent reference built from the low-level decoders
 // --seek        run N random one-second seeks with decodeFileShardAtTime; the first
 //               call is a fresh-process cold seek and all calls are reported
+// --store       time chart-store load, reads, queries, range, editor open, destroy
+// --encode      time encode stages and encodeFileShard on the middle shard
+// --all         run every path in one process with decodeFile() last
 // Run --decodefile and --stream in separate processes to measure their memory.
 
-#include "fvc6/fvc6.h"
+#define CHART_FILE_TEST
+#define CHART_FILE_NO_TRANSPILER
+#include "../../src/underlying/data/chart/chart_file_core.cpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <new>
 #include <random>
@@ -683,6 +689,273 @@ static int runSeek(const uint8_t* data, size_t size, int count) {
 	return allOk ? 0 : 1;
 }
 
+static int runChartStore(const std::string& path, uint64_t expectedNotes) {
+	Mem base = readMem();
+	bool ok = true;
+	double t0 = secondsNow();
+	core_loadChart(path.c_str());
+	const double loadSec = secondsNow() - t0;
+	const int64_t len = core_getLength();
+	bool lenOk = (uint64_t)len == expectedNotes && len > 0;
+	if (!lenOk) ok = false;
+	ShardedNoteStore* st = core_testStore();
+	if (!st) ok = false;
+	double p0 = 0.0, d0 = 0.0;
+	uint64_t k0 = 0;
+	t0 = secondsNow();
+	const bool firstOk = core_getNoteFields(0, p0, d0, k0);
+	const double coldFirstSec = secondsNow() - t0;
+	if (!firstOk) ok = false;
+
+	volatile double sinkD = 0.0;
+	volatile uint64_t sinkK = 0;
+	const int64_t seqBase = 1024;
+	const int seqCount = 200000;
+	t0 = secondsNow();
+	bool seqOk = true;
+	{
+		double sumP = 0.0, sumD = 0.0;
+		uint64_t xorK = 0;
+		for (int i = 0; i < seqCount; ++i) {
+			double pp = 0.0, dd = 0.0;
+			uint64_t kk = 0;
+			if (!core_getNoteFields(seqBase + i, pp, dd, kk)) { seqOk = false; break; }
+			sumP += pp;
+			sumD += dd;
+			xorK ^= kk;
+		}
+		sinkD = sumP + sumD;
+		sinkK = xorK;
+	}
+	const double seqSec = secondsNow() - t0;
+	if (!seqOk) ok = false;
+
+	const int64_t mid = len / 2;
+	double pMid = 0.0, dMid = 0.0;
+	uint64_t kMid = 0;
+	t0 = secondsNow();
+	const bool midOk = core_getNoteFields(mid, pMid, dMid, kMid);
+	const double coldMidSec = secondsNow() - t0;
+	if (!midOk) ok = false;
+	const uint32_t idxMid = (uint32_t)(kMid >> 32);
+	const uint32_t laneMid = (uint32_t)(kMid & 0xFFu);
+
+	auto perCall = [](int iters, const std::function<void(int)>& fn) {
+		fn(0);
+		const double a = secondsNow();
+		for (int i = 0; i < iters; ++i) fn(i);
+		return (secondsNow() - a) / (double)iters;
+	};
+	const int qIters = 2000;
+	volatile int64_t sinkI = 0;
+	const double warmReadSec = perCall(200000, [&](int i) {
+		double pp = 0.0, dd = 0.0;
+		uint64_t kk = 0;
+		core_getNoteFields(mid + (i & 1023), pp, dd, kk);
+		sinkD = pp + dd;
+		sinkK = kk;
+	});
+	const double lowerSec = perCall(qIters, [&](int) {
+		sinkI = core_lowerBoundPos(pMid);
+	});
+	const double upperSec = perCall(qIters, [&](int) {
+		sinkI = core_upperBoundPos(pMid);
+	});
+	const double slotSec = perCall(qIters, [&](int) {
+		sinkI = core_findNoteAtSlot((int32_t)idxMid, (int32_t)laneMid, pMid);
+	});
+	const double noteAtSec = perCall(qIters, [&](int) {
+		sinkI = core_findNoteAt((int32_t)idxMid, (int32_t)laneMid, pMid, 4);
+	});
+	const double noteNearSec = perCall(qIters, [&](int) {
+		sinkI = core_findNoteNear((int32_t)idxMid, (int32_t)laneMid, pMid, 1e-6, 4);
+	});
+	const double notesNearSec = perCall(qIters, [&](int) {
+		sinkI = core_findNotesNear((int32_t)idxMid, (int32_t)laneMid, pMid, 1e-6, 4);
+	});
+	const bool lowerOk = core_lowerBoundPos(pMid) == mid;
+	const bool upperOk = core_upperBoundPos(pMid) == mid + 1;
+	const bool slotOk = core_findNoteAtSlot((int32_t)idxMid, (int32_t)laneMid, pMid) == mid;
+	const bool nearOk = core_findNoteNear((int32_t)idxMid, (int32_t)laneMid, pMid, 1e-6, 4) == mid;
+	const bool notesNearOk = core_findNotesNear((int32_t)idxMid, (int32_t)laneMid, pMid, 1e-6, 4) == 1;
+	if (!lowerOk || !upperOk || !slotOk || !nearOk || !notesNearOk) ok = false;
+
+	const int64_t rLo = mid > 8192 ? mid - 8192 : 0;
+	const int64_t rHi = mid + 8191 < len ? mid + 8191 : len - 1;
+	t0 = secondsNow();
+	const int64_t rangeCount = core_getNotesFromRange(4, (int32_t)laneMid, (int32_t)idxMid, rLo, rHi);
+	const double rangeSec = secondsNow() - t0;
+	const int64_t rangeFirst = rangeCount > 0 ? core_getRangeNoteAt(0) : -1;
+	if (rangeCount <= 0 || rangeFirst < rLo || rangeFirst > rHi) ok = false;
+
+	const double fracs[] = { 0.25, 0.75, 0.9 };
+	std::vector<double> coldShardSecs;
+	for (double f : fracs) {
+		const int64_t at = (int64_t)((double)len * f);
+		double pp = 0.0, dd = 0.0;
+		uint64_t kk = 0;
+		t0 = secondsNow();
+		const bool r = core_getNoteFields(at, pp, dd, kk);
+		coldShardSecs.push_back(secondsNow() - t0);
+		if (!r) ok = false;
+	}
+
+	double lazyOpenSec = -1.0, coldOpenSec = -1.0;
+	int lazyOpenWorkers = 0, coldOpenWorkers = 0;
+	bool lazyOpenOk = false, coldOpenOk = false;
+	if (st) {
+		const size_t uiOpen = st->unitIdOf(mid);
+		core_setEditorMode(true);
+		if (uiOpen != SIZE_MAX) {
+			double pp = 0.0, dd = 0.0;
+			uint64_t kk = 0;
+			core_getNoteFields(mid, pp, dd, kk);
+			t0 = secondsNow();
+			lazyOpenOk = st->debugEnsureOpen(uiOpen);
+			lazyOpenSec = secondsNow() - t0;
+			lazyOpenWorkers = st->debugUnitDecodeThreads(uiOpen);
+			if (lazyOpenOk) {
+				if (!core_getNoteFields(mid, pp, dd, kk)
+						|| fvc6::bitsOf(pp) != fvc6::bitsOf(pMid)
+						|| fvc6::bitsOf(dd) != fvc6::bitsOf(dMid) || kk != kMid) lazyOpenOk = false;
+			}
+			st->forceCloseAll();
+			t0 = secondsNow();
+			coldOpenOk = st->debugEnsureOpen(uiOpen);
+			coldOpenSec = secondsNow() - t0;
+			coldOpenWorkers = st->debugUnitDecodeThreads(uiOpen);
+			if (coldOpenOk) {
+				if (!core_getNoteFields(mid, pp, dd, kk)
+						|| fvc6::bitsOf(pp) != fvc6::bitsOf(pMid)
+						|| fvc6::bitsOf(dd) != fvc6::bitsOf(dMid) || kk != kMid) coldOpenOk = false;
+			}
+		}
+		if (!lazyOpenOk || !coldOpenOk) ok = false;
+		core_setEditorMode(false);
+	}
+
+	Mem end = readMem();
+	t0 = secondsNow();
+	core_destroyChart();
+	const double destroySec = secondsNow() - t0;
+
+	std::printf("chartStore: ok=%s load=%.6f s notes=%lld coldFirstRead=%.6f s "
+		"coldMidRead=%.6f s\n",
+		ok ? "yes" : "no", loadSec, (long long)len, coldFirstSec, coldMidSec);
+	std::printf("chartStore reads: seq200k=%.1f ns/call warmRead=%.1f ns/call coldShard "
+		"min=%.6f s median=%.6f s max=%.6f s\n",
+		seqSec * 1e9 / (double)seqCount, warmReadSec * 1e9,
+		*std::min_element(coldShardSecs.begin(), coldShardSecs.end()),
+		medianOf(coldShardSecs),
+		*std::max_element(coldShardSecs.begin(), coldShardSecs.end()));
+	std::printf("chartStore queries: lower=%.1f ns upper=%.1f ns slot=%.1f ns at=%.1f ns "
+		"near=%.1f ns notesNear=%.1f ns range=%.6f s (%lld matches)\n",
+		lowerSec * 1e9, upperSec * 1e9, slotSec * 1e9, noteAtSec * 1e9,
+		noteNearSec * 1e9, notesNearSec * 1e9, rangeSec, (long long)rangeCount);
+	std::printf("chartStore editorOpen: lazy=%.6f s (workers=%d ok=%s) cold=%.6f s "
+		"(workers=%d ok=%s) destroy=%.6f s\n",
+		lazyOpenSec, lazyOpenWorkers, lazyOpenOk ? "yes" : "no",
+		coldOpenSec, coldOpenWorkers, coldOpenOk ? "yes" : "no", destroySec);
+	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
+		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
+		mb(base.working), mb(std::max(end.peakWorking, base.working)),
+		mb(base.commit), mb(std::max(end.peakCommit, base.commit)), mb(readMem().working));
+	(void)sinkI;
+	return ok ? 0 : 1;
+}
+
+static int runEncode(const uint8_t* data, size_t size) {
+	fvc6::ParsedFile pf;
+	if (!fvc6::parseFile(data, size, pf) || pf.hdr.shardCount == 0) return 1;
+	const uint32_t si = pf.hdr.shardCount / 2;
+	const fvc6::DirEntry& e = pf.dir[si];
+	std::vector<Note> notes;
+	if (!fvc6::decodeFileShard(data + pf.offsets[si], (size_t)e.compressedBytes, e, notes)) {
+		std::printf("encode: shard decode failed\n");
+		return 1;
+	}
+	const size_t n = notes.size();
+	const double basePos = fvc6::doubleOf(e.firstPosBits);
+	const double endPos = e.endPos();
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	const size_t gcount = pf.globalDurBits.size();
+	std::vector<uint8_t> out;
+	int E = 0;
+	fvc6::PosPlan plan;
+	bool anyEscape = false;
+	double t0 = secondsNow();
+	const bool posOk = fvc6::encodePos(notes.data(), n, basePos, E, plan, out, anyEscape);
+	const double posSec = secondsNow() - t0;
+	const size_t posBytes = out.size();
+	bool durRaw = false;
+	uint64_t constDur = 0;
+	t0 = secondsNow();
+	fvc6::encodeDur(notes.data(), n, out, durRaw, constDur, gdur, gcount);
+	const double durSec = secondsNow() - t0;
+	const size_t durBytes = out.size();
+	const double idxT0 = secondsNow();
+	std::vector<uint32_t> plane(n);
+	const double idxAlloc = secondsNow() - idxT0;
+	for (size_t i = 0; i < n; ++i) plane[i] = notes[i].idx;
+	const double idxFill = secondsNow() - idxT0 - idxAlloc;
+	const double idxP0 = secondsNow();
+	fvc6::encodePlane(plane.data(), n, 0, out);
+	const double idxPlane = secondsNow() - idxP0;
+	const double idxSec = secondsNow() - idxT0;
+	const size_t idxBytes = out.size();
+	const double laneT0 = secondsNow();
+	for (size_t i = 0; i < n; ++i) plane[i] = (uint32_t)(notes[i].kindLo & 0xFFu);
+	const double laneFill = secondsNow() - laneT0;
+	const double laneP0 = secondsNow();
+	fvc6::encodePlane(plane.data(), n, 2, out);
+	const double lanePlane = secondsNow() - laneP0;
+	const double laneSec = secondsNow() - laneT0;
+	const size_t laneBytes = out.size();
+	fvc6::FileShardMeta meta;
+	std::vector<uint8_t> blob;
+	t0 = secondsNow();
+	const bool encOk = fvc6::encodeFileShard(notes.data(), n, basePos, gdur, gcount, blob,
+		meta, endPos, (uint8_t)fvc6::kShardUnitsPerSecond, 0);
+	const double shardSec = secondsNow() - t0;
+	const bool sizeOk = encOk && blob.size() == e.compressedBytes
+		&& std::memcmp(blob.data(), data + pf.offsets[si], blob.size()) == 0;
+	std::printf("encode: shard=%u notes=%zu ok=%s posBytes=%zu durBytes=%zu idxBytes=%zu "
+		"laneBytes=%zu blobBytes=%zu expectedBytes=%llu\n",
+		si, n, (posOk && encOk && e.constMask == 0x02u) ? "yes" : (encOk ? "ok" : "no"),
+		posBytes, durBytes, idxBytes, laneBytes, blob.size(),
+		(unsigned long long)e.compressedBytes);
+	std::printf("encode stages: pos=%.6f s dur=%.6f s idx=%.6f s lane=%.6f s shard=%.6f s "
+		"notes/s=%.0f blobMatch=%s\n",
+		posSec, durSec, idxSec, laneSec, shardSec,
+		shardSec > 0 ? (double)n / shardSec : 0.0, sizeOk ? "yes" : "no");
+	std::printf("encode detail: idxAlloc=%.6f idxFill=%.6f idxPlane=%.6f "
+		"laneFill=%.6f lanePlane=%.6f\n",
+		idxAlloc, idxFill, idxPlane, laneFill, lanePlane);
+	return (encOk && sizeOk) ? 0 : 1;
+}
+
+static int runAll(const std::string& path, const uint8_t* data, size_t size) {
+	int rc = 0;
+	const double t0 = secondsNow();
+	fvc6::ParsedFile pf;
+	const bool parseOk = fvc6::parseFile(data, size, pf);
+	const double parseSec = secondsNow() - t0;
+	std::printf("parse: ok=%s shards=%u notes=%llu wall=%.6f s\n",
+		parseOk ? "yes" : "no", parseOk ? pf.hdr.shardCount : 0u,
+		parseOk ? (unsigned long long)pf.hdr.noteCount : 0ull, parseSec);
+	if (!parseOk) return 1;
+	std::printf("threads: hardware=%u decode=%d encode=%d\n",
+		std::thread::hardware_concurrency(), fvc6::decodeThreads(), fvc6::encodeThreads());
+	rc |= runProfile(data, size);
+	rc |= runEncode(data, size);
+	rc |= runStream(data, size);
+	rc |= runSeek(data, size, 15);
+	rc |= runChartStore(path, pf.hdr.noteCount);
+	rc |= runDecodeFile(data, size);
+	std::printf("all paths done: rc=%d\n", rc);
+	return rc;
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -693,7 +966,7 @@ int main(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		const std::string arg = argv[i];
 		if (arg == "--meta" || arg == "--stream" || arg == "--decodefile" || arg == "--profile"
-				|| arg == "--verify") {
+				|| arg == "--verify" || arg == "--all" || arg == "--store" || arg == "--encode") {
 			mode = arg;
 		} else if (arg == "--seek") {
 			mode = "--seek";
@@ -726,7 +999,14 @@ int main(int argc, char** argv) {
 		printMeta(pf);
 		return 0;
 	}
+	if (mode == "--all") return runAll(path, data, size);
+	if (mode == "--store") {
+		fvc6::ParsedFile pf;
+		if (!fvc6::parseFile(data, size, pf)) return 1;
+		return runChartStore(path, pf.hdr.noteCount);
+	}
 	if (mode == "--decodefile") return runDecodeFile(data, size);
+	if (mode == "--encode") return runEncode(data, size);
 	if (mode == "--stream") return runStream(data, size);
 	if (mode == "--profile") return runProfile(data, size);
 	if (mode == "--verify") return runVerify(data, size);

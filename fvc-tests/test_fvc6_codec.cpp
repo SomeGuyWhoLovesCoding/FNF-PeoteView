@@ -1,7 +1,9 @@
 // FVC6 codec tests: SOA planes, constant 1-second shards, literal file
 // position seek tables, direct-from-offset reads, exact round-trip,
 // corruption rejection, Store API.
-#include "../src/underlying/data/chart/fvc6/fvc6.h"
+#define CHART_FILE_TEST
+#define CHART_FILE_NO_TRANSPILER
+#include "../src/underlying/data/chart/chart_file_core.cpp"
 
 #include <cstdio>
 #include <cstdlib>

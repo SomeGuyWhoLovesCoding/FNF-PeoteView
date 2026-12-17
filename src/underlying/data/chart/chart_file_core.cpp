@@ -1785,14 +1785,17 @@ static inline double lagEstimate(size_t mis, size_t tot, double lagCost) {
 	return H * (double)tot + (double)mis * 2.0 + lagCost;
 }
 template <typename Sym>
-static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen) {
+static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLag, size_t minLen,
+						  size_t* outMis = nullptr) {
 	const size_t len = syms.size();
+	if (outMis) *outMis = 0;
 	if (len < minLen || K < 2) return 0;
 	const size_t lim = std::min(maxLag, len / 2);
 	if (lim == 0) return 0;
 	const double logK = std::log2((double)K);
 	double bestEst = 1e300;
 	size_t bestLag = 0;
+	size_t bestMis = 0;
 	const Sym* p = syms.data();
 	constexpr size_t kBlock = 4096;
 	for (size_t lag = 1; lag <= lim; ++lag) {
@@ -1817,8 +1820,9 @@ static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLa
 		if (worse) continue;
 		const size_t mis = tot - same;
 		const double est = lagEstimate(mis, tot, lagCost);
-		if (est < bestEst) { bestEst = est; bestLag = lag; }
+		if (est < bestEst) { bestEst = est; bestLag = lag; bestMis = mis; }
 	}
+	if (outMis) *outMis = bestMis;
 	return bestLag;
 }
 static size_t findBestTickLag(const std::vector<uint8_t>& syms, uint32_t K, size_t maxLag) {
@@ -2058,6 +2062,16 @@ static bool encodePosTick(const Note* notes, size_t n, std::vector<uint8_t>& out
 
 
 
+static inline void putUniformTickBwtHeader(std::vector<uint8_t>& out, int64_t firstDelta,
+										   uint64_t rows, uint64_t rowCount, uint64_t gap) {
+	putSVar(out, firstDelta);
+	putVar(out, rows);
+	out.push_back(0x83u);
+	putVar(out, rowCount);
+	putVar(out, 1u);
+	putVar(out, gap);
+}
+
 static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t minRows, std::vector<uint8_t>& out) {
 	out.clear();
 	if (n == 0) return false;
@@ -2089,23 +2103,27 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 	uint64_t primary = 0;
 	if (gapBwt && !bwtBuildGapRanks(gapSyms, (uint32_t)K, primary, ranks)) return false;
 
-	putSVar(out, firstDelta);
-	putVar(out, (uint64_t)r);
-	out.push_back((uint8_t)(0x80u | countMode));
-	if (countMode == 3) {
-		putVar(out, rowCnt[0]);
-	} else if (countMode == 0 || countMode == 2) {
-		putVar(out, cntPal.size());
-		for (uint64_t c : cntPal) putVar(out, c);
-		if (countMode == 2) {
-			putVar(out, cntRuns.size());
-			for (const auto& run : cntRuns) { putVar(out, run.first); putVar(out, run.second); }
+	if (countMode == 3 && gapPal.size() == 1) {
+		putUniformTickBwtHeader(out, firstDelta, (uint64_t)r, rowCnt[0], gapPal[0]);
+	} else {
+		putSVar(out, firstDelta);
+		putVar(out, (uint64_t)r);
+		out.push_back((uint8_t)(0x80u | countMode));
+		if (countMode == 3) {
+			putVar(out, rowCnt[0]);
+		} else if (countMode == 0 || countMode == 2) {
+			putVar(out, cntPal.size());
+			for (uint64_t c : cntPal) putVar(out, c);
+			if (countMode == 2) {
+				putVar(out, cntRuns.size());
+				for (const auto& run : cntRuns) { putVar(out, run.first); putVar(out, run.second); }
+			}
 		}
-	}
-	putVar(out, gapPal.size());
-	for (size_t i = 0; i < gapPal.size(); ++i) {
-		if (i == 0) putVar(out, gapPal[i]);
-		else putVar(out, gapPal[i] - gapPal[i - 1]);
+		putVar(out, gapPal.size());
+		for (size_t i = 0; i < gapPal.size(); ++i) {
+			if (i == 0) putVar(out, gapPal[i]);
+			else putVar(out, gapPal[i] - gapPal[i - 1]);
+		}
 	}
 	if (gapBwt) putVar(out, primary);
 	const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
@@ -2437,10 +2455,64 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 	out.clear();
 	E = 0;
 	plan = PosPlan();
-	anyEscape = false;
-			if (n >= 256) {
-			std::vector<uint8_t> bwt;
-			if (encodePosTickBwt(notes, n, basePos, 256, bwt) && bwt.size() <= n * 8u) {
+		anyEscape = false;
+	if (n >= 256) {
+		bool uniformTick = false;
+		int64_t tickFirst = 0, tickSecond = 0;
+		if (tickOfPos(notes[0].pos, tickFirst) && tickOfPos(notes[1].pos, tickSecond)
+				&& tickSecond > tickFirst) {
+			const uint64_t gapU = (uint64_t)tickSecond - (uint64_t)tickFirst;
+			if (gapU <= (uint64_t)INT64_MAX) {
+				const int64_t gap = (int64_t)gapU;
+				const int64_t limit = 1200000000000000LL;
+				const uint64_t tail = (uint64_t)(n - 1);
+				uniformTick = true;
+				if (tickFirst < -limit || tickFirst > limit
+						|| tail > (uint64_t)(2 * limit) / (uint64_t)gap) uniformTick = false;
+				int64_t lastTick = 0;
+				if (uniformTick) {
+					lastTick = tickFirst + (int64_t)(tail * (uint64_t)gap);
+					if (lastTick < -limit || lastTick > limit) uniformTick = false;
+				}
+				if (uniformTick) {
+					uint64_t prevBits = 0;
+					size_t i = 0;
+					for (; i + 1 < n; i += 2) {
+						const uint64_t off0 = (uint64_t)i * (uint64_t)gap;
+						const uint64_t off1 = (uint64_t)(i + 1) * (uint64_t)gap;
+						uint64_t b0 = 0, b1 = 0;
+						posBitsOfTickPair(tickFirst + (int64_t)off0,
+							tickFirst + (int64_t)off1, b0, b1);
+						if (b0 != bitsOf(notes[i].pos) || b1 != bitsOf(notes[i + 1].pos)
+								|| b1 == b0 || (i > 0 && b0 == prevBits)) {
+							uniformTick = false;
+							break;
+						}
+						prevBits = b1;
+					}
+					if (uniformTick && i < n) {
+						const uint64_t b = bitsOf(posOfTick(tickFirst
+							+ (int64_t)((uint64_t)i * (uint64_t)gap)));
+						if (b != bitsOf(notes[i].pos) || b == prevBits) uniformTick = false;
+					}
+				}
+				if (uniformTick) {
+					int64_t baseTick = 0;
+					uniformTick = tickOfPos(basePos, baseTick)
+						&& !((baseTick > 0 && tickFirst < INT64_MIN + baseTick)
+							|| (baseTick < 0 && tickFirst > INT64_MAX + baseTick));
+					if (uniformTick) {
+						putUniformTickBwtHeader(out, tickFirst - baseTick, (uint64_t)n, 1u,
+							(uint64_t)gap);
+						plan.rowForm = true;
+						plan.tickForm = true;
+						return true;
+					}
+				}
+			}
+		}
+		std::vector<uint8_t> bwt;
+		if (encodePosTickBwt(notes, n, basePos, 256, bwt) && bwt.size() <= n * 8u) {
 			out = std::move(bwt);
 			plan.rowForm = true;
 			plan.tickForm = true;
@@ -2733,14 +2805,58 @@ static inline bool decodePosInto(const uint8_t* data, size_t bytes, size_t n, in
 
 
 
-static void buildDurDict(const std::unordered_map<uint64_t, uint32_t>& freq,
-						 std::vector<uint64_t>& dict) {
+struct DurRun {
+	uint64_t len;
+	uint64_t bits;
+};
+
+struct DurFreq {
+	std::vector<std::pair<uint64_t, uint32_t>> items;
+	std::unordered_map<uint64_t, uint32_t> big;
+	size_t last = SIZE_MAX;
+	bool useBig = false;
+	size_t size() const { return useBig ? big.size() : items.size(); }
+	void add(uint64_t b) {
+		if (!useBig) {
+			if (last < items.size() && items[last].first == b) {
+				++items[last].second;
+				return;
+			}
+			for (size_t i = 0; i < items.size(); ++i) {
+				if (items[i].first == b) {
+					++items[i].second;
+					last = i;
+					return;
+				}
+			}
+			items.emplace_back(b, 1u);
+			last = items.size() - 1;
+			if (items.size() > 64) {
+				big.reserve(items.size() * 2 + 1);
+				for (const auto& kv : items) big.emplace(kv.first, kv.second);
+				items.clear();
+				useBig = true;
+			}
+			return;
+		}
+		++big[b];
+	}
+	template <class Fn>
+	void each(Fn&& fn) const {
+		if (useBig) {
+			for (const auto& kv : big) fn(kv.first, kv.second);
+		} else {
+			for (const auto& kv : items) fn(kv.first, kv.second);
+		}
+	}
+};
+
+static void buildDurDict(const DurFreq& freq, std::vector<uint64_t>& dict) {
 	std::vector<std::pair<uint32_t, uint64_t>> v;
 	v.reserve(freq.size());
-	for (const auto& kv : freq) {
-		if (!(doubleOf(kv.first) > 0.0)) continue;
-		v.emplace_back(kv.second, kv.first);
-	}
+	freq.each([&](uint64_t b, uint32_t c) {
+		if (doubleOf(b) > 0.0) v.emplace_back(c, b);
+	});
 	auto less = [](const auto& a, const auto& b) {
 		if (a.first != b.first) return a.first > b.first;
 		return a.second < b.second;
@@ -2765,40 +2881,43 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 
 
 
-static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>& out) {
-
-
+static bool tryEncodeDurDyadic(const Note* notes, size_t n, const DurFreq& freq,
+							   std::vector<uint8_t>& out) {
 	int needE = 0;
-	for (size_t i = 0; i < n; ++i) {
-		const double d = notes[i].dur;
-		if (d == 0.0) continue;
+	bool needOk = true;
+	freq.each([&](uint64_t bits, uint32_t) {
+		if (!needOk) return;
+		const double d = doubleOf(bits);
+		if (d == 0.0) return;
 		int e = 0;
 		const double frac = std::frexp(d, &e);
 		uint64_t mant = (uint64_t)std::llround(std::ldexp(frac, 53));
-		if (mant == 0) return false;
+		if (mant == 0) { needOk = false; return; }
 		int tz = 0;
 		while ((mant & 1u) == 0) { mant >>= 1; ++tz; }
 		const int shift = e - 53 + tz;
 		const int req = shift < 0 ? -shift : 0;
 		if (req > needE) needE = req;
-		if (needE > 62) return false;
-	}
+		if (needE > 62) needOk = false;
+	});
+	if (!needOk) return false;
 	int bestE = -1;
 	uint32_t G = 0;
 	for (int E = needE; E <= 62; ++E) {
 		const double scale = std::ldexp(1.0, E);
 		bool ok = true;
 		uint32_t g = 0;
-		for (size_t i = 0; i < n; ++i) {
-			const double d = notes[i].dur;
-			if (d == 0.0) continue;
+		freq.each([&](uint64_t bits, uint32_t) {
+			if (!ok) return;
+			const double d = doubleOf(bits);
+			if (d == 0.0) return;
 			const double scaled = d * scale;
-			if (!(scaled > 0.0) || scaled > 4294967295.0 || !std::isfinite(scaled)) { ok = false; break; }
+			if (!(scaled > 0.0) || scaled > 4294967295.0 || !std::isfinite(scaled)) { ok = false; return; }
 			const int64_t k = std::llround(scaled);
-			if (k <= 0 || k > (int64_t)UINT32_MAX || posOfK(k, E) != d) { ok = false; break; }
+			if (k <= 0 || k > (int64_t)UINT32_MAX || posOfK(k, E) != d) { ok = false; return; }
 			uint32_t x = (uint32_t)k;
 			while (x) { const uint32_t t = g % x; g = x; x = t; }
-		}
+		});
 		if (ok) { bestE = E; G = g; break; }
 	}
 	if (bestE < 0 || G == 0) return false;
@@ -2817,13 +2936,13 @@ static bool tryEncodeDurDyadic(const Note* notes, size_t n, std::vector<uint8_t>
 	return true;
 }
 
-static bool tryEncodeDurRle(const Note* notes, size_t n,
-							const std::unordered_map<uint64_t, uint32_t>& freq,
+static bool tryEncodeDurRle(const Note* notes, size_t n, const DurFreq& freq,
+							const std::vector<DurRun>& knownRuns, bool runsValid,
 							std::vector<uint8_t>& out) {
 	if (n == 0 || freq.size() > 63) return false;
 	std::vector<std::pair<uint32_t, uint64_t>> vals;
 	vals.reserve(freq.size());
-	for (const auto& kv : freq) vals.emplace_back(kv.second, kv.first);
+	freq.each([&](uint64_t b, uint32_t c) { vals.emplace_back(c, b); });
 	std::sort(vals.begin(), vals.end(), [](const auto& a, const auto& b) {
 		if (a.first != b.first) return a.first > b.first;
 		return a.second < b.second;
@@ -2835,6 +2954,31 @@ static bool tryEncodeDurRle(const Note* notes, size_t n,
 	lookup.reserve(dict.size());
 	for (size_t i = 0; i < dict.size(); ++i) lookup.emplace_back(dict[i], (uint8_t)i);
 	std::sort(lookup.begin(), lookup.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+	if (runsValid) {
+		if (knownRuns.empty()) return false;
+		out.clear();
+		out.push_back(0x60u);
+		out.push_back((uint8_t)dict.size());
+		for (uint64_t b : dict)
+			for (int k = 0; k < 8; ++k) out.push_back((uint8_t)(b >> (8 * k)));
+		putVar(out, (uint64_t)knownRuns.size());
+		uint64_t lastBits = 0;
+		uint8_t lastId = 0;
+		bool haveLast = false;
+		for (const DurRun& r : knownRuns) {
+			if (!haveLast || r.bits != lastBits) {
+				auto it = std::lower_bound(lookup.begin(), lookup.end(), r.bits,
+					[](const std::pair<uint64_t, uint8_t>& e, uint64_t v) { return e.first < v; });
+				if (it == lookup.end() || it->first != r.bits) return false;
+				lastBits = r.bits;
+				lastId = it->second;
+				haveLast = true;
+			}
+			putVar(out, r.len);
+			out.push_back(lastId);
+		}
+		return true;
+	}
 	std::vector<uint8_t> ids(n);
 	uint64_t lastBits = 0;
 	uint8_t lastId = 0;
@@ -2869,6 +3013,10 @@ static bool tryEncodeDurRle(const Note* notes, size_t n,
 	return true;
 }
 
+static inline size_t minDenseDurStreamBytes(size_t n) {
+	return 1u + (n + 7u) / 8u;
+}
+
 static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bool& raw, uint64_t& constBits,
 		const uint64_t* globalDur, size_t globalDurCount) {
 	constBits = n ? bitsOf(notes[0].dur) : 0;
@@ -2877,13 +3025,46 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 		if (bitsOf(notes[i].dur) != constBits) { allSame = false; break; }
 	if (allSame && n) { out.clear(); raw = false; return; }
 
-	std::unordered_map<uint64_t, uint32_t> freq;
-	freq.reserve(64);
-	for (size_t i = 0; i < n; ++i) ++freq[bitsOf(notes[i].dur)];
+	DurFreq freq;
+	freq.items.reserve(64);
+	std::vector<DurRun> runs;
+	runs.reserve(64);
+	bool runsValid = true;
+	uint64_t runBits = 0, runLen = 0;
+	for (size_t i = 0; i < n; ++i) {
+		const uint64_t b = bitsOf(notes[i].dur);
+		freq.add(b);
+		if (i == 0) {
+			runBits = b;
+			runLen = 1;
+		} else if (b == runBits) {
+			++runLen;
+		} else {
+			if (runsValid) {
+				if (runs.size() < 65536u) runs.push_back(DurRun{ runLen, runBits });
+				else {
+					runsValid = false;
+					std::vector<DurRun>().swap(runs);
+				}
+			}
+			runBits = b;
+			runLen = 1;
+		}
+	}
+	if (n && runsValid) runs.push_back(DurRun{ runLen, runBits });
 	std::vector<uint8_t> dyadic;
-	const bool haveDyadic = tryEncodeDurDyadic(notes, n, dyadic);
+	const bool haveDyadic = tryEncodeDurDyadic(notes, n, freq, dyadic);
 	std::vector<uint8_t> rle;
-	const bool haveRle = tryEncodeDurRle(notes, n, freq, rle);
+	const bool haveRle = tryEncodeDurRle(notes, n, freq, runs, runsValid, rle);
+	std::vector<uint8_t> best;
+	if (haveDyadic) best = std::move(dyadic);
+	if (haveRle && (best.empty() || rle.size() < best.size())) best = std::move(rle);
+	const size_t streamFloor = minDenseDurStreamBytes(n);
+	if (!best.empty() && best.size() <= streamFloor && best.size() < n * 8u) {
+		out = std::move(best);
+		raw = false;
+		return;
+	}
 	std::vector<uint8_t> globalStream;
 	bool haveGlobal = false;
 	if (globalDur && globalDurCount > 0 && globalDurCount <= kMaxNoteCount) {
@@ -2952,9 +3133,6 @@ static void encodeDur(const Note* notes, size_t n, std::vector<uint8_t>& out, bo
 	}
 	w.flush();
 
-	std::vector<uint8_t> best;
-	if (haveDyadic) best = std::move(dyadic);
-	if (haveRle && (best.empty() || rle.size() < best.size())) best = std::move(rle);
 	if (best.empty() || w.out.size() < best.size()) best = std::move(w.out);
 	if (haveGlobal && (best.empty() || globalStream.size() < best.size())) best = std::move(globalStream);
 	if (!best.empty() && best.size() < n * 8) {
@@ -3141,13 +3319,27 @@ static inline int bitsFor(uint32_t v) {
 
 static constexpr uint8_t kPlaneLzpMode = 0x10u;
 
+static inline size_t order1RangeMinBytes(size_t n, uint32_t alphabet) {
+	if (n == 0 || alphabet < 2) return 0;
+	constexpr uint64_t kMilliBitsPerDecision = 11ull;
+	constexpr uint64_t kMilliBitsPerByte = 8000ull;
+	constexpr uint64_t kFlushMarginBytes = 64ull;
+	const uint64_t infoMilliBits = (uint64_t)n * (uint64_t)ceilLog2(alphabet)
+		* kMilliBitsPerDecision;
+	const uint64_t floorBytes = infoMilliBits / kMilliBitsPerByte;
+	return floorBytes > kFlushMarginBytes ? (size_t)(floorBytes - kFlushMarginBytes) : 0u;
+}
+
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
 	uint32_t maxV = 0;
-	for (size_t i = 0; i < n; ++i) if (v[i] > maxV) maxV = v[i];
+	bool seen[256] = {};
+	for (size_t i = 0; i < n; ++i) {
+		const uint32_t x = v[i];
+		if (x > maxV) maxV = x;
+		if (x <= 255u) seen[x] = true;
+	}
 	std::vector<uint32_t> distinct;
 	if (maxV <= 255u) {
-		bool seen[256] = {};
-		for (size_t i = 0; i < n; ++i) seen[v[i]] = true;
 		distinct.reserve((size_t)maxV + 1u);
 		for (uint32_t x = 0; x <= maxV; ++x) if (seen[x]) distinct.push_back(x);
 	} else {
@@ -3184,14 +3376,14 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 	bool haveLzp = false;
 	if (paletted && n >= 2) {
 		const uint32_t K = (uint32_t)distinct.size();
-		const size_t lag = findBestLag(ids, K, 64, 2);
+		size_t bestMis = 0;
+		const size_t lag = findBestLag(ids, K, 64, 2, &bestMis);
 		if (lag > 0) {
 			bool implicit = true;
 			for (size_t i = 0; i < distinct.size(); ++i)
 				if (distinct[i] != (uint32_t)i) { implicit = false; break; }
 			const uint8_t palMode = implicit ? 0u : 1u;
-			uint64_t mis = 0;
-			for (size_t i = lag; i < n; ++i) mis += (ids[i] != ids[i - lag]);
+			const uint64_t mis = (uint64_t)bestMis;
 			lzpOut.push_back(kPlaneLzpMode);
 			lzpOut.push_back((uint8_t)((palMode << 6) | (K - 1u)));
 			if (!implicit) {
@@ -3229,7 +3421,10 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 
 
 
-	if (haveLzp && lzpOut.size() <= bestBytes && lzpOut.size() <= 512u) {
+	const size_t rangeFloor = paletted
+		? order1RangeMinBytes(n, (uint32_t)distinct.size()) : 0u;
+	if (haveLzp && lzpOut.size() <= bestBytes
+			&& (lzpOut.size() <= 512u || lzpOut.size() <= rangeFloor)) {
 		out = std::move(lzpOut);
 		return;
 	}
@@ -4830,46 +5025,22 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 
 
 
-static inline bool decodeFileShardBodyFilterSecond(const ParsedFileShardRecord& r, double basePos,
-										 const uint64_t* globalDur, size_t globalDurCount,
-										 double secStart, std::vector<Note>& out,
-										 DecodeScratch* scratch = nullptr) {
-	if (r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
-	const size_t n = (size_t)r.noteCount;
-	if (out.size() > SIZE_MAX - n) return false;
-	const size_t oldSize = out.size();
-	try {
-		out.resize(oldSize + n);
-	} catch (...) {
-		return false;
-	}
-	if (!decodeFileShardBodyTo(r, basePos, globalDur, globalDurCount, out.data() + oldSize, scratch)) {
-		out.resize(oldSize);
-		return false;
-	}
-	const Note* notes = out.data() + oldSize;
+static inline void secondNoteRange(const Note* notes, size_t n, double secStart,
+								   size_t& first, size_t& last) {
 	size_t lo = 0, hi = n;
 	while (lo < hi) {
 		const size_t mid = lo + (hi - lo) / 2;
 		if (std::floor(notes[mid].pos) < secStart) lo = mid + 1;
 		else hi = mid;
 	}
-	const size_t first = lo;
+	first = lo;
 	hi = n;
 	while (lo < hi) {
 		const size_t mid = lo + (hi - lo) / 2;
 		if (std::floor(notes[mid].pos) <= secStart) lo = mid + 1;
 		else hi = mid;
 	}
-	const size_t last = lo;
-	const size_t count = last - first;
-	if (count == 0) {
-		out.resize(oldSize);
-		return true;
-	}
-	if (first != 0) std::memmove(out.data() + oldSize, notes + first, count * sizeof(Note));
-	out.resize(oldSize + count);
-	return true;
+	last = lo;
 }
 
 static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
@@ -4981,47 +5152,92 @@ static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, doubl
 }
 
 static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, double pos,
-									 std::vector<Note>& out) {
-	out.clear();
+										 std::vector<Note>& out) {
+	bool haveOutput = false;
+	auto fail = [&out, &haveOutput]() { if (!haveOutput) out.clear(); return false; };
 	uint64_t off = 0;
-	if (!findSeekOffsetForTime(data, size, pos, off)) return false;
-	if (off == 0) return true;
+	if (!findSeekOffsetForTime(data, size, pos, off)) return fail();
+	if (off == 0) { out.clear(); return true; }
 	int64_t sec = 0;
-	if (!secondOfPos(pos, sec)) return false;
+	if (!secondOfPos(pos, sec)) return fail();
 	FileHeader fh;
 	std::memcpy(&fh, data, sizeof(fh));
-	if (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion) return false;
+	if (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion) return fail();
 	std::vector<uint64_t> gdur;
 	uint64_t gbytes = 0;
-	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
+	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return fail();
 	const uint64_t* gp = gdur.empty() ? nullptr : gdur.data();
 	const double secStart = (double)sec;
+	const double secEnd = secStart + 1.0;
 	static thread_local DecodeScratch seekScratch;
+	auto appendShard = [&](const ParsedFileShardRecord& rec, double basePos) -> bool {
+		if (rec.noteCount == 0 || rec.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note)))
+			return false;
+		const size_t n = (size_t)rec.noteCount;
+		const bool whole = rec.meta.basePos >= secStart && rec.meta.endPos <= secEnd;
+		if (!haveOutput) {
+			try {
+				out.resize(n);
+			} catch (...) {
+				return false;
+			}
+			if (!decodeFileShardBodyTo(rec, basePos, gp, gdur.size(), out.data(), &seekScratch))
+				return false;
+			size_t first = 0, last = n;
+			if (!whole) secondNoteRange(out.data(), n, secStart, first, last);
+			const size_t count = last - first;
+			if (count == 0) {
+				out.clear();
+				return true;
+			}
+			if (first != 0) std::memmove(out.data(), out.data() + first, count * sizeof(Note));
+			if (count != n) out.resize(count);
+			haveOutput = true;
+			return true;
+		}
+		std::unique_ptr<Note[]> tmp;
+		try {
+			tmp.reset(new Note[n]);
+		} catch (...) {
+			return false;
+		}
+		if (!decodeFileShardBodyTo(rec, basePos, gp, gdur.size(), tmp.get(), &seekScratch))
+			return false;
+		size_t first = 0, last = n;
+		if (!whole) secondNoteRange(tmp.get(), n, secStart, first, last);
+		const size_t count = last - first;
+		if (count == 0) return true;
+		try {
+			out.insert(out.end(), tmp.get() + first, tmp.get() + last);
+		} catch (...) {
+			return false;
+		}
+		return true;
+	};
 	if (fh.ver == kLegacyFileVersion) {
-		if (off >= (uint64_t)size) return false;
+		if (off >= (uint64_t)size) return fail();
 		ParsedFileShardRecord rec;
-		if (!parseFileShardRecordV9(data + (size_t)off, size - (size_t)off, rec)) return false;
+		if (!parseFileShardRecordV9(data + (size_t)off, size - (size_t)off, rec)) return fail();
 		rec.meta.basePos = secStart;
 		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
 		rec.meta.endPos = secStart + (double)rec.meta.spanUnits * kShardUnitSeconds;
-		if (doubleOf(bitsOf(secStart)) != secStart) return false;
-		return decodeFileShardBodyFilterSecond(rec, secStart, gp, gdur.size(), secStart, out,
-			&seekScratch);
+		if (doubleOf(bitsOf(secStart)) != secStart) return fail();
+		if (!appendShard(rec, secStart)) return fail();
+		return true;
 	}
-	const double secEnd = secStart + 1.0;
 	uint64_t at = off;
 	while (at < (uint64_t)size) {
 		ParsedFileShardRecord rec;
-		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return false;
+		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return fail();
 		if (rec.meta.basePos >= secEnd) break;
 		if (rec.meta.endPos > secStart) {
-			if (!decodeFileShardBodyFilterSecond(rec, rec.meta.basePos, gp, gdur.size(),
-					secStart, out, &seekScratch)) return false;
+			if (!appendShard(rec, rec.meta.basePos)) return fail();
 		}
 		if (rec.meta.endPos >= secEnd) break;
-		if (rec.meta.recordBytes == 0 || rec.meta.recordBytes > (uint64_t)size - at) return false;
+		if (rec.meta.recordBytes == 0 || rec.meta.recordBytes > (uint64_t)size - at) return fail();
 		at += rec.meta.recordBytes;
 	}
+	if (!haveOutput) out.clear();
 	return true;
 }
 
@@ -8038,8 +8254,8 @@ private:
 		uint32_t lazyTypeKind = 0;
 		double lazyBasePos = 0.0;
 		double lazyEndPos = 0.0;
-		std::vector<uint8_t> lazyIdx;
-		std::vector<uint8_t> lazyLane;
+		std::unique_ptr<uint8_t[]> lazyIdx;
+		std::unique_ptr<uint8_t[]> lazyLane;
 		std::vector<LazyRun> lazyRuns;
 		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;
@@ -8114,9 +8330,9 @@ private:
 			const Leaf& lf = leaves[li];
 			if (lf.lazyCount) {
 				p.base = li * HLQT_LEAF_CAP;
-				p.lanes = laneConst() ? nullptr : lazyLane.data() + p.base;
+				p.lanes = laneConst() ? nullptr : lazyLane.get() + p.base;
 				p.idx32 = nullptr;
-				p.idx8 = idxConst() ? nullptr : lazyIdx.data() + p.base;
+				p.idx8 = idxConst() ? nullptr : lazyIdx.get() + p.base;
 			} else {
 				p.base = 0;
 				p.lanes = laneConst() ? nullptr : lf.lane.data();
@@ -8306,8 +8522,8 @@ private:
 				if (lf.lazyCount) {
 					if (!idxAll && !lazyIdxOk) return true;
 					const size_t base = li * HLQT_LEAF_CAP;
-					const uint8_t* lanes = laneAll ? nullptr : lazyLane.data() + base;
-					const uint8_t* idx8 = idxAll ? nullptr : lazyIdx.data() + base;
+					const uint8_t* lanes = laneAll ? nullptr : lazyLane.get() + base;
+					const uint8_t* idx8 = idxAll ? nullptr : lazyIdx.get() + base;
 					if constexpr (Reverse)
 						return scanPlaneReverse<uint8_t>(lanes, idx8, a, b, start,
 							laneMode, laneVal, idxTarget, emit);
@@ -8952,9 +9168,9 @@ private:
 				}
 			}
 			if (done < take) return false;
-			const uint8_t* srcIdx = lazyIdx.data() + start;
+			const uint8_t* srcIdx = lazyIdx.get() + start;
 			for (size_t i = 0; i < take; ++i) lf.idx[i] = srcIdx[i];
-			std::memcpy(lf.lane.data(), lazyLane.data() + start, take);
+			std::memcpy(lf.lane.data(), lazyLane.get() + start, take);
 			lf.lazyCount = 0;
 			lf.lazyFirstPos = 0.0;
 			return true;
@@ -9011,8 +9227,8 @@ private:
 #endif
 			if (!ok) return false;
 			lazyFused = false;
-			std::vector<uint8_t>().swap(lazyIdx);
-			std::vector<uint8_t>().swap(lazyLane);
+			lazyIdx.reset();
+			lazyLane.reset();
 			std::vector<LazyRun>().swap(lazyRuns);
 			return true;
 		}
@@ -9184,8 +9400,8 @@ private:
 			lazyTypeKind = 0;
 			lazyBasePos = 0.0;
 			lazyEndPos = 0.0;
-			std::vector<uint8_t>().swap(lazyIdx);
-			std::vector<uint8_t>().swap(lazyLane);
+			lazyIdx.reset();
+			lazyLane.reset();
 			std::vector<LazyRun>().swap(lazyRuns);
 			liveCount = 0;
 			prefixDirty = true;
@@ -9336,6 +9552,8 @@ private:
 	bool initLazyFused(Unit& u, fvc6::FusedShardDecoder& dec) {
 		if (!dec.ok || dec.n < 2) return false;
 		const size_t n = dec.n;
+		if (!dec.ownedScratch.idxIds || !dec.ownedScratch.laneIds
+				|| dec.ownedScratch.capacity < n) return false;
 		try {
 			u.lazyFused = true;
 			u.lazyN = n;
@@ -9344,8 +9562,8 @@ private:
 			u.lazyTypeKind = dec.typeKind;
 			u.lazyBasePos = dec.basePos;
 			u.lazyEndPos = dec.endPos;
-			u.lazyIdx.assign(dec.idxIds, dec.idxIds + n);
-			u.lazyLane.assign(dec.laneIds, dec.laneIds + n);
+			u.lazyIdx = std::move(dec.ownedScratch.idxIds);
+			u.lazyLane = std::move(dec.ownedScratch.laneIds);
 			u.lazyRuns.clear();
 			u.lazyRuns.reserve((size_t)dec.runCount);
 			if (!dec.forEachRun([&](uint64_t start, uint64_t len, double d) {
@@ -9385,10 +9603,12 @@ private:
 	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
 			double basePos, const uint64_t* gdur, size_t gcount, bool allowLazy = true) {
 		fvc6::FusedShardDecoder fused;
-		const int fs = fvc6::initFusedFileShard(rec, basePos, fused, &decodeScratch);
+		const bool lazyCandidate = allowLazy && u.noteCount >= 32768u;
+		const int fs = fvc6::initFusedFileShard(rec, basePos, fused,
+				lazyCandidate ? nullptr : &decodeScratch);
 		if (fs < 0) { u.freeBlock(); return false; }
 		if (fs > 0) {
-			if (allowLazy && u.noteCount >= 32768u) {
+			if (lazyCandidate) {
 				if (!initLazyFused(u, fused)) { u.freeBlock(); return false; }
 				return true;
 			}
