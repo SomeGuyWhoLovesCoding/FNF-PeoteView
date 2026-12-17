@@ -3885,12 +3885,16 @@ struct FusedShardDecoder {
 		runsRead = 0;
 		runLeft = 0;
 		runDur = 0.0;
-		tick = baseTick + firstDelta;
-		gap = (int64_t)gapValue;
 		if (gapValue == 0 || gapValue > (uint64_t)INT64_MAX) return -1;
-		{
-			const uint64_t room = (uint64_t)INT64_MAX - (uint64_t)tick;
-			if (count > 1 && gapValue > room / (uint64_t)(count - 1)) return -1;
+		gap = (int64_t)gapValue;
+		tick = baseTick + firstDelta;
+		if (count > 1) {
+			const uint64_t steps = (uint64_t)(count - 1);
+			// Keep both (n-1)*gap and tick + (n-1)*gap inside int64_t,
+			// even when tick is negative (unsigned "room" wrapped there).
+			if (gapValue > (uint64_t)INT64_MAX / steps) return -1;
+			const int64_t lastDelta = (int64_t)(gapValue * steps);
+			if (tick > INT64_MAX - lastDelta) return -1;
 		}
 		basePos = base;
 		endPos = (std::isfinite(end) && end > base) ? end

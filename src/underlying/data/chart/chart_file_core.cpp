@@ -2294,6 +2294,7 @@ private:
 			ChartRawVec<uint8_t> lane;    // 1 B, only when !laneConst()
 			size_t lazyCount = 0;         // >0: fused leaf not materialized yet
 			double lazyFirstPos = 0.0;
+			double lazyLastPos = 0.0;
 		};
 		struct LazyRun { uint64_t start; uint64_t len; double dur; };
 		bool lazyFused = false;
@@ -2329,6 +2330,25 @@ private:
 
 		size_t leafCount(const Leaf& lf) const { return lf.lazyCount ? lf.lazyCount : lf.pos.size(); }
 		double leafPos(const Leaf& lf, size_t i) const { return (i == 0 && lf.lazyCount) ? lf.lazyFirstPos : lf.pos[i]; }
+		double leafLastPos(const Leaf& lf) const { return lf.lazyCount ? lf.lazyLastPos : lf.pos[lf.pos.size() - 1]; }
+		double lazyPosAt(size_t li, size_t i) const {
+			const size_t at = li * HLQT_LEAF_CAP + i;
+			return fvc6::posOfTick(lazyTick0 + (int64_t)((uint64_t)at * (uint64_t)lazyGap));
+		}
+		double leafPosAt(size_t li, size_t i) const {
+			const Leaf& lf = leaves[li];
+			return lf.lazyCount ? lazyPosAt(li, i) : lf.pos[i];
+		}
+		double lazyDurAt(size_t at) const {
+			size_t lo = 0, hi = lazyRuns.size();
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const LazyRun& r = lazyRuns[mid];
+				if (r.start + r.len <= at) lo = mid + 1;
+				else hi = mid;
+			}
+			return lo < lazyRuns.size() ? lazyRuns[lo].dur : 0.0;
+		}
 		ChartNote leafNote(const Leaf& lf, size_t i) const {
 			ChartNote n;
 			n.pos = lf.pos[i];
@@ -2538,35 +2558,41 @@ private:
 		// First in-unit rank whose position is >= / > target. Routes to one
 		// leaf once instead of rebuilding a ChartNote for every binary-search
 		// probe.
-		size_t lowerBoundInUnit(double target) {
+		size_t lowerBoundInUnit(double target) const {
 			if (liveCount == 0 || leaves.empty()) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
-			const size_t li = hlqtSlotFor(target);
-			if (li == SIZE_MAX) return 0;
-			if (leaves[li].lazyCount && !ensureLeaf(li)) return 0;
-			const Leaf& lf = leaves[li];
-			size_t lo = 0, hi = lf.pos.size();
+			// First leaf whose LAST note is at or above target. Equal
+			// positions can span a leaf boundary, so routing by first
+			// position would start in the later leaf and skip the ties
+			// that end the earlier one.
+			size_t lo = 0, hi = leaves.size();
 			while (lo < hi) {
 				const size_t mid = lo + (hi - lo) / 2;
-				if (lf.pos[mid] < target) lo = mid + 1;
+				if (leafLastPos(leaves[mid]) < target) lo = mid + 1;
 				else hi = mid;
 			}
-			return prefix[li] + lo;
+			if (lo >= leaves.size()) return liveCount;
+			const size_t li = lo;
+			size_t a = 0, b = leafCount(leaves[li]);
+			while (a < b) {
+				const size_t mid = a + (b - a) / 2;
+				if (leafPosAt(li, mid) < target) a = mid + 1;
+				else b = mid;
+			}
+			return prefix[li] + a;
 		}
-		size_t upperBoundInUnit(double target) {
+		size_t upperBoundInUnit(double target) const {
 			if (liveCount == 0 || leaves.empty()) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t li = hlqtSlotFor(target);
 			if (li == SIZE_MAX) return 0;
-			if (leaves[li].lazyCount && !ensureLeaf(li)) return 0;
-			const Leaf& lf = leaves[li];
-			size_t lo = 0, hi = lf.pos.size();
-			while (lo < hi) {
-				const size_t mid = lo + (hi - lo) / 2;
-				if (lf.pos[mid] <= target) lo = mid + 1;
-				else hi = mid;
+			size_t a = 0, b = leafCount(leaves[li]);
+			while (a < b) {
+				const size_t mid = a + (b - a) / 2;
+				if (leafPosAt(li, mid) <= target) a = mid + 1;
+				else b = mid;
 			}
-			return prefix[li] + lo;
+			return prefix[li] + a;
 		}
 
 		// note()/setNote() keep the store-facing surface. note() returns by
@@ -2765,15 +2791,24 @@ private:
 			if (!dec.ok || dec.n < 2) return false;
 			const size_t n = (size_t)dec.n;
 			if (!prepareLeaves(n, 0x02u, 0, dec.typeKind >> 8, 0, 0.0)) return false;
+			// Bypass the cache only for shards large enough to pay for
+			// streaming stores (same 4 MiB gate as decodeAll). Small
+			// shards keep regular stores so their leaves stay in cache.
+			const size_t streamMin = (4u * 1024u * 1024u)
+				/ (sizeof(double) * 2u + sizeof(uint32_t) + sizeof(uint8_t));
+			const bool stream = n >= streamMin;
 			for (size_t li = 0; li < leaves.size(); ++li) {
 				Leaf& lf = leaves[li];
 				const size_t take = lf.pos.size();
-				const size_t got = dec.decodeRangeStream(lf.pos.data(), lf.dur.data(),
-					lf.idx.data(), lf.lane.data(), take);
+				const size_t got = stream
+					? dec.decodeRangeStream(lf.pos.data(), lf.dur.data(),
+						lf.idx.data(), lf.lane.data(), take)
+					: dec.decodeRange(lf.pos.data(), lf.dur.data(),
+						lf.idx.data(), lf.lane.data(), take);
 				if (got != take) return false;
 			}
 #if defined(FVC6_HAVE_SSE2)
-			_mm_sfence();
+			if (stream) _mm_sfence();
 #endif
 			return dec.finish();
 		}
@@ -2794,6 +2829,7 @@ private:
 				lf.idx.resize(take);
 				lf.lane.resize(take);
 			} catch (...) {
+				leafClear(lf);
 				return false;
 			}
 			int64_t tick = lazyTick0 + (int64_t)((uint64_t)start * (uint64_t)lazyGap);
@@ -2857,7 +2893,22 @@ private:
 			out.clear();
 			out.reserve(liveCount);
 			for (size_t li = 0; li < leaves.size(); ++li) {
-				if (leaves[li].lazyCount && !ensureLeaf(li)) continue;
+				if (leaves[li].lazyCount && !ensureLeaf(li)) {
+					// Allocation failed: emit straight from the compact lazy
+					// data so no notes are lost.
+					const size_t take = leaves[li].lazyCount;
+					const size_t start = li * HLQT_LEAF_CAP;
+					for (size_t i = 0; i < take; ++i) {
+						const size_t at = start + i;
+						ChartNote n;
+						n.pos = lazyPosAt(li, i);
+						n.dur = lazyDurAt(at);
+						n.idx = lazyIdx[at];
+						n.kindLo = lazyTypeKind | (uint32_t)lazyLane[at];
+						out.push_back(n);
+					}
+					continue;
+				}
 				const Leaf& lf = leaves[li];
 				const size_t n = leafCount(lf);
 				for (size_t i = 0; i < n; ++i) out.push_back(leafNote(lf, i));
@@ -3002,10 +3053,24 @@ private:
 				const size_t end = prefix[li + 1];
 				if (end <= loRank) continue;
 				if (start > hiRank) break;
-				if (leaves[li].lazyCount && !ensureLeaf(li)) continue;
 				const size_t a = loRank > start ? loRank - start : 0;
 				const size_t b = hiRank < end - 1 ? hiRank - start + 1 : end - start;
 				const Leaf& lf = leaves[li];
+				if (lf.lazyCount) {
+					// Lazy leaves already hold the idx/lane planes: scan them
+					// without materializing positions/durations.
+					for (size_t i = a; i < b; ++i) {
+						const size_t at = start + i;
+						uint32_t eff = laneConst() ? constLane : (uint32_t)lazyLane[at];
+						if (strumlineCount <= 1) eff = 0;
+						else if ((int32_t)eff >= strumlineCount) eff = (uint32_t)(strumlineCount - 1);
+						if ((int32_t)eff != lane) continue;
+						const uint32_t idx = idxConst() ? constIdx : (uint32_t)lazyIdx[at];
+						if ((int32_t)idx != index) continue;
+						out.push_back(baseId + (int64_t)(start + i));
+					}
+					continue;
+				}
 				for (size_t i = a; i < b; ++i) {
 					uint32_t eff = laneConst() ? constLane : (uint32_t)lf.lane[i];
 					if (strumlineCount <= 1) eff = 0;
@@ -3221,9 +3286,11 @@ private:
 				Unit::Leaf lf;
 				lf.lazyCount = take;
 				lf.lazyFirstPos = fvc6::posOfTick(tick);
-				u.leaves.push_back(std::move(lf));
-				beg += take;
-				if (beg < n) tick += (int64_t)((uint64_t)take * (uint64_t)dec.gap);
+									lf.lazyLastPos = fvc6::posOfTick(
+						tick + (int64_t)((uint64_t)(take - 1) * (uint64_t)dec.gap));
+					u.leaves.push_back(std::move(lf));
+					beg += take;
+					if (beg < n) tick += (int64_t)((uint64_t)take * (uint64_t)dec.gap);
 			}
 			u.hlqtRebuildPrefix();
 			u.lazyFused = true;
@@ -3243,12 +3310,12 @@ private:
 	// non-fused owned FVC6 shard images. Fused shards use the dense pull path;
 	// every other shard decodes field arrays straight into Unit::prepareLeaves.
 	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
-			double basePos, const uint64_t* gdur, size_t gcount) {
+			double basePos, const uint64_t* gdur, size_t gcount, bool allowLazy = true) {
 		fvc6::FusedShardDecoder fused;
 		const int fs = fvc6::initFusedFileShard(rec, basePos, fused, &decodeScratch);
 		if (fs < 0) { u.freeBlock(); return false; }
 		if (fs > 0) {
-			if (u.noteCount >= 32768u) {
+			if (allowLazy && u.noteCount >= 32768u) {
 				if (!initLazyFused(u, fused)) { u.freeBlock(); return false; }
 				return true;
 			}
@@ -3274,7 +3341,7 @@ private:
 	// and non-fused owned FVC6 shard images stream through the shared leaf
 	// builder, so no full-shard Note buffer is allocated. Other images keep
 	// the vector fallback.
-	bool decodeUnitLeaves(size_t ui) {
+	bool decodeUnitLeaves(size_t ui, bool allowLazy = true) {
 		Unit& u = units[ui];
 		if (u.fromFile && haveFile6) {
 			if (u.segIndex >= fileParsed6.hdr.shardCount
@@ -3287,7 +3354,7 @@ private:
 			const uint64_t* gdur = fileParsed6.globalDurBits.empty()
 				? nullptr : fileParsed6.globalDurBits.data();
 			return streamShardIntoUnit(u, rec, d.basePos(), gdur,
-				fileParsed6.globalDurBits.size());
+				fileParsed6.globalDurBits.size(), allowLazy);
 		}
 		if (!u.fromFile && !u.image.empty() && u.image.size() >= 4
 				&& std::memcmp(u.image.data(), "FVC6", 4) == 0) {
@@ -3311,7 +3378,7 @@ private:
 					? nullptr : ipf.globalDurBits.data();
 				return streamShardIntoUnit(u, rec,
 					ipf.dirOwned[0].basePos(), gdur,
-					ipf.globalDurBits.size());
+					ipf.globalDurBits.size(), allowLazy);
 			}
 			// Defensive fallback for a multi-shard owned image: stream
 			// through the shared leaf push builder.
@@ -3494,8 +3561,14 @@ private:
 			// A warm unit already holds the compact leaves. Do NOT call
 			// hlqtInit() here: that would clear the tree we are adopting.
 			if (u.lazyFused && !u.materializeAllLeaves()) {
+				// Materialization failed: decode the shard again in full
+				// from its source image instead of losing its notes.
 				u.freeBlock();
-				u.noteCount = 0;
+				if (!decodeUnitLeaves(ui, false) || u.live() != u.noteCount) {
+					u.freeBlock();
+					u.noteCount = 0;
+					rebuildTotals();
+				}
 			}
 			u.open = true;
 			u.dirty = false;
@@ -3532,7 +3605,9 @@ private:
 					&& u.live() == u.noteCount;
 			}
 			else {
-				ok = decodeUnitLeaves(ui);
+				// Open units must hold fully materialized leaves: no lazy
+				// leaves while edits can touch the tree.
+				ok = decodeUnitLeaves(ui, false);
 			}
 			if (!ok) {
 				u.freeBlock();
@@ -5623,21 +5698,10 @@ public:
 		return rangeBlockLength;
 	}
 
-	// Lane of a packed note kind, clamped exactly like NoteSystem.clampLane
-	// (strumlineCount <= 0 means "raw lane, no clamp").
-	static uint32_t effectiveLane(uint64_t kind, int32_t strumlineCount) {
-		uint32_t lane = (uint32_t)(kind & 0xFFu);
-		if (strumlineCount <= 0) return lane;
-		if (strumlineCount <= 1) return 0;
-		if ((int32_t)lane >= strumlineCount) lane = (uint32_t)(strumlineCount - 1);
-		return lane;
-	}
-
 	// Exact (index, lane, position) lookup with the lock already held.
 	// `strumlineCount` <= 0 compares the raw stored lane.
 	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
-	    int64_t len, int32_t strumlineCount = 0) {
-		if (len <= 0) return -1;
+	    int32_t strumlineCount = 0) {
 		return store.findNoteAt(index, lane, position, strumlineCount);
 	}
 
@@ -6252,12 +6316,11 @@ public:
 		toAdd.reserve(clipboard.size());
 		{
 			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
-			const int64_t len = (int64_t)store.size();
 			for (const ClipNote& cn : clipboard) {
 				const double abs = anchorPos + cn.position;
 				const uint32_t landIndex = (uint32_t)wrapMod((int64_t)originIndex + ((int64_t)cn.index - (int64_t)anchor.index), mania);
 				const uint32_t landLane = (uint32_t)wrapMod((int64_t)originLane + ((int64_t)cn.lane - (int64_t)anchor.lane), strumlineCount);
-				if (findNoteAtLocked(landIndex, landLane, abs, len) >= 0) continue;
+				if (findNoteAtLocked(landIndex, landLane, abs) >= 0) continue;
 				StagedNote sn;
 				sn.position = abs;
 				sn.duration = cn.duration;
@@ -6277,15 +6340,14 @@ public:
 	int64_t findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
-		    (int64_t)store.size(), strumlineCount);
+		    strumlineCount);
 	}
 
 	// Exact (index, lane, position) lookup with the RAW stored lane — the
 	// paste occupancy test (the landing lane is already wrapped).
 	int64_t findNoteAtSlot(int32_t index, int32_t lane, double position) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
-		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
-		    (int64_t)store.size(), 0);
+		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position, 0);
 	}
 
 	// Nearest note of (index, lane) inside [position - tolerance, position + tolerance].

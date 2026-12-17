@@ -336,6 +336,15 @@ static void testDenseProfileStreaming() {
 	ShardedNoteStore* st = core_testStore();
 	CHECK(st != nullptr);
 	if (st) st->forceCloseAll();
+	// Editor queries on the lazy fused shard.
+	const double p20000 = notes[20000].pos;
+	CHECK(core_lowerBoundPos(p20000) == 20000);
+	CHECK(core_upperBoundPos(p20000) == 20001);
+	CHECK(core_findNoteAt(20000 % 4, 20000 % 2, p20000, 2) == 20000);
+	CHECK(core_findNoteAtSlot(20000 % 4, 20000 % 2, p20000) == 20000);
+	CHECK(core_findNoteNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 20000);
+	CHECK(core_findNotesNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 1);
+	CHECK(core_getRangeNoteAt(0) == 20000);
 	CHECK(verify());
 	core_destroyChart();
 	std::remove(path.c_str());
@@ -538,6 +547,51 @@ static void testShardNoteCountCapRemoved() {
 	CHECK(target.posWrites == n);
 }
 
+static void testDuplicatePositionsAcrossLeaves() {
+	// 17,000 notes at one position split across the 16,384-note leaf
+	// boundary. Bounds and exact/near editor lookups must start at rank 0,
+	// not at the later leaf.
+	const std::string path = "core_fvc6_duplicates.fvc";
+	std::remove(path.c_str());
+	const int count = 17000;
+	core_createChart(path.c_str());
+	bool added = true;
+	for (int i = 0; i < count; ++i) {
+		const int64_t id = core_addNote(1.0, 0.0, i, 0, i % 2);
+		if (id != i) added = false;
+	}
+	CHECK(added);
+	CHECK(core_saveChart());
+	core_destroyChart();
+
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	auto query = [&]() {
+		CHECK(core_lowerBoundPos(1.0) == 0);
+		CHECK(core_upperBoundPos(1.0) == count);
+		CHECK(core_lowerBoundPos(0.5) == 0);
+		CHECK(core_lowerBoundPos(2.0) == count);
+		CHECK(core_findNoteAt(3, 1, 1.0, 2) == 3);
+		CHECK(core_findNoteAt(16384, 0, 1.0, 2) == 16384);
+		CHECK(core_findNoteAt(16999, 1, 1.0, 2) == 16999);
+		CHECK(core_findNoteAtSlot(3, 1, 1.0) == 3);
+		CHECK(core_findNoteAtSlot(16384, 0, 1.0) == 16384);
+		CHECK(core_findNoteAt(3, 0, 1.0, 2) == -1);
+		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 2) == 3);
+		CHECK(core_findNotesNear(16384, 0, 1.0, 0.0, 2) == 1);
+		CHECK(core_getRangeNoteAt(0) == 16384);
+	};
+	query();
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) {
+		st->forceCloseAll();
+		query();
+	}
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
 static void testEmptyChart() {
 	const std::string path = "core_fvc6_empty.fvc";
 	std::remove(path.c_str());
@@ -563,6 +617,7 @@ int main() {
 	testLargeShardImageStreaming();
 	testNonFusedOwnedImageStreaming();
 	testShardNoteCountCapRemoved();
+	testDuplicatePositionsAcrossLeaves();
 	testEmptyChart();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
