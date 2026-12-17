@@ -1,0 +1,1 @@
+Don't mind me, this is mainly for chart format and note system stuff since I've already written their first prototypes of it myself to begin with.

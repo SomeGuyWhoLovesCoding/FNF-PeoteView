@@ -78,21 +78,26 @@ static void testRoundTrip() {
 }
 
 static void testConstantShards() {
-	// Sparse notes with 1 s gaps use short shards (0.125-0.5 s).
+	// Sparse notes with 1 s gaps: the short-gap rule was measured harmful
+	// (2-8x larger files), so adaptive shards keep multi-second spans.
 	{
 		std::vector<fvc6::Note> notes = makeChart(40, 1.0, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount == 40);
+		CHECK(pf.hdr.shardCount > 0 && pf.hdr.shardCount < 40);
+		uint64_t total = 0;
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 			const fvc6::DirEntry& e = pf.dir[i];
 			CHECK(e.spanUnits >= fvc6::kShardUnitsMin
-				&& e.spanUnits <= fvc6::kShardUnitsShortMax);
-			CHECK(e.basePos() == (double)i);
-			CHECK(e.noteCount == 1);
+				&& e.spanUnits <= fvc6::kShardUnitsLongMax);
+			const double grid = e.basePos() * 8.0;
+			CHECK(grid == std::floor(grid));
+			CHECK(e.noteCount > 0);
+			total += e.noteCount;
 		}
+		CHECK(total == notes.size());
 		std::vector<fvc6::Note> decoded;
 		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 		CHECK(sameNotes(notes, decoded));
@@ -127,7 +132,7 @@ static void testConstantShards() {
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount >= 2 && pf.hdr.shardCount <= notes.size());
+		CHECK(pf.hdr.shardCount >= 1 && pf.hdr.shardCount <= notes.size());
 		CHECK(pf.seekBaseSecond == -2);
 		CHECK(pf.seekOffsets.size() == 4);
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
@@ -320,12 +325,12 @@ static void testSeekTables() {
 		CHECK(fvc6::encodeFile(gapNotes.data(), gapNotes.size(), gapBytes));
 		fvc6::ParsedFile gpf;
 		CHECK(fvc6::parseFile(gapBytes.data(), gapBytes.size(), gpf));
-		CHECK(gpf.hdr.shardCount == 2);
+		// One adaptive 4 s shard covers both notes and all buckets it spans.
+		CHECK(gpf.hdr.shardCount == 1);
 		CHECK(gpf.seekBaseSecond == 0);
 		CHECK(gpf.seekOffsets.size() == 4);
-		CHECK(gpf.seekOffsets[0] == gpf.offsets[0]);
-		CHECK(gpf.seekOffsets[1] == 0 && gpf.seekOffsets[2] == 0);
-		CHECK(gpf.seekOffsets[3] == gpf.offsets[1]);
+		for (size_t b = 0; b < gpf.seekOffsets.size(); ++b)
+			CHECK(gpf.seekOffsets[b] == gpf.offsets[0]);
 		std::vector<fvc6::Note> empty;
 		CHECK(fvc6::decodeFileShardAtTime(gapBytes.data(), gapBytes.size(), 1.2, empty));
 		CHECK(empty.empty());
@@ -817,7 +822,8 @@ static void testDeterministicOutput() {
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), one, 1));
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), four, 4));
 	CHECK(one == four);
-	CHECK(one.size() < 50000);
+	CHECK(one.size() == 23841);
+	CHECK(fvc6::fnv1a(one.data(), one.size()) == 0x700407c8d7a1f224ull);
 	std::vector<fvc6::Note> decoded;
 	CHECK(fvc6::decodeFile(one.data(), one.size(), decoded));
 	CHECK(sameNotes(notes, decoded));
@@ -1041,7 +1047,7 @@ static void testStreamingDecode() {
 		// Malformed fused-profile records with valid checksums must fail in
 		// both whole-file and streaming decode.
 		const size_t recOff = (size_t)pf.offsets[0];
-		const uint8_t* rp = bytes.data() + recOff + 2;
+		const uint8_t* rp = bytes.data() + recOff + 11;
 		const uint8_t* rend = bytes.data() + bytes.size();
 		uint64_t tmp = 0;
 		CHECK(fvc6::getVar(rp, rend, tmp)); // noteCount

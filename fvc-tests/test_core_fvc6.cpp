@@ -75,19 +75,35 @@ static void testCreateSaveLoad() {
 	CHECK(pf.hdr.ver == fvc6::kFileVersion);
 	CHECK(pf.hdr.shardCount > 0);
 	CHECK(!pf.seekOffsets.empty());
-	CHECK(pf.seekOffsets.size() == pf.hdr.shardCount);
+	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 8u);
+	// Adaptive shards may span several seconds; the seek table has one
+	// 64-bit offset per 1 s bucket pointing at the first overlapping shard.
+	for (size_t b = 0; b < pf.seekOffsets.size(); ++b) {
+		uint64_t expect = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			const fvc6::DirEntry& e = pf.dir[i];
+			if (e.basePos() < (double)(b + 1) && e.endPos() > (double)b) {
+				expect = pf.offsets[i];
+				break;
+			}
+		}
+		CHECK(pf.seekOffsets[b] == expect);
+	}
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
-		CHECK(base == std::floor(base));
-		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
+		const fvc6::DirEntry& e = pf.dir[i];
+		CHECK(e.spanUnits >= fvc6::kShardUnitsMin
+			&& e.spanUnits <= fvc6::kShardUnitsLongMax);
+		const double grid = e.basePos() * 8.0;
+		CHECK(grid == std::floor(grid));
 		std::vector<fvc6::Note> one;
 		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
-			pf.dir[i].compressedBytes, pf.dir[i], one));
+			e.compressedBytes, e, one));
 		CHECK(!one.empty());
-		CHECK(one.back().pos - one.front().pos <= 1.0 + 1e-12);
-		CHECK(std::floor(one.front().pos) == fvc6::doubleOf(pf.dir[i].firstPosBits));
+		CHECK(one.size() == e.noteCount);
+		CHECK(one.back().pos >= e.basePos() && one.back().pos < e.endPos());
+		CHECK(one.front().pos >= e.basePos() && one.front().pos < e.endPos());
 		for (const fvc6::Note& note : one)
-			CHECK(std::floor(note.pos) == fvc6::doubleOf(pf.dir[i].firstPosBits));
+			CHECK(note.pos >= e.basePos() && note.pos < e.endPos());
 	}
 
 	core_loadChart(path.c_str());
@@ -484,6 +500,8 @@ static void testShardNoteCountCapRemoved() {
 	std::vector<uint8_t> rec;
 	rec.push_back(0x0F);            // constMask 0x0F (all non-position fields)
 	rec.push_back(0x40);            // tick position mode, scale 0
+	fvc6::appendLE64(rec, fvc6::bitsOf(0.0)); // v10 shard base
+	rec.push_back((uint8_t)fvc6::kShardUnitsPerSecond); // 1 s span
 	fvc6::putVar(rec, n);
 	fvc6::putVar(rec, pos.size());
 	uint16_t crc = fvc6::crc16Update(0xFFFFu, rec.data(), rec.size());

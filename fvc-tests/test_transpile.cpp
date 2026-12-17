@@ -54,10 +54,28 @@ int main() {
 	CHECK(pf.hdr.ver == fvc6::kFileVersion);
 	CHECK(pf.hdr.shardCount > 0);
 	CHECK(!pf.seekOffsets.empty());
+	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 8u);
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const double base = fvc6::doubleOf(pf.dir[i].firstPosBits);
-		CHECK(base == std::floor(base));
-		CHECK(pf.seekOffsets[i] == (uint32_t)pf.offsets[i]);
+		const fvc6::DirEntry& e = pf.dir[i];
+		CHECK(e.spanUnits >= fvc6::kShardUnitsMin
+			&& e.spanUnits <= fvc6::kShardUnitsLongMax);
+		const double grid = e.basePos() * 8.0;
+		CHECK(grid == std::floor(grid));
+		std::vector<fvc6::Note> one;
+		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
+			e.compressedBytes, e, one));
+		CHECK(one.size() == e.noteCount);
+	}
+	for (size_t b = 0; b < pf.seekOffsets.size(); ++b) {
+		uint64_t expect = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			const fvc6::DirEntry& e = pf.dir[i];
+			if (e.basePos() < (double)(b + 1) && e.endPos() > (double)b) {
+				expect = pf.offsets[i];
+				break;
+			}
+		}
+		CHECK(pf.seekOffsets[b] == expect);
 	}
 
 	// Reload the generated .fvc directly.
@@ -120,7 +138,12 @@ int main() {
 		fvc6::ParsedFile cpf;
 		CHECK(fvc6::parseFile(customBytes.data(), customBytes.size(), cpf));
 		CHECK(!cpf.seekOffsets.empty());
-		CHECK(cpf.hdr.shardCount >= 2);
+		CHECK(cpf.hdr.noteCount == 8);
+		CHECK(cpf.hdr.shardCount >= 1 && cpf.hdr.shardCount <= 8);
+		for (uint32_t i = 0; i < cpf.hdr.shardCount; ++i) {
+			CHECK(cpf.dir[i].spanUnits >= fvc6::kShardUnitsMin
+				&& cpf.dir[i].spanUnits <= fvc6::kShardUnitsLongMax);
+		}
 	}
 	// An old FVC5 cache or stale FVC6 v7 cache beside its JSON must be
 	// retranspiled to the current FVC6 version.

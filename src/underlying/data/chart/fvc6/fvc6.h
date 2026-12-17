@@ -4366,7 +4366,7 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 	// Maximum notes in one shard before splitting finer. Dense charts cut
 	// entropy when a shard gets very large (200k notes over 2 s measured
 	// smaller at 0.5 s than at 2 s); ordinary charts stay far below this.
-	static constexpr uint64_t kMaxShardNotes = 50000;
+	static constexpr uint64_t kPlanMaxShardNotes = 50000;
 	std::vector<ShardSpan> spans;
 	size_t i = 0;
 	while (i < n) {
@@ -4397,7 +4397,7 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 				const uint8_t mid = (uint8_t)(lo + (hi - lo) / 2);
 				const double end = base + (double)mid * unit;
 				const uint64_t cnt = (uint64_t)(lowerBoundPos(notes, n, i, end) - i);
-				if (cnt <= kMaxShardNotes) { best = mid; lo = (uint8_t)(mid + 1); }
+				if (cnt <= kPlanMaxShardNotes) { best = mid; lo = (uint8_t)(mid + 1); }
 				else { if (mid == 0) break; hi = (uint8_t)(mid - 1); }
 			}
 			units = best;

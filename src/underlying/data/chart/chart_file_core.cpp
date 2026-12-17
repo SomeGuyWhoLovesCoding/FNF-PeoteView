@@ -3051,7 +3051,7 @@ private:
 				return false;
 			const uint64_t* gdur = fileParsed6.globalDurBits.empty()
 				? nullptr : fileParsed6.globalDurBits.data();
-			return streamShardIntoUnit(u, rec, fvc6::doubleOf(d.firstPosBits), gdur,
+			return streamShardIntoUnit(u, rec, d.basePos(), gdur,
 				fileParsed6.globalDurBits.size());
 		}
 		if (!u.fromFile && !u.image.empty() && u.image.size() >= 4
@@ -3075,7 +3075,7 @@ private:
 				const uint64_t* gdur = ipf.globalDurBits.empty()
 					? nullptr : ipf.globalDurBits.data();
 				return streamShardIntoUnit(u, rec,
-					fvc6::doubleOf(ipf.dirOwned[0].firstPosBits), gdur,
+					ipf.dirOwned[0].basePos(), gdur,
 					ipf.globalDurBits.size());
 			}
 			// Defensive fallback for a multi-shard owned image: stream
@@ -3993,7 +3993,7 @@ public:
 		for (size_t ui = 0; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			if (!u.fromFile || u.segIndex >= fileParsed6.hdr.shardCount) continue;
-			u.startKey = chart_keyOfPos(fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits));
+			u.startKey = chart_keyOfPos(fileParsed6.dir[u.segIndex].basePos());
 		}
 		prewarmLoadedFvc6();
 	}
@@ -4167,7 +4167,7 @@ public:
 			double p = 0.0;
 			if (u.open) p = u.note(0).pos;
 			else if (u.fromFile && haveFile6 && u.segIndex < fileParsed6.hdr.shardCount) {
-				p = fvc6::doubleOf(fileParsed6.dir[u.segIndex].firstPosBits);
+				p = fileParsed6.dir[u.segIndex].basePos();
 			}
 			else if (u.imageIsFvc5 && haveFile) {
 				// Cheap first-note read: no full segment decode (the path
@@ -4846,7 +4846,7 @@ public:   // v6: pure helper — public so tooling/tests can pack notes
 			loadedSegments.reserve(P.hdr.shardCount);
 			for (uint32_t i = 0; i < P.hdr.shardCount; ++i) {
 				ShardedNoteStore::Segment seg;
-				seg.startKey = chart_keyOfPos(fvc6::doubleOf(P.dir[i].firstPosBits));
+				seg.startKey = chart_keyOfPos(P.dir[i].basePos());
 				seg.noteCount = P.dir[i].noteCount;
 				seg.fromFile = true;
 				seg.segIndex = i;
