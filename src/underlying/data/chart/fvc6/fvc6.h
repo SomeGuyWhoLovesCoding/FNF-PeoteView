@@ -3935,11 +3935,14 @@ struct FusedShardDecoder {
 	// Fill up to `maxOut` notes into separate field arrays (compact leaf
 	// layout), crossing duration-run boundaries as needed. Used by the
 	// chart store to decode straight into leaves without a flat buffer.
-	size_t decodeRange(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+	template <bool Stream>
+	size_t decodeRangeImpl(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
 					 size_t maxOut) {
 		if (!ok || maxOut == 0 || at >= n) return 0;
 		const bool firstChunk = (at == 0);
 		size_t out = 0;
+		double firstP = 0.0, lastP = 0.0;
+		bool haveP = false;
 		while (out < maxOut && at < n) {
 			if (runLeft == 0) {
 				if (runsRead >= runCount) { ok = false; return out; }
@@ -3957,29 +3960,61 @@ struct FusedShardDecoder {
 			uint64_t take = (uint64_t)(maxOut - out);
 			if (take > runLeft) take = runLeft;
 			const double d = runDur;
+			const uint64_t dBits = bitsOf(d);
 			size_t k = 0;
 			if (at + take < n) {
 				for (; k + 1 < (size_t)take; k += 2) {
 					double p0 = 0.0, p1 = 0.0;
 					posOfTickPair(tick, tick + gap, p0, p1);
-					posOut[out + k] = p0;
-					posOut[out + k + 1] = p1;
-					durOut[out + k] = d;
-					durOut[out + k + 1] = d;
-					idxOut[out + k] = idxIds[at + k];
-					idxOut[out + k + 1] = idxIds[at + k + 1];
-					laneOut[out + k] = laneIds[at + k];
-					laneOut[out + k + 1] = laneIds[at + k + 1];
+					if (!haveP) { firstP = p0; haveP = true; }
+					lastP = p1;
+					const uint32_t i0 = idxIds[at + k];
+					const uint32_t i1 = idxIds[at + k + 1];
+					const uint8_t l0 = laneIds[at + k];
+					const uint8_t l1 = laneIds[at + k + 1];
+#if defined(FVC6_HAVE_SSE2)
+					if constexpr (Stream) {
+						_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k), (long long)bitsOf(p0));
+						_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k + 1), (long long)bitsOf(p1));
+						_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k), (long long)dBits);
+						_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k + 1), (long long)dBits);
+						_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k), (int)i0);
+						_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k + 1), (int)i1);
+					} else
+#endif
+					{
+						posOut[out + k] = p0;
+						posOut[out + k + 1] = p1;
+						durOut[out + k] = d;
+						durOut[out + k + 1] = d;
+						idxOut[out + k] = i0;
+						idxOut[out + k + 1] = i1;
+					}
+					laneOut[out + k] = l0;
+					laneOut[out + k + 1] = l1;
 					tick += gap;
 					tick += gap;
 				}
 			}
 			for (; k < (size_t)take; ++k) {
 				const double p = posOfTick(tick);
-				posOut[out + k] = p;
-				durOut[out + k] = d;
-				idxOut[out + k] = idxIds[at + k];
-				laneOut[out + k] = laneIds[at + k];
+				if (!haveP) { firstP = p; haveP = true; }
+				lastP = p;
+				const uint32_t iv = idxIds[at + k];
+				const uint8_t lv = laneIds[at + k];
+#if defined(FVC6_HAVE_SSE2)
+				if constexpr (Stream) {
+					_mm_stream_si64(reinterpret_cast<long long*>(posOut + out + k), (long long)bitsOf(p));
+					_mm_stream_si64(reinterpret_cast<long long*>(durOut + out + k), (long long)dBits);
+					_mm_stream_si32(reinterpret_cast<int*>(idxOut + out + k), (int)iv);
+				} else
+#endif
+				{
+					posOut[out + k] = p;
+					durOut[out + k] = d;
+					idxOut[out + k] = iv;
+				}
+				laneOut[out + k] = lv;
 				if (at + k + 1 < n) tick += gap;
 			}
 			out += (size_t)take;
@@ -3987,10 +4022,22 @@ struct FusedShardDecoder {
 			runLeft -= take;
 		}
 		if (out > 0) {
-			if (firstChunk) firstPos = posOut[0];
-			lastPos = posOut[out - 1];
+			if (firstChunk) firstPos = firstP;
+			lastPos = lastP;
 		}
 		return out;
+	}
+
+	size_t decodeRange(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		return decodeRangeImpl<false>(posOut, durOut, idxOut, laneOut, maxOut);
+	}
+
+	// Streaming-store variant for cold leaf materialization. The caller must
+	// issue _mm_sfence() before reading the arrays.
+	size_t decodeRangeStream(double* posOut, double* durOut, uint32_t* idxOut, uint8_t* laneOut,
+					 size_t maxOut) {
+		return decodeRangeImpl<true>(posOut, durOut, idxOut, laneOut, maxOut);
 	}
 
 	template <bool Stream>
@@ -4005,13 +4052,18 @@ struct FusedShardDecoder {
 				(long long)durBits);
 			_mm_stream_si64(reinterpret_cast<long long*>(&q.idx),
 				(long long)tail);
-			return;
+		} else {
+			q.pos = p;
+			q.dur = d;
+			q.idx = idxIds[pos];
+			q.kindLo = typeKind | laneIds[pos];
 		}
-#endif
+#else
 		q.pos = p;
 		q.dur = d;
 		q.idx = idxIds[pos];
 		q.kindLo = typeKind | laneIds[pos];
+#endif
 	}
 
 	// Fast path for a dense destination buffer: loops over duration runs
@@ -4066,59 +4118,6 @@ struct FusedShardDecoder {
 		if (n >= (4u * 1024u * 1024u / sizeof(Note))) return decodeAllImpl<true>(dst);
 #endif
 		return decodeAllImpl<false>(dst);
-	}
-
-	// Decode every note for validation, but append only notes whose floor(pos)
-	// equals secStart. The caller reserves output capacity, so no zero-fill or
-	// temporary shard buffer is needed.
-	bool decodeFilterSecond(double secStart, std::vector<Note>& out) {
-		if (!ok || at != 0) return false;
-		const bool allMatch = basePos >= secStart && endPos <= secStart + 1.0;
-		firstPos = posOfTick(tick);
-		auto emit = [&](double p, double d, uint64_t pos) {
-			if (allMatch || std::floor(p) == secStart) {
-				Note q;
-				q.pos = p;
-				q.dur = d;
-				q.idx = idxIds[pos];
-				q.kindLo = typeKind | laneIds[pos];
-				out.push_back(q);
-			}
-		};
-		for (uint64_t ri = 0; ri < runCount; ++ri) {
-			uint64_t len = 0;
-			if (!getVar(dp, dend, len) || len == 0
-					|| len > (uint64_t)(n - at) || dp >= dend) { ok = false; return false; }
-			const uint8_t id = *dp++;
-			if (id >= dc) { ok = false; return false; }
-			const double d = doubleOf(dictBits[id]);
-			if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
-			++runsRead;
-			const uint64_t runEnd = at + len;
-			while (at + 2 <= runEnd && at + 2 < n) {
-				double p0 = 0.0, p1 = 0.0;
-				posOfTickPair(tick, tick + gap, p0, p1);
-				emit(p0, d, at);
-				emit(p1, d, at + 1);
-				at += 2;
-				tick += gap;
-				tick += gap;
-			}
-			while (at < runEnd) {
-				const double p = posOfTick(tick);
-				emit(p, d, at);
-				++at;
-				if (at < n) tick += gap;
-			}
-		}
-		if (at != n || dp != dend) { ok = false; return false; }
-		lastPos = posOfTick(tick);
-		if (firstPos < basePos || lastPos < basePos || firstPos >= endPos || lastPos >= endPos) {
-			ok = false;
-			return false;
-		}
-		runLeft = 0;
-		return true;
 	}
 
 	bool finish() const {
@@ -4294,10 +4293,9 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 }
 
 // Decode a validated shard record straight into `out` and keep only notes
-// whose floor(pos) is secStart. Fused-profile shards append matching notes
-// directly after reserving capacity, so the output is never zero-filled and
-// non-matching notes are never written. Other shards decode into the appended
-// range and compact the sorted matching range in place.
+// whose floor(pos) is secStart. Positions are sorted, so the matching notes
+// are one contiguous range. The range moves to the end of the previous output
+// in place; no temporary shard vector or per-note copy is made.
 static inline bool decodeFileShardBodyFilterSecond(const ParsedFileShardRecord& r, double basePos,
 										 const uint64_t* globalDur, size_t globalDurCount,
 										 double secStart, std::vector<Note>& out,
@@ -4306,36 +4304,6 @@ static inline bool decodeFileShardBodyFilterSecond(const ParsedFileShardRecord& 
 	const size_t n = (size_t)r.noteCount;
 	if (out.size() > SIZE_MAX - n) return false;
 	const size_t oldSize = out.size();
-	const FileShardMeta& m = r.meta;
-	if (n >= 2 && m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && m.constMask == 0x02u
-			&& std::isfinite(basePos)) {
-		const double endPos = (m.endPos > basePos) ? m.endPos
-			: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
-				* kShardUnitSeconds;
-		if (std::isfinite(endPos) && endPos > basePos) {
-			FusedShardDecoder fused;
-			const int fs = initFusedFileShard(r, basePos, fused, scratch);
-			if (fs < 0) return false;
-			if (fs > 0) {
-				try {
-					out.reserve(oldSize + n);
-				} catch (...) {
-					return false;
-				}
-				bool ok = false;
-				try {
-					ok = fused.decodeFilterSecond(secStart, out);
-				} catch (...) {
-					ok = false;
-				}
-				if (!ok) {
-					out.resize(oldSize);
-					return false;
-				}
-				return true;
-			}
-		}
-	}
 	try {
 		out.resize(oldSize + n);
 	} catch (...) {

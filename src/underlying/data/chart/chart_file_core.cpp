@@ -1,5 +1,7 @@
 #include <fstream>
 #include <cmath>
+#include <new>
+#include <utility>
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -2112,6 +2114,34 @@ static bool chart_decode_shard_image(const uint8_t* data, size_t size, std::vect
 template <typename UnitT>
 static bool fvc5_decodeSegLeaf(const Fvc5Parsed& P, size_t si, UnitT& u);
 
+// Allocator for leaf field arrays. resize() default-inserts elements without
+// zeroing them: every leaf array is fully written by the decoder (or by a
+// push/assign path) before any reader can see it. This removes a full
+// zero-fill pass over the leaf arrays on cold shard decode.
+template <class T>
+struct ChartNoInitAlloc {
+	using value_type = T;
+	using propagate_on_container_move_assignment = std::true_type;
+	using is_always_equal = std::true_type;
+	template <class U> struct rebind { using other = ChartNoInitAlloc<U>; };
+	ChartNoInitAlloc() noexcept = default;
+	template <class U> ChartNoInitAlloc(const ChartNoInitAlloc<U>&) noexcept {}
+	T* allocate(size_t n) {
+		if (n > (size_t)-1 / sizeof(T)) throw std::bad_alloc();
+		return static_cast<T*>(::operator new(n * sizeof(T)));
+	}
+	void deallocate(T* p, size_t) noexcept { ::operator delete(p); }
+	template <class U, class... Args>
+	void construct(U* p, Args&&... args) {
+		if constexpr (sizeof...(Args) == 0) ::new((void*)p) U;
+		else ::new((void*)p) U(std::forward<Args>(args)...);
+	}
+	template <class U> void destroy(U* p) noexcept { p->~U(); }
+	template <class U> bool operator==(const ChartNoInitAlloc<U>&) const noexcept { return true; }
+	template <class U> bool operator!=(const ChartNoInitAlloc<U>&) const noexcept { return false; }
+};
+template <class T> using ChartRawVec = std::vector<T, ChartNoInitAlloc<T>>;
+
 class ShardedNoteStore {
 public:
 	// Constant FVC6 shard width: 1 second, aligned to floor(pos).
@@ -2257,12 +2287,25 @@ private:
 		// old value is filled into that leaf array for every note. Only
 		// that field grows; the others stay compact.
 		struct Leaf {
-			std::vector<double> pos;      // 8 B, always present
-			std::vector<double> dur;      // 8 B, only when !durConst()
-			std::vector<uint32_t> idx;    // 4 B, only when !idxConst()
-			std::vector<uint32_t> type;   // 4 B, only when !typeConst()
-			std::vector<uint8_t> lane;    // 1 B, only when !laneConst()
+			ChartRawVec<double> pos;      // 8 B, always present
+			ChartRawVec<double> dur;      // 8 B, only when !durConst()
+			ChartRawVec<uint32_t> idx;    // 4 B, only when !idxConst()
+			ChartRawVec<uint32_t> type;   // 4 B, only when !typeConst()
+			ChartRawVec<uint8_t> lane;    // 1 B, only when !laneConst()
+			size_t lazyCount = 0;         // >0: fused leaf not materialized yet
+			double lazyFirstPos = 0.0;
 		};
+		struct LazyRun { uint64_t start; uint64_t len; double dur; };
+		bool lazyFused = false;
+		size_t lazyN = 0;
+		int64_t lazyTick0 = 0;
+		int64_t lazyGap = 0;
+		uint32_t lazyTypeKind = 0;
+		double lazyBasePos = 0.0;
+		double lazyEndPos = 0.0;
+		std::vector<uint8_t> lazyIdx;
+		std::vector<uint8_t> lazyLane;
+		std::vector<LazyRun> lazyRuns;
 		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;   // prefix[i] = notes in leaves[0..i)
 		mutable bool prefixDirty = true;
@@ -2284,8 +2327,8 @@ private:
 		bool laneConst() const { return (constMask & 4u) != 0; }
 		bool durConst() const { return (constMask & 8u) != 0; }
 
-		size_t leafCount(const Leaf& lf) const { return lf.pos.size(); }
-		double leafPos(const Leaf& lf, size_t i) const { return lf.pos[i]; }
+		size_t leafCount(const Leaf& lf) const { return lf.lazyCount ? lf.lazyCount : lf.pos.size(); }
+		double leafPos(const Leaf& lf, size_t i) const { return (i == 0 && lf.lazyCount) ? lf.lazyFirstPos : lf.pos[i]; }
 		ChartNote leafNote(const Leaf& lf, size_t i) const {
 			ChartNote n;
 			n.pos = lf.pos[i];
@@ -2382,11 +2425,11 @@ private:
 			if (!laneConst()) lf.lane.erase(lf.lane.begin() + o);
 		}
 		void leafClear(Leaf& lf) {
-			std::vector<double>().swap(lf.pos);
-			std::vector<double>().swap(lf.dur);
-			std::vector<uint32_t>().swap(lf.idx);
-			std::vector<uint32_t>().swap(lf.type);
-			std::vector<uint8_t>().swap(lf.lane);
+			ChartRawVec<double>().swap(lf.pos);
+			ChartRawVec<double>().swap(lf.dur);
+			ChartRawVec<uint32_t>().swap(lf.idx);
+			ChartRawVec<uint32_t>().swap(lf.type);
+			ChartRawVec<uint8_t>().swap(lf.lane);
 		}
 
 		// Detect the shard's constant fields from an ascending run.
@@ -2492,12 +2535,47 @@ private:
 			offOut = r - prefix[lo];
 		}
 
+		// First in-unit rank whose position is >= / > target. Routes to one
+		// leaf once instead of rebuilding a ChartNote for every binary-search
+		// probe.
+		size_t lowerBoundInUnit(double target) {
+			if (liveCount == 0 || leaves.empty()) return 0;
+			if (prefixDirty) hlqtRebuildPrefix();
+			const size_t li = hlqtSlotFor(target);
+			if (li == SIZE_MAX) return 0;
+			if (leaves[li].lazyCount && !ensureLeaf(li)) return 0;
+			const Leaf& lf = leaves[li];
+			size_t lo = 0, hi = lf.pos.size();
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				if (lf.pos[mid] < target) lo = mid + 1;
+				else hi = mid;
+			}
+			return prefix[li] + lo;
+		}
+		size_t upperBoundInUnit(double target) {
+			if (liveCount == 0 || leaves.empty()) return 0;
+			if (prefixDirty) hlqtRebuildPrefix();
+			const size_t li = hlqtSlotFor(target);
+			if (li == SIZE_MAX) return 0;
+			if (leaves[li].lazyCount && !ensureLeaf(li)) return 0;
+			const Leaf& lf = leaves[li];
+			size_t lo = 0, hi = lf.pos.size();
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				if (lf.pos[mid] <= target) lo = mid + 1;
+				else hi = mid;
+			}
+			return prefix[li] + lo;
+		}
+
 		// note()/setNote() keep the store-facing surface. note() returns by
 		// VALUE now: a compact leaf has no ChartNote to hand back by ref.
-		ChartNote note(size_t r) const {
+		ChartNote note(size_t r) {
 			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
 			size_t li, off;
 			hlqtLocate(r, li, off);
+			if (leaves[li].lazyCount && !ensureLeaf(li)) return ChartNote{ 0, 0, 0, 0 };
 			return leafNote(leaves[li], off);
 		}
 		void setNote(size_t r, const ChartNote& cn) {
@@ -2690,18 +2768,97 @@ private:
 			for (size_t li = 0; li < leaves.size(); ++li) {
 				Leaf& lf = leaves[li];
 				const size_t take = lf.pos.size();
-				const size_t got = dec.decodeRange(lf.pos.data(), lf.dur.data(),
+				const size_t got = dec.decodeRangeStream(lf.pos.data(), lf.dur.data(),
 					lf.idx.data(), lf.lane.data(), take);
 				if (got != take) return false;
 			}
+#if defined(FVC6_HAVE_SSE2)
+			_mm_sfence();
+#endif
 			return dec.finish();
 		}
 
+		// Materialize one lazy fused leaf from the compact id arrays and run
+		// index. The leaf arrays are allocated uninitialized and fully written.
+		bool ensureLeaf(size_t li) {
+			if (li >= leaves.size()) return false;
+			Leaf& lf = leaves[li];
+			if (lf.lazyCount == 0) return true;
+			if (!lazyFused) return false;
+			const size_t take = lf.lazyCount;
+			const size_t start = li * HLQT_LEAF_CAP;
+			if (start + take > lazyN) return false;
+			try {
+				lf.pos.resize(take);
+				lf.dur.resize(take);
+				lf.idx.resize(take);
+				lf.lane.resize(take);
+			} catch (...) {
+				return false;
+			}
+			int64_t tick = lazyTick0 + (int64_t)((uint64_t)start * (uint64_t)lazyGap);
+			size_t k = 0;
+			if (start + take < lazyN) {
+				for (; k + 1 < take; k += 2) {
+					double p0 = 0.0, p1 = 0.0;
+					fvc6::posOfTickPair(tick, tick + lazyGap, p0, p1);
+					lf.pos[k] = p0;
+					lf.pos[k + 1] = p1;
+					tick += lazyGap;
+					tick += lazyGap;
+				}
+			}
+			for (; k < take; ++k) {
+				lf.pos[k] = fvc6::posOfTick(tick);
+				if (start + k + 1 < lazyN) tick += lazyGap;
+			}
+			size_t lo = 0, hi = lazyRuns.size();
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const LazyRun& r = lazyRuns[mid];
+				if (r.start + r.len <= start) lo = mid + 1;
+				else hi = mid;
+			}
+			size_t done = 0;
+			for (size_t ri = lo; ri < lazyRuns.size() && done < take; ++ri) {
+				const LazyRun& r = lazyRuns[ri];
+				const uint64_t rEnd = r.start + r.len;
+				if (r.start >= start + take) break;
+				if (rEnd <= start) continue;
+				const size_t a = (size_t)((r.start > start ? r.start : start) - start);
+				const size_t b = (size_t)((rEnd < start + take ? rEnd : start + take) - start);
+				if (b > a) {
+					std::fill(lf.dur.begin() + (ptrdiff_t)a, lf.dur.begin() + (ptrdiff_t)b, r.dur);
+					done = b;
+				}
+			}
+			if (done < take) return false;
+			const uint8_t* srcIdx = lazyIdx.data() + start;
+			for (size_t i = 0; i < take; ++i) lf.idx[i] = srcIdx[i];
+			std::memcpy(lf.lane.data(), lazyLane.data() + start, take);
+			lf.lazyCount = 0;
+			lf.lazyFirstPos = 0.0;
+			return true;
+		}
+
+		bool materializeAllLeaves() {
+			for (size_t li = 0; li < leaves.size(); ++li) {
+				if (leaves[li].lazyCount && !ensureLeaf(li)) return false;
+			}
+			lazyFused = false;
+			std::vector<uint8_t>().swap(lazyIdx);
+			std::vector<uint8_t>().swap(lazyLane);
+			std::vector<LazyRun>().swap(lazyRuns);
+			return true;
+		}
+
 		// Contiguous ascending export (encode / save / close).
-		void quadExport(std::vector<ChartNote>& out) const {
+		void quadExport(std::vector<ChartNote>& out) {
 			out.clear();
 			out.reserve(liveCount);
-			for (const Leaf& lf : leaves) {
+			for (size_t li = 0; li < leaves.size(); ++li) {
+				if (leaves[li].lazyCount && !ensureLeaf(li)) continue;
+				const Leaf& lf = leaves[li];
 				const size_t n = leafCount(lf);
 				for (size_t i = 0; i < n; ++i) out.push_back(leafNote(lf, i));
 			}
@@ -2837,7 +2994,7 @@ private:
 		// touched, and constant fields are read once from the header.
 		void collectLaneIndex(int32_t strumlineCount, int32_t lane, int32_t index,
 				size_t loRank, size_t hiRank, int64_t baseId,
-				std::vector<int64_t>& out) const {
+				std::vector<int64_t>& out) {
 			if (loRank > hiRank || leaves.empty()) return;
 			if (prefixDirty) hlqtRebuildPrefix();
 			for (size_t li = 0; li < leaves.size(); ++li) {
@@ -2845,6 +3002,7 @@ private:
 				const size_t end = prefix[li + 1];
 				if (end <= loRank) continue;
 				if (start > hiRank) break;
+				if (leaves[li].lazyCount && !ensureLeaf(li)) continue;
 				const size_t a = loRank > start ? loRank - start : 0;
 				const size_t b = hiRank < end - 1 ? hiRank - start + 1 : end - start;
 				const Leaf& lf = leaves[li];
@@ -2864,6 +3022,16 @@ private:
 			for (Leaf& lf : leaves) leafClear(lf);
 			std::vector<Leaf>().swap(leaves);
 			std::vector<size_t>().swap(prefix);
+			lazyFused = false;
+			lazyN = 0;
+			lazyTick0 = 0;
+			lazyGap = 0;
+			lazyTypeKind = 0;
+			lazyBasePos = 0.0;
+			lazyEndPos = 0.0;
+			std::vector<uint8_t>().swap(lazyIdx);
+			std::vector<uint8_t>().swap(lazyLane);
+			std::vector<LazyRun>().swap(lazyRuns);
 			liveCount = 0;
 			prefixDirty = true;
 			hlqtInit();
@@ -3007,6 +3175,70 @@ private:
 		}
 	};
 
+	// Large fused shards keep only the compact id arrays and a run index;
+	// leaves are materialized on demand. This makes the first editor query
+	// on a huge shard decode one leaf instead of the whole shard.
+	bool initLazyFused(Unit& u, fvc6::FusedShardDecoder& dec) {
+		if (!dec.ok || dec.n < 2) return false;
+		const size_t n = dec.n;
+		try {
+			u.lazyIdx.assign(dec.idxIds, dec.idxIds + n);
+			u.lazyLane.assign(dec.laneIds, dec.laneIds + n);
+			u.lazyRuns.clear();
+			u.lazyRuns.reserve((size_t)dec.runCount);
+			const uint8_t* p = dec.dp;
+			const uint8_t* end = dec.dend;
+			uint64_t at = 0;
+			for (uint64_t ri = 0; ri < dec.runCount; ++ri) {
+				uint64_t len = 0;
+				if (!fvc6::getVar(p, end, len) || len == 0
+						|| len > (uint64_t)(n - at) || p >= end) return false;
+				const uint8_t id = *p++;
+				if (id >= dec.dc) return false;
+				const double d = fvc6::doubleOf(dec.dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				u.lazyRuns.push_back(Unit::LazyRun{ at, len, d });
+				at += len;
+			}
+			if (at != n || p != end) return false;
+			const double firstPos = fvc6::posOfTick(dec.tick);
+			const uint64_t lastTickOff = (uint64_t)(n - 1) * (uint64_t)dec.gap;
+			const double lastPos = fvc6::posOfTick(dec.tick + (int64_t)lastTickOff);
+			if (firstPos < dec.basePos || lastPos < dec.basePos
+					|| firstPos >= dec.endPos || lastPos >= dec.endPos) return false;
+			u.hlqtInit();
+			u.constMask = 0x02u;
+			u.constIdx = 0;
+			u.constType = dec.typeKind >> 8;
+			u.constLane = 0;
+			u.constDur = 0.0;
+			u.liveCount = n;
+			const size_t cap = Unit::HLQT_LEAF_CAP;
+			u.leaves.reserve((n + cap - 1) / cap);
+			int64_t tick = dec.tick;
+			for (size_t beg = 0; beg < n; ) {
+				const size_t take = std::min<size_t>(cap, n - beg);
+				Unit::Leaf lf;
+				lf.lazyCount = take;
+				lf.lazyFirstPos = fvc6::posOfTick(tick);
+				u.leaves.push_back(std::move(lf));
+				beg += take;
+				if (beg < n) tick += (int64_t)((uint64_t)take * (uint64_t)dec.gap);
+			}
+			u.hlqtRebuildPrefix();
+			u.lazyFused = true;
+			u.lazyN = n;
+			u.lazyTick0 = dec.tick;
+			u.lazyGap = dec.gap;
+			u.lazyTypeKind = dec.typeKind;
+			u.lazyBasePos = dec.basePos;
+			u.lazyEndPos = dec.endPos;
+			return true;
+		} catch (...) {
+			return false;
+		}
+	}
+
 	// Shared direct-to-leaf shard decode for loaded FVC6 file shards and
 	// non-fused owned FVC6 shard images. Fused shards use the dense pull path;
 	// every other shard decodes field arrays straight into Unit::prepareLeaves.
@@ -3016,6 +3248,10 @@ private:
 		const int fs = fvc6::initFusedFileShard(rec, basePos, fused, &decodeScratch);
 		if (fs < 0) { u.freeBlock(); return false; }
 		if (fs > 0) {
+			if (u.noteCount >= 32768u) {
+				if (!initLazyFused(u, fused)) { u.freeBlock(); return false; }
+				return true;
+			}
 			if (!u.quadLoadFused(fused)) { u.freeBlock(); return false; }
 			return true;
 		}
@@ -3257,6 +3493,10 @@ private:
 		if (u.warm) {
 			// A warm unit already holds the compact leaves. Do NOT call
 			// hlqtInit() here: that would clear the tree we are adopting.
+			if (u.lazyFused && !u.materializeAllLeaves()) {
+				u.freeBlock();
+				u.noteCount = 0;
+			}
 			u.open = true;
 			u.dirty = false;
 			u.warm = false;
@@ -3495,18 +3735,19 @@ public:
 		for (; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
 			// Every note in this unit sits at or after its start key:
 			// a target below that is answered by the unit's first note
 			// without decoding anything.
 			if (targetKey < u.startKey) return base;
-			int64_t lo = base, hi = end;
-			while (lo < hi) {
-				const int64_t mid = lo + (hi - lo) / 2;
-				if (getNote_pos(mid) < target) lo = mid + 1;
-				else hi = mid;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) {
+					// Match getNote_pos()'s 0.0 fallback on a corrupt unit.
+					if (0.0 < target) continue;
+					return base;
+				}
 			}
-			if (lo < end) return lo;
+			const size_t slot = u.lowerBoundInUnit(target);
+			if (slot < u.size()) return base + (int64_t)slot;
 			// The whole unit is below the target (a gap between shards):
 			// the next unit continues the search.
 		}
@@ -3523,19 +3764,205 @@ public:
 		for (; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
 			// If the target sits below this unit's start key, every note
 			// here is above it — the first id is the answer.
 			if (targetKey < u.startKey) return base;
-			int64_t lo = base, hi = end;
-			while (lo < hi) {
-				const int64_t mid = lo + (hi - lo) / 2;
-				if (getNote_pos(mid) <= target) lo = mid + 1;
-				else hi = mid;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) {
+					if (0.0 <= target) continue;
+					return base;
+				}
 			}
-			if (lo < end) return lo;
+			const size_t slot = u.upperBoundInUnit(target);
+			if (slot < u.size()) return base + (int64_t)slot;
 		}
 		return len;
+	}
+
+	static inline uint32_t storeEffectiveLane(uint32_t lane, int32_t strumlineCount) {
+		if (strumlineCount <= 0) return lane;
+		if (strumlineCount <= 1) return 0;
+		if ((int32_t)lane >= strumlineCount) lane = (uint32_t)(strumlineCount - 1);
+		return lane;
+	}
+
+	// Direct leaf scans for the editor slot queries. These read the compact
+	// position/index/lane arrays once per note instead of routing every note
+	// through getNote_pos()/getNote_kind() and rebuilding a ChartNote.
+	int64_t findNoteAt(uint32_t index, uint32_t lane, double position, int32_t strumlineCount) {
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return -1;
+		int64_t id = lowerBoundPos(position);
+		if (id >= len) return -1;
+		size_t ui = unitById(id);
+		for (; ui < units.size() && id < len; ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (id < base) id = base;
+			if (id >= end) continue;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) {
+					for (int64_t i = id; i < len; ++i) {
+						const double p = getNote_pos(i);
+						if (p != position) break;
+						const uint64_t k = getNote_kind(i);
+						if ((uint32_t)(k >> 32) != index) continue;
+						if (storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
+						return i;
+					}
+					return -1;
+				}
+			}
+			size_t li = 0, off = 0;
+			u.hlqtLocate((size_t)(id - base), li, off);
+			const bool idxC = u.idxConst();
+			const uint32_t cIdx = u.constIdx;
+			const bool laneC = u.laneConst();
+			const uint32_t cLane = u.constLane;
+			for (; li < u.leaves.size(); ++li) {
+				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return -1;
+				const Unit::Leaf& lf = u.leaves[li];
+				const size_t cnt = lf.pos.size();
+				const double* pos = lf.pos.data();
+				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
+				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
+				for (; off < cnt; ++off, ++id) {
+					const double p = pos[off];
+					if (p != position) return -1;
+					const uint32_t storedIdx = idxC ? cIdx : idx[off];
+					if (storedIdx != index) continue;
+					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
+					if (storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
+					return id;
+				}
+				off = 0;
+			}
+		}
+		return -1;
+	}
+
+	int64_t findNoteNear(int32_t index, int32_t lane, double position, double tolerance,
+			int32_t strumlineCount) {
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return -1;
+		const double loPos = position - tolerance;
+		const double hiPos = position + tolerance;
+		int64_t id = lowerBoundPos(loPos);
+		if (id >= len) return -1;
+		int64_t best = -1;
+		double bestDist = 0.0;
+		size_t ui = unitById(id);
+		for (; ui < units.size() && id < len; ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (id < base) id = base;
+			if (id >= end) continue;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) {
+					for (int64_t i = id; i < len; ++i) {
+						const double p = getNote_pos(i);
+						if (p > hiPos) break;
+						const uint64_t k = getNote_kind(i);
+						if ((int32_t)(k >> 32) != index) continue;
+						if ((int32_t)storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
+						const double d = p > position ? p - position : position - p;
+						if (d == 0.0) return i;
+						if (best < 0 || d < bestDist) { best = i; bestDist = d; }
+					}
+					return best;
+				}
+			}
+			size_t li = 0, off = 0;
+			u.hlqtLocate((size_t)(id - base), li, off);
+			const bool idxC = u.idxConst();
+			const uint32_t cIdx = u.constIdx;
+			const bool laneC = u.laneConst();
+			const uint32_t cLane = u.constLane;
+			bool stop = false;
+			for (; li < u.leaves.size() && !stop; ++li) {
+				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return best;
+				const Unit::Leaf& lf = u.leaves[li];
+				const size_t cnt = lf.pos.size();
+				const double* pos = lf.pos.data();
+				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
+				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
+				for (; off < cnt; ++off, ++id) {
+					const double p = pos[off];
+					if (p > hiPos) { stop = true; break; }
+					const uint32_t storedIdx = idxC ? cIdx : idx[off];
+					if (storedIdx != (uint32_t)index) continue;
+					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
+					if ((int32_t)storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
+					const double d = p > position ? p - position : position - p;
+					if (d == 0.0) return id;
+					if (best < 0 || d < bestDist) { best = id; bestDist = d; }
+				}
+				off = 0;
+			}
+			if (stop) break;
+		}
+		return best;
+	}
+
+	int64_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance,
+			int32_t strumlineCount, std::vector<int64_t>& out) {
+		out.clear();
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return 0;
+		const double loPos = position - tolerance;
+		const double hiPos = position + tolerance;
+		int64_t id = lowerBoundPos(loPos);
+		if (id >= len) return 0;
+		size_t ui = unitById(id);
+		for (; ui < units.size() && id < len; ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (id < base) id = base;
+			if (id >= end) continue;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) {
+					for (int64_t i = id; i < len; ++i) {
+						const double p = getNote_pos(i);
+						if (p > hiPos) break;
+						const uint64_t k = getNote_kind(i);
+						if ((int32_t)(k >> 32) != index) continue;
+						if ((int32_t)storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
+						out.push_back(i);
+					}
+					return (int64_t)out.size();
+				}
+			}
+			size_t li = 0, off = 0;
+			u.hlqtLocate((size_t)(id - base), li, off);
+			const bool idxC = u.idxConst();
+			const uint32_t cIdx = u.constIdx;
+			const bool laneC = u.laneConst();
+			const uint32_t cLane = u.constLane;
+			bool stop = false;
+			for (; li < u.leaves.size() && !stop; ++li) {
+				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return (int64_t)out.size();
+				const Unit::Leaf& lf = u.leaves[li];
+				const size_t cnt = lf.pos.size();
+				const double* pos = lf.pos.data();
+				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
+				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
+				for (; off < cnt; ++off, ++id) {
+					const double p = pos[off];
+					if (p > hiPos) { stop = true; break; }
+					const uint32_t storedIdx = idxC ? cIdx : idx[off];
+					if (storedIdx != (uint32_t)index) continue;
+					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
+					if ((int32_t)storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
+					out.push_back(id);
+				}
+				off = 0;
+			}
+			if (stop) break;
+		}
+		return (int64_t)out.size();
 	}
 
 	// Zeroes the judgement bits of every shard that has them in place
@@ -4071,9 +4498,9 @@ public:
 		return fvc6::encodeFile(all.data(), all.size(), out, chart_threads());
 	}
 
-	bool isSorted() const {
+	bool isSorted() {
 		uint64_t prev = 0;
-		for (const Unit& u : units) {
+		for (Unit& u : units) {
 			if (!u.open) continue;
 			const size_t n = u.live();
 			for (size_t i = 0; i < n; ++i) {
@@ -5211,19 +5638,7 @@ public:
 	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
 	    int64_t len, int32_t strumlineCount = 0) {
 		if (len <= 0) return -1;
-		// Segment-directed lower bound (see lowerBoundPos): the old global
-		// binary search decoded ~log2(n) cold segments per call.
-		int64_t lo = store.lowerBoundPos(position);
-		if (lo > len) lo = len;
-		for (int64_t i = lo; i < len; ++i) {
-			const double p = store.getNote_pos(i);
-			if (p != position) break;
-			const uint64_t k = store.getNote_kind(i);
-			if ((uint32_t)(k >> 32) != index) continue;
-			if (effectiveLane(k, strumlineCount) != lane) continue;
-			return i;
-		}
-		return -1;
+		return store.findNoteAt(index, lane, position, strumlineCount);
 	}
 
 	// Reads entry `at` of the persistent range block filled by the last
@@ -5876,26 +6291,7 @@ public:
 	// Nearest note of (index, lane) inside [position - tolerance, position + tolerance].
 	int64_t findNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
-		const int64_t len = (int64_t)store.size();
-		if (len <= 0) return -1;
-		const double loPos = position - tolerance;
-		const double hiPos = position + tolerance;
-		// Segment-directed lower bound: one segment decode at most, not
-		// one per binary-search probe (the hover stall on dense charts).
-		const int64_t lo = store.lowerBoundPos(loPos);
-		int64_t best = -1;
-		double bestDist = 0.0;
-		for (int64_t i = lo; i < len; ++i) {
-			const double p = store.getNote_pos(i);
-			if (p > hiPos) break;
-			const uint64_t k = store.getNote_kind(i);
-			if ((int32_t)(k >> 32) != index) continue;
-			if ((int32_t)effectiveLane(k, strumlineCount) != lane) continue;
-			const double d = p > position ? p - position : position - p;
-			if (d == 0.0) return i;
-			if (best < 0 || d < bestDist) { best = i; bestDist = d; }
-		}
-		return best;
+		return store.findNoteNear(index, lane, position, tolerance, strumlineCount);
 	}
 
 	// Every note of (index, lane) inside the tolerance window, ascending —
@@ -5903,21 +6299,8 @@ public:
 	int64_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 		rangeBlockLength = 0;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
-		const int64_t len = (int64_t)store.size();
-		if (len <= 0) return 0;
-		const double loPos = position - tolerance;
-		const double hiPos = position + tolerance;
-		const int64_t lo = store.lowerBoundPos(loPos);
-		for (int64_t i = lo; i < len; ++i) {
-			const double p = store.getNote_pos(i);
-			if (p > hiPos) break;
-			const uint64_t k = store.getNote_kind(i);
-			if ((int32_t)(k >> 32) != index) continue;
-			if ((int32_t)effectiveLane(k, strumlineCount) != lane) continue;
-			if ((size_t)rangeBlockLength >= rangeBlock.size())
-				rangeBlock.resize(rangeBlock.size() > 0 ? rangeBlock.size() * 2 : 16);
-			rangeBlock[(size_t)rangeBlockLength++] = i;
-		}
+		rangeBlockLength = store.findNotesNear(index, lane, position, tolerance,
+			strumlineCount, rangeBlock);
 		return rangeBlockLength;
 	}
 
