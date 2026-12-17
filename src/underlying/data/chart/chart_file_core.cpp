@@ -2980,9 +2980,8 @@ private:
 		Unit& u = units[ui];
 		if (u.fromFile && haveFile6) {
 			if (u.segIndex >= fileParsed6.hdr.shardCount) return false;
-			const fvc6::DirEntry& d = fileParsed6.dir[u.segIndex];
-			return fvc6::decodeFileShard(fileBytes.data() + fileParsed6.offsets[u.segIndex],
-				d.compressedBytes, d, notes)
+			return fvc6::decodeFileShardTrusted(fileParsed6, fileBytes.data(), fileBytes.size(),
+				u.segIndex, notes)
 				&& notes.size() == u.noteCount;
 		}
 		if (u.image.empty()) return false;

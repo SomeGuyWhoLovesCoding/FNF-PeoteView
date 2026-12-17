@@ -168,12 +168,21 @@ static inline uint32_t fnv1a32(const uint8_t* p, size_t n) {
 }
 
 // CRC-16/CCITT-FALSE: detects every single-byte corruption burst (<=16 bits).
-static inline uint16_t crc16Update(uint16_t crc, const uint8_t* p, size_t n) {
-	for (size_t i = 0; i < n; ++i) {
-		crc ^= (uint16_t)p[i] << 8;
-		for (int b = 0; b < 8; ++b)
-			crc = (crc & 0x8000u) ? (uint16_t)((crc << 1) ^ 0x1021u) : (uint16_t)(crc << 1);
+struct Crc16Table {
+	uint16_t entries[256];
+	constexpr Crc16Table() : entries{} {
+		for (uint32_t i = 0; i < 256; ++i) {
+			uint16_t c = (uint16_t)(i << 8);
+			for (int b = 0; b < 8; ++b)
+				c = (c & 0x8000u) ? (uint16_t)((c << 1) ^ 0x1021u) : (uint16_t)(c << 1);
+			entries[i] = c;
+		}
 	}
+};
+static constexpr Crc16Table kCrc16Table{};
+static inline uint16_t crc16Update(uint16_t crc, const uint8_t* p, size_t n) {
+	for (size_t i = 0; i < n; ++i)
+		crc = (uint16_t)((crc << 8) ^ kCrc16Table.entries[((crc >> 8) ^ p[i]) & 0xFFu]);
 	return crc;
 }
 static inline uint16_t crc16ccitt(const uint8_t* p, size_t n) {
@@ -4182,6 +4191,51 @@ static inline bool decodeFileShardBody(const ParsedFileShardRecord& r, double ba
 	return true;
 }
 
+// Decode a validated shard record straight into `out` and keep only notes
+// whose floor(pos) is secStart. Positions are sorted, so the matching notes
+// are one contiguous range. The range moves to the end of the previous output
+// in place; no temporary shard vector or per-note copy is made.
+static inline bool decodeFileShardBodyFilterSecond(const ParsedFileShardRecord& r, double basePos,
+										 const uint64_t* globalDur, size_t globalDurCount,
+										 double secStart, std::vector<Note>& out) {
+	if (r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	const size_t n = (size_t)r.noteCount;
+	if (out.size() > SIZE_MAX - n) return false;
+	const size_t oldSize = out.size();
+	try {
+		out.resize(oldSize + n);
+	} catch (...) {
+		return false;
+	}
+	if (!decodeFileShardBodyTo(r, basePos, globalDur, globalDurCount, out.data() + oldSize)) {
+		out.resize(oldSize);
+		return false;
+	}
+	const Note* notes = out.data() + oldSize;
+	size_t lo = 0, hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (std::floor(notes[mid].pos) < secStart) lo = mid + 1;
+		else hi = mid;
+	}
+	const size_t first = lo;
+	hi = n;
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (std::floor(notes[mid].pos) <= secStart) lo = mid + 1;
+		else hi = mid;
+	}
+	const size_t last = lo;
+	const size_t count = last - first;
+	if (count == 0) {
+		out.resize(oldSize);
+		return true;
+	}
+	if (first != 0) std::memmove(out.data() + oldSize, notes + first, count * sizeof(Note));
+	out.resize(oldSize + count);
+	return true;
+}
+
 static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
 								   std::vector<Note>& out) {
 	out.clear();
@@ -4300,20 +4354,22 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 	if (!secondOfPos(pos, sec)) return false;
 	FileHeader fh;
 	std::memcpy(&fh, data, sizeof(fh));
-	if (fh.ver == kLegacyFileVersion) {
-		std::vector<Note> shardNotes;
-		if (!decodeFileShardAt(data, size, off, (double)sec, shardNotes)) return false;
-		for (const Note& q : shardNotes) {
-			if (std::floor(q.pos) == (double)sec) out.push_back(q);
-		}
-		return true;
-	}
-	if (fh.ver != kFileVersion) return false;
+	if (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion) return false;
 	std::vector<uint64_t> gdur;
 	uint64_t gbytes = 0;
 	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return false;
 	const uint64_t* gp = gdur.empty() ? nullptr : gdur.data();
 	const double secStart = (double)sec;
+	if (fh.ver == kLegacyFileVersion) {
+		if (off >= (uint64_t)size) return false;
+		ParsedFileShardRecord rec;
+		if (!parseFileShardRecordV9(data + (size_t)off, size - (size_t)off, rec)) return false;
+		rec.meta.basePos = secStart;
+		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
+		rec.meta.endPos = secStart + (double)rec.meta.spanUnits * kShardUnitSeconds;
+		if (doubleOf(bitsOf(secStart)) != secStart) return false;
+		return decodeFileShardBodyFilterSecond(rec, secStart, gp, gdur.size(), secStart, out);
+	}
 	const double secEnd = secStart + 1.0;
 	uint64_t at = off;
 	while (at < (uint64_t)size) {
@@ -4321,11 +4377,8 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return false;
 		if (rec.meta.basePos >= secEnd) break;
 		if (rec.meta.endPos > secStart) {
-			std::vector<Note> shardNotes;
-			if (!decodeFileShardBody(rec, rec.meta.basePos, gp, gdur.size(), shardNotes)) return false;
-			for (const Note& q : shardNotes) {
-				if (std::floor(q.pos) == secStart) out.push_back(q);
-			}
+			if (!decodeFileShardBodyFilterSecond(rec, rec.meta.basePos, gp, gdur.size(),
+					secStart, out)) return false;
 		}
 		if (rec.meta.endPos >= secEnd) break;
 		if (rec.meta.recordBytes == 0 || rec.meta.recordBytes > (uint64_t)size - at) return false;
@@ -4659,6 +4712,21 @@ static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* d
 	rec.bodyBytes = bodyBytes;
 	rec.body = data + (size_t)offset + (size_t)(e.compressedBytes - bodyBytes);
 	return true;
+}
+
+// Trusted fast path for a shard that parseFile() already validated. The
+// caller must pass the same data/size that produced `pf`. This skips the
+// record header re-parse and CRC re-check on every decode.
+static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* data, size_t size,
+										 uint32_t index, std::vector<Note>& out) {
+	out.clear();
+	if (!pf.ok || !data || size < sizeof(FileHeader) || pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (index >= pf.hdr.shardCount || index >= pf.dirOwned.size()) return false;
+	ParsedFileShardRecord rec;
+	if (!fileShardRecordFromDir(pf, data, index, rec)) return false;
+	const DirEntry& e = pf.dirOwned[index];
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	return decodeFileShardBody(rec, e.basePos(), gdur, pf.globalDurBits.size(), out);
 }
 
 using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);

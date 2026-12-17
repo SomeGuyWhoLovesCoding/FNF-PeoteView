@@ -72,6 +72,9 @@ static void testRoundTrip() {
 		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
 			pf.dir[i].compressedBytes, pf.dir[i], one));
 		CHECK(one.size() == pf.dir[i].noteCount);
+		std::vector<fvc6::Note> trusted;
+		CHECK(fvc6::decodeFileShardTrusted(pf, bytes.data(), bytes.size(), i, trusted));
+		CHECK(sameNotes(one, trusted));
 		total += one.size();
 	}
 	CHECK(total == notes.size());
