@@ -1688,24 +1688,27 @@ static inline void posBitsOfTickPair(int64_t t0, int64_t t1, uint64_t& b0, uint6
 // default. Decode also allows every hardware thread, but a shard only grows
 // past one thread when it has at least 100,000 notes for each extra worker.
 // FVC6_THREADS caps decode; FVC6_ENCODE_THREADS caps encode.
-static inline int encodeThreads() {
-	if (const char* e = std::getenv("FVC6_ENCODE_THREADS")) {
+static inline int envThreadCap(const char* name) {
+	if (const char* e = std::getenv(name)) {
 		const int v = std::atoi(e);
 		if (v > 0 && v <= 64) return v;
 	}
+	return 0;
+}
+static inline int hardwareThreadCap() {
 	const unsigned hw = std::thread::hardware_concurrency();
 	if (hw == 0) return 1;
 	return (int)(hw > 64u ? 64u : hw);
+}
+static inline int encodeThreads() {
+	const int v = envThreadCap("FVC6_ENCODE_THREADS");
+	return v > 0 ? v : hardwareThreadCap();
 }
 static inline int decodeThreads() {
-	if (const char* e = std::getenv("FVC6_THREADS")) {
-		const int v = std::atoi(e);
-		if (v > 0 && v <= 64) return v;
-	}
-	const unsigned hw = std::thread::hardware_concurrency();
-	if (hw == 0) return 1;
-	return (int)(hw > 64u ? 64u : hw);
+	const int v = envThreadCap("FVC6_THREADS");
+	return v > 0 ? v : hardwareThreadCap();
 }
+static constexpr size_t kEncodeThreadNotes = 100000;
 static constexpr size_t kDecodeThreadNotes = 100000;
 // Shard intensity levels: one thread for under 100,000 notes, then one extra
 // thread for each full 100,000-note level, capped by maxThreads. Ordinary
@@ -1836,7 +1839,6 @@ static bool buildTickCountPlan(const std::vector<uint64_t>& rowCnt, TickCountPla
 	bool overflow = false;
 	bool all32 = true;
 	uint64_t lastC = 0;
-	size_t lastIdx = 0;
 	bool haveLast = false;
 	for (size_t i = 0; i < r; ++i) {
 		const uint64_t c = rowCnt[i];
@@ -1856,7 +1858,6 @@ static bool buildTickCountPlan(const std::vector<uint64_t>& rowCnt, TickCountPla
 			++palK;
 		}
 		lastC = c;
-		lastIdx = lo;
 		haveLast = true;
 	}
 	if (!overflow && palK == 1) { cp.mode = 3; return true; }
@@ -3665,7 +3666,8 @@ static inline bool decodeShard(const uint8_t* blob, size_t bytes, std::vector<No
 static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 								   const uint64_t* globalDur, size_t globalDurCount,
 								   std::vector<uint8_t>& out, FileShardMeta& meta,
-								   double endPos = 0.0, uint8_t spanUnits = (uint8_t)kShardUnitsPerSecond) {
+								   double endPos = 0.0, uint8_t spanUnits = (uint8_t)kShardUnitsPerSecond,
+								   int threads = 0) {
 	out.clear();
 	meta = FileShardMeta();
 	if (n == 0 || (uint64_t)n > kMaxNoteCount || n > SIZE_MAX / sizeof(Note)) return false;
@@ -3690,38 +3692,75 @@ static inline bool encodeFileShard(const Note* notes, size_t n, double basePos,
 		if (durConst && bitsOf(q.dur) != constDur) durConst = false;
 	}
 
-	std::vector<uint8_t> durStream;
+	std::vector<uint8_t> durStream, posStream, idxStream, laneStream, typeStream;
 	bool durRaw = false;
-	if (!durConst) encodeDur(notes, n, durStream, durRaw, constDur, globalDur, globalDurCount);
-
 	PosPlan plan;
 	int E = 0;
 	bool posEscapes = false;
-	std::vector<uint8_t> posStream;
-	const bool posPacked = encodePos(notes, n, basePos, E, plan, posStream, posEscapes);
+	bool posPacked = false;
+	static thread_local std::vector<uint32_t> planeScratch;
+	int order[5];
+	int taskCount = 0;
+	order[taskCount++] = 0; // position (always)
+	if (!durConst) order[taskCount++] = 1;
+	if (!idxConst) order[taskCount++] = 2;
+	if (!laneConst) order[taskCount++] = 3;
+	if (!typeConst) order[taskCount++] = 4;
+	auto runStage = [&](int task) {
+		switch (task) {
+		case 0:
+			posPacked = encodePos(notes, n, basePos, E, plan, posStream, posEscapes);
+			break;
+		case 1:
+			encodeDur(notes, n, durStream, durRaw, constDur, globalDur, globalDurCount);
+			break;
+		case 2:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
+			encodePlane(planeScratch.data(), n, 0, idxStream);
+			break;
+		case 3:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
+			encodePlane(planeScratch.data(), n, 2, laneStream);
+			break;
+		default:
+			planeScratch.resize(n);
+			for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
+			encodePlane(planeScratch.data(), n, 1, typeStream);
+			break;
+		}
+	};
+	const int T = threads > 0 ? threads : encodeThreads();
+	int spawn = 0;
+	if (T > 1 && n >= kEncodeThreadNotes && taskCount > 1)
+		spawn = std::min(T - 1, taskCount - 1);
+	if (spawn > 0) {
+		std::atomic<int> nextTask{ 0 };
+		std::atomic<bool> stageFailed{ false };
+		auto stageWorker = [&]() {
+			for (;;) {
+				const int i = nextTask.fetch_add(1);
+				if (i >= taskCount) break;
+				try { runStage(order[i]); } catch (...) { stageFailed.store(true); break; }
+			}
+		};
+		std::vector<std::thread> ts;
+		try { ts.reserve((size_t)spawn); } catch (...) {}
+		for (int t = 0; t < spawn; ++t) {
+			try { ts.emplace_back(stageWorker); } catch (...) { break; }
+		}
+		stageWorker();
+		for (std::thread& th : ts) th.join();
+		if (stageFailed.load()) return false;
+	} else {
+		for (int i = 0; i < taskCount; ++i) runStage(order[i]);
+	}
 	meta.flags = (uint8_t)((posPacked ? 0 : kFlagPosRaw)
 		| (posEscapes ? kFlagPosEscapes : 0)
 		| (durRaw ? kFlagDurRaw : 0)
 		| ((posPacked && plan.rowForm) ? kFlagPosRow : 0)
 		| ((posPacked && plan.tickForm) ? kFlagPosTick : 0));
-
-	std::vector<uint8_t> idxStream, laneStream, typeStream;
-	static thread_local std::vector<uint32_t> planeScratch;
-	if (!idxConst) {
-		planeScratch.resize(n);
-		for (size_t i = 0; i < n; ++i) planeScratch[i] = notes[i].idx;
-		encodePlane(planeScratch.data(), n, 0, idxStream);
-	}
-	if (!laneConst) {
-		planeScratch.resize(n);
-		for (size_t i = 0; i < n; ++i) planeScratch[i] = laneOf(notes[i]);
-		encodePlane(planeScratch.data(), n, 2, laneStream);
-	}
-	if (!typeConst) {
-		planeScratch.resize(n);
-		for (size_t i = 0; i < n; ++i) planeScratch[i] = typeOf(notes[i]);
-		encodePlane(planeScratch.data(), n, 1, typeStream);
-	}
 
 	meta.constMask = 0;
 	if (idxConst) meta.constMask |= 1u;
@@ -3960,10 +3999,10 @@ struct FusedShardDecoder {
 	// Decode the two implicit-palette id planes. Large shards decode the
 	// index and lane planes on two threads (separate destination arrays).
 	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
-			size_t laneBytes, size_t count, DecodeScratch* sc) {
+			size_t laneBytes, size_t count, DecodeScratch* sc, int maxThreads = 0) {
 		// There are two planes, so at most two workers can help here. The
 		// same shard-intensity rule keeps small shards on one thread.
-		const bool parallel = decodeThreadsForNotes(count) > 1;
+		const bool parallel = decodeThreadsForNotes(count, maxThreads) > 1;
 		if (!parallel) {
 			return decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())
 				&& decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
@@ -3992,7 +4031,7 @@ struct FusedShardDecoder {
 	int initProfile(const uint8_t* ps, size_t posBytes, const uint8_t* ds, size_t durBytes,
 			const uint8_t* is, size_t idxBytes, const uint8_t* ls, size_t laneBytes,
 			size_t count, uint32_t cType, double base, DecodeScratch* scratch = nullptr,
-			double end = 0.0) {
+			double end = 0.0, int maxThreads = 0) {
 		ok = false;
 		if (count < 2) return 0;
 		int64_t firstDelta = 0;
@@ -4016,7 +4055,7 @@ struct FusedShardDecoder {
 		if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
 		DecodeScratch* sc = scratch ? scratch : &ownedScratch;
 		if (!sc->ensure(count)) return -1;
-		if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc)) return 0;
+		if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads)) return 0;
 		// Profile matched. From here any data error fails the shard.
 		int64_t baseTick = 0;
 		if (!tickOfPos(base, baseTick)) return -1;
@@ -4232,34 +4271,33 @@ struct FusedShardDecoder {
 		return c;
 	}
 
-	// Cursor positioned at note `split`, validating the run headers before it.
-	bool cursorAt(size_t split, DecodeCursor& c) const {
-		if (split == 0) { c = initialCursor(); return true; }
-		const uint8_t* p = dp;
-		uint64_t runAt = 0, runs = 0;
-		while (runAt < split) {
-			if (runs >= runCount) return false;
-			uint64_t len = 0;
-			if (!getVar(p, dend, len) || len == 0
-					|| len > (uint64_t)(n - runAt) || p >= dend) return false;
-			const uint8_t id = *p++;
-			if (id >= dc) return false;
-			const double d = doubleOf(dictBits[id]);
-			if (!std::isfinite(d) || d < 0.0) return false;
-			++runs;
-			const uint64_t runEnd = runAt + len;
-			if (runEnd >= split) {
-				c.dp = p;
-				c.runsRead = runs;
-				c.runLeft = runEnd > split ? runEnd - split : 0;
-				c.runDur = runEnd > split ? d : 0.0;
-				c.at = split;
-				c.tick = tick + (int64_t)((uint64_t)split * (uint64_t)gap);
-				return true;
+	// Advance a cursor from its current note to `split`, validating each run
+	// header once. Several callers can chain this to build all worker
+	// cursors in one pass over the duration runs.
+	bool advanceCursorTo(DecodeCursor& c, size_t split) const {
+		if (c.at > split) return false;
+		while (c.at < split) {
+			if (c.runLeft == 0) {
+				if (c.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(c.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - c.at) || c.dp >= dend) return false;
+				const uint8_t id = *c.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				c.runDur = d;
+				c.runLeft = len;
+				++c.runsRead;
 			}
-			runAt = runEnd;
+			const uint64_t need = (uint64_t)(split - c.at);
+			const uint64_t take = need < c.runLeft ? need : c.runLeft;
+			c.at += (size_t)take;
+			c.runLeft -= take;
+			if (c.runLeft == 0) c.runDur = 0.0;
 		}
-		return false;
+		c.tick = tick + (int64_t)((uint64_t)split * (uint64_t)gap);
+		return true;
 	}
 
 	template <bool Stream>
@@ -4385,13 +4423,18 @@ struct FusedShardDecoder {
 		for (int t = 1; t < T; ++t)
 			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]
 					|| bounds[(size_t)t] >= n) return decodeAllImpl<true>(dst);
+		std::vector<DecodeCursor> cursors((size_t)T);
+		cursors[0] = initialCursor();
+		for (int t = 1; t < T; ++t) {
+			cursors[(size_t)t] = cursors[(size_t)t - 1];
+			if (!advanceCursorTo(cursors[(size_t)t], bounds[(size_t)t]))
+				return decodeAllImpl<true>(dst);
+		}
 		std::vector<char> okv((size_t)T, 1);
 		auto runRange = [&](int t) {
-			const size_t begin = bounds[(size_t)t];
 			const size_t end = bounds[(size_t)t + 1];
-			DecodeCursor c;
-			if (!cursorAt(begin, c)
-					|| !decodeChunk<true>(dst, end, c) || c.at != end) {
+			DecodeCursor c = cursors[(size_t)t];
+			if (!decodeChunk<true>(dst, end, c) || c.at != end) {
 				okv[(size_t)t] = 0;
 				return;
 			}
@@ -4454,7 +4497,8 @@ struct FusedShardDecoder {
 // Initialise FusedShardDecoder from a parsed shard record, applying the
 // same layout checks as the general file-shard decoder.
 static inline int initFusedFileShard(const ParsedFileShardRecord& r, double basePos,
-									 FusedShardDecoder& dec, DecodeScratch* scratch = nullptr) {
+									 FusedShardDecoder& dec, DecodeScratch* scratch = nullptr,
+									 int maxThreads = 0) {
 	const size_t n = r.noteCount;
 	if (n < 2) return 0;
 	const FileShardMeta& m = r.meta;
@@ -4478,7 +4522,7 @@ static inline int initFusedFileShard(const ParsedFileShardRecord& r, double base
 		: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
 			* kShardUnitSeconds;
 	return dec.initProfile(ps, m.posBytes, ds, m.durBytes, is, m.idxBytes,
-		ls, m.laneBytes, n, cType, basePos, scratch, endPos);
+		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads);
 }
 
 // Decode a file shard record into any field target (FlatNoteTarget for the
@@ -5024,6 +5068,10 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	std::vector<FileShardMeta> metas(spans.size());
 	std::atomic<size_t> next{ 0 };
 	std::atomic<bool> failed{ false };
+	const int T = threads > 0 ? threads : encodeThreads();
+	const int outerWorkers = (int)std::min<size_t>((size_t)(T > 0 ? T : 1),
+		std::max<size_t>(spans.size(), 1u));
+	const int shardThreads = (T > 1 && outerWorkers > 0) ? std::max(1, T / outerWorkers) : 1;
 	auto work = [&]() {
 		for (;;) {
 			const size_t s = next.fetch_add(1);
@@ -5032,13 +5080,12 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 			const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
 			if (!encodeFileShard(notes + sp.begin, sp.count, sp.basePos,
 				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(),
-				blobs[s], metas[s], endPos, sp.spanUnits)) {
+				blobs[s], metas[s], endPos, sp.spanUnits, shardThreads)) {
 				failed.store(true);
 				break;
 			}
 		}
 	};
-	const int T = threads > 0 ? threads : encodeThreads();
 	if (T <= 1 || spans.size() <= 1) {
 		work();
 	} else {

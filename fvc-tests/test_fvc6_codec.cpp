@@ -844,21 +844,57 @@ static void testAdaptiveDecodeThreads() {
 	CHECK(fvc6::decodeThreadsForNotes(200000, 6) == 2);
 	CHECK(fvc6::decodeThreadsForNotes(599999, 6) == 5);
 	CHECK(fvc6::decodeThreadsForNotes(600000, 6) == 6);
+	CHECK(fvc6::decodeThreadsForNotes(600001, 6) == 6);
 	CHECK(fvc6::decodeThreadsForNotes(600000, 4) == 4);
 	CHECK(fvc6::decodeThreadsForNotes(600000, 1) == 1);
 	CHECK(fvc6::decodeMaxNotesPerThread(600000, 6) == 100000);
+	CHECK(fvc6::decodeMaxNotesPerThread(600001, 6) == 100001);
 	CHECK(fvc6::decodeMaxNotesPerThread(250001, 2) == 125001);
 	CHECK(fvc6::decodeThreads() >= 1 && fvc6::decodeThreads() <= 64);
 	CHECK(fvc6::encodeThreads() >= 1 && fvc6::encodeThreads() <= 64);
 
-	// One dense 600,000-note shard: serial and six-thread decodes must
-	// produce identical Note bytes, including every slice boundary.
+	// Chained cursor splitting scans runs once across odd and inside-run
+	// boundaries, including a run per note.
+	{
+		uint8_t runPerNote[] = { 1, 0, 1, 1, 1, 0, 1, 1, 1, 0 };
+		fvc6::FusedShardDecoder dec;
+		dec.dp = runPerNote;
+		dec.dend = runPerNote + sizeof(runPerNote);
+		dec.dictBits[0] = fvc6::bitsOf(0.0);
+		dec.dictBits[1] = fvc6::bitsOf(1.0 / 3.0);
+		dec.dc = 2;
+		dec.n = 5;
+		dec.gap = 1;
+		dec.tick = 0;
+		dec.runCount = 5;
+		fvc6::FusedShardDecoder::DecodeCursor cur = dec.initialCursor();
+		CHECK(dec.advanceCursorTo(cur, 2));
+		CHECK(cur.at == 2 && cur.runsRead == 2 && cur.runLeft == 0 && cur.dp == runPerNote + 4);
+		CHECK(dec.advanceCursorTo(cur, 3));
+		CHECK(cur.at == 3 && cur.runsRead == 3 && cur.runLeft == 0 && cur.dp == runPerNote + 6);
+		uint8_t runs[] = { 3, 0, 2, 1 };
+		dec.dp = runs;
+		dec.dend = runs + sizeof(runs);
+		dec.n = 5;
+		dec.runCount = 2;
+		cur = dec.initialCursor();
+		CHECK(dec.advanceCursorTo(cur, 1));
+		CHECK(cur.at == 1 && cur.runLeft == 2 && cur.runDur == 0.0 && cur.dp == runs + 2);
+		CHECK(dec.advanceCursorTo(cur, 4));
+		CHECK(cur.at == 4 && cur.runsRead == 2 && cur.runLeft == 1 && cur.dp == runs + 4);
+		CHECK(cur.runDur == fvc6::doubleOf(fvc6::bitsOf(1.0 / 3.0)));
+		CHECK(dec.advanceCursorTo(cur, 5));
+		CHECK(cur.at == 5 && cur.runsRead == 2 && cur.runLeft == 0);
+	}
+
+	// One dense 600,001-note shard with non-divisible slices: serial and
+	// six-thread decodes must produce identical Note bytes at every boundary.
 	std::vector<fvc6::Note> notes;
-	const size_t count = 600000;
+	const size_t count = 600001;
 	notes.reserve(count);
 	for (size_t i = 0; i < count; ++i) {
 		const double pos = fvc6::posOfTick((int64_t)i * 1600000LL);
-		const double dur = ((i / 512) % 2) ? (1.0 / 3.0) : 0.0;
+		const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
 		notes.push_back(fvc6::makeNote(pos, dur, (uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
 	}
 	std::vector<uint8_t> blob;
@@ -870,7 +906,7 @@ static void testAdaptiveDecodeThreads() {
 	auto decodeWith = [&](int threads, std::vector<fvc6::Note>& out) -> bool {
 		fvc6::FusedShardDecoder dec;
 		fvc6::DecodeScratch scratch;
-		if (fvc6::initFusedFileShard(rec, 0.0, dec, &scratch) != 1) return false;
+		if (fvc6::initFusedFileShard(rec, 0.0, dec, &scratch, threads) != 1) return false;
 		out.resize(notes.size());
 		std::memset(out.data(), 0xA5, out.size() * sizeof(fvc6::Note));
 		return dec.decodeAllParallel(out.data(), threads);
@@ -883,9 +919,12 @@ static void testAdaptiveDecodeThreads() {
 	CHECK(sameNotes(serial, parallel));
 
 	// The whole-file streaming path must hit the same dense shard and use
-	// the same adaptive thread policy.
-	std::vector<uint8_t> fileBytes;
+	// the same adaptive thread policy. Parallel single-shard encode stages
+	// must be byte-identical to the serial path.
+	std::vector<uint8_t> fileBytes, fileSerial;
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), fileBytes));
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), fileSerial, 1));
+	CHECK(fileBytes == fileSerial);
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(fileBytes.data(), fileBytes.size(), pf));
 	CHECK(pf.hdr.shardCount == 1);
