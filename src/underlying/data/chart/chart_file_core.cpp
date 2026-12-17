@@ -4018,6 +4018,78 @@ private:
 		return lastUnit;
 	}
 
+	// Legacy corrupt-unit fallback: a closed unit that cannot warm yields
+	// zeroed getNote_pos()/getNote_kind() values. Keep the pre-refactor
+	// editor behavior by matching the same global id range the same way.
+	static inline bool corruptKindMatches(uint64_t k, uint32_t index, uint32_t lane,
+			int32_t strumlineCount) {
+		return (uint32_t)(k >> 32) == index
+			&& chart_effective_lane((uint32_t)(k & 0xFFu), strumlineCount) == lane;
+	}
+	template <bool Reverse>
+	int64_t findRangeMatchFallback(int64_t fromId, int64_t toId, uint32_t index,
+			uint32_t lane, int32_t strumlineCount) {
+		if (!Reverse) {
+			for (int64_t i = fromId; i <= toId; ++i)
+				if (corruptKindMatches(getNote_kind(i), index, lane, strumlineCount)) return i;
+		} else {
+			for (int64_t i = toId + 1; i-- > fromId; )
+				if (corruptKindMatches(getNote_kind(i), index, lane, strumlineCount)) return i;
+		}
+		return -1;
+	}
+	void appendLaneIndexFallback(int64_t fromId, int64_t toId, int32_t strumlineCount,
+			int32_t lane, int32_t index, std::vector<int64_t>& out) {
+		for (int64_t i = fromId; i <= toId; ++i)
+			if (corruptKindMatches(getNote_kind(i), (uint32_t)index, (uint32_t)lane,
+				strumlineCount)) out.push_back(i);
+	}
+
+	// One unit's slice of a range query. Lazy leaves stay lazy; a unit that
+	// cannot warm uses the legacy fallback path when requested.
+	template <bool Reverse>
+	int64_t findUnitRangeMatch(size_t ui, int64_t fromId, int64_t toId,
+			uint32_t index, uint32_t lane, int32_t strumlineCount) {
+		Unit& u = units[ui];
+		const int64_t base = u.baseId;
+		const int64_t end = base + (int64_t)u.size();
+		if (end <= fromId || base > toId || end <= base) return -1;
+		const int64_t loId = std::max(fromId, base);
+		const int64_t hiId = std::min(toId, end - 1);
+		if (loId > hiId) return -1;
+		if (!u.open && !u.warm) {
+			if (!ensureWarm(ui))
+				return findRangeMatchFallback<Reverse>(loId, hiId, index, lane, strumlineCount);
+		}
+		const size_t lo = (size_t)(loId - base);
+		const size_t hi = (size_t)(hiId - base);
+		int64_t found = -1;
+		u.scanPlaneMatches<Reverse>(lo, hi, strumlineCount, (int32_t)lane, (int32_t)index,
+			[&](size_t rank) { found = base + (int64_t)rank; return false; });
+		return found;
+	}
+
+	void appendUnitLaneIndexMatches(size_t ui, int64_t fromId, int64_t toId,
+			int32_t strumlineCount, int32_t lane, int32_t index,
+			std::vector<int64_t>& out, bool corruptFallback) {
+		Unit& u = units[ui];
+		const int64_t base = u.baseId;
+		const int64_t end = base + (int64_t)u.size();
+		if (end <= fromId || base > toId || end <= base) return;
+		const int64_t lo = std::max(fromId, base);
+		const int64_t hi = std::min(toId, end - 1);
+		if (lo > hi) return;
+		if (!u.open && !u.warm) {
+			if (!ensureWarm(ui)) {
+				if (corruptFallback)
+					appendLaneIndexFallback(lo, hi, strumlineCount, lane, index, out);
+				return;
+			}
+		}
+		u.collectLaneIndex(strumlineCount, lane, index,
+			(size_t)(lo - base), (size_t)(hi - base), base, out);
+	}
+
 	// First (or last) matching note in [fromId, toId] by index/lane planes.
 	// Lazy leaves stay lazy, so editor lookups never materialize them.
 	template <bool Reverse>
@@ -4036,17 +4108,8 @@ private:
 				if (end <= fromId) continue;
 				if (base > toId) break;
 				if (end <= base) continue;
-				if (!u.open && !u.warm) {
-					if (!ensureWarm(ui)) continue;
-				}
-				const size_t lo = (size_t)(std::max(fromId, base) - base);
-				const size_t hi = (size_t)(std::min(toId, end - 1) - base);
-				int64_t found = -1;
-				u.scanPlaneMatches<false>(lo, hi, strumlineCount, (int32_t)lane,
-					(int32_t)index, [&](size_t rank) {
-						found = base + (int64_t)rank;
-						return false;
-					});
+				const int64_t found = findUnitRangeMatch<false>(ui, fromId, toId, index, lane,
+					strumlineCount);
 				if (found >= 0) return found;
 			}
 			return -1;
@@ -4057,17 +4120,9 @@ private:
 			const int64_t base = u.baseId;
 			const int64_t end = base + (int64_t)u.size();
 			if (end > fromId && base <= toId && end > base) {
-				if (u.open || u.warm || ensureWarm(ui)) {
-					const size_t lo = (size_t)(std::max(fromId, base) - base);
-					const size_t hi = (size_t)(std::min(toId, end - 1) - base);
-					int64_t found = -1;
-					u.scanPlaneMatches<true>(lo, hi, strumlineCount, (int32_t)lane,
-						(int32_t)index, [&](size_t rank) {
-							found = base + (int64_t)rank;
-							return false;
-						});
-					if (found >= 0) return found;
-				}
+				const int64_t found = findUnitRangeMatch<true>(ui, fromId, toId, index, lane,
+					strumlineCount);
+				if (found >= 0) return found;
 			}
 			if (ui == 0 || base <= fromId) break;
 			--ui;
@@ -4085,7 +4140,8 @@ private:
 	}
 
 	void appendLaneIndexMatches(int64_t fromId, int64_t toId, int32_t strumlineCount,
-			int32_t lane, int32_t index, std::vector<int64_t>& out) {
+			int32_t lane, int32_t index, std::vector<int64_t>& out,
+			bool corruptFallback = true) {
 		if (fromId < 0) fromId = 0;
 		if (toId >= totalNotes) toId = totalNotes - 1;
 		if (fromId > toId) return;
@@ -4096,14 +4152,9 @@ private:
 			const int64_t end = base + (int64_t)u.size();
 			if (end <= fromId) continue;
 			if (base > toId) break;
-			if (!u.open && !u.warm) {
-				if (!ensureWarm(ui)) continue;
-			}
-			const int64_t lo = std::max(fromId, base);
-			const int64_t hi = std::min(toId, end - 1);
-			if (lo > hi) continue;
-			u.collectLaneIndex(strumlineCount, lane, index,
-				(size_t)(lo - base), (size_t)(hi - base), base, out);
+			if (end <= base) continue;
+			appendUnitLaneIndexMatches(ui, fromId, toId, strumlineCount, lane, index, out,
+				corruptFallback);
 		}
 	}
 
@@ -4329,19 +4380,13 @@ public:
 		int64_t right = -1;
 		int64_t left = -1;
 		if (w.singleUnit()) {
-			Unit& u = units[w.ui];
-			const int64_t base = w.base;
-			if (w.midId < w.endId) {
-				u.scanPlaneMatches<false>((size_t)(w.midId - base),
-					(size_t)(w.endId - 1 - base), strumlineCount, lane, index,
-					[&](size_t rank) { right = base + (int64_t)rank; return false; });
-			}
+			if (w.midId < w.endId)
+				right = findUnitRangeMatch<false>(w.ui, w.midId, w.endId - 1,
+					(uint32_t)index, (uint32_t)lane, strumlineCount);
 			if (right >= 0 && positionAtId(right) == position) return right;
-			if (w.midId > w.firstId) {
-				u.scanPlaneMatches<true>((size_t)(w.firstId - base),
-					(size_t)(w.midId - 1 - base), strumlineCount, lane, index,
-					[&](size_t rank) { left = base + (int64_t)rank; return false; });
-			}
+			if (w.midId > w.firstId)
+				left = findUnitRangeMatch<true>(w.ui, w.firstId, w.midId - 1,
+					(uint32_t)index, (uint32_t)lane, strumlineCount);
 		} else {
 			if (w.midId < w.endId)
 				right = findRangeMatch<false>(w.midId, w.endId - 1, (uint32_t)index,
@@ -4392,12 +4437,11 @@ public:
 		NearWindow w;
 		if (!nearWindow(loPos, position, hiPos, false, w)) return 0;
 		if (w.singleUnit()) {
-			units[w.ui].collectLaneIndex(strumlineCount, lane, index,
-				(size_t)(w.firstId - w.base), (size_t)(w.endId - 1 - w.base),
-				w.base, out);
+			appendUnitLaneIndexMatches(w.ui, w.firstId, w.endId - 1, strumlineCount, lane, index,
+				out, true);
 			return (int64_t)out.size();
 		}
-		appendLaneIndexMatches(w.firstId, w.endId - 1, strumlineCount, lane, index, out);
+		appendLaneIndexMatches(w.firstId, w.endId - 1, strumlineCount, lane, index, out, true);
 		return (int64_t)out.size();
 	}
 
@@ -4493,7 +4537,7 @@ public:
 		if (fromId < 0) fromId = 0;
 		if (toId >= totalNotes) toId = totalNotes - 1;
 		if (fromId > toId) return;
-		appendLaneIndexMatches(fromId, toId, strumlineCount, lane, index, out);
+		appendLaneIndexMatches(fromId, toId, strumlineCount, lane, index, out, false);
 		outLen = (int64_t)out.size();
 	}
 

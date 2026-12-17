@@ -332,19 +332,39 @@ static void testDenseProfileStreaming() {
 		return same;
 	};
 	CHECK(verify());
+	const double p20000 = notes[20000].pos;
+	auto editorQueries = [&]() {
+		CHECK(core_lowerBoundPos(p20000) == 20000);
+		CHECK(core_upperBoundPos(p20000) == 20001);
+		CHECK(core_findNoteAt(20000 % 4, 20000 % 2, p20000, 2) == 20000);
+		CHECK(core_findNoteAtSlot(20000 % 4, 20000 % 2, p20000) == 20000);
+		CHECK(core_findNoteNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 20000);
+		CHECK(core_findNotesNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 1);
+		CHECK(core_getRangeNoteAt(0) == 20000);
+		// Lane/index filter edge cases on both dense and lazy leaves.
+		CHECK(core_findNoteAt(0, 0, p20000, 1) == 20000);
+		CHECK(core_findNoteAt(0, 1, p20000, 1) == -1);
+		CHECK(core_findNoteAt(0, 0, p20000, 0) == 20000);
+		CHECK(core_findNoteAt(0, 1, p20000, 0) == -1);
+		CHECK(core_findNoteAt(0, 0, p20000, 300) == 20000);
+		CHECK(core_findNoteAt(0, 299, p20000, 300) == -1);
+		CHECK(core_findNoteAt(0, 300, p20000, 300) == -1);
+		CHECK(core_findNoteAt(0, -1, p20000, 2) == -1);
+		CHECK(core_findNoteAt(-1, 0, p20000, 2) == -1);
+		CHECK(core_findNoteNear(0, 0, p20000, 0.0, 1) == 20000);
+		CHECK(core_findNoteNear(0, 1, p20000, 0.0, 1) == -1);
+		CHECK(core_findNotesNear(0, 0, p20000, 0.0, 1) == 1);
+		CHECK(core_findNotesNear(0, 1, p20000, 0.0, 1) == 0);
+		CHECK(core_findNotesNear(0, 0, p20000, 0.0, 0) == 1);
+		CHECK(core_findNotesNear(0, 1, p20000, 0.0, 0) == 0);
+		CHECK(core_findNotesNear(-1, 0, p20000, 0.0, 2) == 0);
+	};
+	editorQueries();
 	// Drop the streamed warm leaves: reads now use lazy fused leaf-direct decode.
 	ShardedNoteStore* st = core_testStore();
 	CHECK(st != nullptr);
 	if (st) st->forceCloseAll();
-	// Editor queries on the lazy fused shard.
-	const double p20000 = notes[20000].pos;
-	CHECK(core_lowerBoundPos(p20000) == 20000);
-	CHECK(core_upperBoundPos(p20000) == 20001);
-	CHECK(core_findNoteAt(20000 % 4, 20000 % 2, p20000, 2) == 20000);
-	CHECK(core_findNoteAtSlot(20000 % 4, 20000 % 2, p20000) == 20000);
-	CHECK(core_findNoteNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 20000);
-	CHECK(core_findNotesNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 1);
-	CHECK(core_getRangeNoteAt(0) == 20000);
+	editorQueries();
 	CHECK(verify());
 	core_destroyChart();
 	std::remove(path.c_str());
@@ -578,6 +598,13 @@ static void testDuplicatePositionsAcrossLeaves() {
 		CHECK(core_findNoteAtSlot(16384, 0, 1.0) == 16384);
 		CHECK(core_findNoteAt(3, 0, 1.0, 2) == -1);
 		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 2) == 3);
+		CHECK(core_findNoteNear(3, 1, 0.5, 0.5, 2) == 3);
+		CHECK(core_findNoteNear(3, 1, 1.5, 0.5, 2) == 3);
+		CHECK(core_findNoteNear(3, 0, 1.0, 0.0, 1) == 3);
+		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 1) == -1);
+		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 0) == 3);
+		CHECK(core_findNoteNear(3, 0, 1.0, 0.0, 0) == -1);
+		CHECK(core_findNoteNear(3, 2, 1.0, 0.0, 1) == -1);
 		CHECK(core_findNotesNear(16384, 0, 1.0, 0.0, 2) == 1);
 		CHECK(core_getRangeNoteAt(0) == 16384);
 	};
