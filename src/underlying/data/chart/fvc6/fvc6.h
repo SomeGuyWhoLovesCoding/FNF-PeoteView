@@ -32,6 +32,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -44,6 +45,9 @@
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
 #include <emmintrin.h>
 #define FVC6_HAVE_SSE2 1
+#endif
+#if defined(_MSC_VER)
+#include <intrin.h>
 #endif
 
 #ifdef _WIN32
@@ -1663,6 +1667,31 @@ static inline void posOfTickPair(int64_t t0, int64_t t1, double& p0, double& p1)
 	p0 = posOfTick(t0);
 	p1 = posOfTick(t1);
 #endif
+}
+// Same two positions, returned as raw IEEE bits (avoids the double round
+// trip when the caller writes packed Note fields or streaming stores).
+static inline void posBitsOfTickPair(int64_t t0, int64_t t1, uint64_t& b0, uint64_t& b1) {
+#if defined(FVC6_HAVE_SSE2)
+	const __m128d x = _mm_set_pd((double)t1, (double)t0);
+	const __m128d y = _mm_div_pd(x, _mm_set1_pd(1e10));
+	const __m128d z = _mm_div_pd(y, _mm_set1_pd(1000.0));
+	const __m128i zi = _mm_castpd_si128(z);
+	b0 = (uint64_t)_mm_cvtsi128_si64(zi);
+	b1 = (uint64_t)_mm_cvtsi128_si64(_mm_unpackhi_epi64(zi, zi));
+#else
+	b0 = bitsOf(posOfTick(t0));
+	b1 = bitsOf(posOfTick(t1));
+#endif
+}
+// Worker count for large shard decodes. Two threads by default; set
+// FVC6_THREADS=1 to force single-thread decode.
+static inline int decodeThreads() {
+	if (const char* e = std::getenv("FVC6_THREADS")) {
+		const int v = std::atoi(e);
+		if (v > 0 && v <= 64) return v;
+	}
+	if (std::thread::hardware_concurrency() == 1) return 1;
+	return 2;
 }
 static inline size_t countEqualBytesSimd(const uint8_t* a, const uint8_t* b, size_t n) {
 	size_t i = 0;
@@ -3839,6 +3868,36 @@ struct FusedShardDecoder {
 	double lastPos = 0.0;
 	bool ok = false;
 
+	// Decode the two implicit-palette id planes. Large shards decode the
+	// index and lane planes on two threads (separate destination arrays).
+	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
+			size_t laneBytes, size_t count, DecodeScratch* sc) {
+		const bool parallel = decodeThreads() > 1 && count >= (size_t)(1u << 20);
+		if (!parallel) {
+			return decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())
+				&& decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+		}
+		bool laneOk = false;
+		std::thread worker;
+		bool spawned = false;
+		try {
+			worker = std::thread([&]() {
+				laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+			});
+			spawned = true;
+		} catch (...) {
+			spawned = false;
+		}
+		const bool idxOk = decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get());
+		if (spawned) worker.join();
+		else laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+		return idxOk && laneOk;
+	}
+
+	bool positionsInBounds(double first, double last) const {
+		return first >= basePos && last >= basePos && first < endPos && last < endPos;
+	}
+
 	int initProfile(const uint8_t* ps, size_t posBytes, const uint8_t* ds, size_t durBytes,
 			const uint8_t* is, size_t idxBytes, const uint8_t* ls, size_t laneBytes,
 			size_t count, uint32_t cType, double base, DecodeScratch* scratch = nullptr,
@@ -3866,8 +3925,7 @@ struct FusedShardDecoder {
 		if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
 		DecodeScratch* sc = scratch ? scratch : &ownedScratch;
 		if (!sc->ensure(count)) return -1;
-		if (!decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())) return 0;
-		if (!decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get())) return 0;
+		if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc)) return 0;
 		// Profile matched. From here any data error fails the shard.
 		int64_t baseTick = 0;
 		if (!tickOfPos(base, baseTick)) return -1;
@@ -3903,6 +3961,28 @@ struct FusedShardDecoder {
 		lastPos = 0.0;
 		ok = true;
 		return 1;
+	}
+
+	// Visit every duration run in order, validating the RLE plane. The chart
+	// store uses this to build its lazy run index with the decoder's own
+	// validation rules.
+	template <class Fn>
+	bool forEachRun(Fn&& fn) const {
+		if (!ok) return false;
+		const uint8_t* p = dp;
+		uint64_t runAt = 0;
+		for (uint64_t ri = 0; ri < runCount; ++ri) {
+			uint64_t len = 0;
+			if (!getVar(p, dend, len) || len == 0
+					|| len > (uint64_t)(n - runAt) || p >= dend) return false;
+			const uint8_t id = *p++;
+			if (id >= dc) return false;
+			const double d = doubleOf(dictBits[id]);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			if (!fn(runAt, len, d)) return false;
+			runAt += len;
+		}
+		return runAt == n && p == dend;
 	}
 
 	// Stream all notes into a field target (the chart store's shared leaf
@@ -4044,82 +4124,230 @@ struct FusedShardDecoder {
 		return decodeRangeImpl<true>(posOut, durOut, idxOut, laneOut, maxOut);
 	}
 
+	struct DecodeCursor {
+		const uint8_t* dp = nullptr;
+		uint64_t runsRead = 0;
+		uint64_t runLeft = 0;
+		double runDur = 0.0;
+		size_t at = 0;
+		int64_t tick = 0;
+	};
+
+	DecodeCursor initialCursor() const {
+		DecodeCursor c;
+		c.dp = dp;
+		c.at = 0;
+		c.tick = tick;
+		return c;
+	}
+
+	// Cursor positioned at note `split`, validating the run headers before it.
+	bool cursorAt(size_t split, DecodeCursor& c) const {
+		if (split == 0) { c = initialCursor(); return true; }
+		const uint8_t* p = dp;
+		uint64_t runAt = 0, runs = 0;
+		while (runAt < split) {
+			if (runs >= runCount) return false;
+			uint64_t len = 0;
+			if (!getVar(p, dend, len) || len == 0
+					|| len > (uint64_t)(n - runAt) || p >= dend) return false;
+			const uint8_t id = *p++;
+			if (id >= dc) return false;
+			const double d = doubleOf(dictBits[id]);
+			if (!std::isfinite(d) || d < 0.0) return false;
+			++runs;
+			const uint64_t runEnd = runAt + len;
+			if (runEnd >= split) {
+				c.dp = p;
+				c.runsRead = runs;
+				c.runLeft = runEnd > split ? runEnd - split : 0;
+				c.runDur = runEnd > split ? d : 0.0;
+				c.at = split;
+				c.tick = tick + (int64_t)((uint64_t)split * (uint64_t)gap);
+				return true;
+			}
+			runAt = runEnd;
+		}
+		return false;
+	}
+
 	template <bool Stream>
-	inline void emitAll(Note& q, double p, double d, uint64_t durBits, uint64_t pos) {
+	inline void emitScalar(Note& q, size_t pos, uint64_t posBits, uint64_t durBits,
+			double d) const {
 #if defined(FVC6_HAVE_SSE2)
 		if constexpr (Stream) {
 			const uint64_t tail = (uint64_t)idxIds[pos]
 				| ((uint64_t)(typeKind | laneIds[pos]) << 32);
-			_mm_stream_si64(reinterpret_cast<long long*>(&q.pos),
-				(long long)bitsOf(p));
-			_mm_stream_si64(reinterpret_cast<long long*>(&q.dur),
-				(long long)durBits);
-			_mm_stream_si64(reinterpret_cast<long long*>(&q.idx),
-				(long long)tail);
-		} else {
-			q.pos = p;
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.pos), (long long)posBits);
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.dur), (long long)durBits);
+			_mm_stream_si64(reinterpret_cast<long long*>(&q.idx), (long long)tail);
+		} else
+#endif
+		{
+			q.pos = doubleOf(posBits);
 			q.dur = d;
 			q.idx = idxIds[pos];
 			q.kindLo = typeKind | laneIds[pos];
 		}
-#else
-		q.pos = p;
-		q.dur = d;
-		q.idx = idxIds[pos];
-		q.kindLo = typeKind | laneIds[pos];
-#endif
 	}
 
-	// Fast path for a dense destination buffer: loops over duration runs
-	// without per-note cursor checks. Large shards use streaming stores so
-	// the output buffer does not incur a write-allocate read first.
+	// Emit notes [cur.at, end) into a dense Note array. One routine serves
+	// both the single-thread and the split-range parallel path.
 	template <bool Stream>
-	bool decodeAllImpl(Note* dst) {
-		firstPos = posOfTick(tick);
-		for (uint64_t ri = 0; ri < runCount; ++ri) {
-			uint64_t len = 0;
-			if (!getVar(dp, dend, len) || len == 0
-					|| len > (uint64_t)(n - at) || dp >= dend) { ok = false; return false; }
-			const uint8_t id = *dp++;
-			if (id >= dc) { ok = false; return false; }
-			const double d = doubleOf(dictBits[id]);
-			if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
-			++runsRead;
-			const uint64_t durBits = bitsOf(d);
-			const uint64_t runEnd = at + len;
-			while (at + 2 <= runEnd && at + 2 < n) {
-				double p0 = 0.0, p1 = 0.0;
-				posOfTickPair(tick, tick + gap, p0, p1);
-				emitAll<Stream>(dst[at], p0, d, durBits, at);
-				emitAll<Stream>(dst[at + 1], p1, d, durBits, at + 1);
-				at += 2;
-				tick += gap;
-				tick += gap;
+	bool decodeChunk(Note* dst, size_t end, DecodeCursor& cur) const {
+		while (cur.at < end) {
+			if (cur.runLeft == 0) {
+				if (cur.runsRead >= runCount) return false;
+				uint64_t len = 0;
+				if (!getVar(cur.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - cur.at) || cur.dp >= dend) return false;
+				const uint8_t id = *cur.dp++;
+				if (id >= dc) return false;
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) return false;
+				cur.runDur = d;
+				cur.runLeft = len;
+				++cur.runsRead;
 			}
-			while (at < runEnd) {
-				const double p = posOfTick(tick);
-				emitAll<Stream>(dst[at], p, d, durBits, at);
-				++at;
-				if (at < n) tick += gap;
+			uint64_t take = (uint64_t)(end - cur.at);
+			if (take > cur.runLeft) take = cur.runLeft;
+			const size_t stopAt = cur.at + (size_t)take;
+			const double d = cur.runDur;
+			const uint64_t dBits = bitsOf(d);
+			size_t k = cur.at;
+			for (; k + 1 < stopAt; k += 2) {
+				uint64_t b0 = 0, b1 = 0;
+				posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
+#if defined(FVC6_HAVE_SSE2)
+				if constexpr (Stream) {
+					emitScalar<true>(dst[k], k, b0, dBits, d);
+					emitScalar<true>(dst[k + 1], k + 1, b1, dBits, d);
+				} else
+#endif
+				{
+					Note& q0 = dst[k];
+					Note& q1 = dst[k + 1];
+					q0.pos = doubleOf(b0);
+					q0.dur = d;
+					q0.idx = idxIds[k];
+					q0.kindLo = typeKind | laneIds[k];
+					q1.pos = doubleOf(b1);
+					q1.dur = d;
+					q1.idx = idxIds[k + 1];
+					q1.kindLo = typeKind | laneIds[k + 1];
+				}
+				// Never step past the shard's last tick (its position is the
+				// packed-format bound check and could overflow int64).
+				if (k + 2 < n) {
+					cur.tick += gap;
+					cur.tick += gap;
+				}
 			}
+			for (; k < stopAt; ++k) {
+				emitScalar<Stream>(dst[k], k, bitsOf(posOfTick(cur.tick)), dBits, d);
+				if (k + 1 < n) cur.tick += gap;
+			}
+			cur.at = stopAt;
+			cur.runLeft -= take;
 		}
-		if (at != n || dp != dend) { ok = false; return false; }
-		lastPos = posOfTick(tick);
-		if (firstPos < basePos || lastPos < basePos || firstPos >= endPos || lastPos >= endPos) {
-			ok = false;
-			return false;
-		}
-		runLeft = 0;
 #if defined(FVC6_HAVE_SSE2)
 		if constexpr (Stream) _mm_sfence();
 #endif
 		return true;
 	}
 
+	template <bool Stream>
+	bool decodeAllImpl(Note* dst) {
+		DecodeCursor c = initialCursor();
+		if (!decodeChunk<Stream>(dst, n, c) || c.at != n || c.runsRead != runCount
+				|| c.runLeft != 0 || c.dp != dend) {
+			ok = false;
+			return false;
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return true;
+	}
+
+	// Split a large dense shard into contiguous note ranges decoded on
+	// separate threads. Output bytes are identical to decodeAllImpl.
+	bool decodeAllParallel(Note* dst, int threads) {
+		static constexpr size_t kMinParallelNotes = 262144;
+		const int T = threads > 8 ? 8 : threads;
+		if (T <= 1 || n < kMinParallelNotes) return decodeAllImpl<true>(dst);
+		std::vector<size_t> bounds((size_t)T + 1, 0);
+		bounds[(size_t)T] = n;
+		for (int t = 1; t < T; ++t)
+			bounds[(size_t)t] = (((size_t)n * (size_t)t) / (size_t)T) & ~(size_t)1;
+		for (int t = 1; t < T; ++t)
+			if (bounds[(size_t)t] <= bounds[(size_t)t - 1]) return decodeAllImpl<true>(dst);
+		std::vector<char> okv((size_t)T, 1);
+		auto runRange = [&](int t) {
+			const size_t begin = bounds[(size_t)t];
+			const size_t end = bounds[(size_t)t + 1];
+			DecodeCursor c;
+			if (!cursorAt(begin, c)
+					|| !decodeChunk<true>(dst, end, c) || c.at != end) {
+				okv[(size_t)t] = 0;
+				return;
+			}
+			if (t == T - 1
+					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend))
+				okv[(size_t)t] = 0;
+		};
+		std::vector<std::thread> ts;
+		int spawned = 0;
+		try { ts.reserve((size_t)(T - 1)); } catch (...) {}
+		for (int t = 1; t < T; ++t) {
+			try {
+				ts.emplace_back([&, t]() { runRange(t); });
+				++spawned;
+			} catch (...) {
+				break;
+			}
+		}
+		runRange(0);
+		for (std::thread& th : ts) th.join();
+		for (int t = 1 + spawned; t < T; ++t) runRange(t);
+		for (int t = 0; t < T; ++t) {
+			if (!okv[(size_t)t]) {
+				ok = false;
+				return false;
+			}
+		}
+		const uint64_t lastOff = (uint64_t)(n - 1) * (uint64_t)gap;
+		firstPos = posOfTick(tick);
+		lastPos = posOfTick(tick + (int64_t)lastOff);
+		if (!positionsInBounds(firstPos, lastPos)) {
+			ok = false;
+			return false;
+		}
+		at = n;
+		runsRead = runCount;
+		runLeft = 0;
+		dp = dend;
+		this->tick = tick + (int64_t)lastOff;
+		return true;
+	}
+
 	bool decodeAll(Note* dst) {
 		if (!ok || at != 0) return false;
+		const int threads = decodeThreads();
 #if defined(FVC6_HAVE_SSE2)
-		if (n >= (4u * 1024u * 1024u / sizeof(Note))) return decodeAllImpl<true>(dst);
+		if (n >= (4u * 1024u * 1024u / sizeof(Note))) {
+			if (threads > 1 && n >= 262144u) return decodeAllParallel(dst, threads);
+			return decodeAllImpl<true>(dst);
+		}
 #endif
 		return decodeAllImpl<false>(dst);
 	}
@@ -4127,8 +4355,7 @@ struct FusedShardDecoder {
 	bool finish() const {
 		if (!ok || at != n || runsRead != runCount || runLeft != 0) return false;
 		if (dp != dend) return false;
-		if (firstPos < basePos || lastPos < basePos || firstPos >= endPos || lastPos >= endPos) return false;
-		return true;
+		return positionsInBounds(firstPos, lastPos);
 	}
 };
 

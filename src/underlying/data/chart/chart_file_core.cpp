@@ -198,6 +198,14 @@ static inline ChartNote packNote(double position, double duration, uint32_t inde
 	uint32_t type, uint32_t lane) {
 	return fvc6::makeNote(position, duration, index, type, lane);
 }
+// Stored lane clamped the same way the Haxe editor does. strumlineCount <= 0
+// means "raw lane"; <= 1 folds every lane to 0.
+static inline uint32_t chart_effective_lane(uint32_t lane, int32_t strumlineCount) {
+	if (strumlineCount <= 0) return lane;
+	if (strumlineCount <= 1) return 0;
+	if ((int32_t)lane >= strumlineCount) lane = (uint32_t)(strumlineCount - 1);
+	return lane;
+}
 
 // ---- the ROUTER scale: an integer key domain for ordering/sharding ----
 // Live notes carry doubles; the store's sort/shard machinery wants an
@@ -2331,15 +2339,17 @@ private:
 		size_t leafCount(const Leaf& lf) const { return lf.lazyCount ? lf.lazyCount : lf.pos.size(); }
 		double leafPos(const Leaf& lf, size_t i) const { return (i == 0 && lf.lazyCount) ? lf.lazyFirstPos : lf.pos[i]; }
 		double leafLastPos(const Leaf& lf) const { return lf.lazyCount ? lf.lazyLastPos : lf.pos[lf.pos.size() - 1]; }
+		int64_t lazyTickAt(size_t at) const {
+			return lazyTick0 + (int64_t)((uint64_t)at * (uint64_t)lazyGap);
+		}
 		double lazyPosAt(size_t li, size_t i) const {
-			const size_t at = li * HLQT_LEAF_CAP + i;
-			return fvc6::posOfTick(lazyTick0 + (int64_t)((uint64_t)at * (uint64_t)lazyGap));
+			return fvc6::posOfTick(lazyTickAt(li * HLQT_LEAF_CAP + i));
 		}
 		double leafPosAt(size_t li, size_t i) const {
 			const Leaf& lf = leaves[li];
 			return lf.lazyCount ? lazyPosAt(li, i) : lf.pos[i];
 		}
-		double lazyDurAt(size_t at) const {
+		size_t lazyRunIndex(size_t at) const {
 			size_t lo = 0, hi = lazyRuns.size();
 			while (lo < hi) {
 				const size_t mid = lo + (hi - lo) / 2;
@@ -2347,7 +2357,332 @@ private:
 				if (r.start + r.len <= at) lo = mid + 1;
 				else hi = mid;
 			}
-			return lo < lazyRuns.size() ? lazyRuns[lo].dur : 0.0;
+			return lo;
+		}
+		double lazyDurAt(size_t at) const {
+			const size_t ri = lazyRunIndex(at);
+			return ri < lazyRuns.size() ? lazyRuns[ri].dur : 0.0;
+		}
+		ChartNote lazyNoteAt(size_t li, size_t i) const {
+			const size_t at = li * HLQT_LEAF_CAP + i;
+			ChartNote n;
+			n.pos = fvc6::posOfTick(lazyTickAt(at));
+			n.dur = lazyDurAt(at);
+			n.idx = idxConst() ? constIdx : (uint32_t)lazyIdx[at];
+			const uint32_t la = laneConst() ? constLane : (uint32_t)lazyLane[at];
+			n.kindLo = lazyTypeKind | (la & 0xFFu);
+			return n;
+		}
+		// Compact index/lane plane access for one leaf. Lazy leaves read the
+		// shard's byte planes directly; constant fields read from the header.
+		struct LeafPlanes {
+			const uint8_t* lanes = nullptr;
+			const uint32_t* idx32 = nullptr;
+			const uint8_t* idx8 = nullptr;
+			size_t base = 0;
+			uint32_t idxAt(size_t i) const {
+				return idx32 ? idx32[i] : (uint32_t)idx8[i];
+			}
+		};
+		void leafPlanes(size_t li, LeafPlanes& p) const {
+			const Leaf& lf = leaves[li];
+			if (lf.lazyCount) {
+				p.base = li * HLQT_LEAF_CAP;
+				p.lanes = laneConst() ? nullptr : lazyLane.data() + p.base;
+				p.idx32 = nullptr;
+				p.idx8 = idxConst() ? nullptr : lazyIdx.data() + p.base;
+			} else {
+				p.base = 0;
+				p.lanes = laneConst() ? nullptr : lf.lane.data();
+				p.idx32 = idxConst() ? nullptr : lf.idx.data();
+				p.idx8 = nullptr;
+			}
+		}
+		// Lane/index filtering kernels for one leaf slice. The target lane is
+		// already reduced to an exact byte or a >= threshold (the only forms
+		// chart_effective_lane() can produce); a nullptr plane means that
+		// field is constant and already matched. Lazy leaves pass uint8_t
+		// id planes; dense leaves pass uint32_t index arrays.
+		static constexpr uint32_t PLANE_LANE_EQ = 0;
+		static constexpr uint32_t PLANE_LANE_GE = 1;
+		template <typename IdxT, class Emit>
+		static bool scanPlaneForward(const uint8_t* lanes, const IdxT* idxs,
+				size_t a, size_t b, size_t rankBase, uint32_t laneMode, uint8_t laneVal,
+				uint32_t idxVal, Emit& emit) {
+			if (!lanes && !idxs) {
+				for (size_t i = a; i < b; ++i)
+					if (!emit(rankBase + i)) return false;
+				return true;
+			}
+			if (!lanes) {
+				for (size_t i = a; i < b; ++i) {
+					if constexpr (sizeof(IdxT) == 1) {
+						if ((uint32_t)idxs[i] != idxVal) continue;
+					} else {
+						if (idxs[i] != idxVal) continue;
+					}
+					if (!emit(rankBase + i)) return false;
+				}
+				return true;
+			}
+			if (!idxs) {
+				for (size_t i = a; i < b; ++i) {
+					const uint8_t ln = lanes[i];
+					if (laneMode == PLANE_LANE_EQ ? ln != laneVal : ln < laneVal) continue;
+					if (!emit(rankBase + i)) return false;
+				}
+				return true;
+			}
+			size_t i = a;
+#if defined(FVC6_HAVE_SSE2)
+			if (b - a >= 16) {
+				const __m128i laneVec = _mm_set1_epi8((char)laneVal);
+				if constexpr (sizeof(IdxT) == 1) {
+					const __m128i idxVec = _mm_set1_epi8((char)(uint8_t)idxVal);
+					for (; i + 16 <= b; i += 16) {
+						const __m128i lv = _mm_loadu_si128(
+							reinterpret_cast<const __m128i*>(lanes + i));
+						__m128i lm;
+						if (laneMode == PLANE_LANE_EQ) lm = _mm_cmpeq_epi8(lv, laneVec);
+						else lm = _mm_cmpeq_epi8(_mm_max_epu8(lv, laneVec), lv);
+						const __m128i iv = _mm_loadu_si128(
+							reinterpret_cast<const __m128i*>(idxs + i));
+						const __m128i both = _mm_and_si128(lm, _mm_cmpeq_epi8(iv, idxVec));
+						uint32_t mask = (uint32_t)(uint16_t)_mm_movemask_epi8(both);
+						while (mask) {
+							unsigned bit = 0;
+#if defined(_MSC_VER)
+							unsigned long bf = 0;
+							_BitScanForward(&bf, (unsigned long)mask);
+							bit = (unsigned)bf;
+#else
+							bit = (unsigned)__builtin_ctz(mask);
+#endif
+							if (!emit(rankBase + i + bit)) return false;
+							mask &= mask - 1u;
+						}
+					}
+				} else {
+					const __m128i idxVec = _mm_set1_epi32((int)idxVal);
+					for (; i + 16 <= b; i += 16) {
+						const __m128i lv = _mm_loadu_si128(
+							reinterpret_cast<const __m128i*>(lanes + i));
+						__m128i lm;
+						if (laneMode == PLANE_LANE_EQ) lm = _mm_cmpeq_epi8(lv, laneVec);
+						else lm = _mm_cmpeq_epi8(_mm_max_epu8(lv, laneVec), lv);
+						const uint32_t laneMask =
+							(uint32_t)(uint16_t)_mm_movemask_epi8(lm);
+						const uint8_t* ip = reinterpret_cast<const uint8_t*>(idxs + i);
+						const __m128i c0 = _mm_cmpeq_epi32(
+							_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip)), idxVec);
+						const __m128i c1 = _mm_cmpeq_epi32(
+							_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + 16)), idxVec);
+						const __m128i c2 = _mm_cmpeq_epi32(
+							_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + 32)), idxVec);
+						const __m128i c3 = _mm_cmpeq_epi32(
+							_mm_loadu_si128(reinterpret_cast<const __m128i*>(ip + 48)), idxVec);
+						uint32_t idxMask =
+							(uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c0))
+							| ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c1)) << 4)
+							| ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c2)) << 8)
+							| ((uint32_t)_mm_movemask_ps(_mm_castsi128_ps(c3)) << 12);
+						uint32_t mask = laneMask & idxMask;
+						while (mask) {
+							unsigned bit = 0;
+#if defined(_MSC_VER)
+							unsigned long bf = 0;
+							_BitScanForward(&bf, (unsigned long)mask);
+							bit = (unsigned)bf;
+#else
+							bit = (unsigned)__builtin_ctz(mask);
+#endif
+							if (!emit(rankBase + i + bit)) return false;
+							mask &= mask - 1u;
+						}
+					}
+				}
+			}
+#endif
+			for (; i < b; ++i) {
+				if constexpr (sizeof(IdxT) == 1) {
+					if ((uint32_t)idxs[i] != idxVal) continue;
+				} else {
+					if (idxs[i] != idxVal) continue;
+				}
+				const uint8_t ln = lanes[i];
+				if (laneMode == PLANE_LANE_EQ ? ln != laneVal : ln < laneVal) continue;
+				if (!emit(rankBase + i)) return false;
+			}
+			return true;
+		}
+		template <typename IdxT, class Emit>
+		static bool scanPlaneReverse(const uint8_t* lanes, const IdxT* idxs,
+				size_t a, size_t b, size_t rankBase, uint32_t laneMode, uint8_t laneVal,
+				uint32_t idxVal, Emit& emit) {
+			for (size_t i = b; i-- > a; ) {
+				if (idxs) {
+					if constexpr (sizeof(IdxT) == 1) {
+						if ((uint32_t)idxs[i] != idxVal) continue;
+					} else {
+						if (idxs[i] != idxVal) continue;
+					}
+				}
+				if (lanes) {
+					const uint8_t ln = lanes[i];
+					if (laneMode == PLANE_LANE_EQ ? ln != laneVal : ln < laneVal) continue;
+				}
+				if (!emit(rankBase + i)) return false;
+			}
+			return true;
+		}
+		// First/last match on the index/lane planes in a unit rank range
+		// [loRank, hiRank]. Lazy leaves stay lazy. emit(rank) returns false
+		// to stop the scan early.
+		template <bool Reverse, class Emit>
+		bool scanPlaneMatches(size_t loRank, size_t hiRank, int32_t strumlineCount,
+				int32_t lane, int32_t index, Emit&& emit) const {
+			if (loRank > hiRank || leaves.empty()) return true;
+			if (prefixDirty) hlqtRebuildPrefix();
+			if (hiRank >= liveCount) hiRank = liveCount - 1;
+			if (lazyFused && !idxConst() && (index < 0 || index > 255)) return true;
+			bool laneAll = false, idxAll = false;
+			uint32_t laneMode = PLANE_LANE_EQ;
+			uint8_t laneVal = 0;
+			if (laneConst()) {
+				if ((int32_t)chart_effective_lane(constLane, strumlineCount) != lane)
+					return true;
+				laneAll = true;
+			} else if (strumlineCount == 1) {
+				if (lane != 0) return true;
+				laneAll = true;
+			} else if (strumlineCount <= 0) {
+				if (lane < 0 || lane > 255) return true;
+				laneVal = (uint8_t)lane;
+			} else {
+				if (lane < 0 || lane >= strumlineCount) return true;
+				if (lane == strumlineCount - 1) {
+					if (lane > 255) return true;
+					laneMode = PLANE_LANE_GE;
+					laneVal = (uint8_t)lane;
+				} else {
+					if (lane > 255) return true;
+					laneVal = (uint8_t)lane;
+				}
+			}
+			const uint32_t idxTarget = (uint32_t)index;
+			if (idxConst()) {
+				if ((int32_t)constIdx != index) return true;
+				idxAll = true;
+			}
+			const bool lazyIdxOk = index >= 0 && index <= 255;
+			auto scanLeaf = [&](size_t li, size_t a, size_t b, size_t start) -> bool {
+				const Leaf& lf = leaves[li];
+				if (lf.lazyCount) {
+					if (!idxAll && !lazyIdxOk) return true;
+					const size_t base = li * HLQT_LEAF_CAP;
+					const uint8_t* lanes = laneAll ? nullptr : lazyLane.data() + base;
+					const uint8_t* idx8 = idxAll ? nullptr : lazyIdx.data() + base;
+					if constexpr (Reverse)
+						return scanPlaneReverse<uint8_t>(lanes, idx8, a, b, start,
+							laneMode, laneVal, idxTarget, emit);
+					else
+						return scanPlaneForward<uint8_t>(lanes, idx8, a, b, start,
+							laneMode, laneVal, idxTarget, emit);
+				}
+				const uint8_t* lanes = laneAll ? nullptr : lf.lane.data();
+				const uint32_t* idx32 = idxAll ? nullptr : lf.idx.data();
+				if constexpr (Reverse)
+					return scanPlaneReverse<uint32_t>(lanes, idx32, a, b, start,
+						laneMode, laneVal, idxTarget, emit);
+				else
+					return scanPlaneForward<uint32_t>(lanes, idx32, a, b, start,
+						laneMode, laneVal, idxTarget, emit);
+			};
+			if (!Reverse) {
+				size_t lo = 0, hi = leaves.size();
+				while (lo < hi) {
+					const size_t mid = lo + (hi - lo) / 2;
+					if (prefix[mid + 1] <= loRank) lo = mid + 1;
+					else hi = mid;
+				}
+				for (size_t li = lo; li < leaves.size(); ++li) {
+					const size_t start = prefix[li];
+					if (start > hiRank) break;
+					const size_t end = prefix[li + 1];
+					if (end <= loRank) continue;
+					const size_t a = loRank > start ? loRank - start : 0;
+					const size_t b = (hiRank + 1 < end ? hiRank + 1 : end) - start;
+					if (a >= b) continue;
+					if (!scanLeaf(li, a, b, start)) return false;
+				}
+			} else {
+				size_t lo = 0, hi = leaves.size();
+				while (lo < hi) {
+					const size_t mid = lo + (hi - lo) / 2;
+					if (prefix[mid] <= hiRank) lo = mid + 1;
+					else hi = mid;
+				}
+				for (size_t k = lo; k-- > 0; ) {
+					const size_t li = k;
+					const size_t start = prefix[li];
+					const size_t end = prefix[li + 1];
+					if (end <= loRank) break;
+					if (start > hiRank) continue;
+					const size_t a = loRank > start ? loRank - start : 0;
+					const size_t b = (hiRank + 1 < end ? hiRank + 1 : end) - start;
+					if (a >= b) continue;
+					if (!scanLeaf(li, a, b, start)) return false;
+				}
+			}
+			return true;
+		}
+		double positionAtRank(size_t r) const {
+			size_t li = 0, off = 0;
+			hlqtLocate(r, li, off);
+			return leafPosAt(li, off);
+		}
+		double lastPos() const {
+			return leaves.empty() ? 0.0 : leafLastPos(leaves.back());
+		}
+		int64_t findNoteAt(uint32_t index, uint32_t lane, double position,
+				int32_t strumlineCount) const {
+			if (liveCount == 0 || leaves.empty()) return -1;
+			size_t li = 0, off = 0;
+			const size_t slot = lowerBoundInUnit(position, li, off);
+			if (slot >= liveCount || li >= leaves.size()) return -1;
+			const bool idxC = idxConst();
+			const uint32_t cIdx = constIdx;
+			const bool laneC = laneConst();
+			const uint32_t cLane = constLane;
+			size_t id = slot;
+			LeafPlanes p;
+			for (; li < leaves.size(); ++li, off = 0) {
+				const Leaf& lf = leaves[li];
+				if (lf.lazyCount) {
+					const size_t cnt = lf.lazyCount;
+					leafPlanes(li, p);
+					for (size_t i = off; i < cnt; ++i, ++id) {
+						if (lazyPosAt(li, i) != position) return -1;
+						const uint32_t ln = laneC ? cLane : (uint32_t)p.lanes[i];
+						if (chart_effective_lane(ln, strumlineCount) != lane) continue;
+						const uint32_t idx = idxC ? cIdx : p.idxAt(i);
+						if (idx != index) continue;
+						return (int64_t)id;
+					}
+					continue;
+				}
+				const size_t cnt = lf.pos.size();
+				leafPlanes(li, p);
+				for (size_t i = off; i < cnt; ++i, ++id) {
+					if (lf.pos[i] != position) return -1;
+					const uint32_t ln = laneC ? cLane : (uint32_t)p.lanes[i];
+					if (chart_effective_lane(ln, strumlineCount) != lane) continue;
+					const uint32_t idx = idxC ? cIdx : p.idxAt(i);
+					if (idx != index) continue;
+					return (int64_t)id;
+				}
+			}
+			return -1;
 		}
 		ChartNote leafNote(const Leaf& lf, size_t i) const {
 			ChartNote n;
@@ -2555,11 +2890,26 @@ private:
 			offOut = r - prefix[lo];
 		}
 
-		// First in-unit rank whose position is >= / > target. Routes to one
-		// leaf once instead of rebuilding a ChartNote for every binary-search
-		// probe.
-		size_t lowerBoundInUnit(double target) const {
-			if (liveCount == 0 || leaves.empty()) return 0;
+		template <bool Upper>
+		size_t leafBoundInLeaf(size_t li, double target) const {
+			size_t a = 0, b = leafCount(leaves[li]);
+			while (a < b) {
+				const size_t mid = a + (b - a) / 2;
+				const double p = leafPosAt(li, mid);
+				if (Upper ? (p <= target) : (p < target)) a = mid + 1;
+				else b = mid;
+			}
+			return a;
+		}
+		// First in-unit rank whose position is >= target, plus the leaf and
+		// offset of that rank so callers can scan straight from it. Routes to
+		// one leaf once instead of rebuilding a ChartNote per probe.
+		size_t lowerBoundInUnit(double target, size_t& liOut, size_t& offOut) const {
+			if (liveCount == 0 || leaves.empty()) {
+				liOut = leaves.size();
+				offOut = 0;
+				return 0;
+			}
 			if (prefixDirty) hlqtRebuildPrefix();
 			// First leaf whose LAST note is at or above target. Equal
 			// positions can span a leaf boundary, so routing by first
@@ -2571,28 +2921,26 @@ private:
 				if (leafLastPos(leaves[mid]) < target) lo = mid + 1;
 				else hi = mid;
 			}
-			if (lo >= leaves.size()) return liveCount;
-			const size_t li = lo;
-			size_t a = 0, b = leafCount(leaves[li]);
-			while (a < b) {
-				const size_t mid = a + (b - a) / 2;
-				if (leafPosAt(li, mid) < target) a = mid + 1;
-				else b = mid;
+			if (lo >= leaves.size()) {
+				liOut = leaves.size();
+				offOut = 0;
+				return liveCount;
 			}
-			return prefix[li] + a;
+			const size_t a = leafBoundInLeaf<false>(lo, target);
+			liOut = lo;
+			offOut = a;
+			return prefix[lo] + a;
+		}
+		size_t lowerBoundInUnit(double target) const {
+			size_t li = 0, off = 0;
+			return lowerBoundInUnit(target, li, off);
 		}
 		size_t upperBoundInUnit(double target) const {
 			if (liveCount == 0 || leaves.empty()) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t li = hlqtSlotFor(target);
 			if (li == SIZE_MAX) return 0;
-			size_t a = 0, b = leafCount(leaves[li]);
-			while (a < b) {
-				const size_t mid = a + (b - a) / 2;
-				if (leafPosAt(li, mid) <= target) a = mid + 1;
-				else b = mid;
-			}
-			return prefix[li] + a;
+			return prefix[li] + leafBoundInLeaf<true>(li, target);
 		}
 
 		// note()/setNote() keep the store-facing surface. note() returns by
@@ -2832,7 +3180,7 @@ private:
 				leafClear(lf);
 				return false;
 			}
-			int64_t tick = lazyTick0 + (int64_t)((uint64_t)start * (uint64_t)lazyGap);
+			int64_t tick = lazyTickAt(start);
 			size_t k = 0;
 			if (start + take < lazyN) {
 				for (; k + 1 < take; k += 2) {
@@ -2848,13 +3196,7 @@ private:
 				lf.pos[k] = fvc6::posOfTick(tick);
 				if (start + k + 1 < lazyN) tick += lazyGap;
 			}
-			size_t lo = 0, hi = lazyRuns.size();
-			while (lo < hi) {
-				const size_t mid = lo + (hi - lo) / 2;
-				const LazyRun& r = lazyRuns[mid];
-				if (r.start + r.len <= start) lo = mid + 1;
-				else hi = mid;
-			}
+			size_t lo = lazyRunIndex(start);
 			size_t done = 0;
 			for (size_t ri = lo; ri < lazyRuns.size() && done < take; ++ri) {
 				const LazyRun& r = lazyRuns[ri];
@@ -2897,16 +3239,7 @@ private:
 					// Allocation failed: emit straight from the compact lazy
 					// data so no notes are lost.
 					const size_t take = leaves[li].lazyCount;
-					const size_t start = li * HLQT_LEAF_CAP;
-					for (size_t i = 0; i < take; ++i) {
-						const size_t at = start + i;
-						ChartNote n;
-						n.pos = lazyPosAt(li, i);
-						n.dur = lazyDurAt(at);
-						n.idx = lazyIdx[at];
-						n.kindLo = lazyTypeKind | (uint32_t)lazyLane[at];
-						out.push_back(n);
-					}
+					for (size_t i = 0; i < take; ++i) out.push_back(lazyNoteAt(li, i));
 					continue;
 				}
 				const Leaf& lf = leaves[li];
@@ -3044,43 +3377,13 @@ private:
 		// the requested rank range. Position and duration arrays are never
 		// touched, and constant fields are read once from the header.
 		void collectLaneIndex(int32_t strumlineCount, int32_t lane, int32_t index,
-				size_t loRank, size_t hiRank, int64_t baseId,
-				std::vector<int64_t>& out) {
-			if (loRank > hiRank || leaves.empty()) return;
-			if (prefixDirty) hlqtRebuildPrefix();
-			for (size_t li = 0; li < leaves.size(); ++li) {
-				const size_t start = prefix[li];
-				const size_t end = prefix[li + 1];
-				if (end <= loRank) continue;
-				if (start > hiRank) break;
-				const size_t a = loRank > start ? loRank - start : 0;
-				const size_t b = hiRank < end - 1 ? hiRank - start + 1 : end - start;
-				const Leaf& lf = leaves[li];
-				if (lf.lazyCount) {
-					// Lazy leaves already hold the idx/lane planes: scan them
-					// without materializing positions/durations.
-					for (size_t i = a; i < b; ++i) {
-						const size_t at = start + i;
-						uint32_t eff = laneConst() ? constLane : (uint32_t)lazyLane[at];
-						if (strumlineCount <= 1) eff = 0;
-						else if ((int32_t)eff >= strumlineCount) eff = (uint32_t)(strumlineCount - 1);
-						if ((int32_t)eff != lane) continue;
-						const uint32_t idx = idxConst() ? constIdx : (uint32_t)lazyIdx[at];
-						if ((int32_t)idx != index) continue;
-						out.push_back(baseId + (int64_t)(start + i));
-					}
-					continue;
-				}
-				for (size_t i = a; i < b; ++i) {
-					uint32_t eff = laneConst() ? constLane : (uint32_t)lf.lane[i];
-					if (strumlineCount <= 1) eff = 0;
-					else if ((int32_t)eff >= strumlineCount) eff = (uint32_t)(strumlineCount - 1);
-					if ((int32_t)eff != lane) continue;
-					const uint32_t idx = idxConst() ? constIdx : lf.idx[i];
-					if ((int32_t)idx != index) continue;
-					out.push_back(baseId + (int64_t)(start + i));
-				}
-			}
+				size_t loRank, size_t hiRank, int64_t idBase,
+				std::vector<int64_t>& out) const {
+			scanPlaneMatches<false>(loRank, hiRank, strumlineCount, lane, index,
+				[&](size_t rank) {
+					out.push_back(idBase + (int64_t)rank);
+					return true;
+				});
 		}
 
 		void freeBlock() {
@@ -3247,30 +3550,23 @@ private:
 		if (!dec.ok || dec.n < 2) return false;
 		const size_t n = dec.n;
 		try {
+			u.lazyFused = true;
+			u.lazyN = n;
+			u.lazyTick0 = dec.tick;
+			u.lazyGap = dec.gap;
+			u.lazyTypeKind = dec.typeKind;
+			u.lazyBasePos = dec.basePos;
+			u.lazyEndPos = dec.endPos;
 			u.lazyIdx.assign(dec.idxIds, dec.idxIds + n);
 			u.lazyLane.assign(dec.laneIds, dec.laneIds + n);
 			u.lazyRuns.clear();
 			u.lazyRuns.reserve((size_t)dec.runCount);
-			const uint8_t* p = dec.dp;
-			const uint8_t* end = dec.dend;
-			uint64_t at = 0;
-			for (uint64_t ri = 0; ri < dec.runCount; ++ri) {
-				uint64_t len = 0;
-				if (!fvc6::getVar(p, end, len) || len == 0
-						|| len > (uint64_t)(n - at) || p >= end) return false;
-				const uint8_t id = *p++;
-				if (id >= dec.dc) return false;
-				const double d = fvc6::doubleOf(dec.dictBits[id]);
-				if (!std::isfinite(d) || d < 0.0) return false;
-				u.lazyRuns.push_back(Unit::LazyRun{ at, len, d });
-				at += len;
-			}
-			if (at != n || p != end) return false;
-			const double firstPos = fvc6::posOfTick(dec.tick);
-			const uint64_t lastTickOff = (uint64_t)(n - 1) * (uint64_t)dec.gap;
-			const double lastPos = fvc6::posOfTick(dec.tick + (int64_t)lastTickOff);
-			if (firstPos < dec.basePos || lastPos < dec.basePos
-					|| firstPos >= dec.endPos || lastPos >= dec.endPos) return false;
+			if (!dec.forEachRun([&](uint64_t start, uint64_t len, double d) {
+					u.lazyRuns.push_back(Unit::LazyRun{ start, len, d });
+					return true;
+				})) return false;
+			if (!dec.positionsInBounds(fvc6::posOfTick(u.lazyTickAt(0)),
+					fvc6::posOfTick(u.lazyTickAt(n - 1)))) return false;
 			u.hlqtInit();
 			u.constMask = 0x02u;
 			u.constIdx = 0;
@@ -3280,26 +3576,16 @@ private:
 			u.liveCount = n;
 			const size_t cap = Unit::HLQT_LEAF_CAP;
 			u.leaves.reserve((n + cap - 1) / cap);
-			int64_t tick = dec.tick;
 			for (size_t beg = 0; beg < n; ) {
 				const size_t take = std::min<size_t>(cap, n - beg);
 				Unit::Leaf lf;
 				lf.lazyCount = take;
-				lf.lazyFirstPos = fvc6::posOfTick(tick);
-									lf.lazyLastPos = fvc6::posOfTick(
-						tick + (int64_t)((uint64_t)(take - 1) * (uint64_t)dec.gap));
-					u.leaves.push_back(std::move(lf));
-					beg += take;
-					if (beg < n) tick += (int64_t)((uint64_t)take * (uint64_t)dec.gap);
+				lf.lazyFirstPos = fvc6::posOfTick(u.lazyTickAt(beg));
+				lf.lazyLastPos = fvc6::posOfTick(u.lazyTickAt(beg + take - 1));
+				u.leaves.push_back(std::move(lf));
+				beg += take;
 			}
 			u.hlqtRebuildPrefix();
-			u.lazyFused = true;
-			u.lazyN = n;
-			u.lazyTick0 = dec.tick;
-			u.lazyGap = dec.gap;
-			u.lazyTypeKind = dec.typeKind;
-			u.lazyBasePos = dec.basePos;
-			u.lazyEndPos = dec.endPos;
 			return true;
 		} catch (...) {
 			return false;
@@ -3732,6 +4018,95 @@ private:
 		return lastUnit;
 	}
 
+	// First (or last) matching note in [fromId, toId] by index/lane planes.
+	// Lazy leaves stay lazy, so editor lookups never materialize them.
+	template <bool Reverse>
+	int64_t findRangeMatch(int64_t fromId, int64_t toId, uint32_t index, uint32_t lane,
+			int32_t strumlineCount) {
+		const int64_t len = (int64_t)size();
+		if (fromId < 0) fromId = 0;
+		if (toId >= len) toId = len - 1;
+		if (fromId > toId) return -1;
+		if (!Reverse) {
+			size_t ui = unitById(fromId);
+			for (; ui < units.size(); ++ui) {
+				Unit& u = units[ui];
+				const int64_t base = u.baseId;
+				const int64_t end = base + (int64_t)u.size();
+				if (end <= fromId) continue;
+				if (base > toId) break;
+				if (end <= base) continue;
+				if (!u.open && !u.warm) {
+					if (!ensureWarm(ui)) continue;
+				}
+				const size_t lo = (size_t)(std::max(fromId, base) - base);
+				const size_t hi = (size_t)(std::min(toId, end - 1) - base);
+				int64_t found = -1;
+				u.scanPlaneMatches<false>(lo, hi, strumlineCount, (int32_t)lane,
+					(int32_t)index, [&](size_t rank) {
+						found = base + (int64_t)rank;
+						return false;
+					});
+				if (found >= 0) return found;
+			}
+			return -1;
+		}
+		size_t ui = unitById(toId);
+		for (;;) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (end > fromId && base <= toId && end > base) {
+				if (u.open || u.warm || ensureWarm(ui)) {
+					const size_t lo = (size_t)(std::max(fromId, base) - base);
+					const size_t hi = (size_t)(std::min(toId, end - 1) - base);
+					int64_t found = -1;
+					u.scanPlaneMatches<true>(lo, hi, strumlineCount, (int32_t)lane,
+						(int32_t)index, [&](size_t rank) {
+							found = base + (int64_t)rank;
+							return false;
+						});
+					if (found >= 0) return found;
+				}
+			}
+			if (ui == 0 || base <= fromId) break;
+			--ui;
+		}
+		return -1;
+	}
+
+	double positionAtId(int64_t id) {
+		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		if (!u.open && !u.warm) {
+			if (!ensureWarm(ui)) return 0.0;
+		}
+		return u.positionAtRank((size_t)(id - u.baseId));
+	}
+
+	void appendLaneIndexMatches(int64_t fromId, int64_t toId, int32_t strumlineCount,
+			int32_t lane, int32_t index, std::vector<int64_t>& out) {
+		if (fromId < 0) fromId = 0;
+		if (toId >= totalNotes) toId = totalNotes - 1;
+		if (fromId > toId) return;
+		size_t ui = unitById(fromId);
+		for (; ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (end <= fromId) continue;
+			if (base > toId) break;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) continue;
+			}
+			const int64_t lo = std::max(fromId, base);
+			const int64_t hi = std::min(toId, end - 1);
+			if (lo > hi) continue;
+			u.collectLaneIndex(strumlineCount, lane, index,
+				(size_t)(lo - base), (size_t)(hi - base), base, out);
+		}
+	}
+
 public:
 	ShardedNoteStore() = default;
 	~ShardedNoteStore() = default;
@@ -3854,65 +4229,91 @@ public:
 		return len;
 	}
 
-	static inline uint32_t storeEffectiveLane(uint32_t lane, int32_t strumlineCount) {
-		if (strumlineCount <= 0) return lane;
-		if (strumlineCount <= 1) return 0;
-		if ((int32_t)lane >= strumlineCount) lane = (uint32_t)(strumlineCount - 1);
-		return lane;
+	struct NearWindow {
+		int64_t firstId = 0;
+		int64_t midId = 0;
+		int64_t endId = 0;
+		size_t ui = SIZE_MAX;
+		int64_t base = 0;
+		bool singleUnit() const { return ui != SIZE_MAX; }
+	};
+
+	// Resolve the id window [firstId, endId) for [loPos, hiPos] and the split
+	// midId for position. If the whole window is in the first note's unit,
+	// use local leaf bounds instead of two extra global bound searches.
+	bool nearWindow(double loPos, double position, double hiPos,
+			bool needMid, NearWindow& w) {
+		const int64_t len = (int64_t)size();
+		if (len <= 0) return false;
+		w = NearWindow();
+		w.firstId = lowerBoundPos(loPos);
+		if (w.firstId >= len) return false;
+		w.midId = w.firstId;
+		w.endId = w.firstId;
+		const size_t firstUi = unitById(w.firstId);
+		if (firstUi < units.size()) {
+			const Unit& u = units[firstUi];
+			const int64_t base = u.baseId;
+			if ((u.open || u.warm) && w.firstId >= base
+					&& w.firstId < base + (int64_t)u.size()) {
+				const uint64_t hiKey = chart_keyOfPos(hiPos);
+				if (firstUi + 1 >= units.size() || hiKey < units[firstUi + 1].startKey) {
+					const int64_t endId = base + (int64_t)u.upperBoundInUnit(hiPos);
+					if (endId <= w.firstId) return false;
+					w.endId = endId;
+					if (needMid) {
+						int64_t midId = base + (int64_t)u.lowerBoundInUnit(position);
+						if (midId < w.firstId) midId = w.firstId;
+						if (midId > endId) midId = endId;
+						w.midId = midId;
+					}
+					w.ui = firstUi;
+					w.base = base;
+					return true;
+				}
+			}
+		}
+		w.endId = upperBoundPos(hiPos);
+		if (w.endId <= w.firstId) return false;
+		if (needMid) {
+			w.midId = lowerBoundPos(position);
+			if (w.midId < w.firstId) w.midId = w.firstId;
+			if (w.midId > w.endId) w.midId = w.endId;
+		}
+		return true;
 	}
 
-	// Direct leaf scans for the editor slot queries. These read the compact
-	// position/index/lane arrays once per note instead of routing every note
-	// through getNote_pos()/getNote_kind() and rebuilding a ChartNote.
+	// Direct leaf/plane scans for the editor slot queries. Lazy leaves are
+	// read in place so a hover query never materializes a full leaf.
 	int64_t findNoteAt(uint32_t index, uint32_t lane, double position, int32_t strumlineCount) {
 		const int64_t len = (int64_t)size();
 		if (len <= 0) return -1;
-		int64_t id = lowerBoundPos(position);
-		if (id >= len) return -1;
-		size_t ui = unitById(id);
-		for (; ui < units.size() && id < len; ++ui) {
+		const uint64_t targetKey = chart_keyOfPos(position);
+		size_t ui = unitForPos(position);
+		if (ui == SIZE_MAX) return -1;
+		for (; ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
-			if (id < base) id = base;
-			if (id >= end) continue;
+			if (targetKey < u.startKey) return -1;
+			if (u.size() == 0) continue;
 			if (!u.open && !u.warm) {
 				if (!ensureWarm(ui)) {
-					for (int64_t i = id; i < len; ++i) {
+					if (position > 0.0) continue;
+					for (int64_t i = base; i < len; ++i) {
 						const double p = getNote_pos(i);
 						if (p != position) break;
 						const uint64_t k = getNote_kind(i);
 						if ((uint32_t)(k >> 32) != index) continue;
-						if (storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
+						if (chart_effective_lane((uint32_t)(k & 0xFFu), strumlineCount) != lane)
+							continue;
 						return i;
 					}
 					return -1;
 				}
 			}
-			size_t li = 0, off = 0;
-			u.hlqtLocate((size_t)(id - base), li, off);
-			const bool idxC = u.idxConst();
-			const uint32_t cIdx = u.constIdx;
-			const bool laneC = u.laneConst();
-			const uint32_t cLane = u.constLane;
-			for (; li < u.leaves.size(); ++li) {
-				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return -1;
-				const Unit::Leaf& lf = u.leaves[li];
-				const size_t cnt = lf.pos.size();
-				const double* pos = lf.pos.data();
-				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
-				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
-				for (; off < cnt; ++off, ++id) {
-					const double p = pos[off];
-					if (p != position) return -1;
-					const uint32_t storedIdx = idxC ? cIdx : idx[off];
-					if (storedIdx != index) continue;
-					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
-					if (storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
-					return id;
-				}
-				off = 0;
-			}
+			const int64_t r = u.findNoteAt(index, lane, position, strumlineCount);
+			if (r >= 0) return base + r;
+			if (u.lastPos() > position) return -1;
 		}
 		return -1;
 	}
@@ -3923,60 +4324,60 @@ public:
 		if (len <= 0) return -1;
 		const double loPos = position - tolerance;
 		const double hiPos = position + tolerance;
-		int64_t id = lowerBoundPos(loPos);
-		if (id >= len) return -1;
+		NearWindow w;
+		if (!nearWindow(loPos, position, hiPos, true, w)) return -1;
+		int64_t right = -1;
+		int64_t left = -1;
+		if (w.singleUnit()) {
+			Unit& u = units[w.ui];
+			const int64_t base = w.base;
+			if (w.midId < w.endId) {
+				u.scanPlaneMatches<false>((size_t)(w.midId - base),
+					(size_t)(w.endId - 1 - base), strumlineCount, lane, index,
+					[&](size_t rank) { right = base + (int64_t)rank; return false; });
+			}
+			if (right >= 0 && positionAtId(right) == position) return right;
+			if (w.midId > w.firstId) {
+				u.scanPlaneMatches<true>((size_t)(w.firstId - base),
+					(size_t)(w.midId - 1 - base), strumlineCount, lane, index,
+					[&](size_t rank) { left = base + (int64_t)rank; return false; });
+			}
+		} else {
+			if (w.midId < w.endId)
+				right = findRangeMatch<false>(w.midId, w.endId - 1, (uint32_t)index,
+					(uint32_t)lane, strumlineCount);
+			if (right >= 0 && positionAtId(right) == position) return right;
+			if (w.midId > w.firstId)
+				left = findRangeMatch<true>(w.firstId, w.midId - 1, (uint32_t)index,
+					(uint32_t)lane, strumlineCount);
+		}
+		// Ties keep the earlier id, matching the old ascending scan. A
+		// reverse scan finds the last id of a duplicate-position run, so
+		// move it back to the first matching id of that run.
+		if (left >= 0 && left > w.firstId) {
+			const double pLeft = positionAtId(left);
+			if (positionAtId(left - 1) == pLeft) {
+				const int64_t runStart = lowerBoundPos(pLeft);
+				const int64_t earliest = findRangeMatch<false>(
+					std::max(runStart, w.firstId), left, (uint32_t)index, (uint32_t)lane,
+					strumlineCount);
+				if (earliest >= 0) left = earliest;
+			}
+		}
 		int64_t best = -1;
 		double bestDist = 0.0;
-		size_t ui = unitById(id);
-		for (; ui < units.size() && id < len; ++ui) {
-			Unit& u = units[ui];
-			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
-			if (id < base) id = base;
-			if (id >= end) continue;
-			if (!u.open && !u.warm) {
-				if (!ensureWarm(ui)) {
-					for (int64_t i = id; i < len; ++i) {
-						const double p = getNote_pos(i);
-						if (p > hiPos) break;
-						const uint64_t k = getNote_kind(i);
-						if ((int32_t)(k >> 32) != index) continue;
-						if ((int32_t)storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
-						const double d = p > position ? p - position : position - p;
-						if (d == 0.0) return i;
-						if (best < 0 || d < bestDist) { best = i; bestDist = d; }
-					}
-					return best;
-				}
+		if (left >= 0) {
+			const double p = positionAtId(left);
+			best = left;
+			bestDist = p > position ? p - position : position - p;
+		}
+		if (right >= 0) {
+			const double p = positionAtId(right);
+			const double d = p > position ? p - position : position - p;
+			if (best < 0 || d < bestDist) {
+				best = right;
+				bestDist = d;
 			}
-			size_t li = 0, off = 0;
-			u.hlqtLocate((size_t)(id - base), li, off);
-			const bool idxC = u.idxConst();
-			const uint32_t cIdx = u.constIdx;
-			const bool laneC = u.laneConst();
-			const uint32_t cLane = u.constLane;
-			bool stop = false;
-			for (; li < u.leaves.size() && !stop; ++li) {
-				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return best;
-				const Unit::Leaf& lf = u.leaves[li];
-				const size_t cnt = lf.pos.size();
-				const double* pos = lf.pos.data();
-				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
-				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
-				for (; off < cnt; ++off, ++id) {
-					const double p = pos[off];
-					if (p > hiPos) { stop = true; break; }
-					const uint32_t storedIdx = idxC ? cIdx : idx[off];
-					if (storedIdx != (uint32_t)index) continue;
-					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
-					if ((int32_t)storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
-					const double d = p > position ? p - position : position - p;
-					if (d == 0.0) return id;
-					if (best < 0 || d < bestDist) { best = id; bestDist = d; }
-				}
-				off = 0;
-			}
-			if (stop) break;
 		}
 		return best;
 	}
@@ -3988,55 +4389,15 @@ public:
 		if (len <= 0) return 0;
 		const double loPos = position - tolerance;
 		const double hiPos = position + tolerance;
-		int64_t id = lowerBoundPos(loPos);
-		if (id >= len) return 0;
-		size_t ui = unitById(id);
-		for (; ui < units.size() && id < len; ++ui) {
-			Unit& u = units[ui];
-			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
-			if (id < base) id = base;
-			if (id >= end) continue;
-			if (!u.open && !u.warm) {
-				if (!ensureWarm(ui)) {
-					for (int64_t i = id; i < len; ++i) {
-						const double p = getNote_pos(i);
-						if (p > hiPos) break;
-						const uint64_t k = getNote_kind(i);
-						if ((int32_t)(k >> 32) != index) continue;
-						if ((int32_t)storeEffectiveLane((uint32_t)(k & 0xFFu), strumlineCount) != lane) continue;
-						out.push_back(i);
-					}
-					return (int64_t)out.size();
-				}
-			}
-			size_t li = 0, off = 0;
-			u.hlqtLocate((size_t)(id - base), li, off);
-			const bool idxC = u.idxConst();
-			const uint32_t cIdx = u.constIdx;
-			const bool laneC = u.laneConst();
-			const uint32_t cLane = u.constLane;
-			bool stop = false;
-			for (; li < u.leaves.size() && !stop; ++li) {
-				if (u.leaves[li].lazyCount && !u.ensureLeaf(li)) return (int64_t)out.size();
-				const Unit::Leaf& lf = u.leaves[li];
-				const size_t cnt = lf.pos.size();
-				const double* pos = lf.pos.data();
-				const uint32_t* idx = idxC ? nullptr : lf.idx.data();
-				const uint8_t* lanes = laneC ? nullptr : lf.lane.data();
-				for (; off < cnt; ++off, ++id) {
-					const double p = pos[off];
-					if (p > hiPos) { stop = true; break; }
-					const uint32_t storedIdx = idxC ? cIdx : idx[off];
-					if (storedIdx != (uint32_t)index) continue;
-					const uint32_t storedLane = laneC ? cLane : (uint32_t)lanes[off];
-					if ((int32_t)storeEffectiveLane(storedLane, strumlineCount) != lane) continue;
-					out.push_back(id);
-				}
-				off = 0;
-			}
-			if (stop) break;
+		NearWindow w;
+		if (!nearWindow(loPos, position, hiPos, false, w)) return 0;
+		if (w.singleUnit()) {
+			units[w.ui].collectLaneIndex(strumlineCount, lane, index,
+				(size_t)(w.firstId - w.base), (size_t)(w.endId - 1 - w.base),
+				w.base, out);
+			return (int64_t)out.size();
 		}
+		appendLaneIndexMatches(w.firstId, w.endId - 1, strumlineCount, lane, index, out);
 		return (int64_t)out.size();
 	}
 
@@ -4132,22 +4493,7 @@ public:
 		if (fromId < 0) fromId = 0;
 		if (toId >= totalNotes) toId = totalNotes - 1;
 		if (fromId > toId) return;
-		size_t ui = unitById(fromId);
-		for (; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
-			const int64_t base = u.baseId;
-			const int64_t end = base + (int64_t)u.size();
-			if (end <= fromId) continue;
-			if (base > toId) break;
-			if (!u.open && !u.warm) {
-				if (!ensureWarm(ui)) continue;
-			}
-			const int64_t lo = std::max(fromId, base);
-			const int64_t hi = std::min(toId, end - 1);
-			if (lo > hi) continue;
-			u.collectLaneIndex(strumlineCount, lane, index,
-				(size_t)(lo - base), (size_t)(hi - base), base, out);
-		}
+		appendLaneIndexMatches(fromId, toId, strumlineCount, lane, index, out);
 		outLen = (int64_t)out.size();
 	}
 
