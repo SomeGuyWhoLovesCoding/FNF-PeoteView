@@ -4391,7 +4391,7 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 	return bestUnits;
 }
 
-static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n, bool measure = true) {
+static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 	// Maximum notes in one shard before splitting finer. Dense charts cut
 	// entropy when a shard gets very large (200k notes over 2 s measured
 	// smaller at 0.5 s than at 2 s); ordinary charts stay far below this.
@@ -4408,26 +4408,15 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n, boo
 		// 2-8x larger at 0.125-0.5 s, so it was rolled back. Short shards
 		// remain in use only where the density cap below proves they pay.
 		if (units == 0) units = (uint8_t)kShardUnitsLongMax;
-		// A shorter repeated span is kept only when it actually encodes
-		// smaller than the 4 s span. On ordinary and heterogeneous charts
-		// the 4 s span measured smaller, so this guards against regressions.
-		if (measure && units < (uint8_t)kShardUnitsLongMax) {
+		// A shorter repeated span is kept only when the repeated section
+		// ends inside the 4 s window (no notes follow before the window
+		// end). When notes continue, the 4 s span measured smaller on
+		// ordinary and heterogeneous charts, so the longer span wins.
+		if (units < (uint8_t)kShardUnitsLongMax) {
 			const double endCand = base + (double)units * unit;
 			const double endLong = base + (double)kShardUnitsLongMax * unit;
-			const size_t idxCand = lowerBoundPos(notes, n, i, endCand);
-			const size_t idxLong = lowerBoundPos(notes, n, i, endLong);
-			if (idxLong > idxCand) {
-				std::vector<uint8_t> bCand, bLong;
-				FileShardMeta mCand{}, mLong{};
-				if (encodeFileShard(notes + i, idxCand - i, base, nullptr, 0,
-						bCand, mCand, endCand, units)
-					&& encodeFileShard(notes + i, idxLong - i, base, nullptr, 0,
-						bLong, mLong, endLong, (uint8_t)kShardUnitsLongMax)
-					&& (uint64_t)bLong.size() * (uint64_t)(idxCand - i) * 100ull
-						< (uint64_t)bCand.size() * (uint64_t)(idxLong - i) * 98ull) {
-					units = (uint8_t)kShardUnitsLongMax;
-				}
-			}
+			if (lowerBoundPos(notes, n, i, endLong) > lowerBoundPos(notes, n, i, endCand))
+				units = (uint8_t)kShardUnitsLongMax;
 		}
 		// Shrink the span if the section is too dense. Dense charts cut
 		// entropy when a shard gets very large (200k notes over 2 s measured
@@ -4960,14 +4949,14 @@ public:
 			[](double pos, const Note& m) { return pos < m.pos; });
 		const int64_t id = (int64_t)(it - notes_.begin());
 		notes_.insert(it, n);
-		shardCount_ = planShards(notes_.data(), notes_.size(), false).size();
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
 		return id;
 	}
 
 	bool removeNote(int64_t id) {
 		if (id < 0 || (uint64_t)id >= notes_.size()) return false;
 		notes_.erase(notes_.begin() + (long)id);
-		shardCount_ = planShards(notes_.data(), notes_.size(), false).size();
+		shardCount_ = planShards(notes_.data(), notes_.size()).size();
 		return true;
 	}
 

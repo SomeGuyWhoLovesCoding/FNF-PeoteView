@@ -7,9 +7,9 @@
 //
 // The original chart has 2,359,436 notes, so 640 copies gives 1,510,039,040
 // notes. Spreading them over the original 90.115 s span gives about
-// 16.756 million notes per 1-second shard; shard counts are uint32 varints
-// with no smaller per-shard note cap. Shards are encoded and written one at
-// a time, so the full note list never has to live in RAM.
+// 16.756 million notes per 1-second shard; v10 shard counts and offsets are
+// 64-bit with no smaller per-shard note cap. Shards are encoded and written
+// one at a time, so the full note list never has to live in RAM.
 //
 // Usage:
 //   generate_billion_monster [input.fvc] [output.fvc] [multiplier] [--verify]
@@ -158,15 +158,15 @@ static bool computeBodyHash(const std::string& path, uint64_t fileBytes, uint64_
 }
 
 static bool patchSeekTable(const std::string& path, uint32_t seekCount,
-						   const std::vector<uint32_t>& seekOffsets) {
+						   const std::vector<uint64_t>& seekOffsets) {
 	std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
 	if (!out) return false;
 	out.seekp((std::streamoff)sizeof(fvc6::FileHeader), std::ios::beg);
 	for (uint32_t b = 0; b < seekCount; ++b) {
-		const uint32_t v = seekOffsets[(size_t)b];
-		const uint8_t le[4] = { (uint8_t)(v & 0xFFu), (uint8_t)((v >> 8) & 0xFFu),
-								(uint8_t)((v >> 16) & 0xFFu), (uint8_t)((v >> 24) & 0xFFu) };
-		out.write(reinterpret_cast<const char*>(le), 4);
+		const uint64_t v = seekOffsets[(size_t)b];
+		uint8_t le[8];
+		for (int i = 0; i < 8; ++i) le[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);
+		out.write(reinterpret_cast<const char*>(le), 8);
 		if (!out.good()) return false;
 	}
 	out.flush();
@@ -187,7 +187,7 @@ static bool decodeAndCompareShard(const uint8_t* data, const fvc6::ParsedFile& p
 								  const TickPlan& plan, const std::vector<Note>& source,
 								  std::vector<Note>& decoded) {
 	const fvc6::DirEntry& e = pf.dir[shardIndex];
-	if (!fvc6::decodeFileShard(data + pf.offsets[shardIndex], e.compressedBytes, e, decoded))
+	if (!fvc6::decodeFileShard(data + pf.offsets[shardIndex], (size_t)e.compressedBytes, e, decoded))
 		return false;
 	if ((uint64_t)decoded.size() != range.count) return false;
 	const uint64_t sourceCount = (uint64_t)source.size();
@@ -308,14 +308,15 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	const uint64_t seekCount64 = (uint64_t)(lastSecond - baseSecond) + 1;
-	if (seekCount64 > (0xFFFFFFFFull - sizeof(fvc6::FileHeader)) / 4ull) {
+	if (seekCount64 > (fvc6::kMaxNoteCount - sizeof(fvc6::FileHeader)) / 8ull
+			|| seekCount64 > 0xFFFFFFFFull) {
 		std::fprintf(stderr, "Seek table is too large.\n");
 		return 1;
 	}
 	const uint32_t seekCount = (uint32_t)seekCount64;
-	const uint64_t seekTableBytes = seekCount64 * 4ull;
+	const uint64_t seekTableBytes = seekCount64 * 8ull;
 	const uint64_t dataOffset = sizeof(fvc6::FileHeader) + seekTableBytes;
-	if (dataOffset > 0xFFFFFFFFull) {
+	if (dataOffset > fvc6::kMaxNoteCount) {
 		std::fprintf(stderr, "Data offset is too large.\n");
 		return 1;
 	}
@@ -331,9 +332,8 @@ int main(int argc, char** argv) {
 		}
 		if (hi == lo) continue;
 		const uint64_t count = hi - lo;
-		if (count > 0xFFFFFFFFull) {
-			std::fprintf(stderr, "Shard %lld has %llu notes, over the uint32 count limit. Use a smaller multiplier.\n",
-				(long long)sec, (unsigned long long)count);
+		if (count > fvc6::kMaxNoteCount) {
+			std::fprintf(stderr, "Shard %lld has too many notes.\n", (long long)sec);
 			return 1;
 		}
 		ShardRange r;
@@ -364,7 +364,7 @@ int main(int argc, char** argv) {
 	std::vector<uint8_t> globalBlock;
 	buildGlobalBlock(globalDur, globalBlock);
 	const uint64_t shardStartOffset = dataOffset + (uint64_t)globalBlock.size();
-	if (shardStartOffset > 0xFFFFFFFFull) {
+	if (shardStartOffset > fvc6::kMaxNoteCount) {
 		std::fprintf(stderr, "Global duration block is too large.\n");
 		return 1;
 	}
@@ -392,7 +392,7 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
-	std::vector<uint32_t> seekOffsets((size_t)seekCount, 0);
+	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
 	uint64_t cursor = shardStartOffset;
 	std::vector<Note> shardNotes;
 	std::vector<uint8_t> blob;
@@ -414,16 +414,18 @@ int main(int argc, char** argv) {
 			shardNotes[(size_t)j] = n;
 		}
 		const double basePos = (double)range.second;
+		const double endPos = basePos + 1.0;
 		if (!fvc6::encodeFileShard(shardNotes.data(), shardNotes.size(), basePos,
-				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(), blob, meta)) {
+				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(), blob, meta,
+				endPos, 8)) {
 			std::fprintf(stderr, "encodeFileShard failed for second %lld.\n",
 				(long long)range.second);
 			return 1;
 		}
-		if (blob.empty() || blob.size() > 0xFFFFFFFFull
-				|| cursor > 0xFFFFFFFFull
-				|| (uint64_t)blob.size() > 0xFFFFFFFFull - cursor) {
-			std::fprintf(stderr, "Shard %lld makes the file exceed 4 GiB.\n",
+		if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount
+				|| cursor > fvc6::kMaxNoteCount
+				|| (uint64_t)blob.size() > fvc6::kMaxNoteCount - cursor) {
+			std::fprintf(stderr, "Shard %lld makes the file too large.\n",
 				(long long)range.second);
 			return 1;
 		}
@@ -433,7 +435,7 @@ int main(int argc, char** argv) {
 				(long long)range.second);
 			return 1;
 		}
-		seekOffsets[(size_t)bucket] = (uint32_t)cursor;
+		seekOffsets[(size_t)bucket] = cursor;
 		if (!writeAll(outFile, blob.data(), blob.size())) {
 			std::fprintf(stderr, "Write failed at second %lld.\n", (long long)range.second);
 			return 1;
@@ -495,7 +497,7 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "Generated file failed parseFile validation.\n");
 		return 1;
 	}
-	if (pf.hdr.noteCount != plan.totalNotes || pf.hdr.shardCount != ranges.size()) {
+	if (pf.hdr.noteCount != plan.totalNotes || (size_t)pf.hdr.shardCount != ranges.size()) {
 		std::fprintf(stderr, "Generated file header mismatch.\n");
 		return 1;
 	}
