@@ -182,6 +182,35 @@ class NoteSpawner {
 		var lPos:Array<Float> = [];
 		var lDur:Array<Float> = [];
 		var lRel:Array<Int> = [];
+		var basePtr:cpp.Pointer<Float> = null;
+		var orderPtr:cpp.Pointer<cpp.UInt8> = null;
+		var orderBits = 0;
+		var leafCount = 0;
+		function decodeLeaf(j:Int):Void {
+			var er = lElem[j];
+			var rawPos:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er);
+			var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
+			var pp = hasDur ? -rawPos : rawPos;
+			var dd = 0.0;
+			if (hasDur) {
+				var rawDur:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er + 1);
+				var durNeg = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawDur);
+				if (durNeg) {
+					pp = -pp;
+					dd = -rawDur;
+				} else
+					dd = rawDur;
+				lElem[j] = er + 2;
+			} else
+				lElem[j] = er + 1;
+			lPos[j] = pp;
+			lDur[j] = dd;
+		}
+		function leafRelAt(j:Int, dn:Int):Int {
+			if (orderBits <= 0)
+				return 0;
+			return untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', orderPtr, lOrderBase[j] + dn, orderBits, orderBits);
+		}
 #end
 
 		while (i < top) {
@@ -196,10 +225,6 @@ class NoteSpawner {
 			var useSoa = got > 0;
 			var cnt = Int64.toInt(req);
 #if cpp
-			var basePtr:cpp.Pointer<Float> = null;
-			var orderPtr:cpp.Pointer<cpp.UInt8> = null;
-			var orderBits = 0;
-			var leafCount = 0;
 			if (useSoa) {
 				basePtr = ChartSoaExtern.flatArr();
 				leafCount = ChartSoaExtern.indexCount();
@@ -231,31 +256,6 @@ class NoteSpawner {
 					lIdx[j] = untyped __cpp__('(int)noteSoaKindIdx({0}, (uint64_t)({1}))', basePtr, se);
 					lType[j] = untyped __cpp__('(int)noteSoaKindType({0}, (uint64_t)({1}))', basePtr, se);
 					lLane[j] = untyped __cpp__('(int)noteSoaKindLane({0}, (uint64_t)({1}))', basePtr, se);
-				}
-				function decodeLeaf(j:Int):Void {
-					var er = lElem[j];
-					var rawPos:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er);
-					var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
-					var pp = hasDur ? -rawPos : rawPos;
-					var dd = 0.0;
-					if (hasDur) {
-						var rawDur:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er + 1);
-						var durNeg = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawDur);
-						if (durNeg) {
-							pp = -pp;
-							dd = -rawDur;
-						} else
-							dd = rawDur;
-						lElem[j] = er + 2;
-					} else
-						lElem[j] = er + 1;
-					lPos[j] = pp;
-					lDur[j] = dd;
-				}
-				function leafRelAt(j:Int, dn:Int):Int {
-					if (orderBits <= 0)
-						return 0;
-					return untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', orderPtr, lOrderBase[j] + dn, orderBits, orderBits);
 				}
 				for (j in 0...leafCount) {
 					decodeLeaf(j);

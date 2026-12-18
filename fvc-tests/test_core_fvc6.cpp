@@ -887,7 +887,7 @@ static void testLiveStoreSoa() {
 			CHECK(oi == (uint64_t)count && prevEnd * 8u == h->blockBytes);
 		} else {
 			std::sort(decoded.begin(), decoded.end(), [](const N& a, const N& b) {
-				return fvc6::bitsOf(a.pos) < fvc6::bitsOf(b.pos);
+				return a.pos < b.pos;
 			});
 			ordered = decoded;
 		}
@@ -1004,6 +1004,161 @@ static void testLiveStoreSoa() {
 	std::remove(path.c_str());
 }
 
+static void testNoteSpawnerSoaLoop() {
+	const std::string path = "core_fvc6_spawner_soa.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	const N arr[] = {
+		{ -2.0, 0.0, 0u, 0u, 0u },
+		{ -0.5, 0.0, 1u, 0u, 0u },
+		{ -0.0, 0.5, 7u, 2u, 1u },
+		{ -0.0, 0.0, 0xDEADBEEFu, 0xABCDEFu, 255u },
+		{ 0.0, 0.0, 2u, 0u, 0u },
+		{ 0.0, 0.25, 3u, 1u, 1u },
+		{ 0.5, 0.0, 0u, 0u, 0u },
+		{ 0.5, 0.5, 1u, 1u, 0u },
+		{ 1.0, 0.5, 2u, 0u, 0u },
+		{ 1.0, 0.0, 3u, 2u, 1u },
+		{ 1.5, 0.0, 0u, 0u, 0u },
+		{ 1.5, 0.0, 1u, 0u, 0u },
+		{ 2.0, 0.0, 2u, 0u, 0u },
+		{ 2.5, 0.0, 3u, 0u, 1u },
+		{ 3.0, 0.0, 3u, 0u, 0u }
+	};
+	for (const N& n : arr)
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
+	const int64_t total = core_getLength();
+	CHECK(total == (int64_t)(sizeof(arr) / sizeof(arr[0])));
+	std::vector<N> expected((size_t)total);
+	for (int64_t k = 0; k < total; ++k) {
+		double p = 0.0, d = 0.0;
+		uint64_t kind = 0;
+		CHECK(core_getNoteFields(k, p, d, kind));
+		expected[(size_t)k] = { p, d, (uint32_t)(kind >> 32), (uint32_t)((kind >> 8) & 0xFFFFFFu), (uint32_t)(kind & 0xFFu) };
+	}
+	std::vector<bool> bound((size_t)total, false);
+	for (int64_t k = 0; k < total; ++k)
+		bound[(size_t)k] = (k == 1 || k == 3 || k == 4 || k == 7 || k == 9 || k == 13);
+	const int chunkPlan[] = { 4, 2, 3, 5, 4 };
+	int chunkPlanIdx = 0;
+	int64_t i = 0;
+	int boundHits = 0, unboundHits = 0;
+	bool sawOrderWidth[4] = { false, false, false, false };
+	bool sawWideIdx = false, sawWideType = false, sawWideLane = false;
+	bool sawNegPos = false, sawNegZero = false, sawSustain = false;
+	while (i < total) {
+		int64_t req = chunkPlan[chunkPlanIdx % 5];
+		++chunkPlanIdx;
+		if (req > total - i) req = total - i;
+		const int64_t got = core_soaPrepare(i, req, true);
+		CHECK(got == req);
+		if (got != req) break;
+		const double* flat = core_soaFlat();
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
+		CHECK(flat != nullptr && h != nullptr);
+		if (!flat || !h) break;
+		CHECK(h->orderBits <= 3u);
+		if (h->orderBits <= 3u) sawOrderWidth[h->orderBits] = true;
+		const uint64_t idxCount = h->packedCounts >> 32;
+		const uint64_t* dir = core_soaDir();
+		const uint8_t* ob = core_soaOrderBytes();
+		const uint32_t orderBits = h->orderBits;
+		struct Cur { uint64_t elem, remain, done, orderBase; double pos, dur; uint32_t rel, idx, type, lane; };
+		std::vector<Cur> cs((size_t)idxCount);
+		auto decodeCommand = [&](Cur& c) -> bool {
+			const uint64_t raw = noteSoaElemU64(flat, c.elem);
+			const double rawPos = fvc6::doubleOf(raw);
+			const bool hasDur = (fvc6::bitsOf(rawPos) >> 63) != 0;
+			double p = hasDur ? -rawPos : rawPos;
+			double d = 0.0;
+			++c.elem;
+			if (hasDur) {
+				const double rawDur = noteSoaElemDouble(flat, c.elem++);
+				if ((fvc6::bitsOf(rawDur) >> 63) != 0) { p = -p; d = -rawDur; }
+				else d = rawDur;
+			}
+			c.pos = p;
+			c.dur = d;
+			return true;
+		};
+		uint64_t obBase = 0;
+		for (uint64_t j = 0; j < idxCount; ++j) {
+			Cur& c = cs[(size_t)j];
+			const uint64_t se = dir[j * 2];
+			const uint64_t kw = noteSoaElemU64(flat, se);
+			c.elem = se + 1u;
+			c.remain = dir[j * 2 + 1];
+			c.done = 0;
+			c.orderBase = obBase;
+			c.idx = (uint32_t)(kw >> 32);
+			c.type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
+			c.lane = (uint32_t)(kw & 0xFFu);
+			if (c.idx >= 0x80000000u) sawWideIdx = true;
+			if (c.type >= 0x100000u) sawWideType = true;
+			if (c.lane >= 200u) sawWideLane = true;
+			CHECK(decodeCommand(c));
+			c.rel = orderBits ? noteSoaReadBits(ob, obBase, orderBits) : 0u;
+			obBase += c.remain;
+		}
+		CHECK(obBase == (uint64_t)got);
+		for (int64_t k = 0; k < got; ++k) {
+			int best = -1;
+			double bestPos = 0.0;
+			uint32_t bestRel = 0;
+			for (uint64_t j = 0; j < idxCount; ++j) {
+				const Cur& c = cs[(size_t)j];
+				if (c.remain == 0) continue;
+				if (best < 0 || c.pos < bestPos
+						|| (c.pos == bestPos && orderBits > 0 && c.rel < bestRel)) {
+					best = (int)j;
+					bestPos = c.pos;
+					bestRel = c.rel;
+				}
+			}
+			CHECK(best >= 0);
+			if (best < 0) break;
+			Cur& c = cs[(size_t)best];
+			const uint32_t rel = orderBits > 0 ? c.rel : (uint32_t)k;
+			const int64_t gi = i + (int64_t)rel;
+			CHECK(gi == i + k);
+			N gotNote = { c.pos, c.dur, c.idx, c.type, c.lane };
+			if (bound[(size_t)gi]) {
+				double bp = 0.0, bd = 0.0;
+				uint64_t bkind = 0;
+				CHECK(core_getNoteFields(gi, bp, bd, bkind));
+				gotNote = { bp, bd, (uint32_t)(bkind >> 32), (uint32_t)((bkind >> 8) & 0xFFFFFFu), (uint32_t)(bkind & 0xFFu) };
+				++boundHits;
+			} else {
+				++unboundHits;
+			}
+			const N& want = expected[(size_t)gi];
+			CHECK(fvc6::bitsOf(gotNote.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(gotNote.dur) == fvc6::bitsOf(want.dur));
+			CHECK(gotNote.idx == want.idx && gotNote.type == want.type && gotNote.lane == want.lane);
+			if ((fvc6::bitsOf(want.pos) >> 63) != 0) sawNegPos = true;
+			if (want.pos == 0.0 && (fvc6::bitsOf(want.pos) >> 63) != 0) sawNegZero = true;
+			if (want.dur > 0.0) sawSustain = true;
+			c.remain--;
+			if (c.remain > 0) {
+				c.done++;
+				CHECK(decodeCommand(c));
+				if (orderBits > 0) c.rel = noteSoaReadBits(ob, c.orderBase + c.done, orderBits);
+			} else {
+				c.pos = 1e300;
+			}
+		}
+		i += got;
+	}
+	CHECK(i == total);
+	CHECK(boundHits == 6 && unboundHits == (int)total - 6);
+	CHECK(sawOrderWidth[0] && sawOrderWidth[1] && sawOrderWidth[2] && sawOrderWidth[3]);
+	CHECK(sawWideIdx && sawWideType && sawWideLane);
+	CHECK(sawNegPos && sawNegZero && sawSustain);
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
 static void testEmptyChart() {
 	const std::string path = "core_fvc6_empty.fvc";
 	std::remove(path.c_str());
@@ -1033,6 +1188,7 @@ int main() {
 	testShardNoteCountCapRemoved();
 	testDuplicatePositionsAcrossLeaves();
 	testLiveStoreSoa();
+	testNoteSpawnerSoaLoop();
 	testEmptyChart();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
