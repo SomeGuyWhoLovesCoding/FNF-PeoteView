@@ -6012,7 +6012,13 @@ struct SoaBlock {
 	}
 
 	static void storeLE(uint8_t* dst, uint32_t value, uint32_t width) {
-		for (uint32_t i = 0; i < width; ++i) dst[i] = (uint8_t)((value >> (8u * i)) & 0xFFu);
+		switch (width) {
+		case 4: dst[3] = (uint8_t)(value >> 24); [[fallthrough]];
+		case 3: dst[2] = (uint8_t)(value >> 16); [[fallthrough]];
+		case 2: dst[1] = (uint8_t)(value >> 8); [[fallthrough]];
+		case 1: dst[0] = (uint8_t)value; break;
+		default: break;
+		}
 	}
 
 	bool prepareLayout(size_t n, uint64_t startNote, bool includeDuration,

@@ -385,10 +385,14 @@ static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
 	return (idx << 32) | ((type & 0xFFFFFF) << 8) | (lane & 0xFF);
 }
 
-static uint32_t readSoaWidth(const uint8_t* p, uint32_t width) {
-	uint32_t v = 0;
-	for (uint32_t i = 0; i < width; ++i) v |= (uint32_t)p[i] << (8u * i);
-	return v;
+static inline uint32_t readSoaWidth(const uint8_t* p, uint32_t width) {
+	switch (width) {
+	case 1: return p[0];
+	case 2: return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+	case 3: return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+	case 4: return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+	default: return 0;
+	}
 }
 
 static uint32_t soaWidthFor(uint32_t maxValue) {
@@ -431,6 +435,11 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	const uint8_t* idx = block + h->idxStart;
 	const uint8_t* type = block + h->typeStart;
 	const uint8_t* lane = block + h->laneStart;
+	const uint32_t iw = h->idxWidth;
+	const uint32_t tw = h->typeWidth;
+	const uint32_t lw = h->laneWidth;
+	const size_t negStart = (size_t)h->negStart;
+	const bool hasNeg = h->negLength != 0;
 	uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
 	bool anyNeg = false, anyDur = false;
 	double firstPos = 0.0, lastPos = 0.0;
@@ -446,13 +455,13 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		double pos = hasDur ? -raw : raw;
 		const double dur = hasDur ? cmd[ci++] : 0.0;
 		if (hasDur) anyDur = true;
-		if (h->negLength != 0 && ((block[h->negStart + (k >> 3)] >> (k & 7u)) & 1u) != 0) {
+		if (hasNeg && ((block[negStart + (k >> 3)] >> (k & 7u)) & 1u) != 0) {
 			pos = -pos;
 			anyNeg = true;
 		}
-		const uint32_t ai = readSoaWidth(idx + k * h->idxWidth, h->idxWidth);
-		const uint32_t at = readSoaWidth(type + k * h->typeWidth, h->typeWidth);
-		const uint32_t al = readSoaWidth(lane + k * h->laneWidth, h->laneWidth);
+		const uint32_t ai = readSoaWidth(idx + k * iw, iw);
+		const uint32_t at = readSoaWidth(type + k * tw, tw);
+		const uint32_t al = readSoaWidth(lane + k * lw, lw);
 		if (ai > maxIdx) maxIdx = ai;
 		if (at > maxType) maxType = at;
 		if (al > maxLane) maxLane = al;

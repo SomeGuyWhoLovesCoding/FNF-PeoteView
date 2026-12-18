@@ -207,23 +207,27 @@ class NoteSpawner {
 				var sk:Int64 = 0;
 #if cpp
 				if (useSoa) {
-					if (idxW == 4) {
-						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16) | (idxPtr[3] << 24);
-					} else if (idxW == 3) {
-						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16);
+					if (idxW == 1) {
+						si = idxPtr[0];
+					} else if (idxW == 0) {
+						si = 0;
 					} else if (idxW == 2) {
 						si = idxPtr[0] | (idxPtr[1] << 8);
-					} else if (idxW == 1) {
-						si = idxPtr[0];
+					} else if (idxW == 3) {
+						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16);
+					} else {
+						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16) | (idxPtr[3] << 24);
 					}
-					if (typeW == 3) {
-						st = typePtr[0] | (typePtr[1] << 8) | (typePtr[2] << 16);
+					if (typeW == 1) {
+						st = typePtr[0];
+					} else if (typeW == 0) {
+						st = 0;
 					} else if (typeW == 2) {
 						st = typePtr[0] | (typePtr[1] << 8);
-					} else if (typeW == 1) {
-						st = typePtr[0];
+					} else {
+						st = typePtr[0] | (typePtr[1] << 8) | (typePtr[2] << 16);
 					}
-					sl = laneW == 0 ? 0 : lanePtr[0];
+					sl = laneW == 1 ? lanePtr[0] : 0;
 					sk = (Int64.ofInt(si) << MetaNote.IDX_SHIFT)
 						| (Int64.ofInt(st & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 						| Int64.ofInt(sl & 0xFF);
@@ -259,28 +263,32 @@ class NoteSpawner {
 				} else {
 #if cpp
 					if (useSoa) {
-						if (idxW == 4) {
-							var io = k * 4;
-							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16) | (idxPtr[io + 3] << 24);
-						} else if (idxW == 3) {
-							var io = k * 3;
-							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16);
+						if (idxW == 1) {
+							ai = idxPtr[k];
+						} else if (idxW == 0) {
+							ai = 0;
 						} else if (idxW == 2) {
 							var io = k * 2;
 							ai = idxPtr[io] | (idxPtr[io + 1] << 8);
-						} else if (idxW == 1) {
-							ai = idxPtr[k];
+						} else if (idxW == 3) {
+							var io = k * 3;
+							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16);
+						} else {
+							var io = k * 4;
+							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16) | (idxPtr[io + 3] << 24);
 						}
-						if (typeW == 3) {
-							var to = k * 3;
-							at = typePtr[to] | (typePtr[to + 1] << 8) | (typePtr[to + 2] << 16);
+						if (typeW == 1) {
+							at = typePtr[k];
+						} else if (typeW == 0) {
+							at = 0;
 						} else if (typeW == 2) {
 							var to = k * 2;
 							at = typePtr[to] | (typePtr[to + 1] << 8);
-						} else if (typeW == 1) {
-							at = typePtr[k];
+						} else {
+							var to = k * 3;
+							at = typePtr[to] | (typePtr[to + 1] << 8) | (typePtr[to + 2] << 16);
 						}
-						al = laneW == 0 ? 0 : lanePtr[k];
+						al = laneW == 1 ? lanePtr[k] : 0;
 						if (ai == predIdx && at == predType && al == predLane)
 							ak = predKind;
 						else
@@ -288,7 +296,7 @@ class NoteSpawner {
 								| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 								| Int64.ofInt(al & 0xFF);
 						var rawPos = cmdPtr[ci];
-						var hasDur = haxe.io.FPHelper.doubleToI64(rawPos) < 0;
+						var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
 						var pp = hasDur ? -rawPos : rawPos;
 						var dd = 0.0;
 						if (hasDur) {
