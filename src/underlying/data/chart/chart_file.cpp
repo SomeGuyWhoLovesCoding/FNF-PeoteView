@@ -1,4 +1,4 @@
-// Include the core implementation.
+// Include the core implementation. 
 #include "chart_file_core.cpp"
 
 // ============================================================================
@@ -257,6 +257,8 @@ static NoteSoaNote gSoaViewNote;
 static std::vector<double> gSoaViewPacked;
 
 bool chartSoaViewBegin(void) {
+    if (!gSoaViewPacked.empty() || gSoaViewPacked.capacity() != 0u)
+        std::vector<double>().swap(gSoaViewPacked);
     const double* flat = core_soaFlat();
     const uint64_t n = core_soaElemCount();
     if (!flat || n == 0) return false;
@@ -296,41 +298,17 @@ double* chartSoaViewNext3(void) {
 
 double* chartSoaViewPack(void) {
     try {
-        if (gSoaViewReader.streamMode_ && !gSoaViewReader.entries_.empty()) {
-            if (gSoaViewPacked.capacity() != 0u) std::vector<double>().swap(gSoaViewPacked);
-            if (!gSoaViewReader.ok || !gSoaViewReader.parsed_) return nullptr;
-            return reinterpret_cast<double*>(gSoaViewReader.entries_.data());
-        }
-        if (gSoaViewReader.lazyStream_ || (gSoaViewReader.streamMode_ && gSoaViewReader.entries_.empty())) {
-            if (!gSoaViewReader.elems) return nullptr;
-            NoteSoaReader tmp;
-            tmp.reset(gSoaViewReader.elems, gSoaViewReader.elemCount);
-            if (!tmp.ok || tmp.streamNotes_ == 0u) return nullptr;
-            const size_t expect = (size_t)tmp.streamNotes_;
-            if (expect > SIZE_MAX / 3u) return nullptr;
-            gSoaViewPacked.clear();
-            gSoaViewPacked.reserve(expect * 3u);
-            NoteSoaNote n;
-            for (size_t i = 0; i < expect; ++i) {
-                if (!tmp.next(n)) { gSoaViewPacked.clear(); return nullptr; }
-                gSoaViewPacked.push_back(n.pos);
-                gSoaViewPacked.push_back(n.dur);
-                const uint64_t kind = ((uint64_t)n.idx << 32)
-                    | ((uint64_t)(n.type & 0xFFFFFFu) << 8)
-                    | (uint64_t)(n.lane & 0xFFu);
-                double kd = 0.0;
-                std::memcpy(&kd, &kind, 8);
-                gSoaViewPacked.push_back(kd);
-            }
-            if (gSoaViewPacked.empty()) return nullptr;
-            return gSoaViewPacked.data();
-        }
-        gSoaViewPacked.clear();
-        const size_t expect = gSoaViewReader.entries_.size();
+        if (!gSoaViewReader.elems || gSoaViewReader.elemCount == 0u) return nullptr;
+        NoteSoaReader tmp;
+        tmp.reset(gSoaViewReader.elems, gSoaViewReader.elemCount);
+        if (!tmp.ok || tmp.streamNotes_ == 0u) return nullptr;
+        const size_t expect = (size_t)tmp.streamNotes_;
         if (expect > SIZE_MAX / 3u) return nullptr;
+        gSoaViewPacked.clear();
         gSoaViewPacked.reserve(expect * 3u);
         NoteSoaNote n;
-        while (gSoaViewReader.next(n)) {
+        for (size_t i = 0; i < expect; ++i) {
+            if (!tmp.next(n)) { gSoaViewPacked.clear(); return nullptr; }
             gSoaViewPacked.push_back(n.pos);
             gSoaViewPacked.push_back(n.dur);
             const uint64_t kind = ((uint64_t)n.idx << 32)
@@ -339,10 +317,6 @@ double* chartSoaViewPack(void) {
             double kd = 0.0;
             std::memcpy(&kd, &kind, 8);
             gSoaViewPacked.push_back(kd);
-        }
-        if (gSoaViewReader.emitted_ != (uint64_t)expect || gSoaViewReader.at != gSoaViewReader.elemCount) {
-            gSoaViewPacked.clear();
-            return nullptr;
         }
         if (gSoaViewPacked.empty()) return nullptr;
         return gSoaViewPacked.data();
@@ -353,8 +327,9 @@ double* chartSoaViewPack(void) {
 }
 
 int64_t chartSoaViewPackedCount(void) {
-    if (gSoaViewReader.streamMode_ && gSoaViewReader.entries_.empty())
+    if (gSoaViewReader.streamNotes_ != 0u)
         return (int64_t)gSoaViewReader.streamNotes_;
-    if (gSoaViewReader.streamMode_) return (int64_t)gSoaViewReader.entries_.size();
+    if (gSoaViewReader.streamMode_ && !gSoaViewReader.entries_.empty())
+        return (int64_t)gSoaViewReader.entries_.size();
     return (int64_t)(gSoaViewPacked.size() / 3u);
 }

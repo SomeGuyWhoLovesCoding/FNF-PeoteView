@@ -6199,8 +6199,11 @@ static bool soaStreamRansEncode(SoaStreamScratch& S, uint32_t count, uint32_t K,
 static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_t K, std::vector<uint8_t>& out) {
 	out.clear();
 	if (!syms || count == 0u || K < 2u || K > 256u) return false;
-	static thread_local std::vector<uint16_t> probs;
-	probs.assign((size_t)(K + 1u) * 256u, 2048u);
+	uint32_t nodeStart[8] = {};
+	uint16_t nodeCount[8] = {};
+	uint32_t totalNodes = 0u;
+	if (!noteSoaAdaptiveNodeLayout(K, nodeStart, nodeCount, totalNodes)) return false;
+	std::vector<uint16_t> probs((size_t)(K + 1u) * (size_t)totalNodes, 2048u);
 	uint32_t low = 0u, high = 0xFFFFFFFFu;
 	uint32_t pending = 0u;
 	uint8_t cur = 0u;
@@ -6229,7 +6232,11 @@ static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_
 		uint32_t node = 1u;
 		for (int b = 7; b >= 0; --b) {
 			const uint32_t bit = (sym >> (uint32_t)b) & 1u;
-			uint16_t& p0 = probs[(size_t)ctx * 256u + node];
+			const uint32_t depth = (uint32_t)(7 - b);
+			const uint32_t off = node - (1u << depth);
+			if (off >= (uint32_t)nodeCount[depth]) return false;
+			uint16_t& p0 = probs[(size_t)ctx * (size_t)totalNodes
+				+ (size_t)nodeStart[depth] + (size_t)off];
 			const uint64_t range = (uint64_t)high - (uint64_t)low + 1u;
 			uint64_t split = (uint64_t)low + ((range * (uint64_t)p0) >> 12u) - 1u;
 			if (split >= high) split = (uint64_t)high - 1u;

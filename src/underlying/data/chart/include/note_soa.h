@@ -6,6 +6,7 @@
 #include <cstring>
 #include <cmath>
 #include <vector>
+#include <memory>
 #include <unordered_map>
 #if defined(_M_X64) || defined(_M_IX86) || defined(__SSE2__)
 #define NOTE_SOA_HAVE_SSE2 1
@@ -347,6 +348,21 @@ struct NoteSoaRansDecoder {
 	}
 };
 
+static inline bool noteSoaAdaptiveNodeLayout(uint32_t k, uint32_t* nodeStart,
+		uint16_t* nodeCount, uint32_t& total) {
+	if (k < 2u || k > 256u) return false;
+	uint32_t sum = 0u;
+	for (uint32_t depth = 0u; depth < 8u; ++depth) {
+		const uint32_t count = ((k - 1u) >> (8u - depth)) + 1u;
+		if (nodeStart) nodeStart[depth] = sum;
+		if (nodeCount) nodeCount[depth] = (uint16_t)count;
+		sum += count;
+	}
+	if (sum == 0u || sum > 256u) return false;
+	total = sum;
+	return true;
+}
+
 struct NoteSoaStreamAdaptive {
 	std::vector<uint16_t> probs;
 	const uint8_t* data = nullptr;
@@ -378,15 +394,9 @@ struct NoteSoaStreamAdaptive {
 	}
 
 	bool begin(const uint8_t* d, size_t len, uint32_t k) {
-		if (!d || len == 0u || k < 2u || k > 256u) return false;
+		if (!d || len == 0u) return false;
 		uint32_t total = 0;
-		for (uint32_t depth = 0; depth < 8u; ++depth) {
-			const uint32_t count = ((k - 1u) >> (8u - depth)) + 1u;
-			nodeStart[depth] = total;
-			nodeCount[depth] = (uint16_t)count;
-			total += count;
-		}
-		if (total == 0u || total > 256u) return false;
+		if (!noteSoaAdaptiveNodeLayout(k, nodeStart, nodeCount, total)) return false;
 		try {
 			probs.assign((size_t)(k + 1u) * (size_t)total, 2048u);
 		} catch (...) {
@@ -939,69 +949,12 @@ struct NoteSoaStreamDurDecoder {
 static inline bool noteSoaDecodeAdaptiveSymbols(const uint8_t* data, size_t len,
 		uint32_t count, uint32_t K, uint8_t* out) {
 	if (!data || !out || len == 0u || count == 0u || K < 2u || K > 256u) return false;
-	static thread_local std::vector<uint16_t> probs;
-	probs.assign((size_t)(K + 1u) * 256u, 2048u);
-	uint32_t low = 0u, high = 0xFFFFFFFFu, code = 0u;
-	size_t bitPos = 0u;
-	const size_t totalBits = len * 8u;
-	for (int i = 0; i < 32; ++i) {
-		code <<= 1u;
-		if (bitPos < totalBits) {
-			const uint8_t byte = data[bitPos >> 3u];
-			code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
-		}
-		++bitPos;
-	}
-	uint32_t prev1 = K;
+	NoteSoaStreamAdaptive dec;
+	if (!dec.begin(data, len, K)) return false;
 	for (uint32_t k = 0; k < count; ++k) {
-		const uint32_t ctx = prev1 == K ? 0u : prev1 + 1u;
-		uint32_t node = 1u;
 		uint32_t sym = 0u;
-		for (int b = 7; b >= 0; --b) {
-			uint16_t& p0 = probs[(size_t)ctx * 256u + node];
-			const uint64_t range = (uint64_t)high - (uint64_t)low + 1u;
-			uint64_t split = (uint64_t)low + ((range * (uint64_t)p0) >> 12u) - 1u;
-			if (split >= high) split = (uint64_t)high - 1u;
-			const uint32_t bit = code > split ? 1u : 0u;
-			if (bit == 0u) high = (uint32_t)split;
-			else low = (uint32_t)(split + 1u);
-			for (;;) {
-				if (high < 0x80000000u) {
-				} else if (low >= 0x80000000u) {
-					low -= 0x80000000u;
-					high -= 0x80000000u;
-					code -= 0x80000000u;
-				} else if (low >= 0x40000000u && high < 0xC0000000u) {
-					low -= 0x40000000u;
-					high -= 0x40000000u;
-					code -= 0x40000000u;
-				} else {
-					break;
-				}
-				low <<= 1u;
-				high = (high << 1u) | 1u;
-				code <<= 1u;
-				if (bitPos < totalBits) {
-					const uint8_t byte = data[bitPos >> 3u];
-					code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
-				}
-				++bitPos;
-			}
-			if (bit == 0u) {
-				uint32_t np = (uint32_t)p0 + ((4096u - (uint32_t)p0) >> 4u);
-				if (np > 4095u) np = 4095u;
-				p0 = (uint16_t)np;
-			} else {
-				uint32_t np = (uint32_t)p0 - ((uint32_t)p0 >> 4u);
-				if (np < 1u) np = 1u;
-				p0 = (uint16_t)np;
-			}
-			sym = (sym << 1u) | bit;
-			node = (node << 1u) | bit;
-		}
-		if (sym >= K) return false;
+		if (!dec.next(sym) || sym >= K) return false;
 		out[k] = (uint8_t)sym;
-		prev1 = sym;
 	}
 	return true;
 }
@@ -1278,19 +1231,19 @@ struct NoteSoaReader {
 		uint32_t posK = 0;
 		std::vector<uint64_t> posPal;
 		uint32_t posSymbolsLeft = 0;
-		NoteSoaRansDecoder posRans;
-		NoteSoaStreamAdaptive posAdapt;
+		std::unique_ptr<NoteSoaRansDecoder> posRans;
+		std::unique_ptr<NoteSoaStreamAdaptive> posAdapt;
 		int64_t posFirstTick = 0;
 		int64_t posCurTick = 0;
 		uint64_t posFirstKey = 0;
 		uint64_t posCurKey = 0;
-		NoteSoaStreamU64Decoder posResidual;
-		NoteSoaStreamU64Decoder fieldCombined;
-		NoteSoaStreamU32Decoder fieldLane;
-		NoteSoaStreamU32Decoder fieldType;
-		NoteSoaStreamU32Decoder fieldIdx;
-		NoteSoaStreamU32Decoder durSupport;
-		NoteSoaStreamDurDecoder durValues;
+		std::unique_ptr<NoteSoaStreamU64Decoder> posResidual;
+		std::unique_ptr<NoteSoaStreamU64Decoder> fieldCombined;
+		std::unique_ptr<NoteSoaStreamU32Decoder> fieldLane;
+		std::unique_ptr<NoteSoaStreamU32Decoder> fieldType;
+		std::unique_ptr<NoteSoaStreamU32Decoder> fieldIdx;
+		std::unique_ptr<NoteSoaStreamU32Decoder> durSupport;
+		std::unique_ptr<NoteSoaStreamDurDecoder> durValues;
 
 		void reset() {
 			active = false;
@@ -1308,12 +1261,19 @@ struct NoteSoaReader {
 			posK = 0;
 			posPal.clear();
 			posSymbolsLeft = 0;
-			posRans = NoteSoaRansDecoder();
-			posAdapt.clear();
+			posRans.reset();
+			posAdapt.reset();
 			posFirstTick = 0;
 			posCurTick = 0;
 			posFirstKey = 0;
 			posCurKey = 0;
+			posResidual.reset();
+			fieldCombined.reset();
+			fieldLane.reset();
+			fieldType.reset();
+			fieldIdx.reset();
+			durSupport.reset();
+			durValues.reset();
 		}
 	};
 
@@ -1365,10 +1325,19 @@ struct NoteSoaReader {
 		}
 	}
 
+	void releaseData() {
+		std::vector<Slab>().swap(slabs_);
+		std::vector<Entry>().swap(entries_);
+		std::vector<HeapNode>().swap(heap_);
+		std::vector<StreamState>().swap(streamState_);
+		std::vector<uint32_t>().swap(u32Scratch_);
+		std::vector<uint64_t>().swap(u64Scratch_);
+		std::vector<uint32_t>().swap(durIdx_);
+		std::vector<uint8_t>().swap(posAdaptiveSyms_);
+	}
+
 	void clearScan() {
-		slabs_.clear();
-		entries_.clear();
-		heap_.clear();
+		releaseData();
 		parsed_ = false;
 		inlineMode_ = false;
 		streamMode_ = false;
@@ -1377,7 +1346,6 @@ struct NoteSoaReader {
 		emitted_ = 0;
 		inlineEntry_ = 0;
 		inlineSlab_ = 0;
-		streamState_.clear();
 	}
 
 	bool parseStreamChunk(uint64_t tagAt) {
@@ -1474,15 +1442,18 @@ struct NoteSoaReader {
 						uint64_t lvAdapt = 0;
 						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u
 								|| lvAdapt > (uint64_t)(end - p)) return false;
-						if (!st.posAdapt.begin(p, (size_t)lvAdapt, K)) return false;
+						st.posAdapt = std::make_unique<NoteSoaStreamAdaptive>();
+						if (!st.posAdapt->begin(p, (size_t)lvAdapt, K)) return false;
 						p += (size_t)lvAdapt;
 					} else {
-						if (!noteSoaStreamInitRans(st.posRans, p, end, K, count - 1u)) return false;
+						st.posRans = std::make_unique<NoteSoaRansDecoder>();
+						if (!noteSoaStreamInitRans(*st.posRans, p, end, K, count - 1u)) return false;
 					}
 				}
 			}
 			if (st.tickResidual) {
-				if (!st.posResidual.init(p, end, count)) return false;
+				st.posResidual = std::make_unique<NoteSoaStreamU64Decoder>();
+				if (!st.posResidual->init(p, end, count)) return false;
 			}
 		} else {
 			if ((size_t)(end - p) < 8u) return false;
@@ -1515,38 +1486,46 @@ struct NoteSoaReader {
 						uint64_t lvAdapt = 0;
 						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u
 								|| lvAdapt > (uint64_t)(end - p)) return false;
-						if (!st.posAdapt.begin(p, (size_t)lvAdapt, K)) return false;
+						st.posAdapt = std::make_unique<NoteSoaStreamAdaptive>();
+						if (!st.posAdapt->begin(p, (size_t)lvAdapt, K)) return false;
 						p += (size_t)lvAdapt;
 					} else {
-						if (!noteSoaStreamInitRans(st.posRans, p, end, K, count - 1u)) return false;
+						st.posRans = std::make_unique<NoteSoaRansDecoder>();
+						if (!noteSoaStreamInitRans(*st.posRans, p, end, K, count - 1u)) return false;
 					}
 				}
 			}
 		}
 		if (st.fieldsCombined) {
-			if (!st.fieldCombined.init(p, end, count)) return false;
+			st.fieldCombined = std::make_unique<NoteSoaStreamU64Decoder>();
+			if (!st.fieldCombined->init(p, end, count)) return false;
 		} else {
-			if (!st.fieldLane.init(p, end, count)) return false;
-			if (!st.fieldType.init(p, end, count)) return false;
-			if (!st.fieldIdx.init(p, end, count)) return false;
+			st.fieldLane = std::make_unique<NoteSoaStreamU32Decoder>();
+			st.fieldType = std::make_unique<NoteSoaStreamU32Decoder>();
+			st.fieldIdx = std::make_unique<NoteSoaStreamU32Decoder>();
+			if (!st.fieldLane->init(p, end, count)) return false;
+			if (!st.fieldType->init(p, end, count)) return false;
+			if (!st.fieldIdx->init(p, end, count)) return false;
 		}
 		if (st.hasDur) {
 			const uint8_t* supportStart = p;
-			if (!st.durSupport.init(p, end, count)) return false;
+			st.durSupport = std::make_unique<NoteSoaStreamU32Decoder>();
+			if (!st.durSupport->init(p, end, count)) return false;
 			const uint8_t* afterSupport = p;
 			uint32_t ones = 0;
 			for (uint32_t k = 0; k < count; ++k) {
 				uint32_t v = 0;
-				if (!st.durSupport.next(v)) return false;
+				if (!st.durSupport->next(v)) return false;
 				if (v > 1u) return false;
 				if (v == 1u) ++ones;
 			}
 			if (ones == 0u) return false;
 			const uint8_t* q = supportStart;
-			if (!st.durSupport.init(q, end, count)) return false;
+			if (!st.durSupport->init(q, end, count)) return false;
 			if (q != afterSupport) return false;
 			p = afterSupport;
-			if (!st.durValues.init(p, end, ones)) return false;
+			st.durValues = std::make_unique<NoteSoaStreamDurDecoder>();
+			if (!st.durValues->init(p, end, ones)) return false;
 		}
 		for (const uint8_t* q = p; q < end; ++q)
 			if (*q != 0u) return false;
@@ -1573,16 +1552,16 @@ struct NoteSoaReader {
 				} else {
 					uint32_t sym = 0;
 					if (st.posAdaptive) {
-						if (!st.posAdapt.next(sym)) return false;
+						if (!st.posAdapt || !st.posAdapt->next(sym)) return false;
 					} else {
-						if (st.posRans.bad) return false;
-						sym = st.posRans.next();
-						if (st.posRans.bad) return false;
+						if (!st.posRans || st.posRans->bad) return false;
+						sym = st.posRans->next();
+						if (st.posRans->bad) return false;
 					}
 					if (sym >= st.posK) return false;
 					code = st.posPal[sym];
 					if (st.posSymbolsLeft > 0u) --st.posSymbolsLeft;
-					if (st.posSymbolsLeft == 0u && !st.posAdaptive && !st.posRans.done()) return false;
+					if (st.posSymbolsLeft == 0u && !st.posAdaptive && (!st.posRans || !st.posRans->done())) return false;
 				}
 				if (st.tickSorted) {
 					const uint64_t room = (uint64_t)INT64_MAX - (uint64_t)st.posCurTick;
@@ -1599,7 +1578,7 @@ struct NoteSoaReader {
 			if (!std::isfinite(pos)) return false;
 			if (st.tickResidual) {
 				uint64_t rv = 0;
-				if (!st.posResidual.next(rv)) return false;
+				if (!st.posResidual || !st.posResidual->next(rv)) return false;
 				uint64_t key = noteSoaKeyFromBits(noteSoaBits(pos));
 				const int64_t d = noteSoaUnZigZag(rv);
 				key += (uint64_t)d;
@@ -1617,16 +1596,16 @@ struct NoteSoaReader {
 				} else {
 					uint32_t sym = 0;
 					if (st.posAdaptive) {
-						if (!st.posAdapt.next(sym)) return false;
+						if (!st.posAdapt || !st.posAdapt->next(sym)) return false;
 					} else {
-						if (st.posRans.bad) return false;
-						sym = st.posRans.next();
-						if (st.posRans.bad) return false;
+						if (!st.posRans || st.posRans->bad) return false;
+						sym = st.posRans->next();
+						if (st.posRans->bad) return false;
 					}
 					if (sym >= st.posK) return false;
 					code = st.posPal[sym];
 					if (st.posSymbolsLeft > 0u) --st.posSymbolsLeft;
-					if (st.posSymbolsLeft == 0u && !st.posAdaptive && !st.posRans.done()) return false;
+					if (st.posSymbolsLeft == 0u && !st.posAdaptive && (!st.posRans || !st.posRans->done())) return false;
 				}
 				st.posCurKey += code;
 			}
@@ -1635,21 +1614,21 @@ struct NoteSoaReader {
 		}
 		uint64_t kind = 0;
 		if (st.fieldsCombined) {
-			if (!st.fieldCombined.next(kind)) return false;
+			if (!st.fieldCombined || !st.fieldCombined->next(kind)) return false;
 		} else {
 			uint32_t lane = 0, type = 0, idx = 0;
-			if (!st.fieldLane.next(lane) || lane > 0xFFu) return false;
-			if (!st.fieldType.next(type) || type > 0xFFFFFFu) return false;
-			if (!st.fieldIdx.next(idx)) return false;
+			if (!st.fieldLane || !st.fieldLane->next(lane) || lane > 0xFFu) return false;
+			if (!st.fieldType || !st.fieldType->next(type) || type > 0xFFFFFFu) return false;
+			if (!st.fieldIdx || !st.fieldIdx->next(idx)) return false;
 			kind = ((uint64_t)idx << 32u) | ((uint64_t)type << 8u) | (uint64_t)lane;
 		}
 		double dur = 0.0;
 		if (st.hasDur) {
 			uint32_t sv = 0;
-			if (!st.durSupport.next(sv) || sv > 1u) return false;
+			if (!st.durSupport || !st.durSupport->next(sv) || sv > 1u) return false;
 			if (sv == 1u) {
 				uint64_t bits = 0;
-				if (!st.durValues.next(bits)) return false;
+				if (!st.durValues || !st.durValues->next(bits)) return false;
 				const double d = noteSoaDouble(bits);
 				if (!std::isfinite(d) || !(d > 0.0)) return false;
 				dur = d;
@@ -2421,6 +2400,7 @@ struct NoteSoaReader {
 					ok = false;
 					return;
 				}
+				streamNotes_ = entries_.size();
 				at = elemCount;
 				emitted_ = 0;
 				parsed_ = true;
@@ -2459,6 +2439,7 @@ struct NoteSoaReader {
 				}
 				for (size_t k = heap_.size() / 2u; k-- > 0;) heapSiftDown(k);
 			}
+			streamNotes_ = entries_.size();
 			at = elemCount;
 			parsed_ = true;
 		} catch (...) {
@@ -2498,7 +2479,7 @@ struct NoteSoaReader {
 				return false;
 			}
 			if (streamState_[0].after >= elemCount && streamState_[0].emitted >= streamState_[0].count)
-				streamState_.clear();
+				releaseData();
 			return true;
 		}
 		if (streamMode_) {
@@ -2515,6 +2496,7 @@ struct NoteSoaReader {
 			out.lane = (uint32_t)(kv & 0xFFu);
 			++inlineEntry_;
 			++emitted_;
+			if (inlineEntry_ >= entries_.size()) releaseData();
 			return true;
 		}
 		if (inlineMode_) {
@@ -2537,6 +2519,7 @@ struct NoteSoaReader {
 			out.lane = s.lane;
 			++inlineEntry_;
 			++emitted_;
+			if (inlineEntry_ >= entries_.size()) releaseData();
 			return true;
 		}
 		if (heap_.empty()) {
@@ -2561,6 +2544,7 @@ struct NoteSoaReader {
 			heap_[0] = heap_.back();
 			heap_.pop_back();
 			if (!heap_.empty()) heapSiftDown(0);
+			else releaseData();
 		}
 		return true;
 	}
