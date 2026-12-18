@@ -378,7 +378,13 @@ struct SoaStreamCtx {
 	int pLane0 = 0, pLane1 = 0, pLane2 = 0, pLane3 = 0;
 	int64_t pKind0 = 0, pKind1 = 0, pKind2 = 0, pKind3 = 0;
 	int ri = 0;
+	int ringIdx[4] = { 0, 0, 0, 0 };
+	int ringType[4] = { 0, 0, 0, 0 };
+	int ringLane[4] = { 0, 0, 0, 0 };
+	int64_t ringKind[4] = { 0, 0, 0, 0 };
 	bool ok = true;
+	double validateSec = 0.0;
+	uint64_t validateCalls = 0;
 };
 
 static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
@@ -387,6 +393,8 @@ static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
 
 static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
 	SoaStreamCtx& c = *(SoaStreamCtx*)user;
+	const double tv0 = secondsNow();
+	++c.validateCalls;
 	if (!c.pf || !h || !block || h->noteCount == 0 || c.nextShard >= c.pf->dirOwned.size()) {
 		c.ok = false;
 		return false;
@@ -415,35 +423,34 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	const uint64_t* dir = reinterpret_cast<const uint64_t*>(block + h->dirStart);
 	const uint64_t* elems = reinterpret_cast<const uint64_t*>(block);
 	const uint8_t* ob = reinterpret_cast<const uint8_t*>(block + h->orderStart);
+	const double* const bd = reinterpret_cast<const double*>(block);
+	const uint64_t totalElems = h->blockBytes / 8u;
 	struct LeafCur {
-		uint64_t elem;
-		uint64_t remain;
-		uint64_t done;
-		uint64_t orderBase;
-		uint32_t idx;
-		uint32_t type;
-		uint32_t lane;
+		const double* p;
+		const double* limit;
 		double pos;
 		double dur;
 		uint32_t rel;
+		uint32_t idx;
+		uint32_t type;
+		uint32_t lane;
+		uint64_t orderBase;
+		uint64_t done;
+		uint64_t remain;
+		uint64_t nextStart;
 	};
 	std::vector<LeafCur> cur((size_t)idxCount);
 	auto readNote = [&](LeafCur& lc) -> bool {
-		const uint64_t elemCount = h->blockBytes / 8u;
-		if (lc.elem >= elemCount) return false;
-		const double raw = noteSoaElemDouble(block, lc.elem++);
+		if (lc.p >= lc.limit) return false;
+		const double raw = *lc.p++;
 		const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
 		double pos = hasDur ? -raw : raw;
 		double dur = 0.0;
 		if (hasDur) {
-			if (lc.elem >= elemCount) return false;
-			const double rawDur = noteSoaElemDouble(block, lc.elem++);
-			if ((fvc6::bitsOf(rawDur) >> 63) != 0) {
-				pos = -pos;
-				dur = -rawDur;
-			} else {
-				dur = rawDur;
-			}
+			if (lc.p >= lc.limit) return false;
+			const double rd = *lc.p++;
+			if ((fvc6::bitsOf(rd) >> 63) != 0) { pos = -pos; dur = -rd; }
+			else dur = rd;
 		}
 		if (!c.includeDuration && dur != 0.0) return false;
 		lc.pos = pos;
@@ -451,7 +458,6 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		return true;
 	};
 	uint64_t elemCursor = h->dataStart / 8u;
-	const uint64_t totalElems = h->blockBytes / 8u;
 	uint64_t orderBase = 0;
 	for (uint64_t j = 0; j < idxCount; ++j) {
 		const uint64_t se = dir[j * 2];
@@ -459,30 +465,22 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		if (se != elemCursor || len == 0) { c.ok = false; return false; }
 		LeafCur& lc = cur[(size_t)j];
 		const uint64_t kw = noteSoaElemU64(block, se);
-		lc.elem = se + 1u;
+		lc.p = bd + se + 1u;
 		lc.remain = len;
 		lc.done = 0;
 		lc.orderBase = orderBase;
 		lc.idx = (uint32_t)(kw >> 32);
 		lc.type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
 		lc.lane = (uint32_t)(kw & 0xFFu);
+		lc.nextStart = (j + 1u < idxCount) ? dir[(j + 1u) * 2] : totalElems;
+		if (lc.nextStart < se + 1u + len || lc.nextStart > totalElems) { c.ok = false; return false; }
+		lc.limit = bd + lc.nextStart;
 		if (!readNote(lc)) { c.ok = false; return false; }
 		lc.rel = h->orderBits ? noteSoaReadBits(ob, orderBase, h->orderBits) : 0;
-		uint64_t scan = se + 1u;
-		for (uint64_t k = 0; k < len; ++k) {
-			if (scan >= totalElems) { c.ok = false; return false; }
-			const double raw = noteSoaElemDouble(block, scan++);
-			if ((fvc6::bitsOf(raw) >> 63) != 0) {
-				if (scan >= totalElems) { c.ok = false; return false; }
-				scan++;
-			}
-		}
-		elemCursor = scan;
-		const uint64_t expectNext = (j + 1u < idxCount) ? dir[(j + 1u) * 2] : totalElems;
-		if (elemCursor != expectNext) { c.ok = false; return false; }
+		elemCursor = lc.nextStart;
 		orderBase += len;
 	}
-	if (orderBase != n) { c.ok = false; return false; }
+	if (elemCursor != totalElems || orderBase != n) { c.ok = false; return false; }
 	uint64_t leaf = 0;
 	for (uint64_t t = 0; t < typeCount; ++t) {
 		const uint64_t se = dir[(idxCount + t) * 2];
@@ -521,26 +519,43 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	}
 	if (leaf != idxCount) { c.ok = false; return false; }
 	(void)elems;
+	int P = 1;
+	while ((uint64_t)P < idxCount) P <<= 1;
+	std::vector<int> tree((size_t)(2 * P), -1);
+	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
+	auto better = [&](int a, int b) -> int {
+		if (a < 0) return b;
+		if (b < 0) return a;
+		const LeafCur& A = cur[(size_t)a];
+		const LeafCur& B = cur[(size_t)b];
+		if (A.pos != B.pos) return A.pos < B.pos ? a : b;
+		if (h->orderBits && A.rel != B.rel) return A.rel < B.rel ? a : b;
+		return a;
+	};
+	for (int node = P - 1; node >= 1; --node)
+		tree[(size_t)node] = better(tree[(size_t)(node * 2)], tree[(size_t)(node * 2 + 1)]);
 	const uint64_t shardSeenStart = c.shardSeen;
-	uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
-	double firstPos = 0.0, lastPos = 0.0;
+	const uint64_t mid = shardNotes / 2u;
+	const int64_t midLocal = (!c.hasMid && mid >= shardSeenStart && mid < shardSeenStart + n)
+		? (int64_t)(mid - shardSeenStart) : -1;
 	uint32_t midIdx = 0;
-	bool hasMid = false;
-	const uint64_t mid = shardNotes / 2;
+	if (tree[1] < 0) { c.ok = false; return false; }
+	double firstPos = cur[(size_t)tree[1]].pos, lastPos = 0.0;
+	const bool hasOrder = h->orderBits != 0;
+	const uint32_t orderBits = h->orderBits;
+	int ri = c.ri;
+	int predIdx = c.predIdx, predType = c.predType, predLane = c.predLane;
+	int64_t predKind = c.predKind;
+	int rIdx[4], rType[4], rLane[4];
+	int64_t rKind[4];
+	for (int r = 0; r < 4; ++r) {
+		rIdx[r] = c.ringIdx[r]; rType[r] = c.ringType[r];
+		rLane[r] = c.ringLane[r]; rKind[r] = c.ringKind[r];
+	}
+	bool seeded = c.seeded;
+	uint64_t loopHash = c.loopHash, hits = c.hits, misses = c.misses;
 	for (uint64_t k = 0; k < n; ++k) {
-		int best = -1;
-		double bestPos = 0.0;
-		uint32_t bestRel = 0;
-		for (uint64_t j = 0; j < idxCount; ++j) {
-			const LeafCur& lc = cur[(size_t)j];
-			if (lc.remain == 0) continue;
-			if (best < 0 || lc.pos < bestPos
-					|| (lc.pos == bestPos && h->orderBits && lc.rel < bestRel)) {
-				best = (int)j;
-				bestPos = lc.pos;
-				bestRel = lc.rel;
-			}
-		}
+		const int best = tree[1];
 		if (best < 0) { c.ok = false; return false; }
 		LeafCur& lc = cur[(size_t)best];
 		const double pos = lc.pos;
@@ -548,68 +563,66 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		const uint32_t ai = lc.idx;
 		const uint32_t at = lc.type;
 		const uint32_t al = lc.lane;
-		if (ai > maxIdx) maxIdx = ai;
-		if (at > maxType) maxType = at;
-		if (al > maxLane) maxLane = al;
 		int64_t kind;
-		if ((int)ai == c.predIdx && (int)at == c.predType && (int)al == c.predLane) {
-			kind = c.predKind;
-			++c.hits;
+		if ((int)ai == predIdx && (int)at == predType && (int)al == predLane) {
+			kind = predKind;
+			++hits;
 		} else {
 			kind = packSoaKind(ai, at, al);
-			++c.misses;
+			++misses;
 		}
-		c.loopHash = (c.loopHash ^ fvc6::bitsOf(pos) ^ fvc6::bitsOf(dur) ^ (uint64_t)kind) * 1099511628211ull;
-		if (k == 0) firstPos = pos;
+		loopHash = (loopHash ^ fvc6::bitsOf(pos) ^ fvc6::bitsOf(dur) ^ (uint64_t)kind) * 1099511628211ull;
 		lastPos = pos;
-		if (!c.seeded) {
+		if (!seeded) {
 			const int si = (int)ai, st = (int)at, sl = (int)al;
 			const int64_t sk = packSoaKind(si, st, sl);
-			c.predIdx = si; c.predType = st; c.predLane = sl; c.predKind = sk;
-			c.pIdx0 = c.pIdx1 = c.pIdx2 = c.pIdx3 = si;
-			c.pType0 = c.pType1 = c.pType2 = c.pType3 = st;
-			c.pLane0 = c.pLane1 = c.pLane2 = c.pLane3 = sl;
-			c.pKind0 = c.pKind1 = c.pKind2 = c.pKind3 = sk;
-			c.seeded = true;
+			predIdx = si; predType = st; predLane = sl; predKind = sk;
+			for (int r = 0; r < 4; ++r) {
+				rIdx[r] = si; rType[r] = st; rLane[r] = sl; rKind[r] = sk;
+			}
+			seeded = true;
 		}
-		if (c.ri == 0) {
-			c.pIdx0 = (int)ai; c.pType0 = (int)at; c.pLane0 = (int)al; c.pKind0 = kind; c.ri = 1;
-			c.predIdx = c.pIdx1; c.predType = c.pType1; c.predLane = c.pLane1; c.predKind = c.pKind1;
-		} else if (c.ri == 1) {
-			c.pIdx1 = (int)ai; c.pType1 = (int)at; c.pLane1 = (int)al; c.pKind1 = kind; c.ri = 2;
-			c.predIdx = c.pIdx2; c.predType = c.pType2; c.predLane = c.pLane2; c.predKind = c.pKind2;
-		} else if (c.ri == 2) {
-			c.pIdx2 = (int)ai; c.pType2 = (int)at; c.pLane2 = (int)al; c.pKind2 = kind; c.ri = 3;
-			c.predIdx = c.pIdx3; c.predType = c.pType3; c.predLane = c.pLane3; c.predKind = c.pKind3;
-		} else {
-			c.pIdx3 = (int)ai; c.pType3 = (int)at; c.pLane3 = (int)al; c.pKind3 = kind; c.ri = 0;
-			c.predIdx = c.pIdx0; c.predType = c.pType0; c.predLane = c.pLane0; c.predKind = c.pKind0;
-		}
-		if (!hasMid && mid >= shardSeenStart + k && mid < shardSeenStart + k + 1) {
-			midIdx = ai;
-			hasMid = true;
-		}
+		rIdx[ri] = (int)ai;
+		rType[ri] = (int)at;
+		rLane[ri] = (int)al;
+		rKind[ri] = kind;
+		ri = (ri + 1) & 3;
+		predIdx = rIdx[ri];
+		predType = rType[ri];
+		predLane = rLane[ri];
+		predKind = rKind[ri];
+		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = ai;
 		lc.remain--;
 		if (lc.remain > 0) {
 			lc.done++;
 			if (!readNote(lc)) { c.ok = false; return false; }
-			if (h->orderBits) lc.rel = noteSoaReadBits(ob, lc.orderBase + lc.done, h->orderBits);
+			if (hasOrder) lc.rel = noteSoaReadBits(ob, lc.orderBase + lc.done, orderBits);
+			tree[(size_t)(P + best)] = best;
 		} else {
-			lc.pos = 1e300;
+			tree[(size_t)(P + best)] = -1;
 		}
+		for (int node = (P + best) >> 1; node >= 1; node >>= 1)
+			tree[(size_t)node] = better(tree[(size_t)(node * 2)], tree[(size_t)(node * 2 + 1)]);
 	}
-	(void)maxIdx; (void)maxType; (void)maxLane;
+	c.ri = ri;
+	c.predIdx = predIdx; c.predType = predType; c.predLane = predLane; c.predKind = predKind;
+	for (int r = 0; r < 4; ++r) {
+		c.ringIdx[r] = rIdx[r]; c.ringType[r] = rType[r];
+		c.ringLane[r] = rLane[r]; c.ringKind[r] = rKind[r];
+	}
+	c.seeded = seeded;
+	c.loopHash = loopHash; c.hits = hits; c.misses = misses;
+	for (uint64_t j = 0; j < idxCount; ++j) {
+		if (cur[(size_t)j].p != bd + cur[(size_t)j].nextStart) { c.ok = false; return false; }
+	}
 	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(firstPos);
-	if (!c.hasMid && hasMid) {
+	if (midLocal >= 0) {
 		c.midIdx = midIdx;
 		c.hasMid = true;
 	}
 	if (shardSeenStart + n == shardNotes) {
 		c.lastPosBits = fvc6::bitsOf(lastPos);
-		if (!c.hasMid) {
-			c.ok = false;
-			return false;
-		}
+		if (!c.hasMid) { c.ok = false; return false; }
 		c.check ^= c.firstPosBits ^ c.lastPosBits ^ c.midIdx;
 		c.hasMid = false;
 		c.shardSeen = 0;
@@ -622,6 +635,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	if (h->blockBytes > c.maxBlockBytes) c.maxBlockBytes = h->blockBytes;
 	++c.chunks;
 	if (n > c.maxChunkNotes) c.maxChunkNotes = n;
+	c.validateSec += secondsNow() - tv0;
 	return c.ok;
 }
 
@@ -665,6 +679,7 @@ static int runSoaChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
 		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check,
 		(unsigned long long)ctx.totalBlockBytes, (unsigned long long)ctx.maxBlockBytes,
 		notes > 0 ? (double)ctx.totalBlockBytes / (double)notes : 0.0);
+	std::printf("phase: validate=%.3f s buildPlusDecode=%.3f s calls=%llu\n", ctx.validateSec, wallSec - ctx.validateSec, (unsigned long long)ctx.validateCalls);
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
 		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),

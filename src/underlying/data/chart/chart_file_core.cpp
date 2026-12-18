@@ -5994,8 +5994,7 @@ struct SoaBlock {
 	};
 	std::vector<uint8_t> bytes;
 	std::vector<Leaf> leaves;
-	std::vector<uint32_t> orderScratch;
-	std::vector<uint64_t> leafCursors;
+	std::vector<std::vector<double>> leafTmp;
 
 	static size_t aligned(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -6056,30 +6055,64 @@ struct SoaBlock {
 		if (n != 0 && !notes) return false;
 		if (n > 0xFFFFFFFFull) return false;
 		leaves.clear();
-		orderScratch.resize(n);
+		leafTmp.clear();
 		uint64_t totalCmdElems = 0;
-		for (size_t i = 0; i < n; ++i) {
-			const Note& q = notes[i];
-			const uint32_t idx = q.idx;
-			const uint32_t ty = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
-			const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
-			const uint64_t key = kindKey(idx, ty, la);
-			size_t at = findLeaf(key);
-			if (at == leaves.size() || leaves[at].sortKey != key) {
-				Leaf L;
-				L.sortKey = key;
-				L.kindWord = kindWord(idx, ty, la);
-				L.idx = idx; L.type = ty; L.lane = la;
-				leaves.insert(leaves.begin() + (ptrdiff_t)at, L);
+		uint64_t passKey[64] = {};
+		uint32_t passLeaf[64];
+		for (uint32_t& v : passLeaf) v = 0xFFFFFFFFu;
+		bool hasTies = false;
+		double prevPos = 0.0;
+		try {
+			for (size_t i = 0; i < n; ++i) {
+				const Note& q = notes[i];
+				const uint32_t idx = q.idx;
+				const uint32_t ty = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
+				const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
+				const uint64_t key = kindKey(idx, ty, la);
+				const uint64_t mix = key ^ (key >> 33);
+				const uint32_t slot = (uint32_t)((mix * 0xFF51AFD7ED558CCDull) >> 58) & 63u;
+				size_t at;
+				if (passLeaf[slot] < leaves.size() && passKey[slot] == key) {
+					at = passLeaf[slot];
+				} else {
+					at = findLeaf(key);
+					if (at == leaves.size() || leaves[at].sortKey != key) {
+						Leaf L;
+						L.sortKey = key;
+						L.kindWord = kindWord(idx, ty, la);
+						L.idx = idx; L.type = ty; L.lane = la;
+						leaves.insert(leaves.begin() + (ptrdiff_t)at, L);
+						leafTmp.insert(leafTmp.begin() + (ptrdiff_t)at, std::vector<double>());
+						for (uint32_t& v : passLeaf) {
+							if (v != 0xFFFFFFFFu && v >= at) ++v;
+						}
+					}
+					passKey[slot] = key;
+					passLeaf[slot] = (uint32_t)at;
+				}
+				if (i > 0 && q.pos == prevPos) hasTies = true;
+				prevPos = q.pos;
+				Leaf& L = leaves[at];
+				const uint64_t pbits = bitsOf(q.pos);
+				const bool neg = (pbits >> 63) != 0;
+				const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
+				const double storedDur = (includeDuration && q.dur > 0.0) ? q.dur : 0.0;
+				const bool hasDur = storedDur > 0.0;
+				std::vector<double>& tmp = leafTmp[at];
+				if (neg || hasDur) {
+					tmp.push_back(-mag);
+					tmp.push_back(neg ? -storedDur : storedDur);
+					L.cmdElems += 2u;
+					totalCmdElems += 2u;
+				} else {
+					tmp.push_back(mag);
+					++L.cmdElems;
+					++totalCmdElems;
+				}
+				L.noteCount++;
 			}
-			Leaf& L = leaves[at];
-			const bool neg = (bitsOf(q.pos) >> 63) != 0;
-			const bool hasDur = includeDuration && q.dur > 0.0;
-			const uint64_t add = (neg || hasDur) ? 2u : 1u;
-			if (totalCmdElems > SIZE_MAX - add) return false;
-			L.cmdElems += add;
-			L.noteCount++;
-			totalCmdElems += add;
+		} catch (...) {
+			return false;
 		}
 		const uint64_t idxCount = leaves.size();
 		uint64_t typeCount = 0, laneCount = 0;
@@ -6092,10 +6125,6 @@ struct SoaBlock {
 					|| leaves[j].type != leaves[j - 1].type) ++typeCount;
 		}
 		if (idxCount > 0xFFFFFFFFull || typeCount > 0xFFFFFFull || laneCount > 0xFFull) return false;
-		bool hasTies = false;
-		for (size_t i = 1; i < n; ++i) {
-			if (notes[i].pos == notes[i - 1].pos) { hasTies = true; break; }
-		}
 		const uint32_t orderBits = hasTies ? bitWidthFor(n > 1 ? (uint64_t)(n - 1) : 0u) : 0u;
 		if (orderBits > 32u) return false;
 		const uint64_t pairCount = idxCount + typeCount + laneCount;
@@ -6175,41 +6204,42 @@ struct SoaBlock {
 			++lGroup;
 			l = e;
 		}
-		leafCursors.resize(leaves.size());
-		for (size_t j = 0; j < leaves.size(); ++j) leafCursors[j] = leaves[j].orderBase;
-		for (size_t i = 0; i < n; ++i) {
-			const Note& q = notes[i];
-			const uint32_t ty = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
-			const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
-			const uint64_t key = kindKey(q.idx, ty, la);
-			size_t at = findLeaf(key);
-			if (at >= leaves.size() || leaves[at].sortKey != key) return false;
-			orderScratch[(size_t)leafCursors[at]++] = (uint32_t)i;
-		}
-		uint8_t* orderPtr = orderBits != 0 ? bytes.data() + orderStart : nullptr;
-		uint64_t orderIndex = 0;
+		double* out = reinterpret_cast<double*>(bytes.data());
 		for (size_t j = 0; j < leaves.size(); ++j) {
-			const Leaf& L = leaves[j];
-			putU64((size_t)L.startElem * 8u, L.kindWord);
-			uint64_t cmdElem = L.startElem + 1u;
-			for (uint64_t k = 0; k < L.noteCount; ++k) {
-				const uint32_t orig = orderScratch[(size_t)(L.orderBase + k)];
-				const Note& q = notes[orig];
-				const uint64_t pbits = bitsOf(q.pos);
-				const bool neg = (pbits >> 63) != 0;
-				const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
-				const double storedDur = (includeDuration && q.dur > 0.0) ? q.dur : 0.0;
-				const bool hasDur = storedDur > 0.0;
-				if (neg || hasDur) {
-					putDouble((size_t)cmdElem++, -mag);
-					putDouble((size_t)cmdElem++, neg ? -storedDur : storedDur);
+			if (leafTmp[j].size() != leaves[j].cmdElems) return false;
+			putU64((size_t)leaves[j].startElem * 8u, leaves[j].kindWord);
+			if (leaves[j].cmdElems != 0) {
+				std::memcpy(out + leaves[j].startElem + 1u, leafTmp[j].data(),
+						(size_t)leaves[j].cmdElems * sizeof(double));
+			}
+		}
+		if (orderBits != 0) {
+			uint8_t* orderPtr = bytes.data() + orderStart;
+			uint64_t passKey[64] = {};
+			uint32_t passLeaf[64];
+			for (uint32_t& v : passLeaf) v = 0xFFFFFFFFu;
+			std::vector<uint64_t> leafOrderAt(leaves.size(), 0);
+			for (size_t i = 0; i < n; ++i) {
+				const Note& q = notes[i];
+				const uint64_t key = kindKey(q.idx, (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu,
+						(uint32_t)(q.kindLo & 0xFFu));
+				const uint64_t mix = key ^ (key >> 33);
+				const uint32_t slot = (uint32_t)((mix * 0xFF51AFD7ED558CCDull) >> 58) & 63u;
+				size_t at;
+				if (passLeaf[slot] < leaves.size() && passKey[slot] == key && leaves[passLeaf[slot]].sortKey == key) {
+					at = passLeaf[slot];
 				} else {
-					putDouble((size_t)cmdElem++, mag);
+					at = findLeaf(key);
+					if (at >= leaves.size() || leaves[at].sortKey != key) return false;
+					passKey[slot] = key;
+					passLeaf[slot] = (uint32_t)at;
 				}
-				if (orderBits != 0) {
-					storeBits(orderPtr, orderIndex * orderBits, orig, orderBits);
-					++orderIndex;
-				}
+				const Leaf& L = leaves[at];
+				const uint64_t orderIndex = L.orderBase + leafOrderAt[at]++;
+				storeBits(orderPtr, orderIndex * orderBits, i, orderBits);
+			}
+			for (size_t j = 0; j < leaves.size(); ++j) {
+				if (leafOrderAt[j] != leaves[j].noteCount) return false;
 			}
 		}
 		return true;
