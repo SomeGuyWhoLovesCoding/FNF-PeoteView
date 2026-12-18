@@ -2079,6 +2079,7 @@ static void testSoaRangeCoder() {
 		setSlot(bad, 0u, p);
 		rd.reset(bad.data(), bad.size());
 		CHECK(!rd.ok);
+		CHECK(rd.entries_.empty());
 	}
 }
 

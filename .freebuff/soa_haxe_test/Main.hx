@@ -117,6 +117,30 @@ class Main {
 		check(bits(wideOut[2]) == Int64.make(0x7FFB0000, 0x80000000), "wide index inc");
 		check(same(wideOut[3], 1.0) && same(wideOut[4], 2.0), "wide positions raw");
 
+		var many = [];
+		for (i in 0...400)
+			many.push(new MetaNote(i * 0.25, (i % 19 == 0) ? 0.5 : 0.0, i % 20, 0, 0));
+		var manyOut = NoteSOAComponent.encodeNotes(many, true);
+		check(manyOut.length < many.length, "20-slab growth compressed " + manyOut.length);
+		var sawRange = false;
+		for (v in manyOut) {
+			if ((bits(v) & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE) {
+				sawRange = true;
+				break;
+			}
+		}
+		check(sawRange, "20-slab growth uses range blocks");
+		var manyInline = [];
+		for (i in 0...400)
+			manyInline.push(new MetaNote(((i * 37) % 101) * 0.25, (i % 13 == 0) ? 0.25 : 0.0, i % 20, 0, 0));
+		var manyInlineOut = NoteSOAComponent.encodeNotes(manyInline, true);
+		check(manyInlineOut.length >= manyInline.length, "20-slab unordered fallback " + manyInlineOut.length);
+		var negRange = [];
+		for (i in 0...64)
+			negRange.push(new MetaNote(-0.0, (i % 9 == 0) ? 0.125 : 0.0, 0, 0, 0));
+		var negRangeOut = NoteSOAComponent.encodeNotes(negRange, true);
+		check(negRangeOut.length < 64, "negative zero range " + negRangeOut.length);
+
 		Sys.println("SOA_HAXE_ENCODER_OK");
 	}
 }

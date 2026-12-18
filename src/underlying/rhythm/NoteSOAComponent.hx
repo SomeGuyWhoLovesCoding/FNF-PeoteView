@@ -124,73 +124,91 @@ class NoteSOAComponent {
 		return b ^ Int64.make(-2147483648, 0);
 	}
 
-	static function encodeRangeChunk(pc:Array<Float>, dc:Array<Float>, out:Array<Float>):Bool {
-		var L = pc.length;
+	static function encodeRangeChunk(list:Array<MetaNote>, base:Int, L:Int,
+			includeDuration:Bool, out:Array<Float>):Bool {
 		if (L == 0 || L > 128)
 			return false;
-		var keys:Array<Int64> = [];
-		for (i in 0...L)
-			keys.push(sortableKey(pc[i]));
-		var deltas:Array<Int64> = [];
+		var key0 = Int64.make(0, 0);
 		var palVal:Array<Int64> = [];
 		var palCount:Array<Int> = [];
-		if (L >= 2) {
-			for (i in 1...L) {
-				var d = keys[i] - keys[i - 1];
-				deltas.push(d);
-				var found = -1;
-				for (k in 0...palVal.length) {
-					if (palVal[k] == d) {
-						found = k;
+		var deltaIds:Array<Int> = [];
+		if (L == 1) {
+			key0 = sortableKey(list[base].position);
+		} else {
+			var prevKey = sortableKey(list[base].position);
+			key0 = prevKey;
+			var k1 = sortableKey(list[base + 1].position);
+			var firstD = k1 - prevKey;
+			prevKey = k1;
+			palVal.push(firstD);
+			palCount.push(1);
+			deltaIds.push(0);
+			var tab:Array<Int> = null;
+			var i = 2;
+			while (i < L) {
+				var k = sortableKey(list[base + i].position);
+				var d = k - prevKey;
+				prevKey = k;
+				if (tab == null && d == firstD) {
+					palCount[0] = palCount[0] + 1;
+					deltaIds.push(0);
+					++i;
+					continue;
+				}
+				if (tab == null) {
+					tab = [for (_ in 0...256) 0];
+					var h0 = (firstD.low ^ firstD.high) & 255;
+					tab[h0] = 1;
+				}
+				var h = (d.low ^ d.high) & 255;
+				var id = -1;
+				while (true) {
+					var t = tab[h];
+					if (t == 0) {
+						id = palVal.length;
+						palVal.push(d);
+						palCount.push(1);
+						tab[h] = id + 1;
 						break;
 					}
+					if (palVal[t - 1] == d) {
+						id = t - 1;
+						palCount[id] = palCount[id] + 1;
+						break;
+					}
+					h = (h + 1) & 255;
 				}
-				if (found < 0) {
-					palVal.push(d);
-					palCount.push(1);
-				} else {
-					palCount[found] = palCount[found] + 1;
-				}
-			}
-			for (i in 1...palVal.length) {
-				var v = palVal[i];
-				var c = palCount[i];
-				var j = i;
-				while (j > 0 && palCount[j - 1] < c) {
-					palVal[j] = palVal[j - 1];
-					palCount[j] = palCount[j - 1];
-					--j;
-				}
-				palVal[j] = v;
-				palCount[j] = c;
+				deltaIds.push(id);
+				++i;
 			}
 		}
 		var bytes:Array<Int> = [];
 		var flags = 0;
-		var zero = Int64.make(0, 0);
 		var hasDur = false;
-		for (d in dc) {
-			if (bits(d) != zero) {
-				hasDur = true;
-				break;
+		if (includeDuration) {
+			for (i in 0...L) {
+				if (list[base + i].duration > 0.0) {
+					hasDur = true;
+					break;
+				}
 			}
 		}
 		if (hasDur) {
 			flags |= 1;
 			var bmBytes = (L + 7) >> 3;
-			var bm = [for (i in 0...bmBytes) 0];
-			for (i in 0...L)
-				if (bits(dc[i]) != zero)
-					bm[i >> 3] = bm[i >> 3] | (1 << (i & 7));
-			for (b in bm)
-				bytes.push(b & 0xFF);
+			for (i in 0...bmBytes)
+				bytes.push(0);
 			for (i in 0...L) {
-				var db = bits(dc[i]);
-				if (db != zero)
-					putLE64(bytes, db);
+				if (list[base + i].duration > 0.0)
+					bytes[i >> 3] = bytes[i >> 3] | (1 << (i & 7));
+			}
+			for (i in 0...L) {
+				var q = list[base + i];
+				if (q.duration > 0.0)
+					putLE64(bytes, bits(q.duration));
 			}
 		}
-		putLE64(bytes, keys[0]);
+		putLE64(bytes, key0);
 		if (L >= 2) {
 			var K = palVal.length;
 			bytes.push(K);
@@ -201,54 +219,58 @@ class NoteSOAComponent {
 					bytes.push(c & 0xFF);
 				var scaleBits = K <= 16 ? 6 : (K <= 64 ? 7 : 8);
 				var M = 1 << scaleBits;
-				var freq:Array<Int> = [];
-				var cum:Array<Int> = [];
-				var sum = 0;
-				for (i in 0...K) {
-					freq.push(1);
-					cum.push(0);
-					sum += palCount[i];
-				}
+				var freq = [for (i in 0...K) 1];
+				var cum = [for (i in 0...K) 0];
+				var sum = L - 1;
 				var rem = M - K;
+				var invSum = 1.0 / sum;
 				var used = 0;
 				for (s in 0...K) {
-					var add = Std.int((palCount[s] * rem) / sum);
-					freq[s] += add;
+					var num = palCount[s] * rem;
+					var add = Std.int(num * invSum);
+					if (add * sum > num)
+						--add;
+					else if ((add + 1) * sum <= num)
+						++add;
+					freq[s] = freq[s] + add;
 					used += add;
 				}
 				var extra = rem - used;
-				for (s in 0...K) {
-					if (extra > 0) {
-						freq[s]++;
-						--extra;
-					}
+				var s = 0;
+				while (extra > 0 && s < K) {
+					freq[s] = freq[s] + 1;
+					--extra;
+					++s;
 				}
 				var acc = 0;
+				var invFreq = [for (i in 0...K) 0.0];
 				for (s in 0...K) {
 					cum[s] = acc;
 					acc += freq[s];
+					invFreq[s] = 1.0 / freq[s];
 				}
 				var x = 1 << 23;
 				var rev:Array<Int> = [];
-				for (step in 0...(L - 1)) {
-					var idx = L - 2 - step;
-					var d = deltas[idx];
-					var id = -1;
-					for (s in 0...K) {
-						if (palVal[s] == d) {
-							id = s;
-							break;
-						}
-					}
+				var idx = L - 2;
+				while (idx >= 0) {
+					var id = deltaIds[idx];
 					var f = freq[id];
 					var xMax = ((((1 << 23) >>> scaleBits) << 8) * f);
 					while (x >= xMax) {
 						rev.push(x & 0xFF);
 						x = x >>> 8;
 					}
-					var q = Std.int(x / f);
+					var q = Std.int(x * invFreq[id]);
 					var r = x - q * f;
+					if (r < 0) {
+						--q;
+						r += f;
+					} else if (r >= f) {
+						++q;
+						r -= f;
+					}
 					x = (q << scaleBits) + r + cum[id];
+					--idx;
 				}
 				bytes.push(x & 0xFF);
 				bytes.push((x >>> 8) & 0xFF);
@@ -264,7 +286,8 @@ class NoteSOAComponent {
 		var slots = (bytes.length + 7) >> 3;
 		if (slots == 0 || slots > 255)
 			return false;
-		while (bytes.length < slots * 8)
+		var padded = slots * 8;
+		while (bytes.length < padded)
 			bytes.push(0);
 		var meta = (L - 1) | (slots << 8) | (flags << 16);
 		out.push(fromBits(TAG_RANGE | Int64.make(0, meta)));
@@ -279,32 +302,32 @@ class NoteSOAComponent {
 		return true;
 	}
 
-	static function encodeRangeSlab(list:Array<MetaNote>, includeDuration:Bool):Array<Float> {
+	static function encodeRangeSlabRange(list:Array<MetaNote>, start:Int, end:Int,
+			includeDuration:Bool):Array<Float> {
 		var out:Array<Float> = [];
-		var at = 0;
-		while (at < list.length) {
-			var take = list.length - at;
+		var at = start;
+		while (at < end) {
+			var take = end - at;
 			if (take > 128)
 				take = 128;
-			var pc:Array<Float> = [];
-			var dc:Array<Float> = [];
-			for (j in 0...take) {
-				var q = list[at + j];
-				pc.push(q.position);
-				dc.push((includeDuration && q.duration > 0.0) ? q.duration : 0.0);
-			}
-			if (!encodeRangeChunk(pc, dc, out))
+			if (!encodeRangeChunk(list, at, take, includeDuration, out))
 				return null;
 			at += take;
 		}
 		return out;
 	}
 
-	static function rawSlabElems(list:Array<MetaNote>, fieldChanges:Int, includeDuration:Bool):Int {
+	static function encodeRangeSlab(list:Array<MetaNote>, includeDuration:Bool):Array<Float> {
+		return encodeRangeSlabRange(list, 0, list.length, includeDuration);
+	}
+
+	static function rawSlabElemsRange(list:Array<MetaNote>, start:Int, end:Int,
+			fieldChanges:Int, includeDuration:Bool):Int {
 		var elems = fieldChanges;
 		var mu = fieldChanges > 0 ? 0 : 16;
 		var mv = fieldChanges > 0;
-		for (q in list) {
+		for (i in start...end) {
+			var q = list[i];
 			var hd = includeDuration && q.duration > 0.0;
 			if (hd && (!mv || mu >= 16)) {
 				++elems;
@@ -318,6 +341,10 @@ class NoteSOAComponent {
 				++mu;
 		}
 		return elems;
+	}
+
+	static function rawSlabElems(list:Array<MetaNote>, fieldChanges:Int, includeDuration:Bool):Int {
+		return rawSlabElemsRange(list, 0, list.length, fieldChanges, includeDuration);
 	}
 
 	static function encodeInline(notes:Array<MetaNote>, includeDuration:Bool, marker:Bool):Array<Float> {
@@ -337,12 +364,11 @@ class NoteSOAComponent {
 			while (j < n && (notes[j].lane & 0xFF) == la
 					&& (notes[j].type & 0xFFFFFF) == ty && notes[j].index == ix)
 				++j;
-			var run = notes.slice(i, j);
 			var fieldChanges = (cl != la ? 1 : 0) + (ct != ty ? 1 : 0) + (ci != ix ? 1 : 0);
-			var rawElems = rawSlabElems(run, fieldChanges, includeDuration);
+			var rawElems = rawSlabElemsRange(notes, i, j, fieldChanges, includeDuration);
 			var rangeOut:Array<Float> = null;
-			if (run.length >= 8) {
-				rangeOut = encodeRangeSlab(run, includeDuration);
+			if (j - i >= 8) {
+				rangeOut = encodeRangeSlabRange(notes, i, j, includeDuration);
 				if (rangeOut == null || fieldChanges + rangeOut.length >= rawElems)
 					rangeOut = null;
 			}
@@ -393,6 +419,137 @@ class NoteSOAComponent {
 	 * sorted slabs cannot reproduce the original order, the exact inline
 	 * order is emitted instead.
 	 */
+	static function verifyOrder(slabs:Array<Array<MetaNote>>, notes:Array<MetaNote>, order:Array<Int>,
+			origSlab:Array<Int>):Bool {
+		var n = notes.length;
+		var sCount = order.length;
+		if (sCount == 1) {
+			var a = slabs[order[0]];
+			if (a.length != n)
+				return false;
+			for (i in 0...n) {
+				if (!sameNoteBits(a[i], notes[i]))
+					return false;
+			}
+			return true;
+		}
+		var rank = [for (_ in 0...slabs.length) 0];
+		for (slot in 0...sCount)
+			rank[order[slot]] = slot;
+		var mono = true;
+		for (i in 1...n) {
+			var p = notes[i].position;
+			var pp = notes[i - 1].position;
+			if (!(p >= pp)) {
+				mono = false;
+				break;
+			}
+			if (p == pp && rank[origSlab[i]] < rank[origSlab[i - 1]])
+				return false;
+		}
+		if (mono)
+			return true;
+		if (sCount <= 16) {
+			var cur = [for (_ in 0...sCount) 0];
+			for (want in 0...n) {
+				var best = -1;
+				var bestPos = 0.0;
+				for (slot in 0...sCount) {
+					var k = cur[slot];
+					var a = slabs[order[slot]];
+					if (k >= a.length)
+						continue;
+					var p = a[k].position;
+					if (best < 0 || p < bestPos) {
+						best = slot;
+						bestPos = p;
+					}
+				}
+				if (best < 0)
+					return false;
+				var a = slabs[order[best]];
+				var k = cur[best];
+				if (!sameNoteBits(a[k], notes[want]))
+					return false;
+				cur[best] = k + 1;
+			}
+			return true;
+		}
+		var hs = [for (i in 0...sCount) i];
+		var cur = [for (_ in 0...sCount) 0];
+		var start = (sCount >> 1) - 1;
+		while (start >= 0) {
+			var i = start;
+			while (true) {
+				var l = i * 2 + 1;
+				if (l >= sCount)
+					break;
+				var r = l + 1;
+				var smallest = l;
+				var sa = hs[l];
+				var pa = slabs[order[sa]][cur[sa]].position;
+				if (r < sCount) {
+					var sb = hs[r];
+					var pb = slabs[order[sb]][cur[sb]].position;
+					if (pb < pa || (pb == pa && sb < sa))
+						smallest = r;
+				}
+				var sm = hs[smallest];
+				var psm = slabs[order[sm]][cur[sm]].position;
+				var si = hs[i];
+				var psi = slabs[order[si]][cur[si]].position;
+				if (!(psm < psi || (psm == psi && sm < si)))
+					break;
+				hs[smallest] = si;
+				hs[i] = sm;
+				i = smallest;
+			}
+			--start;
+		}
+		var hlen = sCount;
+		for (want in 0...n) {
+			var top = hs[0];
+			var a = slabs[order[top]];
+			var k = cur[top];
+			if (!sameNoteBits(a[k], notes[want]))
+				return false;
+			++k;
+			cur[top] = k;
+			if (k >= a.length) {
+				--hlen;
+				if (hlen == 0)
+					return want == n - 1;
+				hs[0] = hs[hlen];
+			}
+			var i = 0;
+			while (true) {
+				var l = i * 2 + 1;
+				if (l >= hlen)
+					break;
+				var r = l + 1;
+				var smallest = l;
+				var sa = hs[l];
+				var pa = slabs[order[sa]][cur[sa]].position;
+				if (r < hlen) {
+					var sb = hs[r];
+					var pb = slabs[order[sb]][cur[sb]].position;
+					if (pb < pa || (pb == pa && sb < sa))
+						smallest = r;
+				}
+				var sm = hs[smallest];
+				var psm = slabs[order[sm]][cur[sm]].position;
+				var si = hs[i];
+				var psi = slabs[order[si]][cur[si]].position;
+				if (!(psm < psi || (psm == psi && sm < si)))
+					break;
+				hs[smallest] = si;
+				hs[i] = sm;
+				i = smallest;
+			}
+		}
+		return true;
+	}
+
 	static function encodeNotes(notes:Array<MetaNote>, includeDuration:Bool = true):Array<Float> {
 		var n = notes.length;
 		if (n == 0)
@@ -402,106 +559,88 @@ class NoteSOAComponent {
 		var slabType:Array<Int> = [];
 		var slabIndex:Array<Int> = [];
 		var origSlab:Array<Int> = [];
-		var map = new Map<String, Int>();
+		var slabCap = 16;
+		var mapLane:Array<Int> = [];
+		var mapType:Array<Int> = [];
+		var mapIdx:Array<Int> = [];
+		var mapSlab:Array<Int> = [];
+		for (_ in 0...slabCap) {
+			mapLane.push(0);
+			mapType.push(0);
+			mapIdx.push(0);
+			mapSlab.push(-1);
+		}
 		for (n0 in notes) {
 			var la = n0.lane & 0xFF;
 			var ty = n0.type & 0xFFFFFF;
 			var ix = n0.index;
-			var key = la + ":" + ty + ":" + ix;
-			var s:Int;
-			if (map.exists(key)) {
-				s = map.get(key);
-			} else {
+			var mask = slabCap - 1;
+			var h = ((ix * 73856093) ^ (ty * 19349663) ^ (la * 83492791)) & mask;
+			var s = -1;
+			while (true) {
+				var ms = mapSlab[h];
+				if (ms < 0)
+					break;
+				if (mapLane[h] == la && mapType[h] == ty && mapIdx[h] == ix) {
+					s = ms;
+					break;
+				}
+				h = (h + 1) & mask;
+			}
+			if (s < 0) {
+				if (slabs.length * 2 >= slabCap) {
+					var oldCap = slabCap;
+					slabCap <<= 1;
+					var nLane:Array<Int> = [];
+					var nType:Array<Int> = [];
+					var nIdx:Array<Int> = [];
+					var nSlab:Array<Int> = [];
+					for (_ in 0...slabCap) {
+						nLane.push(0);
+						nType.push(0);
+						nIdx.push(0);
+						nSlab.push(-1);
+					}
+					var nmask = slabCap - 1;
+					for (old in 0...oldCap) {
+						var oldS = mapSlab[old];
+						if (oldS >= 0) {
+							var nla = mapLane[old];
+							var nty = mapType[old];
+							var nix = mapIdx[old];
+							var nh = ((nix * 73856093) ^ (nty * 19349663) ^ (nla * 83492791)) & nmask;
+							while (nSlab[nh] >= 0)
+								nh = (nh + 1) & nmask;
+							nLane[nh] = nla;
+							nType[nh] = nty;
+							nIdx[nh] = nix;
+							nSlab[nh] = oldS;
+						}
+					}
+					mapLane = nLane;
+					mapType = nType;
+					mapIdx = nIdx;
+					mapSlab = nSlab;
+					mask = nmask;
+					h = ((ix * 73856093) ^ (ty * 19349663) ^ (la * 83492791)) & mask;
+					while (mapSlab[h] >= 0)
+						h = (h + 1) & mask;
+				}
 				s = slabs.length;
-				map.set(key, s);
 				slabs.push([]);
 				slabLane.push(la);
 				slabType.push(ty);
 				slabIndex.push(ix);
+				mapLane[h] = la;
+				mapType[h] = ty;
+				mapIdx[h] = ix;
+				mapSlab[h] = s;
 			}
 			slabs[s].push(n0);
 			origSlab.push(s);
 		}
-		var heapS:Array<Int> = [];
-		var heapK:Array<Int> = [];
-		function heapLess(a:Int, b:Int):Bool {
-			var pa = slabs[heapS[a]][heapK[a]].position;
-			var pb = slabs[heapS[b]][heapK[b]].position;
-			if (pa < pb)
-				return true;
-			if (pb < pa)
-				return false;
-			return heapS[a] < heapS[b];
-		}
-		function heapSwap(a:Int, b:Int):Void {
-			var ts = heapS[a];
-			heapS[a] = heapS[b];
-			heapS[b] = ts;
-			var tk = heapK[a];
-			heapK[a] = heapK[b];
-			heapK[b] = tk;
-		}
-		function heapPush(s:Int, k:Int):Void {
-			heapS.push(s);
-			heapK.push(k);
-			var i = heapS.length - 1;
-			while (i > 0) {
-				var p = (i - 1) >> 1;
-				if (!heapLess(i, p))
-					break;
-				heapSwap(i, p);
-				i = p;
-			}
-		}
-		function heapDown(i:Int):Void {
-			var len = heapS.length;
-			while (true) {
-				var l = i * 2 + 1;
-				if (l >= len)
-					break;
-				var smallest = l;
-				var r = l + 1;
-				if (r < len && heapLess(r, l))
-					smallest = r;
-				if (!heapLess(smallest, i))
-					break;
-				heapSwap(i, smallest);
-				i = smallest;
-			}
-		}
-		var popS = 0;
-		var popK = 0;
-		function heapPop():Void {
-			popS = heapS[0];
-			popK = heapK[0];
-			var lastS = heapS.pop();
-			var lastK = heapK.pop();
-			if (heapS.length > 0) {
-				heapS[0] = lastS;
-				heapK[0] = lastK;
-				heapDown(0);
-			}
-		}
-		function verifyOrder(order:Array<Int>):Bool {
-			heapS = [];
-			heapK = [];
-			for (slot in 0...order.length)
-				heapPush(slot, 0);
-			for (want in 0...n) {
-				if (heapS.length == 0)
-					return false;
-				heapPop();
-				var slab = order[popS];
-				if (!sameNoteBits(slabs[slab][popK], notes[want]))
-					return false;
-				var nk = popK + 1;
-				if (nk < slabs[slab].length)
-					heapPush(popS, nk);
-			}
-			return true;
-		}
 		var order:Array<Int> = [for (i in 0...slabs.length) i];
-		var mergeOk = verifyOrder(order);
+		var mergeOk = verifyOrder(slabs, notes, order, origSlab);
 		if (!mergeOk && slabs.length > 1) {
 			order.sort(function(a:Int, b:Int):Int {
 				if (slabLane[a] != slabLane[b])
@@ -512,7 +651,7 @@ class NoteSOAComponent {
 					return slabIndex[a] < slabIndex[b] ? -1 : 1;
 				return 0;
 			});
-			mergeOk = verifyOrder(order);
+			mergeOk = verifyOrder(slabs, notes, order, origSlab);
 		}
 		if (mergeOk) {
 			var out:Array<Float> = [];
