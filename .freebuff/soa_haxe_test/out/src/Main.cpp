@@ -24,12 +24,11 @@
 #include <underlying/rhythm/NoteSOAComponent.h>
 #endif
 
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_10_bits,"Main","bits",0xe5cee33b,"Main.bits","Main.hx",10,0x087e5c05)
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_11_same,"Main","same",0xf1056b9b,"Main.same","Main.hx",11,0x087e5c05)
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_12_fail,"Main","fail",0xe86da213,"Main.fail","Main.hx",12,0x087e5c05)
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_17_check,"Main","check",0xc1e9def3,"Main.check","Main.hx",17,0x087e5c05)
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_20_main,"Main","main",0xed0e206e,"Main.main","Main.hx",20,0x087e5c05)
-HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_8_boot,"Main","boot",0xe5d36c67,"Main.boot","Main.hx",8,0x087e5c05)
+HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_8_bits,"Main","bits",0xe5cee33b,"Main.bits","Main.hx",8,0x087e5c05)
+HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_9_same,"Main","same",0xf1056b9b,"Main.same","Main.hx",9,0x087e5c05)
+HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_10_fail,"Main","fail",0xe86da213,"Main.fail","Main.hx",10,0x087e5c05)
+HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_15_check,"Main","check",0xc1e9def3,"Main.check","Main.hx",15,0x087e5c05)
+HX_LOCAL_STACK_FRAME(_hx_pos_e47a9afac0942eb9_18_main,"Main","main",0xed0e206e,"Main.main","Main.hx",18,0x087e5c05)
 
 void Main_obj::__construct() { }
 
@@ -48,38 +47,36 @@ bool Main_obj::_hx_isInstanceOf(int inClassId) {
 	return inClassId==(int)0x00000001 || inClassId==(int)0x07825a7d;
 }
 
-::cpp::Int64 Main_obj::SIGN;
-
 ::cpp::Int64 Main_obj::bits(Float v){
-            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_10_bits)
-HXDLIN(  10)		return ::haxe::io::FPHelper_obj::doubleToI64(v);
+            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_8_bits)
+HXDLIN(   8)		return ::haxe::io::FPHelper_obj::doubleToI64(v);
             	}
 
 
 STATIC_HX_DEFINE_DYNAMIC_FUNC1(Main_obj,bits,return )
 
 bool Main_obj::same(Float a,Float b){
-            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_11_same)
-HXDLIN(  11)		::cpp::Int64 a1 = ::Main_obj::bits(a);
-HXDLIN(  11)		return _hx_int64_eq(a1,::Main_obj::bits(b));
+            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_9_same)
+HXDLIN(   9)		::cpp::Int64 a1 = ::Main_obj::bits(a);
+HXDLIN(   9)		return _hx_int64_eq(a1,::Main_obj::bits(b));
             	}
 
 
 STATIC_HX_DEFINE_DYNAMIC_FUNC2(Main_obj,same,return )
 
 void Main_obj::fail(::String msg){
-            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_12_fail)
-HXLINE(  13)		::Sys_obj::println((HX_("FAIL: ",04,68,81,9a) + msg));
-HXLINE(  14)		::Sys_obj::exit(1);
+            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_10_fail)
+HXLINE(  11)		::Sys_obj::println((HX_("FAIL: ",04,68,81,9a) + msg));
+HXLINE(  12)		::Sys_obj::exit(1);
             	}
 
 
 STATIC_HX_DEFINE_DYNAMIC_FUNC1(Main_obj,fail,(void))
 
 void Main_obj::check(bool cond,::String msg){
-            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_17_check)
-HXDLIN(  17)		if (!(cond)) {
-HXDLIN(  17)			::Main_obj::fail(msg);
+            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_15_check)
+HXDLIN(  15)		if (!(cond)) {
+HXDLIN(  15)			::Main_obj::fail(msg);
             		}
             	}
 
@@ -87,123 +84,152 @@ HXDLIN(  17)			::Main_obj::fail(msg);
 STATIC_HX_DEFINE_DYNAMIC_FUNC2(Main_obj,check,(void))
 
 void Main_obj::main(){
-            	HX_GC_STACKFRAME(&_hx_pos_e47a9afac0942eb9_20_main)
-HXLINE(  22)		int laneVal = 1;
-HXDLIN(  22)		::cpp::Int64 a = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  22)		 ::underlying::data::chart::MetaNoteImpl notes =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)0.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal & 255)) )));
-HXLINE(  23)		int laneVal1 = 1;
-HXDLIN(  23)		::cpp::Int64 a1 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  23)		 ::underlying::data::chart::MetaNoteImpl notes1 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.5),_hx_int64_or(_hx_int64_or(a1,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal1 & 255)) )));
-HXLINE(  24)		int laneVal2 = 1;
-HXDLIN(  24)		::cpp::Int64 a2 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  24)		 ::underlying::data::chart::MetaNoteImpl notes2 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a2,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal2 & 255)) )));
-HXLINE(  25)		int laneVal3 = 1;
-HXDLIN(  25)		::cpp::Int64 a3 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  25)		 ::underlying::data::chart::MetaNoteImpl notes3 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)3.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a3,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal3 & 255)) )));
-HXLINE(  26)		int laneVal4 = 1;
-HXDLIN(  26)		::cpp::Int64 a4 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  26)		 ::underlying::data::chart::MetaNoteImpl notes4 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)4.0),((Float)0.25),_hx_int64_or(_hx_int64_or(a4,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal4 & 255)) )));
-HXLINE(  27)		int laneVal5 = 1;
-HXDLIN(  27)		::cpp::Int64 a5 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  27)		 ::underlying::data::chart::MetaNoteImpl notes5 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)5.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a5,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal5 & 255)) )));
-HXLINE(  28)		int laneVal6 = 1;
-HXDLIN(  28)		::cpp::Int64 a6 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXLINE(  21)		::Array< ::Dynamic> notes6 = ::Array_obj< ::Dynamic>::__new(7)->init(0,notes)->init(1,notes1)->init(2,notes2)->init(3,notes3)->init(4,notes4)->init(5,notes5)->init(6, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)6.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a6,_hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal6 & 255)) ))));
-HXLINE(  30)		::Array< Float > out = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(notes6,true);
-HXLINE(  31)		::Main_obj::check((out->length == 14),(HX_("example length ",84,3a,d7,dc) + out->length));
-HXLINE(  32)		::cpp::Int64 a7 = ::Main_obj::bits(out->__get(0));
-HXDLIN(  32)		::Main_obj::check(_hx_int64_eq(a7,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_LANE,( (::cpp::Int64)(1) ))),HX_("lane inc",aa,4c,1b,1b));
-HXLINE(  33)		::cpp::Int64 a8 = ::Main_obj::bits(out->__get(1));
-HXDLIN(  33)		::Main_obj::check(_hx_int64_eq(a8,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE,( (::cpp::Int64)(1) ))),HX_("type inc",78,b8,68,97));
-HXLINE(  34)		::cpp::Int64 a9 = ::Main_obj::bits(out->__get(2));
-HXDLIN(  34)		::Main_obj::check(_hx_int64_eq(a9,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX,( (::cpp::Int64)(1) ))),HX_("index inc",d0,6c,ab,e6));
-HXLINE(  35)		::Main_obj::check(::Main_obj::same(out->__get(3),((Float)0.0)),HX_("pos 0 raw",6c,d2,c6,48));
-HXLINE(  36)		::Main_obj::check(::Main_obj::same(out->__get(4),((Float)1.0)),HX_("pos 1 raw",ed,66,2d,dc));
-HXLINE(  37)		::cpp::Int64 a10 = ::Main_obj::bits(out->__get(5));
-HXDLIN(  37)		::cpp::Int64 a11 = ::Main_obj::bits(((Float)0.5));
-HXDLIN(  37)		::Main_obj::check(_hx_int64_eq(a10,_hx_int64_xor(a11,::Main_obj::SIGN)),HX_("dur 0.5 flipped sign",63,91,99,dc));
-HXLINE(  38)		::Main_obj::check(::Main_obj::same(out->__get(6),((Float)2.0)),HX_("pos 2 raw",6e,fb,93,6f));
-HXLINE(  39)		::Main_obj::check(::Main_obj::same(out->__get(7),((Float)3.0)),HX_("pos 3 raw",ef,8f,fa,02));
-HXLINE(  40)		::cpp::Int64 a12 = ::Main_obj::bits(out->__get(8));
-HXDLIN(  40)		::Main_obj::check(_hx_int64_eq(a12,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX,( (::cpp::Int64)(1) ))),HX_("second index inc",24,91,83,50));
-HXLINE(  41)		::Main_obj::check(::Main_obj::same(out->__get(9),((Float)4.0)),HX_("pos 4 raw",70,24,61,96));
-HXLINE(  42)		::cpp::Int64 a13 = ::Main_obj::bits(out->__get(10));
-HXDLIN(  42)		::cpp::Int64 a14 = ::Main_obj::bits(((Float)0.25));
-HXDLIN(  42)		::Main_obj::check(_hx_int64_eq(a13,_hx_int64_xor(a14,::Main_obj::SIGN)),HX_("dur 0.25 flipped sign",fb,16,de,11));
-HXLINE(  43)		::Main_obj::check(::Main_obj::same(out->__get(11),((Float)5.0)),HX_("pos 5 raw",f1,b8,c7,29));
-HXLINE(  44)		::cpp::Int64 a15 = ::Main_obj::bits(out->__get(12));
-HXDLIN(  44)		::Main_obj::check(_hx_int64_eq(a15,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE,( (::cpp::Int64)(1) ))),HX_("second type inc",a4,7a,1a,a9));
-HXLINE(  45)		::Main_obj::check(::Main_obj::same(out->__get(13),((Float)6.0)),HX_("pos 6 raw",72,4d,2e,bd));
-HXLINE(  48)		int laneVal7 = 1;
-HXDLIN(  48)		::cpp::Int64 a16 = _hx_int64_shl(( (::cpp::Int64)(3) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  48)		 ::underlying::data::chart::MetaNoteImpl neg =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)-0.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a16,_hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal7 & 255)) )));
-HXLINE(  49)		int laneVal8 = 0;
-HXDLIN(  49)		::cpp::Int64 a17 = _hx_int64_shl(( (::cpp::Int64)(7) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  49)		 ::underlying::data::chart::MetaNoteImpl neg1 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)-3.5),((Float)0.5),_hx_int64_or(_hx_int64_or(a17,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal8 & 255)) )));
-HXLINE(  50)		int laneVal9 = 0;
-HXDLIN(  50)		::cpp::Int64 a18 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  50)		 ::underlying::data::chart::MetaNoteImpl neg2 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a18,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal9 & 255)) )));
-HXLINE(  51)		int laneVal10 = 0;
-HXDLIN(  51)		::cpp::Int64 a19 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXLINE(  47)		::Array< ::Dynamic> neg3 = ::Array_obj< ::Dynamic>::__new(4)->init(0,neg)->init(1,neg1)->init(2,neg2)->init(3, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)1.25),_hx_int64_or(_hx_int64_or(a19,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal10 & 255)) ))));
-HXLINE(  53)		::Array< Float > noDur = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,false);
-HXLINE(  54)		{
-HXLINE(  54)			int _g = 0;
-HXDLIN(  54)			int _g1 = noDur->length;
-HXDLIN(  54)			while((_g < _g1)){
-HXLINE(  54)				_g = (_g + 1);
-HXDLIN(  54)				int i = (_g - 1);
-HXLINE(  55)				bool _hx_tmp;
-HXDLIN(  55)				bool _hx_tmp1;
-HXDLIN(  55)				if (!(::Main_obj::same(noDur->__get(i),((Float)0.0)))) {
-HXLINE(  55)					_hx_tmp1 = !(::Main_obj::same(noDur->__get(i),((Float)-0.0)));
+            	HX_GC_STACKFRAME(&_hx_pos_e47a9afac0942eb9_18_main)
+HXLINE(  20)		int laneVal = 1;
+HXDLIN(  20)		::cpp::Int64 a = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  20)		 ::underlying::data::chart::MetaNoteImpl notes =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)0.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal & 255)) )));
+HXLINE(  21)		int laneVal1 = 1;
+HXDLIN(  21)		::cpp::Int64 a1 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  21)		 ::underlying::data::chart::MetaNoteImpl notes1 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.5),_hx_int64_or(_hx_int64_or(a1,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal1 & 255)) )));
+HXLINE(  22)		int laneVal2 = 1;
+HXDLIN(  22)		::cpp::Int64 a2 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  22)		 ::underlying::data::chart::MetaNoteImpl notes2 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a2,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal2 & 255)) )));
+HXLINE(  23)		int laneVal3 = 1;
+HXDLIN(  23)		::cpp::Int64 a3 = _hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  23)		 ::underlying::data::chart::MetaNoteImpl notes3 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)3.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a3,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal3 & 255)) )));
+HXLINE(  24)		int laneVal4 = 1;
+HXDLIN(  24)		::cpp::Int64 a4 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  24)		 ::underlying::data::chart::MetaNoteImpl notes4 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)4.0),((Float)0.25),_hx_int64_or(_hx_int64_or(a4,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal4 & 255)) )));
+HXLINE(  25)		int laneVal5 = 1;
+HXDLIN(  25)		::cpp::Int64 a5 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  25)		 ::underlying::data::chart::MetaNoteImpl notes5 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)5.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a5,_hx_int64_shl(( (::cpp::Int64)(1) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal5 & 255)) )));
+HXLINE(  26)		int laneVal6 = 1;
+HXDLIN(  26)		::cpp::Int64 a6 = _hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXLINE(  19)		::Array< ::Dynamic> notes6 = ::Array_obj< ::Dynamic>::__new(7)->init(0,notes)->init(1,notes1)->init(2,notes2)->init(3,notes3)->init(4,notes4)->init(5,notes5)->init(6, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)6.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a6,_hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal6 & 255)) ))));
+HXLINE(  28)		::Array< Float > out = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(notes6,true);
+HXLINE(  29)		::Main_obj::check((out->length == 14),(HX_("example length ",84,3a,d7,dc) + out->length));
+HXLINE(  30)		::cpp::Int64 a7 = ::Main_obj::bits(out->__get(0));
+HXDLIN(  30)		::Main_obj::check(_hx_int64_eq(a7,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_LANE,( (::cpp::Int64)(1) ))),HX_("lane inc",aa,4c,1b,1b));
+HXLINE(  31)		::cpp::Int64 a8 = ::Main_obj::bits(out->__get(1));
+HXDLIN(  31)		::Main_obj::check(_hx_int64_eq(a8,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE,( (::cpp::Int64)(1) ))),HX_("type inc",78,b8,68,97));
+HXLINE(  32)		::cpp::Int64 a9 = ::Main_obj::bits(out->__get(2));
+HXDLIN(  32)		::cpp::Int64 a10 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX;
+HXDLIN(  32)		::Main_obj::check(_hx_int64_eq(a9,_hx_int64_or(_hx_int64_or(a10,_hx_int64_make(2,0)),( (::cpp::Int64)(1) ))),HX_("index inc mask 2",4e,15,9f,c3));
+HXLINE(  33)		::Main_obj::check(::Main_obj::same(out->__get(3),((Float)0.0)),HX_("pos 0 raw",6c,d2,c6,48));
+HXLINE(  34)		::Main_obj::check(::Main_obj::same(out->__get(4),((Float)1.0)),HX_("pos 1 raw",ed,66,2d,dc));
+HXLINE(  35)		::Main_obj::check(::Main_obj::same(out->__get(5),((Float)0.5)),HX_("dur 0.5 raw",60,fa,e4,18));
+HXLINE(  36)		::Main_obj::check(::Main_obj::same(out->__get(6),((Float)2.0)),HX_("pos 2 raw",6e,fb,93,6f));
+HXLINE(  37)		::Main_obj::check(::Main_obj::same(out->__get(7),((Float)3.0)),HX_("pos 3 raw",ef,8f,fa,02));
+HXLINE(  38)		::cpp::Int64 a11 = ::Main_obj::bits(out->__get(8));
+HXDLIN(  38)		::cpp::Int64 a12 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX;
+HXDLIN(  38)		::Main_obj::check(_hx_int64_eq(a11,_hx_int64_or(_hx_int64_or(a12,_hx_int64_make(1,0)),( (::cpp::Int64)(1) ))),HX_("index inc mask 1",4d,15,9f,c3));
+HXLINE(  39)		::Main_obj::check(::Main_obj::same(out->__get(9),((Float)4.0)),HX_("pos 4 raw",70,24,61,96));
+HXLINE(  40)		::Main_obj::check(::Main_obj::same(out->__get(10),((Float)0.25)),HX_("dur 0.25 raw",c8,87,a7,5d));
+HXLINE(  41)		::Main_obj::check(::Main_obj::same(out->__get(11),((Float)5.0)),HX_("pos 5 raw",f1,b8,c7,29));
+HXLINE(  42)		::cpp::Int64 a13 = ::Main_obj::bits(out->__get(12));
+HXDLIN(  42)		::Main_obj::check(_hx_int64_eq(a13,_hx_int64_or(::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE,( (::cpp::Int64)(1) ))),HX_("type inc mask 0",a4,0e,0c,a5));
+HXLINE(  43)		::Main_obj::check(::Main_obj::same(out->__get(13),((Float)6.0)),HX_("pos 6 raw",72,4d,2e,bd));
+HXLINE(  46)		int laneVal7 = 1;
+HXDLIN(  46)		::cpp::Int64 a14 = _hx_int64_shl(( (::cpp::Int64)(3) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  46)		 ::underlying::data::chart::MetaNoteImpl neg =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)-0.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a14,_hx_int64_shl(( (::cpp::Int64)(2) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal7 & 255)) )));
+HXLINE(  47)		int laneVal8 = 0;
+HXDLIN(  47)		::cpp::Int64 a15 = _hx_int64_shl(( (::cpp::Int64)(7) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  47)		 ::underlying::data::chart::MetaNoteImpl neg1 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)-3.5),((Float)0.5),_hx_int64_or(_hx_int64_or(a15,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal8 & 255)) )));
+HXLINE(  48)		int laneVal9 = 0;
+HXDLIN(  48)		::cpp::Int64 a16 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  48)		 ::underlying::data::chart::MetaNoteImpl neg2 =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a16,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal9 & 255)) )));
+HXLINE(  49)		int laneVal10 = 0;
+HXDLIN(  49)		::cpp::Int64 a17 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXLINE(  45)		::Array< ::Dynamic> neg3 = ::Array_obj< ::Dynamic>::__new(4)->init(0,neg)->init(1,neg1)->init(2,neg2)->init(3, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)1.25),_hx_int64_or(_hx_int64_or(a17,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal10 & 255)) ))));
+HXLINE(  51)		::Array< Float > negOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,true);
+HXLINE(  52)		::Main_obj::check((negOut->length == 13),(HX_("neg length ",aa,98,fd,c9) + negOut->length));
+HXLINE(  53)		::cpp::Int64 a18 = ::Main_obj::bits(negOut->__get(0));
+HXDLIN(  53)		::Main_obj::check(_hx_int64_eq(a18,_hx_int64_make((int)2147024896,1)),HX_("neg lane inc",7a,12,40,ef));
+HXLINE(  54)		::cpp::Int64 a19 = ::Main_obj::bits(negOut->__get(1));
+HXDLIN(  54)		::Main_obj::check(_hx_int64_eq(a19,_hx_int64_make((int)2147090432,2)),HX_("neg type inc",48,7e,8d,6b));
+HXLINE(  55)		::cpp::Int64 a20 = ::Main_obj::bits(negOut->__get(2));
+HXDLIN(  55)		::Main_obj::check(_hx_int64_eq(a20,_hx_int64_make((int)2147155968,3)),HX_("neg index inc",00,bd,b3,b2));
+HXLINE(  56)		::cpp::Int64 a21 = ::Main_obj::bits(negOut->__get(3));
+HXDLIN(  56)		::Main_obj::check(_hx_int64_eq(a21,::Main_obj::bits(((Float)-0.0))),HX_("neg zero raw bits",66,60,eb,ed));
+HXLINE(  57)		::cpp::Int64 a22 = ::Main_obj::bits(negOut->__get(4));
+HXDLIN(  57)		::Main_obj::check(_hx_int64_eq(a22,_hx_int64_make((int)2147024896,-1)),HX_("second lane inc",d6,0e,cd,2c));
+HXLINE(  58)		::cpp::Int64 a23 = ::Main_obj::bits(negOut->__get(5));
+HXDLIN(  58)		::Main_obj::check(_hx_int64_eq(a23,_hx_int64_make((int)2147090432,-2)),HX_("second type inc",a4,7a,1a,a9));
+HXLINE(  59)		::cpp::Int64 a24 = ::Main_obj::bits(negOut->__get(6));
+HXDLIN(  59)		::cpp::Int64 a25 = _hx_int64_make((int)2147155968,4);
+HXDLIN(  59)		::Main_obj::check(_hx_int64_eq(a24,_hx_int64_or(a25,_hx_int64_make(1,0))),HX_("second index inc mask1",c9,1d,99,64));
+HXLINE(  60)		::Main_obj::check(::Main_obj::same(negOut->__get(7),((Float)-3.5)),HX_("neg pos raw",8c,45,f6,21));
+HXLINE(  61)		::Main_obj::check(::Main_obj::same(negOut->__get(8),((Float)0.5)),HX_("neg pos duration raw",f8,6e,97,95));
+HXLINE(  62)		::cpp::Int64 a26 = ::Main_obj::bits(negOut->__get(9));
+HXDLIN(  62)		::cpp::Int64 a27 = _hx_int64_make((int)2147155968,-7);
+HXDLIN(  62)		::Main_obj::check(_hx_int64_eq(a26,_hx_int64_or(a27,_hx_int64_make(1,0))),HX_("third index inc mask1",bc,2f,b1,c9));
+HXLINE(  63)		::Main_obj::check(::Main_obj::same(negOut->__get(10),((Float)2.0)),HX_("pos 2 raw",6e,fb,93,6f));
+HXLINE(  64)		::Main_obj::check(::Main_obj::same(negOut->__get(11),((Float)2.0)),HX_("pos 2b raw",c4,a2,33,fc));
+HXLINE(  65)		::Main_obj::check(::Main_obj::same(negOut->__get(12),((Float)1.25)),HX_("dur 1.25 raw",e7,f9,d9,96));
+HXLINE(  66)		::Array< Float > negNoDur = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,false);
+HXLINE(  67)		::Main_obj::check((negNoDur->length == 11),(HX_("neg no duration length ",9d,6e,82,b1) + negNoDur->length));
+HXLINE(  69)		::Array< ::Dynamic> longRun = ::Array_obj< ::Dynamic>::__new(0);
+HXLINE(  70)		{
+HXLINE(  70)			int _g = 0;
+HXDLIN(  70)			while((_g < 40)){
+HXLINE(  70)				_g = (_g + 1);
+HXDLIN(  70)				int i = (_g - 1);
+HXLINE(  71)				Float d;
+HXDLIN(  71)				bool d1;
+HXDLIN(  71)				if ((i != 20)) {
+HXLINE(  71)					d1 = (i == 37);
             				}
             				else {
-HXLINE(  55)					_hx_tmp1 = false;
+HXLINE(  71)					d1 = true;
             				}
-HXDLIN(  55)				if (_hx_tmp1) {
-HXLINE(  55)					_hx_tmp = (noDur->__get(i) == ((Float)0.0));
+HXDLIN(  71)				if (d1) {
+HXLINE(  71)					d = ((Float)0.25);
             				}
             				else {
-HXLINE(  55)					_hx_tmp = false;
+HXLINE(  71)					d = ((Float)0.0);
             				}
+HXLINE(  72)				int laneVal11 = 0;
+HXDLIN(  72)				::cpp::Int64 a28 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  72)				longRun->push( ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,(( (Float)(i) ) * ((Float)0.5)),d,_hx_int64_or(_hx_int64_or(a28,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal11 & 255)) ))));
             			}
             		}
-HXLINE(  59)		::Main_obj::check(::Main_obj::same(neg3->__get(0).StaticCast<  ::underlying::data::chart::MetaNoteImpl >()->pos,((Float)-0.0)),HX_("source negative zero",ae,b6,6a,01));
-HXLINE(  60)		::Array< Float > negOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,true);
-HXLINE(  62)		::cpp::Int64 a20 = ::Main_obj::bits(negOut->__get(0));
-HXDLIN(  62)		::Main_obj::check(_hx_int64_eq(a20,_hx_int64_make((int)2147024896,1)),HX_("neg lane inc",7a,12,40,ef));
-HXLINE(  63)		::cpp::Int64 a21 = ::Main_obj::bits(negOut->__get(1));
-HXDLIN(  63)		::Main_obj::check(_hx_int64_eq(a21,_hx_int64_make((int)2147090432,2)),HX_("neg type inc",48,7e,8d,6b));
-HXLINE(  64)		::cpp::Int64 a22 = ::Main_obj::bits(negOut->__get(2));
-HXDLIN(  64)		::Main_obj::check(_hx_int64_eq(a22,_hx_int64_make((int)2147155968,3)),HX_("neg index inc",00,bd,b3,b2));
-HXLINE(  65)		::cpp::Int64 a23 = ::Main_obj::bits(negOut->__get(3));
-HXDLIN(  65)		::Main_obj::check(_hx_int64_eq(a23,::underlying::rhythm::NoteSOAComponent_obj::TAG_NEGPOS),HX_("neg zero tag",32,b7,cf,11));
-HXLINE(  66)		::cpp::Int64 a24 = ::Main_obj::bits(negOut->__get(4));
-HXDLIN(  66)		::Main_obj::check(_hx_int64_eq(a24,::Main_obj::bits(((Float)-0.0))),HX_("neg zero raw bits",66,60,eb,ed));
-HXLINE(  69)		int laneVal11 = 255;
-HXDLIN(  69)		::cpp::Int64 a25 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  69)		 ::underlying::data::chart::MetaNoteImpl wide =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a25,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal11 & 255)) )));
-HXLINE(  70)		int laneVal12 = 255;
-HXDLIN(  70)		::cpp::Int64 a26 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXLINE(  68)		::Array< ::Dynamic> wide1 = ::Array_obj< ::Dynamic>::__new(2)->init(0,wide)->init(1, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a26,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal12 & 255)) ))));
-HXLINE(  72)		::Array< Float > wideOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(wide1,true);
-HXLINE(  73)		::Main_obj::check((wideOut->length == 5),(HX_("wide length ",6d,2b,74,6f) + wideOut->length));
-HXLINE(  74)		::cpp::Int64 a27 = ::Main_obj::bits(wideOut->__get(0));
-HXDLIN(  74)		::Main_obj::check(_hx_int64_eq(a27,_hx_int64_make((int)2147024896,255)),HX_("wide lane inc",57,ea,89,11));
-HXLINE(  75)		::cpp::Int64 a28 = ::Main_obj::bits(wideOut->__get(1));
-HXDLIN(  75)		::Main_obj::check(_hx_int64_eq(a28,_hx_int64_make((int)2147090432,11259375)),HX_("wide type inc",25,56,d7,8d));
-HXLINE(  76)		::cpp::Int64 a29 = ::Main_obj::bits(wideOut->__get(2));
-HXDLIN(  76)		::Main_obj::check(_hx_int64_eq(a29,_hx_int64_make((int)2147155968,(int)-2147483648)),HX_("wide index inc",83,c6,06,91));
-HXLINE(  77)		bool _hx_tmp2;
-HXDLIN(  77)		if (::Main_obj::same(wideOut->__get(3),((Float)1.0))) {
-HXLINE(  77)			_hx_tmp2 = ::Main_obj::same(wideOut->__get(4),((Float)2.0));
+HXLINE(  74)		::Array< Float > longOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(longRun,true);
+HXLINE(  75)		::Main_obj::check((longOut->length == 44),(HX_("long run length ",01,46,fe,26) + longOut->length));
+HXLINE(  76)		::cpp::Int64 a29 = ::Main_obj::bits(longOut->__get(20));
+HXDLIN(  76)		::Main_obj::check(_hx_int64_eq(a29,::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK),HX_("first refresh",eb,45,88,2f));
+HXLINE(  77)		::cpp::Int64 a30 = ::Main_obj::bits(longOut->__get(39));
+HXDLIN(  77)		::Main_obj::check(_hx_int64_eq(a30,::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK),HX_("second refresh",2f,81,01,60));
+HXLINE(  78)		bool _hx_tmp;
+HXDLIN(  78)		if (::Main_obj::same(longOut->__get(21),((Float)10.0))) {
+HXLINE(  78)			_hx_tmp = ::Main_obj::same(longOut->__get(22),((Float)0.25));
             		}
             		else {
-HXLINE(  77)			_hx_tmp2 = false;
+HXLINE(  78)			_hx_tmp = false;
             		}
-HXDLIN(  77)		::Main_obj::check(_hx_tmp2,HX_("wide positions raw",a5,69,99,51));
-HXLINE(  79)		::Sys_obj::println(HX_("SOA_HAXE_ENCODER_OK",9e,ae,4a,5d));
+HXDLIN(  78)		::Main_obj::check(_hx_tmp,HX_("first long duration raw",50,60,5e,62));
+HXLINE(  81)		int laneVal12 = 255;
+HXDLIN(  81)		::cpp::Int64 a31 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  81)		 ::underlying::data::chart::MetaNoteImpl wide =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a31,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal12 & 255)) )));
+HXLINE(  82)		int laneVal13 = 255;
+HXDLIN(  82)		::cpp::Int64 a32 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXLINE(  80)		::Array< ::Dynamic> wide1 = ::Array_obj< ::Dynamic>::__new(2)->init(0,wide)->init(1, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a32,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal13 & 255)) ))));
+HXLINE(  84)		::Array< Float > wideOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(wide1,true);
+HXLINE(  85)		::Main_obj::check((wideOut->length == 5),(HX_("wide length ",6d,2b,74,6f) + wideOut->length));
+HXLINE(  86)		::cpp::Int64 a33 = ::Main_obj::bits(wideOut->__get(0));
+HXDLIN(  86)		::Main_obj::check(_hx_int64_eq(a33,_hx_int64_make((int)2147024896,255)),HX_("wide lane inc",57,ea,89,11));
+HXLINE(  87)		::cpp::Int64 a34 = ::Main_obj::bits(wideOut->__get(1));
+HXDLIN(  87)		::Main_obj::check(_hx_int64_eq(a34,_hx_int64_make((int)2147090432,11259375)),HX_("wide type inc",25,56,d7,8d));
+HXLINE(  88)		::cpp::Int64 a35 = ::Main_obj::bits(wideOut->__get(2));
+HXDLIN(  88)		::Main_obj::check(_hx_int64_eq(a35,_hx_int64_make((int)2147155968,(int)-2147483648)),HX_("wide index inc",83,c6,06,91));
+HXLINE(  89)		bool _hx_tmp1;
+HXDLIN(  89)		if (::Main_obj::same(wideOut->__get(3),((Float)1.0))) {
+HXLINE(  89)			_hx_tmp1 = ::Main_obj::same(wideOut->__get(4),((Float)2.0));
+            		}
+            		else {
+HXLINE(  89)			_hx_tmp1 = false;
+            		}
+HXDLIN(  89)		::Main_obj::check(_hx_tmp1,HX_("wide positions raw",a5,69,99,51));
+HXLINE(  91)		::Sys_obj::println(HX_("SOA_HAXE_ENCODER_OK",9e,ae,4a,5d));
             	}
 
 
@@ -218,7 +244,6 @@ bool Main_obj::__GetStatic(const ::String &inName, Dynamic &outValue, ::hx::Prop
 {
 	switch(inName.length) {
 	case 4:
-		if (HX_FIELD_EQ(inName,"SIGN") ) { outValue = ( SIGN ); return true; }
 		if (HX_FIELD_EQ(inName,"bits") ) { outValue = bits_dyn(); return true; }
 		if (HX_FIELD_EQ(inName,"same") ) { outValue = same_dyn(); return true; }
 		if (HX_FIELD_EQ(inName,"fail") ) { outValue = fail_dyn(); return true; }
@@ -230,38 +255,14 @@ bool Main_obj::__GetStatic(const ::String &inName, Dynamic &outValue, ::hx::Prop
 	return false;
 }
 
-bool Main_obj::__SetStatic(const ::String &inName,Dynamic &ioValue,::hx::PropertyAccess inCallProp)
-{
-	switch(inName.length) {
-	case 4:
-		if (HX_FIELD_EQ(inName,"SIGN") ) { SIGN=ioValue.Cast< ::cpp::Int64 >(); return true; }
-	}
-	return false;
-}
-
 #ifdef HXCPP_SCRIPTABLE
 static ::hx::StorageInfo *Main_obj_sMemberStorageInfo = 0;
-static ::hx::StaticInfo Main_obj_sStaticStorageInfo[] = {
-	{::hx::fsUnknown /* ::cpp::Int64 */ ,(void *) &Main_obj::SIGN,HX_("SIGN",3d,58,14,37)},
-	{ ::hx::fsUnknown, 0, null()}
-};
-#endif
-
-static void Main_obj_sMarkStatics(HX_MARK_PARAMS) {
-	HX_MARK_MEMBER_NAME(Main_obj::SIGN,"SIGN");
-};
-
-#ifdef HXCPP_VISIT_ALLOCS
-static void Main_obj_sVisitStatics(HX_VISIT_PARAMS) {
-	HX_VISIT_MEMBER_NAME(Main_obj::SIGN,"SIGN");
-};
-
+static ::hx::StaticInfo *Main_obj_sStaticStorageInfo = 0;
 #endif
 
 ::hx::Class Main_obj::__mClass;
 
 static ::String Main_obj_sStaticFields[] = {
-	HX_("SIGN",3d,58,14,37),
 	HX_("bits",06,fb,16,41),
 	HX_("same",66,83,4d,4c),
 	HX_("fail",de,b9,b5,43),
@@ -280,14 +281,10 @@ void Main_obj::__register()
 	__mClass->mConstructEmpty = &__CreateEmpty;
 	__mClass->mConstructArgs = &__Create;
 	__mClass->mGetStaticField = &Main_obj::__GetStatic;
-	__mClass->mSetStaticField = &Main_obj::__SetStatic;
-	__mClass->mMarkFunc = Main_obj_sMarkStatics;
+	__mClass->mSetStaticField = &::hx::Class_obj::SetNoStaticField;
 	__mClass->mStatics = ::hx::Class_obj::dupFunctions(Main_obj_sStaticFields);
 	__mClass->mMembers = ::hx::Class_obj::dupFunctions(0 /* sMemberFields */);
 	__mClass->mCanCast = ::hx::TCanCast< Main_obj >;
-#ifdef HXCPP_VISIT_ALLOCS
-	__mClass->mVisitFunc = Main_obj_sVisitStatics;
-#endif
 #ifdef HXCPP_SCRIPTABLE
 	__mClass->mMemberStorageInfo = Main_obj_sMemberStorageInfo;
 #endif
@@ -295,13 +292,5 @@ void Main_obj::__register()
 	__mClass->mStaticStorageInfo = Main_obj_sStaticStorageInfo;
 #endif
 	::hx::_hx_RegisterClass(__mClass->mName, __mClass);
-}
-
-void Main_obj::__boot()
-{
-{
-            	HX_STACKFRAME(&_hx_pos_e47a9afac0942eb9_8_boot)
-HXDLIN(   8)		SIGN = _hx_int64_make((int)-2147483648,0);
-            	}
 }
 

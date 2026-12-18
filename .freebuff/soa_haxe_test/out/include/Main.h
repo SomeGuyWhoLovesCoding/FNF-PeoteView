@@ -45,13 +45,10 @@ class HXCPP_CLASS_ATTRIBUTES Main_obj : public ::hx::Object
 
 		HX_DO_RTTI_ALL;
 		static bool __GetStatic(const ::String &inString, Dynamic &outValue, ::hx::PropertyAccess inCallProp);
-		static bool __SetStatic(const ::String &inString, Dynamic &ioValue, ::hx::PropertyAccess inCallProp);
 		static void __register();
 		bool _hx_isInstanceOf(int inClassId);
 		::String __ToString() const { return HX_("Main",59,64,2f,33); }
 
-		static void __boot();
-		static ::cpp::Int64 SIGN;
 		static ::cpp::Int64 bits(Float v);
 		static ::Dynamic bits_dyn();
 

@@ -54,11 +54,10 @@ class HXCPP_CLASS_ATTRIBUTES NoteSOAComponent_obj : public ::hx::Object
 		::String __ToString() const { return HX_("NoteSOAComponent",ea,fa,04,9f); }
 
 		static void __boot();
-		static ::cpp::Int64 SIGN_BIT;
 		static ::cpp::Int64 TAG_LANE;
 		static ::cpp::Int64 TAG_TYPE;
 		static ::cpp::Int64 TAG_INDEX;
-		static ::cpp::Int64 TAG_NEGPOS;
+		static ::cpp::Int64 TAG_DURMASK;
 		static ::Array< Float > encodeNotes(::Array< ::Dynamic> notes,::hx::Null< bool >  includeDuration);
 		static ::Dynamic encodeNotes_dyn();
 

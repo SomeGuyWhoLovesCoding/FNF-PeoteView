@@ -37,7 +37,6 @@
   <file name="src/__boot__.cpp" >
    <depend name="include/underlying/rhythm/NoteSOAComponent.h"/>
    <depend name="include/underlying/data/chart/_MetaNote/MetaNote_Impl_.h"/>
-   <depend name="include/Main.h"/>
   </file>
   <file name="src/__files__.cpp" if='HXCPP_DEBUGGER'>
   </file>

@@ -7,9 +7,6 @@
 #ifndef INCLUDED_underlying_data_chart__MetaNote_MetaNote_Impl_
 #include <underlying/data/chart/_MetaNote/MetaNote_Impl_.h>
 #endif
-#ifndef INCLUDED_Main
-#include <Main.h>
-#endif
 #ifndef INCLUDED_underlying_data_chart_MetaNoteImpl
 #include <underlying/data/chart/MetaNoteImpl.h>
 #endif
@@ -25,6 +22,9 @@
 #ifndef INCLUDED_Std
 #include <Std.h>
 #endif
+#ifndef INCLUDED_Main
+#include <Main.h>
+#endif
 
 void __files__boot();
 
@@ -34,13 +34,12 @@ __files__boot();
 ::hx::RegisterResources( ::hx::GetResources() );
 ::underlying::rhythm::NoteSOAComponent_obj::__register();
 ::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::__register();
-::Main_obj::__register();
 ::underlying::data::chart::MetaNoteImpl_obj::__register();
 ::haxe::iterators::ArrayIterator_obj::__register();
 ::haxe::io::FPHelper_obj::__register();
 ::Sys_obj::__register();
 ::Std_obj::__register();
-::Main_obj::__boot();
+::Main_obj::__register();
 ::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::__boot();
 ::underlying::rhythm::NoteSOAComponent_obj::__boot();
 }

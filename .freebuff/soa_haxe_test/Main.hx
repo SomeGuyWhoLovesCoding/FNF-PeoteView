@@ -59,7 +59,7 @@ class Main {
 		check(bits(negOut[6]) == (Int64.make(0x7FFB0000, 4) | Int64.make(1, 0)), "second index inc mask1");
 		check(same(negOut[7], -3.5), "neg pos raw");
 		check(same(negOut[8], 0.5), "neg pos duration raw");
-		check(bits(negOut[9]) == Int64.make(0x7FFB0000, -7), "third index inc");
+		check(bits(negOut[9]) == (Int64.make(0x7FFB0000, -7) | Int64.make(1, 0)), "third index inc mask1");
 		check(same(negOut[10], 2.0), "pos 2 raw");
 		check(same(negOut[11], 2.0), "pos 2b raw");
 		check(same(negOut[12], 1.25), "dur 1.25 raw");
