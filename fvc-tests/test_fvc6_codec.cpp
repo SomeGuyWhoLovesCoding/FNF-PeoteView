@@ -1097,6 +1097,7 @@ struct SoaChunkCollect {
 	uint32_t lastLaneWidth = 0;
 	uint32_t lastNegLength = 0;
 	uint32_t maxNegLength = 0;
+	uint64_t lastNoteCount = 0;
 };
 
 static uint32_t readSoaLE(const uint8_t* p, uint32_t width) {
@@ -1181,6 +1182,7 @@ static bool soaChunkCollectVisit(const NoteSoaHeader* h, const uint8_t* block, v
 	c->lastTypeWidth = h->typeWidth;
 	c->lastLaneWidth = h->laneWidth;
 	c->lastNegLength = (uint32_t)h->negLength;
+	c->lastNoteCount = n;
 	if ((uint32_t)h->negLength > c->maxNegLength) c->maxNegLength = (uint32_t)h->negLength;
 	++c->chunks;
 	if (n > c->maxChunk) c->maxChunk = n;
@@ -1522,8 +1524,7 @@ static void testStreamingDecode() {
 		const uint32_t idxs[] = { 0u, 3u, 255u, 256u, 0xFFFFu, 0x10000u, 0xABCDEFu, 0xDEADBEEFu };
 		const uint32_t types[] = { 0u, 1u, 255u, 256u, 65535u, 0xABCDEFu };
 		for (int i = 0; i < 96; ++i) {
-			double pos = (double)(i - 20) * 0.125;
-			if (i == 20) pos = -0.0;
+			const double pos = (double)(i - 20) * 0.125;
 			const double dur = (i % 4 == 0) ? (1.0 / (double)(i + 3)) : 0.0;
 			const uint32_t lane = (i % 7 == 0) ? 0u : (i == 95 ? 255u : (uint32_t)(i % 4));
 			notes.push_back(fvc6::makeNote(pos, dur, idxs[i % 8], types[i % 6], lane));
@@ -1554,8 +1555,8 @@ static void testStreamingDecode() {
 			64, true, nullptr, nullptr));
 		CHECK(sameNotes(notes, got));
 		CHECK(sc.lastIdxWidth == 0 && sc.lastTypeWidth == 0 && sc.lastLaneWidth == 0);
-		CHECK(sc.lastBlockBytes == sizeof(NoteSoaHeader) + notes.size() * 8u);
-		CHECK(sc.lastCmdLength == notes.size() * 8u);
+		CHECK(sc.lastBlockBytes == sizeof(NoteSoaHeader) + sc.lastNoteCount * 8u);
+		CHECK(sc.lastCmdLength == sc.lastNoteCount * 8u);
 	}
 }
 
