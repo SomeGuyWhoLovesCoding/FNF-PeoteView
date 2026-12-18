@@ -3,6 +3,8 @@
 <files id="haxe">
 <compilerflag value="-Iinclude"/>
   <file name="src/underlying/rhythm/NoteSOAComponent.cpp" >
+   <depend name="include/haxe/IMap.h"/>
+   <depend name="include/haxe/ds/StringMap.h"/>
    <depend name="include/haxe/io/FPHelper.h"/>
    <depend name="include/underlying/data/chart/MetaNoteImpl.h"/>
    <depend name="include/underlying/data/chart/_MetaNote/MetaNote_Impl_.h"/>
@@ -19,6 +21,13 @@
   </file>
   <file name="src/haxe/io/FPHelper.cpp" >
    <depend name="include/haxe/io/FPHelper.h"/>
+  </file>
+  <file name="src/haxe/ds/StringMap.cpp" >
+   <depend name="include/haxe/IMap.h"/>
+   <depend name="include/haxe/ds/StringMap.h"/>
+  </file>
+  <file name="src/haxe/IMap.cpp" >
+   <depend name="include/haxe/IMap.h"/>
   </file>
   <file name="src/Sys.cpp" >
    <depend name="include/Sys.h"/>

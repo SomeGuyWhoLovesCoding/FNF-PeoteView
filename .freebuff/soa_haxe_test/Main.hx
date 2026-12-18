@@ -49,22 +49,23 @@ class Main {
 			new MetaNote(2.0, 1.25, 0, 0, 0)
 		];
 		var negOut = NoteSOAComponent.encodeNotes(neg, true);
-		check(negOut.length == 13, "neg length " + negOut.length);
-		check(bits(negOut[0]) == Int64.make(0x7FF90000, 1), "neg lane inc");
-		check(bits(negOut[1]) == Int64.make(0x7FFA0000, 2), "neg type inc");
-		check(bits(negOut[2]) == Int64.make(0x7FFB0000, 3), "neg index inc");
-		check(bits(negOut[3]) == bits(-0.0), "neg zero raw bits");
-		check(bits(negOut[4]) == Int64.make(0x7FF90000, -1), "second lane inc");
-		check(bits(negOut[5]) == Int64.make(0x7FFA0000, -2), "second type inc");
-		check(bits(negOut[6]) == (Int64.make(0x7FFB0000, 4) | Int64.make(1, 0)), "second index inc mask1");
-		check(same(negOut[7], -3.5), "neg pos raw");
-		check(same(negOut[8], 0.5), "neg pos duration raw");
-		check(bits(negOut[9]) == (Int64.make(0x7FFB0000, -7) | Int64.make(1, 0)), "third index inc mask1");
-		check(same(negOut[10], 2.0), "pos 2 raw");
-		check(same(negOut[11], 2.0), "pos 2b raw");
-		check(same(negOut[12], 1.25), "dur 1.25 raw");
+		check(negOut.length == 14, "neg length " + negOut.length);
+		check(bits(negOut[0]) == NoteSOAComponent.TAG_ORDER, "neg order marker");
+		check(bits(negOut[1]) == Int64.make(0x7FF90000, 1), "neg lane inc");
+		check(bits(negOut[2]) == Int64.make(0x7FFA0000, 2), "neg type inc");
+		check(bits(negOut[3]) == Int64.make(0x7FFB0000, 3), "neg index inc");
+		check(bits(negOut[4]) == bits(-0.0), "neg zero raw bits");
+		check(bits(negOut[5]) == Int64.make(0x7FF90000, -1), "second lane inc");
+		check(bits(negOut[6]) == Int64.make(0x7FFA0000, -2), "second type inc");
+		check(bits(negOut[7]) == (Int64.make(0x7FFB0000, 4) | Int64.make(1, 0)), "second index inc mask1");
+		check(same(negOut[8], -3.5), "neg pos raw");
+		check(same(negOut[9], 0.5), "neg pos duration raw");
+		check(bits(negOut[10]) == (Int64.make(0x7FFB0000, -7) | Int64.make(2, 0)), "third index inc mask2");
+		check(same(negOut[11], 2.0), "pos 2 raw");
+		check(same(negOut[12], 2.0), "pos 2b raw");
+		check(same(negOut[13], 1.25), "dur 1.25 raw");
 		var negNoDur = NoteSOAComponent.encodeNotes(neg, false);
-		check(negNoDur.length == 11, "neg no duration length " + negNoDur.length);
+		check(negNoDur.length == 12, "neg no duration length " + negNoDur.length);
 
 		var longRun = [];
 		for (i in 0...40) {
@@ -73,8 +74,8 @@ class Main {
 		}
 		var longOut = NoteSOAComponent.encodeNotes(longRun, true);
 		check(longOut.length == 44, "long run length " + longOut.length);
-		check(bits(longOut[20]) == NoteSOAComponent.TAG_DURMASK, "first refresh");
-		check(bits(longOut[39]) == NoteSOAComponent.TAG_DURMASK, "second refresh");
+		check(bits(longOut[20]) == (NoteSOAComponent.TAG_DURMASK | Int64.make(1, 0)), "first refresh");
+		check(bits(longOut[39]) == (NoteSOAComponent.TAG_DURMASK | Int64.make(1, 0)), "second refresh");
 		check(same(longOut[21], 10.0) && same(longOut[22], 0.25), "first long duration raw");
 
 		var wide = [

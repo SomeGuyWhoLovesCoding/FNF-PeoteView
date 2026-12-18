@@ -142,94 +142,98 @@ HXLINE(  49)		int laneVal10 = 0;
 HXDLIN(  49)		::cpp::Int64 a17 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
 HXLINE(  45)		::Array< ::Dynamic> neg3 = ::Array_obj< ::Dynamic>::__new(4)->init(0,neg)->init(1,neg1)->init(2,neg2)->init(3, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)1.25),_hx_int64_or(_hx_int64_or(a17,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal10 & 255)) ))));
 HXLINE(  51)		::Array< Float > negOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,true);
-HXLINE(  52)		::Main_obj::check((negOut->length == 13),(HX_("neg length ",aa,98,fd,c9) + negOut->length));
+HXLINE(  52)		::Main_obj::check((negOut->length == 14),(HX_("neg length ",aa,98,fd,c9) + negOut->length));
 HXLINE(  53)		::cpp::Int64 a18 = ::Main_obj::bits(negOut->__get(0));
-HXDLIN(  53)		::Main_obj::check(_hx_int64_eq(a18,_hx_int64_make((int)2147024896,1)),HX_("neg lane inc",7a,12,40,ef));
+HXDLIN(  53)		::Main_obj::check(_hx_int64_eq(a18,::underlying::rhythm::NoteSOAComponent_obj::TAG_ORDER),HX_("neg order marker",dc,98,bb,0a));
 HXLINE(  54)		::cpp::Int64 a19 = ::Main_obj::bits(negOut->__get(1));
-HXDLIN(  54)		::Main_obj::check(_hx_int64_eq(a19,_hx_int64_make((int)2147090432,2)),HX_("neg type inc",48,7e,8d,6b));
+HXDLIN(  54)		::Main_obj::check(_hx_int64_eq(a19,_hx_int64_make((int)2147024896,1)),HX_("neg lane inc",7a,12,40,ef));
 HXLINE(  55)		::cpp::Int64 a20 = ::Main_obj::bits(negOut->__get(2));
-HXDLIN(  55)		::Main_obj::check(_hx_int64_eq(a20,_hx_int64_make((int)2147155968,3)),HX_("neg index inc",00,bd,b3,b2));
+HXDLIN(  55)		::Main_obj::check(_hx_int64_eq(a20,_hx_int64_make((int)2147090432,2)),HX_("neg type inc",48,7e,8d,6b));
 HXLINE(  56)		::cpp::Int64 a21 = ::Main_obj::bits(negOut->__get(3));
-HXDLIN(  56)		::Main_obj::check(_hx_int64_eq(a21,::Main_obj::bits(((Float)-0.0))),HX_("neg zero raw bits",66,60,eb,ed));
+HXDLIN(  56)		::Main_obj::check(_hx_int64_eq(a21,_hx_int64_make((int)2147155968,3)),HX_("neg index inc",00,bd,b3,b2));
 HXLINE(  57)		::cpp::Int64 a22 = ::Main_obj::bits(negOut->__get(4));
-HXDLIN(  57)		::Main_obj::check(_hx_int64_eq(a22,_hx_int64_make((int)2147024896,-1)),HX_("second lane inc",d6,0e,cd,2c));
+HXDLIN(  57)		::Main_obj::check(_hx_int64_eq(a22,::Main_obj::bits(((Float)-0.0))),HX_("neg zero raw bits",66,60,eb,ed));
 HXLINE(  58)		::cpp::Int64 a23 = ::Main_obj::bits(negOut->__get(5));
-HXDLIN(  58)		::Main_obj::check(_hx_int64_eq(a23,_hx_int64_make((int)2147090432,-2)),HX_("second type inc",a4,7a,1a,a9));
+HXDLIN(  58)		::Main_obj::check(_hx_int64_eq(a23,_hx_int64_make((int)2147024896,-1)),HX_("second lane inc",d6,0e,cd,2c));
 HXLINE(  59)		::cpp::Int64 a24 = ::Main_obj::bits(negOut->__get(6));
-HXDLIN(  59)		::cpp::Int64 a25 = _hx_int64_make((int)2147155968,4);
-HXDLIN(  59)		::Main_obj::check(_hx_int64_eq(a24,_hx_int64_or(a25,_hx_int64_make(1,0))),HX_("second index inc mask1",c9,1d,99,64));
-HXLINE(  60)		::Main_obj::check(::Main_obj::same(negOut->__get(7),((Float)-3.5)),HX_("neg pos raw",8c,45,f6,21));
-HXLINE(  61)		::Main_obj::check(::Main_obj::same(negOut->__get(8),((Float)0.5)),HX_("neg pos duration raw",f8,6e,97,95));
-HXLINE(  62)		::cpp::Int64 a26 = ::Main_obj::bits(negOut->__get(9));
-HXDLIN(  62)		::cpp::Int64 a27 = _hx_int64_make((int)2147155968,-7);
-HXDLIN(  62)		::Main_obj::check(_hx_int64_eq(a26,_hx_int64_or(a27,_hx_int64_make(1,0))),HX_("third index inc mask1",bc,2f,b1,c9));
-HXLINE(  63)		::Main_obj::check(::Main_obj::same(negOut->__get(10),((Float)2.0)),HX_("pos 2 raw",6e,fb,93,6f));
-HXLINE(  64)		::Main_obj::check(::Main_obj::same(negOut->__get(11),((Float)2.0)),HX_("pos 2b raw",c4,a2,33,fc));
-HXLINE(  65)		::Main_obj::check(::Main_obj::same(negOut->__get(12),((Float)1.25)),HX_("dur 1.25 raw",e7,f9,d9,96));
-HXLINE(  66)		::Array< Float > negNoDur = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,false);
-HXLINE(  67)		::Main_obj::check((negNoDur->length == 11),(HX_("neg no duration length ",9d,6e,82,b1) + negNoDur->length));
-HXLINE(  69)		::Array< ::Dynamic> longRun = ::Array_obj< ::Dynamic>::__new(0);
-HXLINE(  70)		{
-HXLINE(  70)			int _g = 0;
-HXDLIN(  70)			while((_g < 40)){
-HXLINE(  70)				_g = (_g + 1);
-HXDLIN(  70)				int i = (_g - 1);
-HXLINE(  71)				Float d;
-HXDLIN(  71)				bool d1;
-HXDLIN(  71)				if ((i != 20)) {
-HXLINE(  71)					d1 = (i == 37);
+HXDLIN(  59)		::Main_obj::check(_hx_int64_eq(a24,_hx_int64_make((int)2147090432,-2)),HX_("second type inc",a4,7a,1a,a9));
+HXLINE(  60)		::cpp::Int64 a25 = ::Main_obj::bits(negOut->__get(7));
+HXDLIN(  60)		::cpp::Int64 a26 = _hx_int64_make((int)2147155968,4);
+HXDLIN(  60)		::Main_obj::check(_hx_int64_eq(a25,_hx_int64_or(a26,_hx_int64_make(1,0))),HX_("second index inc mask1",c9,1d,99,64));
+HXLINE(  61)		::Main_obj::check(::Main_obj::same(negOut->__get(8),((Float)-3.5)),HX_("neg pos raw",8c,45,f6,21));
+HXLINE(  62)		::Main_obj::check(::Main_obj::same(negOut->__get(9),((Float)0.5)),HX_("neg pos duration raw",f8,6e,97,95));
+HXLINE(  63)		::cpp::Int64 a27 = ::Main_obj::bits(negOut->__get(10));
+HXDLIN(  63)		::cpp::Int64 a28 = _hx_int64_make((int)2147155968,-7);
+HXDLIN(  63)		::Main_obj::check(_hx_int64_eq(a27,_hx_int64_or(a28,_hx_int64_make(2,0))),HX_("third index inc mask2",bd,2f,b1,c9));
+HXLINE(  64)		::Main_obj::check(::Main_obj::same(negOut->__get(11),((Float)2.0)),HX_("pos 2 raw",6e,fb,93,6f));
+HXLINE(  65)		::Main_obj::check(::Main_obj::same(negOut->__get(12),((Float)2.0)),HX_("pos 2b raw",c4,a2,33,fc));
+HXLINE(  66)		::Main_obj::check(::Main_obj::same(negOut->__get(13),((Float)1.25)),HX_("dur 1.25 raw",e7,f9,d9,96));
+HXLINE(  67)		::Array< Float > negNoDur = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(neg3,false);
+HXLINE(  68)		::Main_obj::check((negNoDur->length == 12),(HX_("neg no duration length ",9d,6e,82,b1) + negNoDur->length));
+HXLINE(  70)		::Array< ::Dynamic> longRun = ::Array_obj< ::Dynamic>::__new(0);
+HXLINE(  71)		{
+HXLINE(  71)			int _g = 0;
+HXDLIN(  71)			while((_g < 40)){
+HXLINE(  71)				_g = (_g + 1);
+HXDLIN(  71)				int i = (_g - 1);
+HXLINE(  72)				Float d;
+HXDLIN(  72)				bool d1;
+HXDLIN(  72)				if ((i != 20)) {
+HXLINE(  72)					d1 = (i == 37);
             				}
             				else {
-HXLINE(  71)					d1 = true;
+HXLINE(  72)					d1 = true;
             				}
-HXDLIN(  71)				if (d1) {
-HXLINE(  71)					d = ((Float)0.25);
+HXDLIN(  72)				if (d1) {
+HXLINE(  72)					d = ((Float)0.25);
             				}
             				else {
-HXLINE(  71)					d = ((Float)0.0);
+HXLINE(  72)					d = ((Float)0.0);
             				}
-HXLINE(  72)				int laneVal11 = 0;
-HXDLIN(  72)				::cpp::Int64 a28 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  72)				longRun->push( ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,(( (Float)(i) ) * ((Float)0.5)),d,_hx_int64_or(_hx_int64_or(a28,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal11 & 255)) ))));
+HXLINE(  73)				int laneVal11 = 0;
+HXDLIN(  73)				::cpp::Int64 a29 = _hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  73)				longRun->push( ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,(( (Float)(i) ) * ((Float)0.5)),d,_hx_int64_or(_hx_int64_or(a29,_hx_int64_shl(( (::cpp::Int64)(0) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal11 & 255)) ))));
             			}
             		}
-HXLINE(  74)		::Array< Float > longOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(longRun,true);
-HXLINE(  75)		::Main_obj::check((longOut->length == 44),(HX_("long run length ",01,46,fe,26) + longOut->length));
-HXLINE(  76)		::cpp::Int64 a29 = ::Main_obj::bits(longOut->__get(20));
-HXDLIN(  76)		::Main_obj::check(_hx_int64_eq(a29,::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK),HX_("first refresh",eb,45,88,2f));
-HXLINE(  77)		::cpp::Int64 a30 = ::Main_obj::bits(longOut->__get(39));
-HXDLIN(  77)		::Main_obj::check(_hx_int64_eq(a30,::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK),HX_("second refresh",2f,81,01,60));
-HXLINE(  78)		bool _hx_tmp;
-HXDLIN(  78)		if (::Main_obj::same(longOut->__get(21),((Float)10.0))) {
-HXLINE(  78)			_hx_tmp = ::Main_obj::same(longOut->__get(22),((Float)0.25));
+HXLINE(  75)		::Array< Float > longOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(longRun,true);
+HXLINE(  76)		::Main_obj::check((longOut->length == 44),(HX_("long run length ",01,46,fe,26) + longOut->length));
+HXLINE(  77)		::cpp::Int64 a30 = ::Main_obj::bits(longOut->__get(20));
+HXDLIN(  77)		::cpp::Int64 a31 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK;
+HXDLIN(  77)		::Main_obj::check(_hx_int64_eq(a30,_hx_int64_or(a31,_hx_int64_make(1,0))),HX_("first refresh",eb,45,88,2f));
+HXLINE(  78)		::cpp::Int64 a32 = ::Main_obj::bits(longOut->__get(39));
+HXDLIN(  78)		::cpp::Int64 a33 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK;
+HXDLIN(  78)		::Main_obj::check(_hx_int64_eq(a32,_hx_int64_or(a33,_hx_int64_make(1,0))),HX_("second refresh",2f,81,01,60));
+HXLINE(  79)		bool _hx_tmp;
+HXDLIN(  79)		if (::Main_obj::same(longOut->__get(21),((Float)10.0))) {
+HXLINE(  79)			_hx_tmp = ::Main_obj::same(longOut->__get(22),((Float)0.25));
             		}
             		else {
-HXLINE(  78)			_hx_tmp = false;
+HXLINE(  79)			_hx_tmp = false;
             		}
-HXDLIN(  78)		::Main_obj::check(_hx_tmp,HX_("first long duration raw",50,60,5e,62));
-HXLINE(  81)		int laneVal12 = 255;
-HXDLIN(  81)		::cpp::Int64 a31 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  81)		 ::underlying::data::chart::MetaNoteImpl wide =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a31,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal12 & 255)) )));
-HXLINE(  82)		int laneVal13 = 255;
-HXDLIN(  82)		::cpp::Int64 a32 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXLINE(  80)		::Array< ::Dynamic> wide1 = ::Array_obj< ::Dynamic>::__new(2)->init(0,wide)->init(1, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a32,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal13 & 255)) ))));
-HXLINE(  84)		::Array< Float > wideOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(wide1,true);
-HXLINE(  85)		::Main_obj::check((wideOut->length == 5),(HX_("wide length ",6d,2b,74,6f) + wideOut->length));
-HXLINE(  86)		::cpp::Int64 a33 = ::Main_obj::bits(wideOut->__get(0));
-HXDLIN(  86)		::Main_obj::check(_hx_int64_eq(a33,_hx_int64_make((int)2147024896,255)),HX_("wide lane inc",57,ea,89,11));
-HXLINE(  87)		::cpp::Int64 a34 = ::Main_obj::bits(wideOut->__get(1));
-HXDLIN(  87)		::Main_obj::check(_hx_int64_eq(a34,_hx_int64_make((int)2147090432,11259375)),HX_("wide type inc",25,56,d7,8d));
-HXLINE(  88)		::cpp::Int64 a35 = ::Main_obj::bits(wideOut->__get(2));
-HXDLIN(  88)		::Main_obj::check(_hx_int64_eq(a35,_hx_int64_make((int)2147155968,(int)-2147483648)),HX_("wide index inc",83,c6,06,91));
-HXLINE(  89)		bool _hx_tmp1;
-HXDLIN(  89)		if (::Main_obj::same(wideOut->__get(3),((Float)1.0))) {
-HXLINE(  89)			_hx_tmp1 = ::Main_obj::same(wideOut->__get(4),((Float)2.0));
+HXDLIN(  79)		::Main_obj::check(_hx_tmp,HX_("first long duration raw",50,60,5e,62));
+HXLINE(  82)		int laneVal12 = 255;
+HXDLIN(  82)		::cpp::Int64 a34 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  82)		 ::underlying::data::chart::MetaNoteImpl wide =  ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)1.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a34,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal12 & 255)) )));
+HXLINE(  83)		int laneVal13 = 255;
+HXDLIN(  83)		::cpp::Int64 a35 = _hx_int64_shl(( (::cpp::Int64)((int)-2147483648) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXLINE(  81)		::Array< ::Dynamic> wide1 = ::Array_obj< ::Dynamic>::__new(2)->init(0,wide)->init(1, ::underlying::data::chart::MetaNoteImpl_obj::__alloc( HX_CTX ,((Float)2.0),((Float)0.0),_hx_int64_or(_hx_int64_or(a35,_hx_int64_shl(( (::cpp::Int64)(11259375) ),::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT)),( (::cpp::Int64)((laneVal13 & 255)) ))));
+HXLINE(  85)		::Array< Float > wideOut = ::underlying::rhythm::NoteSOAComponent_obj::encodeNotes(wide1,true);
+HXLINE(  86)		::Main_obj::check((wideOut->length == 5),(HX_("wide length ",6d,2b,74,6f) + wideOut->length));
+HXLINE(  87)		::cpp::Int64 a36 = ::Main_obj::bits(wideOut->__get(0));
+HXDLIN(  87)		::Main_obj::check(_hx_int64_eq(a36,_hx_int64_make((int)2147024896,255)),HX_("wide lane inc",57,ea,89,11));
+HXLINE(  88)		::cpp::Int64 a37 = ::Main_obj::bits(wideOut->__get(1));
+HXDLIN(  88)		::Main_obj::check(_hx_int64_eq(a37,_hx_int64_make((int)2147090432,11259375)),HX_("wide type inc",25,56,d7,8d));
+HXLINE(  89)		::cpp::Int64 a38 = ::Main_obj::bits(wideOut->__get(2));
+HXDLIN(  89)		::Main_obj::check(_hx_int64_eq(a38,_hx_int64_make((int)2147155968,(int)-2147483648)),HX_("wide index inc",83,c6,06,91));
+HXLINE(  90)		bool _hx_tmp1;
+HXDLIN(  90)		if (::Main_obj::same(wideOut->__get(3),((Float)1.0))) {
+HXLINE(  90)			_hx_tmp1 = ::Main_obj::same(wideOut->__get(4),((Float)2.0));
             		}
             		else {
-HXLINE(  89)			_hx_tmp1 = false;
+HXLINE(  90)			_hx_tmp1 = false;
             		}
-HXDLIN(  89)		::Main_obj::check(_hx_tmp1,HX_("wide positions raw",a5,69,99,51));
-HXLINE(  91)		::Sys_obj::println(HX_("SOA_HAXE_ENCODER_OK",9e,ae,4a,5d));
+HXDLIN(  90)		::Main_obj::check(_hx_tmp1,HX_("wide positions raw",a5,69,99,51));
+HXLINE(  92)		::Sys_obj::println(HX_("SOA_HAXE_ENCODER_OK",9e,ae,4a,5d));
             	}
 
 

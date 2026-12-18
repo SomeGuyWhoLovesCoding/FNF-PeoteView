@@ -3,6 +3,7 @@
 #include <new>
 #include <utility>
 #include <vector>
+#include <queue>
 #include <string>
 #include <cstdint>
 #include <cstring>
@@ -5987,93 +5988,293 @@ struct SoaBlock {
 
 	template <class GetNote>
 	bool build(size_t n, uint64_t start, bool includeDuration, GetNote&& get) {
-		uint64_t total = 0;
-		const uint64_t maxElems = (uint64_t)(SIZE_MAX / sizeof(double));
-		auto addCount = [&](uint64_t add) -> bool {
-			if (add > maxElems - total) return false;
-			total += add;
+		data.clear();
+		startNote = 0;
+		noteCount = 0;
+		if (n == 0) {
+			startNote = start;
+			noteCount = 0;
 			return true;
-		};
-		uint32_t curLane = 0, curType = 0, curIdx = 0;
-		uint32_t maskUsed = 16;
-		for (size_t i = 0; i < n; ++i) {
-			double pos = 0.0, dur = 0.0;
-			uint32_t idx = 0, ty = 0, la = 0;
-			if (!get(i, pos, dur, idx, ty, la)) return false;
-			if (!std::isfinite(pos) || !std::isfinite(dur) || la > 0xFFu || ty > 0xFFFFFFu) return false;
-			bool changed = false;
-			if (curLane != la) { if (!addCount(1)) return false; curLane = la; changed = true; }
-			if (curType != ty) { if (!addCount(1)) return false; curType = ty; changed = true; }
-			if (curIdx != idx) { if (!addCount(1)) return false; curIdx = idx; changed = true; }
-			if (changed) maskUsed = 0;
-			if (!addCount(1)) return false;
-			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
-			if (storedDur > 0.0) {
-				if (!addCount(1)) return false;
-				if (maskUsed >= 16) { if (!addCount(1)) return false; maskUsed = 0; }
-			}
-			if (maskUsed < 16) ++maskUsed;
 		}
+		if (n > 0xFFFFFFFFu) return false;
+		const uint64_t maxElems = (uint64_t)(SIZE_MAX / sizeof(double));
 		try {
+			struct SlabBuild {
+				uint32_t lane = 0;
+				uint32_t type = 0;
+				uint32_t idx = 0;
+				size_t count = 0;
+				size_t offset = 0;
+				size_t cursor = 0;
+			};
+			std::vector<SlabBuild> slabs;
+			std::vector<uint32_t> noteSlab(n);
+			std::vector<double> pos(n);
+			std::vector<double> dur(n);
+			std::unordered_map<uint64_t, uint32_t> keyToSlab;
+			keyToSlab.reserve(n < 1024u ? n : 1024u);
+			for (size_t i = 0; i < n; ++i) {
+				double p = 0.0, d = 0.0;
+				uint32_t idx = 0, ty = 0, la = 0;
+				if (!get(i, p, d, idx, ty, la)) return false;
+				if (!std::isfinite(p) || !std::isfinite(d) || la > 0xFFu || ty > 0xFFFFFFu) return false;
+				pos[i] = p;
+				dur[i] = (includeDuration && d > 0.0) ? d : 0.0;
+				const uint64_t key = ((uint64_t)idx << 32) | ((uint64_t)ty << 8) | (uint64_t)la;
+				auto it = keyToSlab.find(key);
+				uint32_t sid = 0;
+				if (it == keyToSlab.end()) {
+					if (slabs.size() >= 0xFFFFFFFFu) return false;
+					sid = (uint32_t)slabs.size();
+					keyToSlab.emplace(key, sid);
+					SlabBuild sb;
+					sb.lane = la;
+					sb.type = ty;
+					sb.idx = idx;
+					slabs.push_back(sb);
+				} else {
+					sid = it->second;
+				}
+				noteSlab[i] = sid;
+				slabs[sid].count++;
+			}
+			bool inlineHasRepeatedRun = false;
+			{
+				std::vector<uint8_t> seen(slabs.size(), 0);
+				uint32_t last = 0xFFFFFFFFu;
+				for (size_t i = 0; i < n; ++i) {
+					const uint32_t s = noteSlab[i];
+					if (s != last) {
+						if (seen[s]) {
+							inlineHasRepeatedRun = true;
+							break;
+						}
+						seen[s] = 1;
+						last = s;
+					}
+				}
+			}
+			size_t offset = 0;
+			for (size_t si = 0; si < slabs.size(); ++si) {
+				slabs[si].offset = offset;
+				slabs[si].cursor = 0;
+				offset += slabs[si].count;
+			}
+			std::vector<uint32_t> noteOrder(n);
+			for (size_t i = 0; i < n; ++i) {
+				const uint32_t s = noteSlab[i];
+				noteOrder[slabs[s].offset + slabs[s].cursor++] = (uint32_t)i;
+			}
+			auto verifyOrder = [&](const std::vector<uint32_t>& order) -> bool {
+				std::vector<uint32_t> rank(slabs.size(), 0);
+				for (size_t oi = 0; oi < order.size(); ++oi) rank[order[oi]] = (uint32_t)oi;
+				struct HeapN {
+					double pos = 0.0;
+					uint32_t slab = 0;
+					uint32_t at = 0;
+				};
+				auto cmp = [&rank](const HeapN& a, const HeapN& b) {
+					if (a.pos > b.pos) return true;
+					if (a.pos < b.pos) return false;
+					return rank[a.slab] > rank[b.slab];
+				};
+				std::priority_queue<HeapN, std::vector<HeapN>, decltype(cmp)> pq(cmp);
+				for (size_t oi = 0; oi < order.size(); ++oi) {
+					const uint32_t si = order[oi];
+					if (slabs[si].count == 0) continue;
+					const uint32_t firstAt = (uint32_t)slabs[si].offset;
+					const uint32_t ni = noteOrder[firstAt];
+					HeapN h;
+					h.pos = pos[ni];
+					h.slab = si;
+					h.at = firstAt;
+					pq.push(h);
+				}
+				for (size_t want = 0; want < n; ++want) {
+					if (pq.empty()) return false;
+					const HeapN top = pq.top();
+					pq.pop();
+					if ((size_t)noteOrder[top.at] != want) return false;
+					const SlabBuild& s = slabs[top.slab];
+					const size_t nextAt = (size_t)top.at + 1u;
+					if (nextAt < s.offset + s.count) {
+						const uint32_t ni = noteOrder[nextAt];
+						HeapN h;
+						h.pos = pos[ni];
+						h.slab = top.slab;
+						h.at = (uint32_t)nextAt;
+						pq.push(h);
+					}
+				}
+				return true;
+			};
+			std::vector<uint32_t> slabOrder(slabs.size());
+			for (size_t si = 0; si < slabs.size(); ++si) slabOrder[si] = (uint32_t)si;
+			bool mergeOk = verifyOrder(slabOrder);
+			if (!mergeOk && slabs.size() > 1) {
+				std::sort(slabOrder.begin(), slabOrder.end(), [&](uint32_t a, uint32_t b) {
+					if (slabs[a].lane != slabs[b].lane) return slabs[a].lane < slabs[b].lane;
+					if (slabs[a].type != slabs[b].type) return slabs[a].type < slabs[b].type;
+					return slabs[a].idx < slabs[b].idx;
+				});
+				mergeOk = verifyOrder(slabOrder);
+			}
+			uint64_t total = 0;
+			auto addCount = [&](uint64_t add) -> bool {
+				if (add > maxElems - total) return false;
+				total += add;
+				return true;
+			};
+			if (mergeOk) {
+				uint32_t cl = 0, ct = 0, ci = 0;
+				for (size_t oi = 0; oi < slabOrder.size(); ++oi) {
+					const SlabBuild& s = slabs[slabOrder[oi]];
+					bool anyCmd = false;
+					if (cl != s.lane) { if (!addCount(1)) return false; cl = s.lane; anyCmd = true; }
+					if (ct != s.type) { if (!addCount(1)) return false; ct = s.type; anyCmd = true; }
+					if (ci != s.idx) { if (!addCount(1)) return false; ci = s.idx; anyCmd = true; }
+					uint32_t maskUsed = anyCmd ? 0u : 16u;
+					bool maskValid = anyCmd;
+					for (size_t k = 0; k < s.count; ++k) {
+						const uint32_t ni = noteOrder[s.offset + k];
+						const bool hd = dur[ni] > 0.0;
+						if (hd && (!maskValid || maskUsed >= 16u)) {
+							if (!addCount(1)) return false;
+							maskValid = true;
+							maskUsed = 0;
+						}
+						if (!addCount(1)) return false;
+						if (hd) { if (!addCount(1)) return false; }
+						if (maskUsed < 16u) ++maskUsed;
+					}
+				}
+				data.resize((size_t)total);
+				size_t at = 0;
+				cl = 0;
+				ct = 0;
+				ci = 0;
+				uint32_t maskUsed = 16;
+				size_t maskSlot = (size_t)-1;
+				auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
+					if (cur == target) return false;
+					data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
+					cur = target;
+					return true;
+				};
+				for (size_t oi = 0; oi < slabOrder.size(); ++oi) {
+					const SlabBuild& s = slabs[slabOrder[oi]];
+					bool anyCmd = false;
+					if (putInc(kNoteSoaTagLaneInc, s.lane, cl)) anyCmd = true;
+					if (putInc(kNoteSoaTagTypeInc, s.type, ct)) anyCmd = true;
+					if (putInc(kNoteSoaTagIndexInc, s.idx, ci)) anyCmd = true;
+					if (anyCmd) {
+						maskSlot = at - 1u;
+						maskUsed = 0;
+					} else {
+						maskSlot = (size_t)-1;
+						maskUsed = 16;
+					}
+					for (size_t k = 0; k < s.count; ++k) {
+						const uint32_t ni = noteOrder[s.offset + k];
+						const double p = pos[ni];
+						const double d = dur[ni];
+						if (d > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16u)) {
+							data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
+							maskSlot = at++;
+							maskUsed = 0;
+						}
+						if (d > 0.0) {
+							const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
+							data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
+						}
+						data[at++] = noteSoaDouble(bitsOf(p));
+						if (d > 0.0) data[at++] = noteSoaDouble(bitsOf(d));
+						if (maskUsed < 16u) ++maskUsed;
+					}
+				}
+				if (at != (size_t)total) {
+					data.clear();
+					return false;
+				}
+				startNote = start;
+				noteCount = (uint64_t)n;
+				return true;
+			}
+			const bool marker = !inlineHasRepeatedRun;
+			total = marker ? 1u : 0u;
+			uint32_t cl = 0, ct = 0, ci = 0;
+			uint32_t maskUsed = 16;
+			for (size_t i = 0; i < n; ++i) {
+				const SlabBuild& s = slabs[noteSlab[i]];
+				bool changed = false;
+				if (cl != s.lane) { if (!addCount(1)) return false; cl = s.lane; changed = true; }
+				if (ct != s.type) { if (!addCount(1)) return false; ct = s.type; changed = true; }
+				if (ci != s.idx) { if (!addCount(1)) return false; ci = s.idx; changed = true; }
+				if (changed) maskUsed = 0;
+				if (!addCount(1)) return false;
+				if (dur[i] > 0.0) {
+					if (!addCount(1)) return false;
+					if (maskUsed >= 16u) {
+						if (!addCount(1)) return false;
+						maskUsed = 0;
+					}
+				}
+				if (maskUsed < 16u) ++maskUsed;
+			}
 			data.resize((size_t)total);
+			size_t at = 0;
+			if (marker) {
+				data[at++] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagOrder, 0));
+			}
+			cl = 0;
+			ct = 0;
+			ci = 0;
+			maskUsed = 16;
+			size_t maskSlot = (size_t)-1;
+			auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
+				if (cur == target) return false;
+				data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
+				cur = target;
+				return true;
+			};
+			for (size_t i = 0; i < n; ++i) {
+				const SlabBuild& s = slabs[noteSlab[i]];
+				bool changed = false;
+				if (putInc(kNoteSoaTagLaneInc, s.lane, cl)) changed = true;
+				if (putInc(kNoteSoaTagTypeInc, s.type, ct)) changed = true;
+				if (putInc(kNoteSoaTagIndexInc, s.idx, ci)) changed = true;
+				if (changed) {
+					maskSlot = at - 1u;
+					maskUsed = 0;
+				}
+				const double p = pos[i];
+				const double d = dur[i];
+				if (d > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16u)) {
+					data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
+					maskSlot = at++;
+					maskUsed = 0;
+				}
+				if (d > 0.0) {
+					const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
+					data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
+				}
+				data[at++] = noteSoaDouble(bitsOf(p));
+				if (d > 0.0) data[at++] = noteSoaDouble(bitsOf(d));
+				if (maskUsed < 16u) ++maskUsed;
+			}
+			if (at != (size_t)total) {
+				data.clear();
+				return false;
+			}
+			startNote = start;
+			noteCount = (uint64_t)n;
+			return true;
 		} catch (...) {
 			data.clear();
 			startNote = 0;
 			noteCount = 0;
 			return false;
 		}
-		curLane = 0;
-		curType = 0;
-		curIdx = 0;
-		size_t at = 0;
-		maskUsed = 16;
-		size_t maskSlot = (size_t)-1;
-		auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
-			if (cur == target) return false;
-			data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
-			cur = target;
-			return true;
-		};
-		for (size_t i = 0; i < n; ++i) {
-			double pos = 0.0, dur = 0.0;
-			uint32_t idx = 0, ty = 0, la = 0;
-			if (!get(i, pos, dur, idx, ty, la)) {
-				data.clear();
-				startNote = 0;
-				noteCount = 0;
-				return false;
-			}
-			bool changed = false;
-			changed = putInc(kNoteSoaTagLaneInc, la, curLane) || changed;
-			changed = putInc(kNoteSoaTagTypeInc, ty, curType) || changed;
-			changed = putInc(kNoteSoaTagIndexInc, idx, curIdx) || changed;
-			if (changed) {
-				maskSlot = at - 1;
-				maskUsed = 0;
-			}
-			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
-			if (storedDur > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16)) {
-				data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
-				maskSlot = at++;
-				maskUsed = 0;
-			}
-			if (storedDur > 0.0) {
-				const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
-				data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
-			}
-			data[at++] = noteSoaDouble(bitsOf(pos));
-			if (storedDur > 0.0) data[at++] = noteSoaDouble(bitsOf(storedDur));
-			if (maskUsed < 16) ++maskUsed;
-		}
-		if (at != (size_t)total) {
-			data.clear();
-			startNote = 0;
-			noteCount = 0;
-			return false;
-		}
-		startNote = start;
-		noteCount = (uint64_t)n;
-		return true;
 	}
 
 	bool buildFromNotes(const Note* notes, size_t n, uint64_t start, bool includeDuration) {

@@ -773,9 +773,9 @@ static void testLiveStoreSoa() {
 		}
 		CHECK(rd.ok && rd.at == ecount);
 		if (start == 0 && count == (int64_t)notes.size()) {
-			CHECK(rd.commands == 21u);
+			CHECK(rd.commands == 15u);
 			CHECK(rd.masks == 0u);
-			CHECK(ecount == (includeDuration ? 33u : 30u));
+			CHECK(ecount == (includeDuration ? 27u : 24u));
 		}
 	};
 	verifyRange(0, 9, true);

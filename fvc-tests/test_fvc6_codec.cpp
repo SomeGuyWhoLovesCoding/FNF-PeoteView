@@ -1643,6 +1643,98 @@ static void testStreamingDecode() {
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 0u);
 	}
+	// Non-contiguous fields group into whole slabs: both positions for index 0
+	// come together, then both positions for index 1, and the reader merges
+	// them back into chart order.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(1.0, 0.0, 1u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(2.0, 0.0, 0u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(3.0, 0.0, 1u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() == 5u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(fvc6::bitsOf(d[0]) == fvc6::bitsOf(0.0));
+		CHECK(fvc6::bitsOf(d[1]) == fvc6::bitsOf(2.0));
+		CHECK(noteSoaCmdKind(d[2]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[2])) == 1);
+		CHECK(noteSoaCmdMask(d[2]) == 0u);
+		CHECK(fvc6::bitsOf(d[3]) == fvc6::bitsOf(1.0));
+		CHECK(fvc6::bitsOf(d[4]) == fvc6::bitsOf(3.0));
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(q.idx == notes[k].idx);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 1u && rd.masks == 0u);
+	}
+	// Typical column-ordered ties work even when the first slab seen is not
+	// the lowest index: the sorted (lane,type,index) slab order reproduces
+	// chart order at equal positions.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(0.0, 0.0, 2u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(1.0, 0.0, 1u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(2.0, 0.0, 1u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(2.0, 0.0, 2u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() == 6u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[0])) == 1);
+		CHECK(fvc6::bitsOf(d[1]) == fvc6::bitsOf(1.0));
+		CHECK(fvc6::bitsOf(d[2]) == fvc6::bitsOf(2.0));
+		CHECK(noteSoaCmdKind(d[3]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[3])) == 1);
+		CHECK(fvc6::bitsOf(d[4]) == fvc6::bitsOf(0.0));
+		CHECK(fvc6::bitsOf(d[5]) == fvc6::bitsOf(2.0));
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(q.idx == notes[k].idx);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 2u && rd.masks == 0u);
+	}
+	// Unsorted unique-key input cannot merge into chart order; it falls back
+	// to the inline stream with an ORDER marker and keeps exact input order.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(1.0, 0.0, 1u, 0u, 0u));
+		notes.push_back(fvc6::makeNote(0.0, 0.0, 2u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() == 5u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdOrder);
+		CHECK(noteSoaCmdKind(d[1]) == kNoteSoaCmdIndexInc);
+		CHECK(fvc6::bitsOf(d[2]) == fvc6::bitsOf(1.0));
+		CHECK(noteSoaCmdKind(d[3]) == kNoteSoaCmdIndexInc);
+		CHECK(fvc6::bitsOf(d[4]) == fvc6::bitsOf(0.0));
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(q.idx == notes[k].idx);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 2u && rd.masks == 0u);
+	}
 }
 
 static void testAdaptiveAnd63Bit() {

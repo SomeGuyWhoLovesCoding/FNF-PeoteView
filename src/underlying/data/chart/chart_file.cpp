@@ -251,3 +251,32 @@ uint64_t chartSoaElemCount(void) {
 uint64_t chartSoaBlockBytes(void) {
     return core_soaBlockBytes();
 }
+
+static NoteSoaReader gSoaViewReader;
+static NoteSoaNote gSoaViewNote;
+
+bool chartSoaViewBegin(void) {
+    const double* flat = core_soaFlat();
+    const uint64_t n = core_soaElemCount();
+    if (!flat || n == 0) return false;
+    gSoaViewReader.reset(flat, n);
+    return gSoaViewReader.ok;
+}
+
+bool chartSoaViewNext(void) {
+    return gSoaViewReader.next(gSoaViewNote);
+}
+
+double chartSoaViewPos(void) {
+    return gSoaViewNote.pos;
+}
+
+double chartSoaViewDur(void) {
+    return gSoaViewNote.dur;
+}
+
+int64_t chartSoaViewKind(void) {
+    return (int64_t)(((uint64_t)gSoaViewNote.idx << 32)
+        | ((uint64_t)(gSoaViewNote.type & 0xFFFFFFu) << 8)
+        | (uint64_t)(gSoaViewNote.lane & 0xFFu));
+}

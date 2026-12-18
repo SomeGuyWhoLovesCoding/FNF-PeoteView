@@ -16,6 +16,12 @@
 #ifndef INCLUDED_haxe_io_FPHelper
 #include <haxe/io/FPHelper.h>
 #endif
+#ifndef INCLUDED_haxe_ds_StringMap
+#include <haxe/ds/StringMap.h>
+#endif
+#ifndef INCLUDED_haxe_IMap
+#include <haxe/IMap.h>
+#endif
 #ifndef INCLUDED_Sys
 #include <Sys.h>
 #endif
@@ -37,6 +43,8 @@ __files__boot();
 ::underlying::data::chart::MetaNoteImpl_obj::__register();
 ::haxe::iterators::ArrayIterator_obj::__register();
 ::haxe::io::FPHelper_obj::__register();
+::haxe::ds::StringMap_obj::__register();
+::haxe::IMap_obj::__register();
 ::Sys_obj::__register();
 ::Std_obj::__register();
 ::Main_obj::__register();

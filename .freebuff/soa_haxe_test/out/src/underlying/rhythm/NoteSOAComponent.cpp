@@ -5,6 +5,12 @@
 #define INCLUDED_38344beec7696400
 #include "cpp/Int64.h"
 #endif
+#ifndef INCLUDED_haxe_IMap
+#include <haxe/IMap.h>
+#endif
+#ifndef INCLUDED_haxe_ds_StringMap
+#include <haxe/ds/StringMap.h>
+#endif
 #ifndef INCLUDED_haxe_io_FPHelper
 #include <haxe/io/FPHelper.h>
 #endif
@@ -18,11 +24,27 @@
 #include <underlying/rhythm/NoteSOAComponent.h>
 #endif
 
-HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_89_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",89,0xb882d24d)
-HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_27_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",27,0xb882d24d)
-HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_28_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",28,0xb882d24d)
-HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_29_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",29,0xb882d24d)
-HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_30_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",30,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_84_sameNoteBits,"underlying.rhythm.NoteSOAComponent","sameNoteBits",0xfb9e813b,"underlying.rhythm.NoteSOAComponent.sameNoteBits","underlying/rhythm/NoteSOAComponent.hx",84,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_91_encodeInline,"underlying.rhythm.NoteSOAComponent","encodeInline",0x0c7c30ac,"underlying.rhythm.NoteSOAComponent.encodeInline","underlying/rhythm/NoteSOAComponent.hx",91,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_159_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",159,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_168_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",168,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_176_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",176,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_188_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",188,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_206_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",206,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_217_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",217,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_128_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",128,0xb882d24d)
+static const int _hx_array_data_0110fef1_20[] = {
+	(int)0,
+};
+static const int _hx_array_data_0110fef1_21[] = {
+	(int)0,
+};
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_238_encodeNotes,"underlying.rhythm.NoteSOAComponent","encodeNotes",0x7b92e14e,"underlying.rhythm.NoteSOAComponent.encodeNotes","underlying/rhythm/NoteSOAComponent.hx",238,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_32_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",32,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_33_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",33,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_34_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",34,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_35_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",35,0xb882d24d)
+HX_LOCAL_STACK_FRAME(_hx_pos_15866fac1fdff853_36_boot,"underlying.rhythm.NoteSOAComponent","boot",0xe4226acf,"underlying.rhythm.NoteSOAComponent.boot","underlying/rhythm/NoteSOAComponent.hx",36,0xb882d24d)
 namespace underlying{
 namespace rhythm{
 
@@ -51,132 +73,619 @@ bool NoteSOAComponent_obj::_hx_isInstanceOf(int inClassId) {
 
 ::cpp::Int64 NoteSOAComponent_obj::TAG_DURMASK;
 
-::Array< Float > NoteSOAComponent_obj::encodeNotes(::Array< ::Dynamic> notes,::hx::Null< bool >  __o_includeDuration){
-            		bool includeDuration = __o_includeDuration.Default(true);
-            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_89_encodeNotes)
-HXLINE(  90)		::Array< Float > out = ::Array_obj< Float >::__new(0);
-HXLINE(  91)		int cl = 0;
-HXDLIN(  91)		int ct = 0;
-HXDLIN(  91)		int ci = 0;
-HXLINE(  92)		int maskSlot = -1;
-HXLINE(  93)		int maskUsed = 16;
-HXLINE(  94)		{
-HXLINE(  94)			int _g = 0;
-HXDLIN(  94)			while((_g < notes->length)){
-HXLINE(  94)				 ::underlying::data::chart::MetaNoteImpl n = notes->__get(_g).StaticCast<  ::underlying::data::chart::MetaNoteImpl >();
-HXDLIN(  94)				_g = (_g + 1);
-HXLINE(  95)				int before = out->length;
-HXLINE(  96)				::cpp::Int64 tag = ::underlying::rhythm::NoteSOAComponent_obj::TAG_LANE;
-HXDLIN(  96)				::cpp::Int64 x = _hx_int64_and(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::LANE_MASK);
-HXDLIN(  96)				int target = _hx_int64_high(x);
-HXDLIN(  96)				if ((target != (_hx_int64_low(x) >> 31))) {
-HXLINE(  96)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+::cpp::Int64 NoteSOAComponent_obj::TAG_ORDER;
+
+bool NoteSOAComponent_obj::sameNoteBits( ::underlying::data::chart::MetaNoteImpl a, ::underlying::data::chart::MetaNoteImpl b){
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_84_sameNoteBits)
+HXDLIN(  84)		bool _hx_tmp;
+HXDLIN(  84)		bool _hx_tmp1;
+HXDLIN(  84)		bool _hx_tmp2;
+HXDLIN(  84)		::cpp::Int64 a1 = ::haxe::io::FPHelper_obj::doubleToI64(a->pos);
+HXDLIN(  84)		if (_hx_int64_eq(a1,::haxe::io::FPHelper_obj::doubleToI64(b->pos))) {
+HXLINE(  85)			::cpp::Int64 a2 = ::haxe::io::FPHelper_obj::doubleToI64(a->dur);
+HXLINE(  84)			_hx_tmp2 = _hx_int64_eq(a2,::haxe::io::FPHelper_obj::doubleToI64(b->dur));
+            		}
+            		else {
+HXDLIN(  84)			_hx_tmp2 = false;
+            		}
+HXDLIN(  84)		if (_hx_tmp2) {
+HXLINE(  86)			::cpp::Int64 a3 = _hx_int64_and(a->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_MASK);
+HXDLIN(  86)			::cpp::Int64 x = _hx_int64_shr(a3,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  86)			int _hx_tmp3 = _hx_int64_high(x);
+HXDLIN(  86)			if ((_hx_tmp3 != (_hx_int64_low(x) >> 31))) {
+HXLINE(  86)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXDLIN(  86)			int _hx_tmp4 = _hx_int64_low(x);
+HXDLIN(  86)			::cpp::Int64 a4 = _hx_int64_and(b->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_MASK);
+HXDLIN(  86)			::cpp::Int64 x1 = _hx_int64_shr(a4,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN(  86)			int _hx_tmp5 = _hx_int64_high(x1);
+HXDLIN(  86)			if ((_hx_tmp5 != (_hx_int64_low(x1) >> 31))) {
+HXLINE(  86)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXLINE(  84)			_hx_tmp1 = (_hx_tmp4 == _hx_int64_low(x1));
+            		}
+            		else {
+HXDLIN(  84)			_hx_tmp1 = false;
+            		}
+HXDLIN(  84)		if (_hx_tmp1) {
+HXLINE(  87)			::cpp::Int64 a5 = _hx_int64_shr(a->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT);
+HXDLIN(  87)			::cpp::Int64 x2 = _hx_int64_and(a5,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_MASK);
+HXDLIN(  87)			int _hx_tmp6 = _hx_int64_high(x2);
+HXDLIN(  87)			if ((_hx_tmp6 != (_hx_int64_low(x2) >> 31))) {
+HXLINE(  87)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXDLIN(  87)			int _hx_tmp7 = (_hx_int64_low(x2) & 16777215);
+HXDLIN(  87)			::cpp::Int64 a6 = _hx_int64_shr(b->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT);
+HXDLIN(  87)			::cpp::Int64 x3 = _hx_int64_and(a6,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_MASK);
+HXDLIN(  87)			int _hx_tmp8 = _hx_int64_high(x3);
+HXDLIN(  87)			if ((_hx_tmp8 != (_hx_int64_low(x3) >> 31))) {
+HXLINE(  87)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXLINE(  84)			_hx_tmp = (_hx_tmp7 == (_hx_int64_low(x3) & 16777215));
+            		}
+            		else {
+HXDLIN(  84)			_hx_tmp = false;
+            		}
+HXDLIN(  84)		if (_hx_tmp) {
+HXLINE(  88)			::cpp::Int64 x4 = _hx_int64_and(a->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::LANE_MASK);
+HXDLIN(  88)			int _hx_tmp9 = _hx_int64_high(x4);
+HXDLIN(  88)			if ((_hx_tmp9 != (_hx_int64_low(x4) >> 31))) {
+HXLINE(  88)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXDLIN(  88)			int _hx_tmp10 = (_hx_int64_low(x4) & 255);
+HXDLIN(  88)			::cpp::Int64 x5 = _hx_int64_and(b->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::LANE_MASK);
+HXDLIN(  88)			int _hx_tmp11 = _hx_int64_high(x5);
+HXDLIN(  88)			if ((_hx_tmp11 != (_hx_int64_low(x5) >> 31))) {
+HXLINE(  88)				HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            			}
+HXDLIN(  88)			return (_hx_tmp10 == (_hx_int64_low(x5) & 255));
+            		}
+            		else {
+HXDLIN(  84)			return false;
+            		}
+HXDLIN(  84)		return false;
+            	}
+
+
+::Array< Float > NoteSOAComponent_obj::encodeInline(::Array< ::Dynamic> notes,bool includeDuration,bool marker){
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_91_encodeInline)
+HXLINE(  92)		::Array< Float > out = ::Array_obj< Float >::__new(0);
+HXLINE(  93)		if (marker) {
+HXLINE(  94)			::cpp::Int64 b = ::underlying::rhythm::NoteSOAComponent_obj::TAG_ORDER;
+HXDLIN(  94)			int _hx_tmp = _hx_int64_low(b);
+HXDLIN(  94)			out->push(::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp,_hx_int64_high(b)));
+            		}
+HXLINE(  95)		int cl = 0;
+HXDLIN(  95)		int ct = 0;
+HXDLIN(  95)		int ci = 0;
+HXLINE(  96)		int maskSlot = -1;
+HXLINE(  97)		int maskUsed = 16;
+HXLINE(  98)		{
+HXLINE(  98)			int _g = 0;
+HXDLIN(  98)			while((_g < notes->length)){
+HXLINE(  98)				 ::underlying::data::chart::MetaNoteImpl n = notes->__get(_g).StaticCast<  ::underlying::data::chart::MetaNoteImpl >();
+HXDLIN(  98)				_g = (_g + 1);
+HXLINE(  99)				int before = out->length;
+HXLINE( 100)				::cpp::Int64 tag = ::underlying::rhythm::NoteSOAComponent_obj::TAG_LANE;
+HXDLIN( 100)				::cpp::Int64 x = _hx_int64_and(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::LANE_MASK);
+HXDLIN( 100)				int target = _hx_int64_high(x);
+HXDLIN( 100)				if ((target != (_hx_int64_low(x) >> 31))) {
+HXLINE( 100)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
             				}
-HXDLIN(  96)				int target1 = (_hx_int64_low(x) & 255);
-HXDLIN(  96)				if ((target1 != cl)) {
-HXLINE(  96)					::cpp::Int64 b = _hx_int64_or(tag,_hx_int64_make(0,(target1 - cl)));
-HXDLIN(  96)					int cl1 = _hx_int64_low(b);
-HXDLIN(  96)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(cl1,_hx_int64_high(b)));
-HXDLIN(  96)					cl = target1;
+HXDLIN( 100)				int target1 = (_hx_int64_low(x) & 255);
+HXDLIN( 100)				if ((target1 != cl)) {
+HXLINE( 100)					::cpp::Int64 b1 = _hx_int64_or(tag,_hx_int64_make(0,(target1 - cl)));
+HXDLIN( 100)					int cl1 = _hx_int64_low(b1);
+HXDLIN( 100)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(cl1,_hx_int64_high(b1)));
+HXDLIN( 100)					cl = target1;
             				}
-HXLINE(  97)				::cpp::Int64 tag1 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE;
-HXDLIN(  97)				::cpp::Int64 a = _hx_int64_shr(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT);
-HXDLIN(  97)				::cpp::Int64 x1 = _hx_int64_and(a,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_MASK);
-HXDLIN(  97)				int target2 = _hx_int64_high(x1);
-HXDLIN(  97)				if ((target2 != (_hx_int64_low(x1) >> 31))) {
-HXLINE(  97)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+HXLINE( 101)				::cpp::Int64 tag1 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE;
+HXDLIN( 101)				::cpp::Int64 a = _hx_int64_shr(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT);
+HXDLIN( 101)				::cpp::Int64 x1 = _hx_int64_and(a,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_MASK);
+HXDLIN( 101)				int target2 = _hx_int64_high(x1);
+HXDLIN( 101)				if ((target2 != (_hx_int64_low(x1) >> 31))) {
+HXLINE( 101)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
             				}
-HXDLIN(  97)				int target3 = (_hx_int64_low(x1) & 16777215);
-HXDLIN(  97)				if ((target3 != ct)) {
-HXLINE(  97)					::cpp::Int64 b1 = _hx_int64_or(tag1,_hx_int64_make(0,(target3 - ct)));
-HXDLIN(  97)					int ct1 = _hx_int64_low(b1);
-HXDLIN(  97)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(ct1,_hx_int64_high(b1)));
-HXDLIN(  97)					ct = target3;
+HXDLIN( 101)				int target3 = (_hx_int64_low(x1) & 16777215);
+HXDLIN( 101)				if ((target3 != ct)) {
+HXLINE( 101)					::cpp::Int64 b2 = _hx_int64_or(tag1,_hx_int64_make(0,(target3 - ct)));
+HXDLIN( 101)					int ct1 = _hx_int64_low(b2);
+HXDLIN( 101)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(ct1,_hx_int64_high(b2)));
+HXDLIN( 101)					ct = target3;
             				}
-HXLINE(  98)				::cpp::Int64 tag2 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX;
-HXDLIN(  98)				::cpp::Int64 a1 = _hx_int64_and(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_MASK);
-HXDLIN(  98)				::cpp::Int64 x2 = _hx_int64_shr(a1,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
-HXDLIN(  98)				int target4 = _hx_int64_high(x2);
-HXDLIN(  98)				if ((target4 != (_hx_int64_low(x2) >> 31))) {
-HXLINE(  98)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+HXLINE( 102)				::cpp::Int64 tag2 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX;
+HXDLIN( 102)				::cpp::Int64 a1 = _hx_int64_and(n->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_MASK);
+HXDLIN( 102)				::cpp::Int64 x2 = _hx_int64_shr(a1,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN( 102)				int target4 = _hx_int64_high(x2);
+HXDLIN( 102)				if ((target4 != (_hx_int64_low(x2) >> 31))) {
+HXLINE( 102)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
             				}
-HXDLIN(  98)				int target5 = _hx_int64_low(x2);
-HXDLIN(  98)				if ((target5 != ci)) {
-HXLINE(  98)					::cpp::Int64 b2 = _hx_int64_or(tag2,_hx_int64_make(0,(target5 - ci)));
-HXDLIN(  98)					int ci1 = _hx_int64_low(b2);
-HXDLIN(  98)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(ci1,_hx_int64_high(b2)));
-HXDLIN(  98)					ci = target5;
+HXDLIN( 102)				int target5 = _hx_int64_low(x2);
+HXDLIN( 102)				if ((target5 != ci)) {
+HXLINE( 102)					::cpp::Int64 b3 = _hx_int64_or(tag2,_hx_int64_make(0,(target5 - ci)));
+HXDLIN( 102)					int ci1 = _hx_int64_low(b3);
+HXDLIN( 102)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(ci1,_hx_int64_high(b3)));
+HXDLIN( 102)					ci = target5;
             				}
-HXLINE(  99)				if ((out->length > before)) {
-HXLINE( 100)					maskSlot = (out->length - 1);
-HXLINE( 101)					maskUsed = 0;
+HXLINE( 103)				if ((out->length > before)) {
+HXLINE( 104)					maskSlot = (out->length - 1);
+HXLINE( 105)					maskUsed = 0;
             				}
-HXLINE( 103)				Float storedDur;
-HXDLIN( 103)				bool storedDur1;
-HXDLIN( 103)				if (includeDuration) {
-HXLINE( 103)					storedDur1 = (n->dur > ((Float)0.0));
+HXLINE( 107)				Float storedDur;
+HXDLIN( 107)				bool storedDur1;
+HXDLIN( 107)				if (includeDuration) {
+HXLINE( 107)					storedDur1 = (n->dur > ((Float)0.0));
             				}
             				else {
-HXLINE( 103)					storedDur1 = false;
+HXLINE( 107)					storedDur1 = false;
             				}
-HXDLIN( 103)				if (storedDur1) {
-HXLINE( 103)					storedDur = n->dur;
-            				}
-            				else {
-HXLINE( 103)					storedDur = ((Float)0.0);
-            				}
-HXLINE( 104)				bool _hx_tmp;
-HXDLIN( 104)				if ((storedDur > ((Float)0.0))) {
-HXLINE( 104)					if ((maskSlot >= 0)) {
-HXLINE( 104)						_hx_tmp = (maskUsed >= 16);
-            					}
-            					else {
-HXLINE( 104)						_hx_tmp = true;
-            					}
+HXDLIN( 107)				if (storedDur1) {
+HXLINE( 107)					storedDur = n->dur;
             				}
             				else {
-HXLINE( 104)					_hx_tmp = false;
+HXLINE( 107)					storedDur = ((Float)0.0);
             				}
-HXDLIN( 104)				if (_hx_tmp) {
-HXLINE( 105)					::cpp::Int64 b3 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK;
-HXDLIN( 105)					int _hx_tmp1 = _hx_int64_low(b3);
-HXDLIN( 105)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp1,_hx_int64_high(b3)));
-HXLINE( 106)					maskSlot = (out->length - 1);
-HXLINE( 107)					maskUsed = 0;
-            				}
-HXLINE( 109)				if ((storedDur > ((Float)0.0))) {
-HXLINE( 110)					::cpp::Int64 a2 = ::haxe::io::FPHelper_obj::doubleToI64(out->__get(maskSlot));
-HXDLIN( 110)					::cpp::Int64 b4 = _hx_int64_or(a2,_hx_int64_make((1 << maskUsed),0));
-HXDLIN( 110)					int _hx_tmp2 = _hx_int64_low(b4);
-HXDLIN( 110)					out[maskSlot] = ::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp2,_hx_int64_high(b4));
-            				}
-HXLINE( 111)				{
-HXLINE( 111)					Float dur = n->dur;
-HXDLIN( 111)					out->push(n->pos);
-HXDLIN( 111)					Float storedDur2;
-HXDLIN( 111)					bool storedDur3;
-HXDLIN( 111)					if (includeDuration) {
-HXLINE( 111)						storedDur3 = (dur > ((Float)0.0));
+HXLINE( 108)				bool _hx_tmp1;
+HXDLIN( 108)				if ((storedDur > ((Float)0.0))) {
+HXLINE( 108)					if ((maskSlot >= 0)) {
+HXLINE( 108)						_hx_tmp1 = (maskUsed >= 16);
             					}
             					else {
-HXLINE( 111)						storedDur3 = false;
-            					}
-HXDLIN( 111)					if (storedDur3) {
-HXLINE( 111)						storedDur2 = dur;
-            					}
-            					else {
-HXLINE( 111)						storedDur2 = ((Float)0.0);
-            					}
-HXDLIN( 111)					if ((storedDur2 > ((Float)0.0))) {
-HXLINE( 111)						out->push(storedDur2);
+HXLINE( 108)						_hx_tmp1 = true;
             					}
             				}
-HXLINE( 112)				if ((maskUsed < 16)) {
-HXLINE( 113)					maskUsed = (maskUsed + 1);
+            				else {
+HXLINE( 108)					_hx_tmp1 = false;
+            				}
+HXDLIN( 108)				if (_hx_tmp1) {
+HXLINE( 109)					::cpp::Int64 b4 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK;
+HXDLIN( 109)					int _hx_tmp2 = _hx_int64_low(b4);
+HXDLIN( 109)					out->push(::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp2,_hx_int64_high(b4)));
+HXLINE( 110)					maskSlot = (out->length - 1);
+HXLINE( 111)					maskUsed = 0;
+            				}
+HXLINE( 113)				if ((storedDur > ((Float)0.0))) {
+HXLINE( 114)					::cpp::Int64 a2 = ::haxe::io::FPHelper_obj::doubleToI64(out->__get(maskSlot));
+HXDLIN( 114)					::cpp::Int64 b5 = _hx_int64_or(a2,_hx_int64_make((1 << maskUsed),0));
+HXDLIN( 114)					int _hx_tmp3 = _hx_int64_low(b5);
+HXDLIN( 114)					out[maskSlot] = ::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp3,_hx_int64_high(b5));
+            				}
+HXLINE( 115)				{
+HXLINE( 115)					Float dur = n->dur;
+HXDLIN( 115)					out->push(n->pos);
+HXDLIN( 115)					Float storedDur2;
+HXDLIN( 115)					bool storedDur3;
+HXDLIN( 115)					if (includeDuration) {
+HXLINE( 115)						storedDur3 = (dur > ((Float)0.0));
+            					}
+            					else {
+HXLINE( 115)						storedDur3 = false;
+            					}
+HXDLIN( 115)					if (storedDur3) {
+HXLINE( 115)						storedDur2 = dur;
+            					}
+            					else {
+HXLINE( 115)						storedDur2 = ((Float)0.0);
+            					}
+HXDLIN( 115)					if ((storedDur2 > ((Float)0.0))) {
+HXLINE( 115)						out->push(storedDur2);
+            					}
+            				}
+HXLINE( 116)				if ((maskUsed < 16)) {
+HXLINE( 117)					maskUsed = (maskUsed + 1);
             				}
             			}
             		}
-HXLINE( 115)		return out;
+HXLINE( 119)		return out;
+            	}
+
+
+STATIC_HX_DEFINE_DYNAMIC_FUNC3(NoteSOAComponent_obj,encodeInline,return )
+
+::Array< Float > NoteSOAComponent_obj::encodeNotes(::Array< ::Dynamic> notes,::hx::Null< bool >  __o_includeDuration){
+            		HX_BEGIN_LOCAL_FUNC_S3(::hx::LocalFunc,_hx_Closure_0,::Array< ::Dynamic>,heapS,::Array< ::Dynamic>,slabs,::Array< ::Dynamic>,heapK) HXARGC(2)
+            		bool _hx_run(int a,int b){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_159_encodeNotes)
+HXLINE( 160)			Float pa = slabs->__get(heapS->__get(0).StaticCast< ::Array< int > >()->__get(a)).StaticCast< ::Array< ::Dynamic> >()->__get(heapK->__get(0).StaticCast< ::Array< int > >()->__get(a)).StaticCast<  ::underlying::data::chart::MetaNoteImpl >()->pos;
+HXLINE( 161)			Float pb = slabs->__get(heapS->__get(0).StaticCast< ::Array< int > >()->__get(b)).StaticCast< ::Array< ::Dynamic> >()->__get(heapK->__get(0).StaticCast< ::Array< int > >()->__get(b)).StaticCast<  ::underlying::data::chart::MetaNoteImpl >()->pos;
+HXLINE( 162)			if ((pa < pb)) {
+HXLINE( 163)				return true;
+            			}
+HXLINE( 164)			if ((pb < pa)) {
+HXLINE( 165)				return false;
+            			}
+HXLINE( 166)			return (heapS->__get(0).StaticCast< ::Array< int > >()->__get(a) < heapS->__get(0).StaticCast< ::Array< int > >()->__get(b));
+            		}
+            		HX_END_LOCAL_FUNC2(return)
+
+            		HX_BEGIN_LOCAL_FUNC_S2(::hx::LocalFunc,_hx_Closure_1,::Array< ::Dynamic>,heapS,::Array< ::Dynamic>,heapK) HXARGC(2)
+            		void _hx_run(int a,int b){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_168_encodeNotes)
+HXLINE( 169)			int ts = heapS->__get(0).StaticCast< ::Array< int > >()->__get(a);
+HXLINE( 170)			heapS->__get(0).StaticCast< ::Array< int > >()[a] = heapS->__get(0).StaticCast< ::Array< int > >()->__get(b);
+HXLINE( 171)			heapS->__get(0).StaticCast< ::Array< int > >()[b] = ts;
+HXLINE( 172)			int tk = heapK->__get(0).StaticCast< ::Array< int > >()->__get(a);
+HXLINE( 173)			heapK->__get(0).StaticCast< ::Array< int > >()[a] = heapK->__get(0).StaticCast< ::Array< int > >()->__get(b);
+HXLINE( 174)			heapK->__get(0).StaticCast< ::Array< int > >()[b] = tk;
+            		}
+            		HX_END_LOCAL_FUNC2((void))
+
+            		HX_BEGIN_LOCAL_FUNC_S4(::hx::LocalFunc,_hx_Closure_2, ::Dynamic,heapSwap,::Array< ::Dynamic>,heapS, ::Dynamic,heapLess,::Array< ::Dynamic>,heapK) HXARGC(2)
+            		void _hx_run(int s,int k){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_176_encodeNotes)
+HXLINE( 177)			heapS->__get(0).StaticCast< ::Array< int > >()->push(s);
+HXLINE( 178)			heapK->__get(0).StaticCast< ::Array< int > >()->push(k);
+HXLINE( 179)			int i = (heapS->__get(0).StaticCast< ::Array< int > >()->length - 1);
+HXLINE( 180)			while((i > 0)){
+HXLINE( 181)				int p = ((i - 1) >> 1);
+HXLINE( 182)				if (!(( (bool)(heapLess(i,p)) ))) {
+HXLINE( 183)					goto _hx_goto_4;
+            				}
+HXLINE( 184)				heapSwap(i,p);
+HXLINE( 185)				i = p;
+            			}
+            			_hx_goto_4:;
+            		}
+            		HX_END_LOCAL_FUNC2((void))
+
+            		HX_BEGIN_LOCAL_FUNC_S3(::hx::LocalFunc,_hx_Closure_3, ::Dynamic,heapSwap,::Array< ::Dynamic>,heapS, ::Dynamic,heapLess) HXARGC(1)
+            		void _hx_run(int i){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_188_encodeNotes)
+HXLINE( 189)			int len = heapS->__get(0).StaticCast< ::Array< int > >()->length;
+HXLINE( 190)			while(true){
+HXLINE( 191)				int l = ((i * 2) + 1);
+HXLINE( 192)				if ((l >= len)) {
+HXLINE( 193)					goto _hx_goto_5;
+            				}
+HXLINE( 194)				int smallest = l;
+HXLINE( 195)				int r = (l + 1);
+HXLINE( 196)				bool heapDown;
+HXDLIN( 196)				if ((r < len)) {
+HXLINE( 196)					heapDown = ( (bool)(heapLess(r,l)) );
+            				}
+            				else {
+HXLINE( 196)					heapDown = false;
+            				}
+HXDLIN( 196)				if (heapDown) {
+HXLINE( 197)					smallest = r;
+            				}
+HXLINE( 198)				if (!(( (bool)(heapLess(smallest,i)) ))) {
+HXLINE( 199)					goto _hx_goto_5;
+            				}
+HXLINE( 200)				heapSwap(i,smallest);
+HXLINE( 201)				i = smallest;
+            			}
+            			_hx_goto_5:;
+            		}
+            		HX_END_LOCAL_FUNC1((void))
+
+            		HX_BEGIN_LOCAL_FUNC_S5(::hx::LocalFunc,_hx_Closure_4,::Array< ::Dynamic>,heapS, ::Dynamic,heapDown,::Array< int >,popK,::Array< ::Dynamic>,heapK,::Array< int >,popS) HXARGC(0)
+            		void _hx_run(){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_206_encodeNotes)
+HXLINE( 207)			popS[0] = heapS->__get(0).StaticCast< ::Array< int > >()->__get(0);
+HXLINE( 208)			popK[0] = heapK->__get(0).StaticCast< ::Array< int > >()->__get(0);
+HXLINE( 209)			 ::Dynamic lastS = heapS->__get(0).StaticCast< ::Array< int > >()->pop();
+HXLINE( 210)			 ::Dynamic lastK = heapK->__get(0).StaticCast< ::Array< int > >()->pop();
+HXLINE( 211)			if ((heapS->__get(0).StaticCast< ::Array< int > >()->length > 0)) {
+HXLINE( 212)				heapS->__get(0).StaticCast< ::Array< int > >()[0] = ( (int)(lastS) );
+HXLINE( 213)				heapK->__get(0).StaticCast< ::Array< int > >()[0] = ( (int)(lastK) );
+HXLINE( 214)				heapDown(0);
+            			}
+            		}
+            		HX_END_LOCAL_FUNC0((void))
+
+            		HX_BEGIN_LOCAL_FUNC_S9(::hx::LocalFunc,_hx_Closure_5, ::Dynamic,heapPop,::Array< ::Dynamic>,heapS,::Array< ::Dynamic>,notes,int,n,::Array< int >,popK,::Array< ::Dynamic>,slabs,::Array< ::Dynamic>,heapK,::Array< int >,popS, ::Dynamic,heapPush) HXARGC(1)
+            		bool _hx_run(::Array< int > order){
+            			HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_217_encodeNotes)
+HXLINE( 218)			heapS[0] = ::Array_obj< int >::__new(0);
+HXLINE( 219)			heapK[0] = ::Array_obj< int >::__new(0);
+HXLINE( 220)			{
+HXLINE( 220)				int _g = 0;
+HXDLIN( 220)				int _g1 = order->length;
+HXDLIN( 220)				while((_g < _g1)){
+HXLINE( 220)					_g = (_g + 1);
+HXDLIN( 220)					int slot = (_g - 1);
+HXLINE( 221)					heapPush(slot,0);
+            				}
+            			}
+HXLINE( 222)			{
+HXLINE( 222)				int _g2 = 0;
+HXDLIN( 222)				int _g3 = n;
+HXDLIN( 222)				while((_g2 < _g3)){
+HXLINE( 222)					_g2 = (_g2 + 1);
+HXDLIN( 222)					int want = (_g2 - 1);
+HXLINE( 223)					if ((heapS->__get(0).StaticCast< ::Array< int > >()->length == 0)) {
+HXLINE( 224)						return false;
+            					}
+HXLINE( 225)					heapPop();
+HXLINE( 226)					int slab = order->__get(popS->__get(0));
+HXLINE( 227)					if (!(::underlying::rhythm::NoteSOAComponent_obj::sameNoteBits(slabs->__get(slab).StaticCast< ::Array< ::Dynamic> >()->__get(popK->__get(0)).StaticCast<  ::underlying::data::chart::MetaNoteImpl >(),notes->__get(want).StaticCast<  ::underlying::data::chart::MetaNoteImpl >()))) {
+HXLINE( 228)						return false;
+            					}
+HXLINE( 229)					int nk = (popK->__get(0) + 1);
+HXLINE( 230)					if ((nk < slabs->__get(slab).StaticCast< ::Array< ::Dynamic> >()->length)) {
+HXLINE( 231)						heapPush(popS->__get(0),nk);
+            					}
+            				}
+            			}
+HXLINE( 233)			return true;
+            		}
+            		HX_END_LOCAL_FUNC1(return)
+
+            		bool includeDuration = __o_includeDuration.Default(true);
+            	HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_128_encodeNotes)
+HXLINE( 129)		int n = notes->length;
+HXLINE( 130)		if ((n == 0)) {
+HXLINE( 131)			return ::Array_obj< Float >::__new(0);
+            		}
+HXLINE( 132)		::Array< ::Dynamic> slabs = ::Array_obj< ::Dynamic>::__new(0);
+HXLINE( 133)		::Array< int > slabLane = ::Array_obj< int >::__new(0);
+HXLINE( 134)		::Array< int > slabType = ::Array_obj< int >::__new(0);
+HXLINE( 135)		::Array< int > slabIndex = ::Array_obj< int >::__new(0);
+HXLINE( 136)		::Array< int > origSlab = ::Array_obj< int >::__new(0);
+HXLINE( 137)		 ::haxe::ds::StringMap map =  ::haxe::ds::StringMap_obj::__alloc( HX_CTX );
+HXLINE( 138)		{
+HXLINE( 138)			int _g = 0;
+HXDLIN( 138)			while((_g < notes->length)){
+HXLINE( 138)				 ::underlying::data::chart::MetaNoteImpl n0 = notes->__get(_g).StaticCast<  ::underlying::data::chart::MetaNoteImpl >();
+HXDLIN( 138)				_g = (_g + 1);
+HXLINE( 139)				::cpp::Int64 x = _hx_int64_and(n0->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::LANE_MASK);
+HXDLIN( 139)				int la = _hx_int64_high(x);
+HXDLIN( 139)				if ((la != (_hx_int64_low(x) >> 31))) {
+HXLINE( 139)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            				}
+HXDLIN( 139)				int la1 = (_hx_int64_low(x) & 255);
+HXLINE( 140)				::cpp::Int64 a = _hx_int64_shr(n0->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_SHIFT);
+HXDLIN( 140)				::cpp::Int64 x1 = _hx_int64_and(a,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::TYPE_MASK);
+HXDLIN( 140)				int ty = _hx_int64_high(x1);
+HXDLIN( 140)				if ((ty != (_hx_int64_low(x1) >> 31))) {
+HXLINE( 140)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            				}
+HXDLIN( 140)				int ty1 = (_hx_int64_low(x1) & 16777215);
+HXLINE( 141)				::cpp::Int64 a1 = _hx_int64_and(n0->kind,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_MASK);
+HXDLIN( 141)				::cpp::Int64 x2 = _hx_int64_shr(a1,::underlying::data::chart::_MetaNote::MetaNote_Impl__obj::IDX_SHIFT);
+HXDLIN( 141)				int ix = _hx_int64_high(x2);
+HXDLIN( 141)				if ((ix != (_hx_int64_low(x2) >> 31))) {
+HXLINE( 141)					HX_STACK_DO_THROW(HX_("Overflow",62,9f,ed,1a));
+            				}
+HXDLIN( 141)				int ix1 = _hx_int64_low(x2);
+HXLINE( 142)				::String key = ((((la1 + HX_(":",3a,00,00,00)) + ty1) + HX_(":",3a,00,00,00)) + ix1);
+HXLINE( 143)				int s;
+HXLINE( 144)				if (map->exists(key)) {
+HXLINE( 145)					s = ( (int)(map->get(key)) );
+            				}
+            				else {
+HXLINE( 147)					s = slabs->length;
+HXLINE( 148)					map->set(key,s);
+HXLINE( 149)					slabs->push(::Array_obj< ::Dynamic>::__new(0));
+HXLINE( 150)					slabLane->push(la1);
+HXLINE( 151)					slabType->push(ty1);
+HXLINE( 152)					slabIndex->push(ix1);
+            				}
+HXLINE( 154)				slabs->__get(s).StaticCast< ::Array< ::Dynamic> >()->push(n0);
+HXLINE( 155)				origSlab->push(s);
+            			}
+            		}
+HXLINE( 157)		::Array< ::Dynamic> heapS = ::Array_obj< ::Dynamic>::__new(1)->init(0,::Array_obj< int >::__new(0));
+HXLINE( 158)		::Array< ::Dynamic> heapK = ::Array_obj< ::Dynamic>::__new(1)->init(0,::Array_obj< int >::__new(0));
+HXLINE( 159)		 ::Dynamic heapLess =  ::Dynamic(new _hx_Closure_0(heapS,slabs,heapK));
+HXLINE( 168)		 ::Dynamic heapSwap =  ::Dynamic(new _hx_Closure_1(heapS,heapK));
+HXLINE( 176)		 ::Dynamic heapPush =  ::Dynamic(new _hx_Closure_2(heapSwap,heapS,heapLess,heapK));
+HXLINE( 188)		 ::Dynamic heapDown =  ::Dynamic(new _hx_Closure_3(heapSwap,heapS,heapLess));
+HXLINE( 204)		::Array< int > popS = ::Array_obj< int >::fromData( _hx_array_data_0110fef1_20,1);
+HXLINE( 205)		::Array< int > popK = ::Array_obj< int >::fromData( _hx_array_data_0110fef1_21,1);
+HXLINE( 206)		 ::Dynamic heapPop =  ::Dynamic(new _hx_Closure_4(heapS,heapDown,popK,heapK,popS));
+HXLINE( 217)		 ::Dynamic verifyOrder =  ::Dynamic(new _hx_Closure_5(heapPop,heapS,notes,n,popK,slabs,heapK,popS,heapPush));
+HXLINE( 235)		::Array< int > _g1 = ::Array_obj< int >::__new(0);
+HXDLIN( 235)		{
+HXLINE( 235)			int _g2 = 0;
+HXDLIN( 235)			int _g3 = slabs->length;
+HXDLIN( 235)			while((_g2 < _g3)){
+HXLINE( 235)				_g2 = (_g2 + 1);
+HXDLIN( 235)				int i = (_g2 - 1);
+HXDLIN( 235)				_g1->push(i);
+            			}
+            		}
+HXDLIN( 235)		::Array< int > order = _g1;
+HXLINE( 236)		bool mergeOk = ( (bool)(verifyOrder(order)) );
+HXLINE( 237)		bool _hx_tmp;
+HXDLIN( 237)		if (!(mergeOk)) {
+HXLINE( 237)			_hx_tmp = (slabs->length > 1);
+            		}
+            		else {
+HXLINE( 237)			_hx_tmp = false;
+            		}
+HXDLIN( 237)		if (_hx_tmp) {
+            			HX_BEGIN_LOCAL_FUNC_S3(::hx::LocalFunc,_hx_Closure_6,::Array< int >,slabLane,::Array< int >,slabIndex,::Array< int >,slabType) HXARGC(2)
+            			int _hx_run(int a,int b){
+            				HX_GC_STACKFRAME(&_hx_pos_15866fac1fdff853_238_encodeNotes)
+HXLINE( 239)				if ((slabLane->__get(a) != slabLane->__get(b))) {
+HXLINE( 240)					if ((slabLane->__get(a) < slabLane->__get(b))) {
+HXLINE( 240)						return -1;
+            					}
+            					else {
+HXLINE( 240)						return 1;
+            					}
+            				}
+HXLINE( 241)				if ((slabType->__get(a) != slabType->__get(b))) {
+HXLINE( 242)					if ((slabType->__get(a) < slabType->__get(b))) {
+HXLINE( 242)						return -1;
+            					}
+            					else {
+HXLINE( 242)						return 1;
+            					}
+            				}
+HXLINE( 243)				if ((slabIndex->__get(a) != slabIndex->__get(b))) {
+HXLINE( 244)					if ((slabIndex->__get(a) < slabIndex->__get(b))) {
+HXLINE( 244)						return -1;
+            					}
+            					else {
+HXLINE( 244)						return 1;
+            					}
+            				}
+HXLINE( 245)				return 0;
+            			}
+            			HX_END_LOCAL_FUNC2(return)
+
+HXLINE( 238)			order->sort( ::Dynamic(new _hx_Closure_6(slabLane,slabIndex,slabType)));
+HXLINE( 247)			mergeOk = ( (bool)(verifyOrder(order)) );
+            		}
+HXLINE( 249)		if (mergeOk) {
+HXLINE( 250)			::Array< Float > out = ::Array_obj< Float >::__new(0);
+HXLINE( 251)			int cl = 0;
+HXDLIN( 251)			int ct = 0;
+HXDLIN( 251)			int ci = 0;
+HXLINE( 252)			{
+HXLINE( 252)				int _g4 = 0;
+HXDLIN( 252)				int _g5 = order->length;
+HXDLIN( 252)				while((_g4 < _g5)){
+HXLINE( 252)					_g4 = (_g4 + 1);
+HXDLIN( 252)					int slot = (_g4 - 1);
+HXLINE( 253)					int s1 = order->__get(slot);
+HXLINE( 254)					int before = out->length;
+HXLINE( 255)					::cpp::Int64 tag = ::underlying::rhythm::NoteSOAComponent_obj::TAG_LANE;
+HXDLIN( 255)					int target = slabLane->__get(s1);
+HXDLIN( 255)					if ((target != cl)) {
+HXLINE( 255)						::cpp::Int64 b = _hx_int64_or(tag,_hx_int64_make(0,(target - cl)));
+HXDLIN( 255)						int cl1 = _hx_int64_low(b);
+HXDLIN( 255)						out->push(::haxe::io::FPHelper_obj::i64ToDouble(cl1,_hx_int64_high(b)));
+HXDLIN( 255)						cl = target;
+            					}
+HXLINE( 256)					::cpp::Int64 tag1 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_TYPE;
+HXDLIN( 256)					int target1 = slabType->__get(s1);
+HXDLIN( 256)					if ((target1 != ct)) {
+HXLINE( 256)						::cpp::Int64 b1 = _hx_int64_or(tag1,_hx_int64_make(0,(target1 - ct)));
+HXDLIN( 256)						int ct1 = _hx_int64_low(b1);
+HXDLIN( 256)						out->push(::haxe::io::FPHelper_obj::i64ToDouble(ct1,_hx_int64_high(b1)));
+HXDLIN( 256)						ct = target1;
+            					}
+HXLINE( 257)					::cpp::Int64 tag2 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_INDEX;
+HXDLIN( 257)					int target2 = slabIndex->__get(s1);
+HXDLIN( 257)					if ((target2 != ci)) {
+HXLINE( 257)						::cpp::Int64 b2 = _hx_int64_or(tag2,_hx_int64_make(0,(target2 - ci)));
+HXDLIN( 257)						int ci1 = _hx_int64_low(b2);
+HXDLIN( 257)						out->push(::haxe::io::FPHelper_obj::i64ToDouble(ci1,_hx_int64_high(b2)));
+HXDLIN( 257)						ci = target2;
+            					}
+HXLINE( 258)					int maskSlot;
+HXDLIN( 258)					if ((out->length > before)) {
+HXLINE( 258)						maskSlot = (out->length - 1);
+            					}
+            					else {
+HXLINE( 258)						maskSlot = -1;
+            					}
+HXLINE( 259)					int maskUsed;
+HXDLIN( 259)					if ((out->length > before)) {
+HXLINE( 259)						maskUsed = 0;
+            					}
+            					else {
+HXLINE( 259)						maskUsed = 16;
+            					}
+HXLINE( 260)					{
+HXLINE( 260)						int _g6 = 0;
+HXDLIN( 260)						::Array< ::Dynamic> _g7 = slabs->__get(s1).StaticCast< ::Array< ::Dynamic> >();
+HXDLIN( 260)						while((_g6 < _g7->length)){
+HXLINE( 260)							 ::underlying::data::chart::MetaNoteImpl n01 = _g7->__get(_g6).StaticCast<  ::underlying::data::chart::MetaNoteImpl >();
+HXDLIN( 260)							_g6 = (_g6 + 1);
+HXLINE( 261)							Float storedDur;
+HXDLIN( 261)							bool storedDur1;
+HXDLIN( 261)							if (includeDuration) {
+HXLINE( 261)								storedDur1 = (n01->dur > ((Float)0.0));
+            							}
+            							else {
+HXLINE( 261)								storedDur1 = false;
+            							}
+HXDLIN( 261)							if (storedDur1) {
+HXLINE( 261)								storedDur = n01->dur;
+            							}
+            							else {
+HXLINE( 261)								storedDur = ((Float)0.0);
+            							}
+HXLINE( 262)							bool _hx_tmp1;
+HXDLIN( 262)							if ((storedDur > ((Float)0.0))) {
+HXLINE( 262)								if ((maskSlot >= 0)) {
+HXLINE( 262)									_hx_tmp1 = (maskUsed >= 16);
+            								}
+            								else {
+HXLINE( 262)									_hx_tmp1 = true;
+            								}
+            							}
+            							else {
+HXLINE( 262)								_hx_tmp1 = false;
+            							}
+HXDLIN( 262)							if (_hx_tmp1) {
+HXLINE( 263)								::cpp::Int64 b3 = ::underlying::rhythm::NoteSOAComponent_obj::TAG_DURMASK;
+HXDLIN( 263)								int _hx_tmp2 = _hx_int64_low(b3);
+HXDLIN( 263)								out->push(::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp2,_hx_int64_high(b3)));
+HXLINE( 264)								maskSlot = (out->length - 1);
+HXLINE( 265)								maskUsed = 0;
+            							}
+HXLINE( 267)							if ((storedDur > ((Float)0.0))) {
+HXLINE( 268)								::cpp::Int64 a2 = ::haxe::io::FPHelper_obj::doubleToI64(out->__get(maskSlot));
+HXDLIN( 268)								::cpp::Int64 b4 = _hx_int64_or(a2,_hx_int64_make((1 << maskUsed),0));
+HXDLIN( 268)								int _hx_tmp3 = _hx_int64_low(b4);
+HXDLIN( 268)								out[maskSlot] = ::haxe::io::FPHelper_obj::i64ToDouble(_hx_tmp3,_hx_int64_high(b4));
+            							}
+HXLINE( 269)							{
+HXLINE( 269)								Float dur = n01->dur;
+HXDLIN( 269)								out->push(n01->pos);
+HXDLIN( 269)								Float storedDur2;
+HXDLIN( 269)								bool storedDur3;
+HXDLIN( 269)								if (includeDuration) {
+HXLINE( 269)									storedDur3 = (dur > ((Float)0.0));
+            								}
+            								else {
+HXLINE( 269)									storedDur3 = false;
+            								}
+HXDLIN( 269)								if (storedDur3) {
+HXLINE( 269)									storedDur2 = dur;
+            								}
+            								else {
+HXLINE( 269)									storedDur2 = ((Float)0.0);
+            								}
+HXDLIN( 269)								if ((storedDur2 > ((Float)0.0))) {
+HXLINE( 269)									out->push(storedDur2);
+            								}
+            							}
+HXLINE( 270)							if ((maskUsed < 16)) {
+HXLINE( 271)								maskUsed = (maskUsed + 1);
+            							}
+            						}
+            					}
+            				}
+            			}
+HXLINE( 274)			return out;
+            		}
+HXLINE( 276)		bool repeatedRun = false;
+HXLINE( 277)		::Array< bool > _g8 = ::Array_obj< bool >::__new(0);
+HXDLIN( 277)		{
+HXLINE( 277)			int _g9 = 0;
+HXDLIN( 277)			int _g10 = slabs->length;
+HXDLIN( 277)			while((_g9 < _g10)){
+HXLINE( 277)				_g9 = (_g9 + 1);
+HXDLIN( 277)				int i1 = (_g9 - 1);
+HXDLIN( 277)				_g8->push(false);
+            			}
+            		}
+HXDLIN( 277)		::Array< bool > seen = _g8;
+HXLINE( 278)		int last = -1;
+HXLINE( 279)		{
+HXLINE( 279)			int _g11 = 0;
+HXDLIN( 279)			while((_g11 < origSlab->length)){
+HXLINE( 279)				int s2 = origSlab->__get(_g11);
+HXDLIN( 279)				_g11 = (_g11 + 1);
+HXLINE( 280)				if ((s2 != last)) {
+HXLINE( 281)					if (seen->__get(s2)) {
+HXLINE( 282)						repeatedRun = true;
+HXLINE( 283)						goto _hx_goto_12;
+            					}
+HXLINE( 285)					seen[s2] = true;
+HXLINE( 286)					last = s2;
+            				}
+            			}
+            			_hx_goto_12:;
+            		}
+HXLINE( 289)		return ::underlying::rhythm::NoteSOAComponent_obj::encodeInline(notes,includeDuration,!(repeatedRun));
             	}
 
 
@@ -196,10 +705,14 @@ bool NoteSOAComponent_obj::__GetStatic(const ::String &inName, Dynamic &outValue
 		break;
 	case 9:
 		if (HX_FIELD_EQ(inName,"TAG_INDEX") ) { outValue = ( TAG_INDEX ); return true; }
+		if (HX_FIELD_EQ(inName,"TAG_ORDER") ) { outValue = ( TAG_ORDER ); return true; }
 		break;
 	case 11:
 		if (HX_FIELD_EQ(inName,"TAG_DURMASK") ) { outValue = ( TAG_DURMASK ); return true; }
 		if (HX_FIELD_EQ(inName,"encodeNotes") ) { outValue = encodeNotes_dyn(); return true; }
+		break;
+	case 12:
+		if (HX_FIELD_EQ(inName,"encodeInline") ) { outValue = encodeInline_dyn(); return true; }
 	}
 	return false;
 }
@@ -213,6 +726,7 @@ bool NoteSOAComponent_obj::__SetStatic(const ::String &inName,Dynamic &ioValue,:
 		break;
 	case 9:
 		if (HX_FIELD_EQ(inName,"TAG_INDEX") ) { TAG_INDEX=ioValue.Cast< ::cpp::Int64 >(); return true; }
+		if (HX_FIELD_EQ(inName,"TAG_ORDER") ) { TAG_ORDER=ioValue.Cast< ::cpp::Int64 >(); return true; }
 		break;
 	case 11:
 		if (HX_FIELD_EQ(inName,"TAG_DURMASK") ) { TAG_DURMASK=ioValue.Cast< ::cpp::Int64 >(); return true; }
@@ -227,6 +741,7 @@ static ::hx::StaticInfo NoteSOAComponent_obj_sStaticStorageInfo[] = {
 	{::hx::fsUnknown /* ::cpp::Int64 */ ,(void *) &NoteSOAComponent_obj::TAG_TYPE,HX_("TAG_TYPE",1f,0e,b2,a1)},
 	{::hx::fsUnknown /* ::cpp::Int64 */ ,(void *) &NoteSOAComponent_obj::TAG_INDEX,HX_("TAG_INDEX",ed,77,63,7d)},
 	{::hx::fsUnknown /* ::cpp::Int64 */ ,(void *) &NoteSOAComponent_obj::TAG_DURMASK,HX_("TAG_DURMASK",c8,ea,8b,48)},
+	{::hx::fsUnknown /* ::cpp::Int64 */ ,(void *) &NoteSOAComponent_obj::TAG_ORDER,HX_("TAG_ORDER",69,cd,6f,f4)},
 	{ ::hx::fsUnknown, 0, null()}
 };
 #endif
@@ -236,6 +751,7 @@ static void NoteSOAComponent_obj_sMarkStatics(HX_MARK_PARAMS) {
 	HX_MARK_MEMBER_NAME(NoteSOAComponent_obj::TAG_TYPE,"TAG_TYPE");
 	HX_MARK_MEMBER_NAME(NoteSOAComponent_obj::TAG_INDEX,"TAG_INDEX");
 	HX_MARK_MEMBER_NAME(NoteSOAComponent_obj::TAG_DURMASK,"TAG_DURMASK");
+	HX_MARK_MEMBER_NAME(NoteSOAComponent_obj::TAG_ORDER,"TAG_ORDER");
 };
 
 #ifdef HXCPP_VISIT_ALLOCS
@@ -244,6 +760,7 @@ static void NoteSOAComponent_obj_sVisitStatics(HX_VISIT_PARAMS) {
 	HX_VISIT_MEMBER_NAME(NoteSOAComponent_obj::TAG_TYPE,"TAG_TYPE");
 	HX_VISIT_MEMBER_NAME(NoteSOAComponent_obj::TAG_INDEX,"TAG_INDEX");
 	HX_VISIT_MEMBER_NAME(NoteSOAComponent_obj::TAG_DURMASK,"TAG_DURMASK");
+	HX_VISIT_MEMBER_NAME(NoteSOAComponent_obj::TAG_ORDER,"TAG_ORDER");
 };
 
 #endif
@@ -255,6 +772,8 @@ static ::String NoteSOAComponent_obj_sStaticFields[] = {
 	HX_("TAG_TYPE",1f,0e,b2,a1),
 	HX_("TAG_INDEX",ed,77,63,7d),
 	HX_("TAG_DURMASK",c8,ea,8b,48),
+	HX_("TAG_ORDER",69,cd,6f,f4),
+	HX_("encodeInline",0f,e5,11,b1),
 	HX_("encodeNotes",4b,0a,61,ab),
 	::String(null())
 };
@@ -289,20 +808,24 @@ void NoteSOAComponent_obj::__register()
 void NoteSOAComponent_obj::__boot()
 {
 {
-            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_27_boot)
-HXDLIN(  27)		TAG_LANE = _hx_int64_make((int)2147024896,0);
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_32_boot)
+HXDLIN(  32)		TAG_LANE = _hx_int64_make((int)2147024896,0);
             	}
 {
-            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_28_boot)
-HXDLIN(  28)		TAG_TYPE = _hx_int64_make((int)2147090432,0);
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_33_boot)
+HXDLIN(  33)		TAG_TYPE = _hx_int64_make((int)2147090432,0);
             	}
 {
-            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_29_boot)
-HXDLIN(  29)		TAG_INDEX = _hx_int64_make((int)2147155968,0);
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_34_boot)
+HXDLIN(  34)		TAG_INDEX = _hx_int64_make((int)2147155968,0);
             	}
 {
-            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_30_boot)
-HXDLIN(  30)		TAG_DURMASK = _hx_int64_make((int)2147221504,0);
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_35_boot)
+HXDLIN(  35)		TAG_DURMASK = _hx_int64_make((int)2147221504,0);
+            	}
+{
+            	HX_STACKFRAME(&_hx_pos_15866fac1fdff853_36_boot)
+HXDLIN(  36)		TAG_ORDER = _hx_int64_make((int)2147287040,0);
             	}
 }
 
