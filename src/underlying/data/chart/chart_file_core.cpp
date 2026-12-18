@@ -6228,11 +6228,15 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 	const uint64_t cap64 = std::min<uint64_t>(maxNotes, (uint64_t)chunkNotes);
 	if (cap64 == 0 || cap64 > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 	std::unique_ptr<Note[]> buffer;
-	try {
-		buffer.reset(new Note[(size_t)cap64]);
-	} catch (...) {
-		return false;
-	}
+	auto ensureBuffer = [&]() -> bool {
+		if (buffer) return true;
+		try {
+			buffer.reset(new Note[(size_t)cap64]);
+		} catch (...) {
+			return false;
+		}
+		return true;
+	};
 	DecodeScratch scratch;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	uint64_t done = 0;
@@ -6245,6 +6249,7 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 		const int fs = initFusedFileShard(rec, e.basePos(), fused, nullptr, 0, true);
 		if (fs < 0) return false;
 		if (fs > 0) {
+			if (!ensureBuffer()) return false;
 			FusedShardDecoder::DecodeCursor cur = fused.initialCursor();
 			uint64_t off = 0;
 			while (off < n) {
@@ -6257,6 +6262,7 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 		} else {
 			if (!scratch.ensure((size_t)n)) return false;
 			if (n <= cap64) {
+				if (!ensureBuffer()) return false;
 				if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
 						pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
 				for (uint64_t off = 0; off < n;) {
@@ -6265,6 +6271,7 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 					off += take;
 				}
 			} else {
+				buffer.reset();
 				std::unique_ptr<Note[]> full;
 				try {
 					full.reset(new Note[(size_t)n]);
