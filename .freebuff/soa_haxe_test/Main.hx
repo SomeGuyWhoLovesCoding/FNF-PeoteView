@@ -14,6 +14,20 @@ class Main {
 	static function check(cond:Bool, msg:String):Void {
 		if (!cond) fail(msg);
 	}
+	static function countRangeBlocks(out:Array<Float>):Int {
+		var i = 0;
+		var n = 0;
+		while (i < out.length) {
+			var b = bits(out[i]);
+			if ((b & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE) {
+				++n;
+				i += 1 + ((b.low >>> 8) & 0xFF);
+			} else {
+				++i;
+			}
+		}
+		return n;
+	}
 
 	static function main() {
 		var notes = [
@@ -140,6 +154,44 @@ class Main {
 			negRange.push(new MetaNote(-0.0, (i % 9 == 0) ? 0.125 : 0.0, 0, 0, 0));
 		var negRangeOut = NoteSOAComponent.encodeNotes(negRange, true);
 		check(negRangeOut.length < 64, "negative zero range " + negRangeOut.length);
+
+		var below = [];
+		for (i in 0...1023)
+			below.push(new MetaNote(i * 0.25, 0.0, 0, 0, 0));
+		var belowOut = NoteSOAComponent.encodeNotes(below, true);
+		var belowH = bits(belowOut[0]);
+		check((belowH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "1023 range tag");
+		check((belowH.low & 0xFF) == 127, "1023 uses 128 chunks");
+		check(countRangeBlocks(belowOut) == 8, "1023 range blocks " + countRangeBlocks(belowOut));
+
+		var atThreshold = [];
+		for (i in 0...1024)
+			atThreshold.push(new MetaNote(i * 0.25, 0.0, 0, 0, 0));
+		var atOut = NoteSOAComponent.encodeNotes(atThreshold, true);
+		var atH = bits(atOut[0]);
+		check((atH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "1024 range tag");
+		check((atH.low & 0xFF) == 255, "1024 uses 256 chunks");
+		check(countRangeBlocks(atOut) == 4, "1024 range blocks " + countRangeBlocks(atOut));
+
+		var twoSlabs = [];
+		for (i in 0...512) {
+			twoSlabs.push(new MetaNote(i * 0.5, 0.0, 0, 0, 0));
+			twoSlabs.push(new MetaNote(i * 0.5 + 0.25, 0.0, 1, 0, 0));
+		}
+		var twoOut = NoteSOAComponent.encodeNotes(twoSlabs, true);
+		var twoH = bits(twoOut[0]);
+		check((twoH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "two slab range tag");
+		check((twoH.low & 0xFF) == 255, "1024 slice drives both slabs to 256");
+		check(countRangeBlocks(twoOut) == 4, "two slab range blocks " + countRangeBlocks(twoOut));
+
+		var allDur = [];
+		for (i in 0...1024)
+			allDur.push(new MetaNote(i * 0.25, 0.5, 0, 0, 0));
+		var allDurOut = NoteSOAComponent.encodeNotes(allDur, true);
+		var allDurH = bits(allDurOut[0]);
+		check((allDurH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "all duration range tag");
+		check((allDurH.low & 0xFF) == 127, "full 256 payload splits to 128");
+		check(countRangeBlocks(allDurOut) == 8, "all duration blocks " + countRangeBlocks(allDurOut));
 
 		Sys.println("SOA_HAXE_ENCODER_OK");
 	}

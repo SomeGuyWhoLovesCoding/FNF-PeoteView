@@ -254,6 +254,7 @@ uint64_t chartSoaBlockBytes(void) {
 
 static NoteSoaReader gSoaViewReader;
 static NoteSoaNote gSoaViewNote;
+static std::vector<double> gSoaViewPacked;
 
 bool chartSoaViewBegin(void) {
     const double* flat = core_soaFlat();
@@ -279,4 +280,31 @@ int64_t chartSoaViewKind(void) {
     return (int64_t)(((uint64_t)gSoaViewNote.idx << 32)
         | ((uint64_t)(gSoaViewNote.type & 0xFFFFFFu) << 8)
         | (uint64_t)(gSoaViewNote.lane & 0xFFu));
+}
+
+double* chartSoaViewPack(void) {
+    gSoaViewPacked.clear();
+    const size_t expect = gSoaViewReader.entries_.size();
+    gSoaViewPacked.reserve(expect * 3u);
+    NoteSoaNote n;
+    while (gSoaViewReader.next(n)) {
+        gSoaViewPacked.push_back(n.pos);
+        gSoaViewPacked.push_back(n.dur);
+        const uint64_t kind = ((uint64_t)n.idx << 32)
+            | ((uint64_t)(n.type & 0xFFFFFFu) << 8)
+            | (uint64_t)(n.lane & 0xFFu);
+        double kd = 0.0;
+        std::memcpy(&kd, &kind, 8);
+        gSoaViewPacked.push_back(kd);
+    }
+    if (gSoaViewReader.emitted_ != (uint64_t)expect || gSoaViewReader.at != gSoaViewReader.elemCount) {
+        gSoaViewPacked.clear();
+        return nullptr;
+    }
+    if (gSoaViewPacked.empty()) return nullptr;
+    return gSoaViewPacked.data();
+}
+
+int64_t chartSoaViewPackedCount(void) {
+    return (int64_t)(gSoaViewPacked.size() / 3u);
 }

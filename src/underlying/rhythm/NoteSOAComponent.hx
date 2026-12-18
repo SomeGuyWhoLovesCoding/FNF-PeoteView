@@ -27,7 +27,8 @@ import underlying.data.chart.MetaNote;
  *
  * Slabs with fewer than 8 notes keep one raw 64-bit position slot per note
  * and one raw duration slot when the mask bit is set. Longer slabs use RANGE
- * blocks of up to 128 notes; this encoder writes RANGE blocks with exact
+ * blocks of up to 256 notes when the current slice has at least 1024 notes,
+ * and up to 128 notes otherwise; this encoder writes RANGE blocks with exact
  * double-key delta palettes plus byte-rANS range-coded symbols (the C++
  * reader also accepts a 1e-13 tick-delta position mode), and carries
  * positions and durations independently of LANEINC/TYPEINC/INDEXINC
@@ -126,7 +127,7 @@ class NoteSOAComponent {
 
 	static function encodeRangeChunk(list:Array<MetaNote>, base:Int, L:Int,
 			includeDuration:Bool, out:Array<Float>):Bool {
-		if (L == 0 || L > 128)
+		if (L == 0 || L > 256)
 			return false;
 		var key0 = Int64.make(0, 0);
 		var palVal:Array<Int64> = [];
@@ -144,6 +145,7 @@ class NoteSOAComponent {
 			palCount.push(1);
 			deltaIds.push(0);
 			var tab:Array<Int> = null;
+			var tabMask = 255;
 			var i = 2;
 			while (i < L) {
 				var k = sortableKey(list[base + i].position);
@@ -156,11 +158,13 @@ class NoteSOAComponent {
 					continue;
 				}
 				if (tab == null) {
-					tab = [for (_ in 0...256) 0];
-					var h0 = (firstD.low ^ firstD.high) & 255;
+					var tabCap = L > 128 ? 512 : 256;
+					tabMask = tabCap - 1;
+					tab = [for (_ in 0...tabCap) 0];
+					var h0 = (firstD.low ^ firstD.high) & tabMask;
 					tab[h0] = 1;
 				}
-				var h = (d.low ^ d.high) & 255;
+				var h = (d.low ^ d.high) & tabMask;
 				var id = -1;
 				while (true) {
 					var t = tab[h];
@@ -176,7 +180,7 @@ class NoteSOAComponent {
 						palCount[id] = palCount[id] + 1;
 						break;
 					}
-					h = (h + 1) & 255;
+					h = (h + 1) & tabMask;
 				}
 				deltaIds.push(id);
 				++i;
@@ -303,22 +307,28 @@ class NoteSOAComponent {
 	}
 
 	static function encodeRangeSlabRange(list:Array<MetaNote>, start:Int, end:Int,
-			includeDuration:Bool):Array<Float> {
+			includeDuration:Bool, chunkLimit:Int = 128):Array<Float> {
 		var out:Array<Float> = [];
 		var at = start;
 		while (at < end) {
 			var take = end - at;
-			if (take > 128)
+			if (take > chunkLimit)
+				take = chunkLimit;
+			if (!encodeRangeChunk(list, at, take, includeDuration, out)) {
+				if (take <= 128)
+					return null;
 				take = 128;
-			if (!encodeRangeChunk(list, at, take, includeDuration, out))
-				return null;
+				if (!encodeRangeChunk(list, at, take, includeDuration, out))
+					return null;
+			}
 			at += take;
 		}
 		return out;
 	}
 
-	static function encodeRangeSlab(list:Array<MetaNote>, includeDuration:Bool):Array<Float> {
-		return encodeRangeSlabRange(list, 0, list.length, includeDuration);
+	static function encodeRangeSlab(list:Array<MetaNote>, includeDuration:Bool,
+			chunkLimit:Int = 128):Array<Float> {
+		return encodeRangeSlabRange(list, 0, list.length, includeDuration, chunkLimit);
 	}
 
 	static function rawSlabElemsRange(list:Array<MetaNote>, start:Int, end:Int,
@@ -349,6 +359,7 @@ class NoteSOAComponent {
 
 	static function encodeInline(notes:Array<MetaNote>, includeDuration:Bool, marker:Bool):Array<Float> {
 		var out:Array<Float> = [];
+		var chunkLimit = notes.length >= 1024 ? 256 : 128;
 		if (marker)
 			out.push(fromBits(TAG_ORDER));
 		var cl = 0, ct = 0, ci = 0;
@@ -368,7 +379,7 @@ class NoteSOAComponent {
 			var rawElems = rawSlabElemsRange(notes, i, j, fieldChanges, includeDuration);
 			var rangeOut:Array<Float> = null;
 			if (j - i >= 8) {
-				rangeOut = encodeRangeSlabRange(notes, i, j, includeDuration);
+				rangeOut = encodeRangeSlabRange(notes, i, j, includeDuration, chunkLimit);
 				if (rangeOut == null || fieldChanges + rangeOut.length >= rawElems)
 					rangeOut = null;
 			}
@@ -554,6 +565,7 @@ class NoteSOAComponent {
 		var n = notes.length;
 		if (n == 0)
 			return [];
+		var chunkLimit = n >= 1024 ? 256 : 128;
 		var slabs:Array<Array<MetaNote>> = [];
 		var slabLane:Array<Int> = [];
 		var slabType:Array<Int> = [];
@@ -662,7 +674,7 @@ class NoteSOAComponent {
 					+ (ci != slabIndex[s] ? 1 : 0);
 				var rawElems = rawSlabElems(slabs[s], fieldChanges, includeDuration);
 				if (slabs[s].length >= 8) {
-					var rangeOut = encodeRangeSlab(slabs[s], includeDuration);
+					var rangeOut = encodeRangeSlab(slabs[s], includeDuration, chunkLimit);
 					if (rangeOut != null && fieldChanges + rangeOut.length < rawElems) {
 						cl = appendInc(out, TAG_LANE, slabLane[s], cl);
 						ct = appendInc(out, TAG_TYPE, slabType[s], ct);
@@ -718,17 +730,20 @@ class NoteSOAComponent {
 	inline function begin(got:Int64):Bool {
 		if (got <= 0)
 			return false;
-		basePtr = ChartSoaExtern.flatArr();
+		if (!ChartSoaExtern.viewBegin())
+			return false;
+		basePtr = ChartSoaExtern.viewPack();
 		if (basePtr == null)
 			return false;
-		elemLimit = Int64.toInt(ChartSoaExtern.elemCount());
-		if (elemLimit <= 0)
+		elemLimit = Int64.toInt(ChartSoaExtern.packedCount());
+		if (elemLimit <= 0 || elemLimit != Int64.toInt(got))
 			return false;
-		return ChartSoaExtern.viewBegin();
+		elem = 0;
+		return true;
 	}
 
 	inline function next():Void {
-		if (!ChartSoaExtern.viewNext()) {
+		if (basePtr == null || elem >= elemLimit) {
 			position = 0.0;
 			duration = 0.0;
 			index = 0;
@@ -736,13 +751,15 @@ class NoteSOAComponent {
 			lane = 0;
 			return;
 		}
-		position = ChartSoaExtern.viewPos();
-		duration = ChartSoaExtern.viewDur();
-		var kind:Int64 = ChartSoaExtern.viewKind();
+		var o = elem * 3;
+		position = basePtr[o];
+		duration = basePtr[o + 1];
+		var kind:Int64 = FPHelper.doubleToI64(basePtr[o + 2]);
 		var low:Int = kind.low;
 		index = kind.high;
 		type = (low >>> 8) & 0xFFFFFF;
 		lane = low & 0xFF;
+		++elem;
 	}
 #end
 }
@@ -757,5 +774,7 @@ extern class ChartSoaExtern {
 	@:native("chartSoaViewPos") static function viewPos():Float;
 	@:native("chartSoaViewDur") static function viewDur():Float;
 	@:native("chartSoaViewKind") static function viewKind():Int64;
+	@:native("chartSoaViewPack") static function viewPack():cpp.Pointer<Float>;
+	@:native("chartSoaViewPackedCount") static function packedCount():Int64;
 }
 #end

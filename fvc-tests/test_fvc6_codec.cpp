@@ -2012,6 +2012,111 @@ static void testSoaRangeCoder() {
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 3u);
 	}
+	// A slice below 1024 notes keeps 128-note chunks; at 1024 notes it uses 256-note chunks.
+	{
+		std::vector<fvc6::Note> belowSlice;
+		for (int i = 0; i < 1023; ++i)
+			belowSlice.push_back(fvc6::makeNote((double)i * 0.25, 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(belowSlice.data(), belowSlice.size(), 0, true));
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 128u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : belowSlice) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 8u);
+	}
+	{
+		std::vector<fvc6::Note> large;
+		for (int i = 0; i < 1024; ++i)
+			large.push_back(fvc6::makeNote((double)i * 0.25, 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(large.data(), large.size(), 0, true));
+		CHECK(sb.elemCount() < large.size());
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 256u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : large) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 4u);
+	}
+	// 1025 notes use four 256-note chunks plus a count-1 tail.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 1025; ++i)
+			notes.push_back(fvc6::makeNote((double)i * 0.25, 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		NoteSoaReader rd;
+		rd.reset(sb.flatDoubles(), sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 5u);
+	}
+	// The 1024-note threshold uses the whole slice, not one slab.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 512; ++i) {
+			notes.push_back(fvc6::makeNote((double)i * 0.5, 0.0, 0u, 0u, 0u));
+			notes.push_back(fvc6::makeNote((double)i * 0.5 + 0.25, 0.0, 1u, 0u, 0u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 256u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(q.idx == want.idx);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 4u);
+	}
+	// A 256-note chunk whose payload needs more than 255 slots falls back to 128-note chunks.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 1024; ++i)
+			notes.push_back(fvc6::makeNote((double)i * 0.25, 0.5, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size() * 2u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 128u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 8u);
+	}
 	// Malformed RANGE commands fail safely.
 	{
 		auto hdr = [](uint32_t count, uint32_t slots, uint32_t flags) {

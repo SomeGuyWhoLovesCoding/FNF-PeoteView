@@ -6001,9 +6001,9 @@ static inline void soaPutLE64(std::vector<uint8_t>& out, uint64_t v) {
 }
 
 struct SoaRangePaletteTable {
-	uint64_t keys[256];
-	uint32_t tags[256];
-	uint16_t ids[256];
+	uint64_t keys[512];
+	uint32_t tags[512];
+	uint16_t ids[512];
 	uint32_t gen = 0;
 
 	void reset() {
@@ -6015,22 +6015,22 @@ struct SoaRangePaletteTable {
 	}
 
 	static uint32_t home(uint64_t k) {
-		return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 56u);
+		return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 55u);
 	}
 
 	int find(uint64_t k) const {
 		uint32_t h = home(k);
-		for (uint32_t n = 0; n < 256u; ++n) {
+		for (uint32_t n = 0; n < 512u; ++n) {
 			if (tags[h] != gen) return -1;
 			if (keys[h] == k) return (int)ids[h];
-			h = (h + 1u) & 255u;
+			h = (h + 1u) & 511u;
 		}
 		return -1;
 	}
 
 	void insert(uint64_t k, uint16_t id) {
 		uint32_t h = home(k);
-		for (uint32_t n = 0; n < 256u; ++n) {
+		for (uint32_t n = 0; n < 512u; ++n) {
 			if (tags[h] != gen) {
 				tags[h] = gen;
 				keys[h] = k;
@@ -6041,14 +6041,14 @@ struct SoaRangePaletteTable {
 				ids[h] = id;
 				return;
 			}
-			h = (h + 1u) & 255u;
+			h = (h + 1u) & 511u;
 		}
 	}
 };
 
 struct SoaRangeRansEncoder {
 	uint32_t x = kNoteSoaRangeRansL;
-	uint8_t buf[1024];
+	uint8_t buf[2048];
 	uint8_t* ptr = buf + sizeof(buf);
 
 	void put(uint32_t cum, uint32_t freq, uint32_t scaleBits, uint32_t rcp) {
@@ -6156,8 +6156,8 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 			if (i > 1u && d != deltas[0]) allSame = false;
 		}
 	}
-	uint64_t palVal[128];
-	uint8_t palCount[128];
+	uint64_t palVal[256];
+	uint8_t palCount[256];
 	uint32_t K = 0;
 	static thread_local SoaRangePaletteTable table;
 	if (L >= 2u) {
@@ -6227,12 +6227,12 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 		if (K > 1u) {
 			for (uint32_t s = 0; s < K; ++s) bytes.push_back(palCount[s]);
 			const uint32_t scaleBits = noteSoaRangeScaleBits(K);
-			uint16_t freq[128];
-			uint16_t cum[128];
-			uint8_t counts[128];
+			uint16_t freq[256];
+			uint16_t cum[256];
+			uint8_t counts[256];
 			for (uint32_t s = 0; s < K; ++s) counts[s] = palCount[s];
 			if (!noteSoaBuildFreqs(counts, K, L - 1u, scaleBits, freq, cum)) return false;
-			uint32_t rcp[128];
+			uint32_t rcp[256];
 			for (uint32_t s = 0; s < K; ++s)
 				rcp[s] = freq[s] <= 1u ? 0u : (uint32_t)(0x100000000ull / (uint64_t)freq[s]);
 			SoaRangeRansEncoder enc;
@@ -6268,19 +6268,30 @@ static bool soaEncodeRangeChunk(const double* pc, const double* dc, uint32_t L,
 
 template <class GetIndex>
 static bool soaEncodeRangeValues(const std::vector<double>& pos, const std::vector<double>& dur,
-		size_t count, GetIndex&& getIndex, std::vector<double>& out) {
+		size_t count, GetIndex&& getIndex, uint32_t chunkNotes, std::vector<double>& out) {
 	out.clear();
+	if (chunkNotes == 0u || chunkNotes > kNoteSoaRangeMaxNotes)
+		chunkNotes = kNoteSoaRangeMaxNotes;
 	for (size_t at = 0; at < count;) {
-		const size_t take = std::min<size_t>((size_t)kNoteSoaRangeChunkNotes, count - at);
-		double pc[kNoteSoaRangeChunkNotes];
-		double dc[kNoteSoaRangeChunkNotes];
-		for (size_t j = 0; j < take; ++j) {
-			const uint32_t ni = getIndex(at + j);
-			pc[j] = pos[ni];
-			dc[j] = dur[ni];
+		size_t take = std::min<size_t>((size_t)chunkNotes, count - at);
+		while (true) {
+			double pc[kNoteSoaRangeMaxNotes];
+			double dc[kNoteSoaRangeMaxNotes];
+			for (size_t j = 0; j < take; ++j) {
+				const uint32_t ni = getIndex(at + j);
+				pc[j] = pos[ni];
+				dc[j] = dur[ni];
+			}
+			if (soaEncodeRangeChunk(pc, dc, (uint32_t)take, out)) {
+				at += take;
+				break;
+			}
+			if (take > kNoteSoaRangeSmallChunkNotes) {
+				take = kNoteSoaRangeSmallChunkNotes;
+				continue;
+			}
+			return false;
 		}
-		if (!soaEncodeRangeChunk(pc, dc, (uint32_t)take, out)) return false;
-		at += take;
 	}
 	return true;
 }
@@ -6322,6 +6333,7 @@ struct SoaBlock {
 			return true;
 		}
 		if (n > 0xFFFFFFFFu) return false;
+		const uint32_t rangeChunk = noteSoaRangeChunkForSlice((uint64_t)n);
 		const uint64_t maxElems = (uint64_t)(SIZE_MAX / sizeof(double));
 		try {
 			struct SlabBuild {
@@ -6495,7 +6507,7 @@ struct SoaBlock {
 					bool useRange = false;
 					if (s.count >= (size_t)kNoteSoaRangeMinNotes) {
 						auto idx = [&](size_t k) -> uint32_t { return noteOrder[s.offset + k]; };
-						if (soaEncodeRangeValues(pos, dur, s.count, idx, rangeOut)
+						if (soaEncodeRangeValues(pos, dur, s.count, idx, rangeChunk, rangeOut)
 								&& (size_t)fieldChanges + rangeOut.size() < rawElems) useRange = true;
 						else rangeOut.clear();
 					}
@@ -6589,7 +6601,7 @@ struct SoaBlock {
 				bool useRange = false;
 				if (runCount >= (size_t)kNoteSoaRangeMinNotes) {
 					auto idx = [&](size_t k) -> uint32_t { return (uint32_t)(runStart + k); };
-					if (soaEncodeRangeValues(pos, dur, runCount, idx, rangeOut)
+					if (soaEncodeRangeValues(pos, dur, runCount, idx, rangeChunk, rangeOut)
 							&& (size_t)fieldChanges + rangeOut.size() < rawElems) useRange = true;
 					else rangeOut.clear();
 				}
