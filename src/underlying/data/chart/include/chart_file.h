@@ -208,13 +208,14 @@ int64_t upperBoundPos(double position);
 
 // === Flat command-stream note window ===
 // Builds one flat block from the live chart store for [start, start+count):
-// 512-bit magic header (NoteSoaHeader), then a command stream of positions
-// (a sign bit 1 means a duration float64 follows), then compact little-endian
-// index/type/lane arrays sized from each field's highest value, then an
-// optional 1-bit-per-note plane that restores negative position signs.
-// Returns the number of notes loaded (<= count, clamped at chart end), 0 when
-// the range is empty/out of range, or -1 on failure. The block stays valid
-// until the next chartSoaPrepare call. includeDuration=false emits no
+// 192-byte header starting with the 512-bit magic (NoteSoaHeader), compact
+// little-endian index/type/lane arrays sized from each field's highest value,
+// an optional 1-bit-per-note plane that restores negative position signs,
+// and at the end a command stream of float64 positions (a sign bit 1 means a
+// duration float64 follows). The command stream is the last region of the
+// block. Returns the number of notes loaded (<= count, clamped at chart end),
+// 0 when the range is empty/out of range, or -1 on failure. The block stays
+// valid until the next chartSoaPrepare call. includeDuration=false emits no
 // durations at all; includeDuration=true emits one only when duration > 0.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);

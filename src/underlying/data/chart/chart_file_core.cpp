@@ -6020,11 +6020,7 @@ struct SoaBlock {
 			uint32_t maxIdx, uint32_t maxType, uint32_t maxLane,
 			size_t commandDoubles, bool negBitsNeeded) {
 		if (n > (size_t)(SIZE_MAX / 2u)) return false;
-		const size_t headerBytes = aligned(sizeof(NoteSoaHeader), 8);
-		cmdStart = headerBytes;
-		if (commandDoubles > (SIZE_MAX - cmdStart) / sizeof(double)) return false;
-		cmdLength = commandDoubles * sizeof(double);
-		size_t off = cmdStart + cmdLength;
+		size_t off = aligned(sizeof(NoteSoaHeader), 8);
 		idxWidth = widthFor(maxIdx);
 		typeWidth = widthFor(maxType & 0xFFFFFFu);
 		laneWidth = widthFor(maxLane & 0xFFu);
@@ -6051,12 +6047,22 @@ struct SoaBlock {
 			negStart = 0;
 			negLength = 0;
 		}
+		const size_t regionsEnd = off;
+		if (regionsEnd > SIZE_MAX - 7u) return false;
+		cmdStart = aligned(regionsEnd, 8);
+		if (cmdStart < regionsEnd) return false;
+		if (commandDoubles > (SIZE_MAX - cmdStart) / sizeof(double)) return false;
+		cmdLength = commandDoubles * sizeof(double);
+		if (cmdLength > SIZE_MAX - cmdStart) return false;
+		off = cmdStart + cmdLength;
 		try {
 			bytes.resize(off);
 		} catch (...) {
 			return false;
 		}
 		if (negLength != 0) std::memset(bytes.data() + negStart, 0, negLength);
+		if (cmdStart > regionsEnd)
+			std::memset(bytes.data() + regionsEnd, 0, cmdStart - regionsEnd);
 		const uint32_t packedType = maxType & 0xFFFFFFu;
 		const uint32_t packedLane = maxLane & 0xFFu;
 		NoteSoaHeader h{};

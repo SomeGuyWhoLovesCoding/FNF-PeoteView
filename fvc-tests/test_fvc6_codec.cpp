@@ -1119,15 +1119,14 @@ static bool soaChunkCollectVisit(const NoteSoaHeader* h, const uint8_t* block, v
 	if (!h || !block || h->noteCount == 0) return false;
 	const size_t n = (size_t)h->noteCount;
 	if (std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) != 0) return false;
-	if (h->reserved != 0 || h->cmdStart != sizeof(NoteSoaHeader)
-			|| h->cmdStart > h->blockBytes || (h->cmdLength & 7u) != 0
+	if (h->reserved != 0 || h->idxStart != sizeof(NoteSoaHeader)
+			|| h->idxStart > h->blockBytes || (h->cmdLength & 7u) != 0
 			|| h->idxWidth > 4u || h->typeWidth > 3u || h->laneWidth > 1u)
 		return false;
 	if (h->idxLength != (uint64_t)n * h->idxWidth
 			|| h->typeLength != (uint64_t)n * h->typeWidth
 			|| h->laneLength != (uint64_t)n * h->laneWidth) return false;
-	if (h->idxStart != h->cmdStart + h->cmdLength
-			|| h->typeStart != h->idxStart + h->idxLength
+	if (h->typeStart != h->idxStart + h->idxLength
 			|| h->laneStart != h->typeStart + h->typeLength) return false;
 	if (h->negLength == 0) {
 		if (h->negStart != 0) return false;
@@ -1135,7 +1134,13 @@ static bool soaChunkCollectVisit(const NoteSoaHeader* h, const uint8_t* block, v
 		if (h->negLength != ((uint64_t)n + 7u) / 8u
 				|| h->negStart != h->laneStart + h->laneLength) return false;
 	}
-	if (h->blockBytes != h->laneStart + h->laneLength + h->negLength) return false;
+	const uint64_t regionsEnd = h->negLength == 0
+		? h->laneStart + h->laneLength : h->negStart + h->negLength;
+	const uint64_t expectCmdStart = (regionsEnd + 7u) & ~(uint64_t)7u;
+	if (h->cmdStart != expectCmdStart || (h->cmdStart & 7u) != 0
+			|| h->blockBytes != h->cmdStart + h->cmdLength) return false;
+	for (uint64_t p = regionsEnd; p < h->cmdStart; ++p)
+		if (block[p] != 0) return false;
 	const double* cmd = reinterpret_cast<const double*>(block + h->cmdStart);
 	const size_t cmdSlots = (size_t)(h->cmdLength / 8u);
 	size_t ci = 0;

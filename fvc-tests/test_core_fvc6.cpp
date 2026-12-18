@@ -764,10 +764,9 @@ static void testLiveStoreSoa() {
 		if (!flat || !h) return;
 		CHECK(std::memcmp(h->magic, kNoteSoaMagic, kNoteSoaMagicBytes) == 0);
 		CHECK(h->reserved == 0 && h->startNote == (uint64_t)start && h->noteCount == (uint64_t)count);
-		CHECK(h->cmdStart == sizeof(NoteSoaHeader));
+		CHECK(h->idxStart == sizeof(NoteSoaHeader));
 		CHECK(h->idxWidth == expectIdxWidth && h->typeWidth == expectTypeWidth);
 		CHECK(h->laneWidth == expectLaneWidth);
-		CHECK(h->idxStart == h->cmdStart + h->cmdLength);
 		CHECK(h->idxLength == (uint64_t)count * h->idxWidth);
 		CHECK(h->typeStart == h->idxStart + h->idxLength);
 		CHECK(h->typeLength == (uint64_t)count * h->typeWidth);
@@ -780,10 +779,15 @@ static void testLiveStoreSoa() {
 		} else {
 			CHECK(h->negLength == 0 && h->negStart == 0);
 		}
-		CHECK(h->blockBytes == laneEnd + h->negLength);
-		CHECK(core_soaHasNeg() == expectNeg);
-		CHECK(core_soaNegBits() == (expectNeg ? reinterpret_cast<const uint8_t*>(flat) + h->negStart : nullptr));
+		const uint64_t regionsEnd = expectNeg ? h->negStart + h->negLength : laneEnd;
+		CHECK(h->cmdStart == ((regionsEnd + 7u) & ~(uint64_t)7u));
+		CHECK((h->cmdStart & 7u) == 0 && h->cmdStart >= regionsEnd);
+		CHECK(h->blockBytes == h->cmdStart + h->cmdLength);
 		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
+		for (uint64_t p = regionsEnd; p < h->cmdStart; ++p)
+			CHECK(fb[p] == 0);
+		CHECK(core_soaHasNeg() == expectNeg);
+		CHECK(core_soaNegBits() == (expectNeg ? fb + h->negStart : nullptr));
 		const double* cmd = core_soaCmd();
 		const uint8_t* idx = core_soaIdxBytes();
 		const uint8_t* type = core_soaTypeBytes();

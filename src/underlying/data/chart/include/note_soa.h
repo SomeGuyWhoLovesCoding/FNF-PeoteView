@@ -4,11 +4,16 @@
 #include <cstdint>
 #include <cstddef>
 
-// Flat command-stream note block.
-// Byte 0 starts a 512-bit (64-byte) magic header. The rest of the header
-// holds the first chart note index, note count, packed field maxima,
-// byte offsets and byte lengths for every array, and per-field element
-// widths.
+// Flat note block. Every region lives in one contiguous byte array:
+//   byte 0:    NoteSoaHeader (192 bytes, starts with the 512-bit magic)
+//   idxStart:  compact index array (noteCount elements, idxWidth bytes each)
+//   typeStart: compact type array (noteCount elements, typeWidth bytes each)
+//   laneStart: compact lane array (noteCount elements, laneWidth bytes each)
+//   negStart:  optional 1-bit negative-position plane (negLength bytes)
+//   cmdStart:  position/duration command stream, at the end of the block
+// The zero pad bytes between the last field region and cmdStart align
+// cmdStart to 8 bytes. The command stream is the last region and holds
+// only float64 position and duration values.
 //
 // packedTotals layout (highest value in the block):
 //   bits  0..31: highest index value
@@ -23,9 +28,9 @@
 // The command stream at cmdStart is a sequence of float64 values. Every
 // note starts with its position magnitude. If that stored float64 has its
 // sign bit set, a float64 duration follows. A clear sign bit means a tap
-// with duration 0.0. The sign of the original position is kept in an
-// optional 1-bit-per-note negBits plane at negStart/negLength when the
-// block contains negative positions (or -0.0).
+// with duration 0.0. The sign of the original position is kept in the
+// optional 1-bit-per-note negBits plane when the block contains negative
+// positions (or -0.0).
 //
 // All *Start values are byte offsets from the block base. All *Length
 // values are byte lengths. negStart is 0 when negLength is 0.
@@ -44,8 +49,6 @@ struct NoteSoaHeader {
 	uint64_t startNote;
 	uint64_t noteCount;
 	uint64_t packedTotals;
-	uint64_t cmdStart;
-	uint64_t cmdLength;
 	uint64_t idxStart;
 	uint64_t idxLength;
 	uint64_t typeStart;
@@ -54,6 +57,8 @@ struct NoteSoaHeader {
 	uint64_t laneLength;
 	uint64_t negStart;
 	uint64_t negLength;
+	uint64_t cmdStart;
+	uint64_t cmdLength;
 	uint64_t blockBytes;
 	uint32_t idxWidth;
 	uint32_t typeWidth;
@@ -64,9 +69,11 @@ struct NoteSoaHeader {
 static_assert(sizeof(NoteSoaHeader) == 192, "NoteSoaHeader must be 192 bytes");
 static_assert(offsetof(NoteSoaHeader, startNote) == 64, "NoteSoaHeader layout");
 static_assert(offsetof(NoteSoaHeader, packedTotals) == 80, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, cmdStart) == 88, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, idxStart) == 104, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, negStart) == 152, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, idxStart) == 88, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, typeStart) == 104, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, laneStart) == 120, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, negStart) == 136, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, cmdStart) == 152, "NoteSoaHeader layout");
 static_assert(offsetof(NoteSoaHeader, blockBytes) == 168, "NoteSoaHeader layout");
 static_assert(offsetof(NoteSoaHeader, idxWidth) == 176, "NoteSoaHeader layout");
 

@@ -411,23 +411,27 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	}
 	const uint64_t n = h->noteCount;
 	const uint64_t shardNotes = c.pf->dirOwned[c.nextShard].noteCount;
+	const uint64_t regionsEnd = h->negLength == 0
+		? h->laneStart + h->laneLength : h->negStart + h->negLength;
 	if (std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) != 0
 			|| h->reserved != 0 || h->startNote != c.totalNotes
-			|| h->cmdStart != sizeof(NoteSoaHeader) || (h->cmdLength & 7u) != 0
+			|| h->idxStart != sizeof(NoteSoaHeader) || (h->cmdLength & 7u) != 0
 			|| h->idxWidth > 4u || h->typeWidth > 3u || h->laneWidth > 1u
 			|| h->idxLength != n * h->idxWidth
 			|| h->typeLength != n * h->typeWidth
 			|| h->laneLength != n * h->laneWidth
-			|| h->idxStart != h->cmdStart + h->cmdLength
 			|| h->typeStart != h->idxStart + h->idxLength
 			|| h->laneStart != h->typeStart + h->typeLength
 			|| (h->negLength == 0 ? h->negStart != 0
 				: (h->negLength != (n + 7u) / 8u || h->negStart != h->laneStart + h->laneLength))
-			|| h->blockBytes != h->laneStart + h->laneLength + h->negLength
+			|| h->cmdStart != ((regionsEnd + 7u) & ~(uint64_t)7u)
+			|| h->blockBytes != h->cmdStart + h->cmdLength
 			|| c.shardSeen + n > shardNotes) {
 		c.ok = false;
 		return false;
 	}
+	for (uint64_t p = regionsEnd; p < h->cmdStart; ++p)
+		if (block[p] != 0) { c.ok = false; return false; }
 	const uint64_t shardSeenStart = c.shardSeen;
 	const double* cmd = reinterpret_cast<const double*>(block + h->cmdStart);
 	const size_t cmdSlots = (size_t)(h->cmdLength / 8u);
@@ -1089,20 +1093,24 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
 		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(fb);
 		const uint64_t hn = (uint64_t)soaCount;
+		const uint64_t regionsEnd = h ? (h->negLength == 0
+			? h->laneStart + h->laneLength : h->negStart + h->negLength) : 0;
 		soaOk = flat && h && std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) == 0
 			&& h->reserved == 0 && h->noteCount == hn && h->startNote == (uint64_t)seqBase
-			&& h->cmdStart == sizeof(NoteSoaHeader) && (h->cmdLength & 7u) == 0
+			&& h->idxStart == sizeof(NoteSoaHeader) && (h->cmdLength & 7u) == 0
 			&& h->idxWidth <= 4u && h->typeWidth <= 3u && h->laneWidth <= 1u
 			&& h->idxLength == hn * h->idxWidth
 			&& h->typeLength == hn * h->typeWidth
 			&& h->laneLength == hn * h->laneWidth
-			&& h->idxStart == h->cmdStart + h->cmdLength
 			&& h->typeStart == h->idxStart + h->idxLength
 			&& h->laneStart == h->typeStart + h->typeLength
 			&& (h->negLength == 0 ? h->negStart == 0
 				: (h->negLength == (hn + 7u) / 8u && h->negStart == h->laneStart + h->laneLength))
-			&& h->blockBytes == h->laneStart + h->laneLength + h->negLength;
+			&& h->cmdStart == ((regionsEnd + 7u) & ~(uint64_t)7u)
+			&& h->blockBytes == h->cmdStart + h->cmdLength;
 		if (soaOk) {
+			for (uint64_t p = regionsEnd; soaOk && p < h->cmdStart; ++p)
+				if (fb[p] != 0) soaOk = false;
 			const uint8_t* cmdBytes = fb + h->cmdStart;
 			const double* cmd = reinterpret_cast<const double*>(cmdBytes);
 			const uint8_t* idx = fb + h->idxStart;
@@ -1167,15 +1175,17 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
 		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(fb);
 		const uint64_t hn = 1024u;
+		const uint64_t regionsEnd = h ? (h->negLength == 0
+			? h->laneStart + h->laneLength : h->negStart + h->negLength) : 0;
 		soaNoDurOk = flat && h && std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) == 0
-			&& h->noteCount == hn && h->cmdStart == sizeof(NoteSoaHeader)
-			&& h->cmdLength == hn * 8u && h->idxStart == h->cmdStart + h->cmdLength
-			&& h->idxLength == hn * h->idxWidth
+			&& h->noteCount == hn && h->idxStart == sizeof(NoteSoaHeader)
+			&& h->cmdLength == hn * 8u && h->idxLength == hn * h->idxWidth
 			&& h->typeStart == h->idxStart + h->idxLength
 			&& h->typeLength == hn * h->typeWidth
 			&& h->laneStart == h->typeStart + h->typeLength
 			&& h->laneLength == hn * h->laneWidth
-			&& h->blockBytes == h->laneStart + h->laneLength + h->negLength;
+			&& h->cmdStart == ((regionsEnd + 7u) & ~(uint64_t)7u)
+			&& h->blockBytes == h->cmdStart + h->cmdLength;
 		if (soaNoDurOk) {
 			const double* cmd = core_soaCmd();
 			const uint8_t* idx = fb + h->idxStart;
