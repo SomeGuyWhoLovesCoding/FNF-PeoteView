@@ -6138,7 +6138,6 @@ struct SoaStreamScratch {
 	std::vector<uint8_t> posBuf;
 	std::vector<uint64_t> codes;
 	std::vector<uint32_t> u32;
-	std::vector<uint64_t> u64;
 	std::vector<uint8_t> lz;
 	std::vector<uint8_t> alt;
 	std::vector<uint8_t> alt2;
@@ -6756,7 +6755,7 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		if (count >= 2u)
 			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickAdaptive, S);
 		if (ok && anyResidual) {
-			S.u64.resize(count);
+			S.codes.resize(count);
 			for (uint32_t k = 0; k < count; ++k) {
 				const double p = pos[k];
 				const int64_t t = (int64_t)std::llround(p * 1e13);
@@ -6765,9 +6764,9 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 				const int64_t dk = exKey >= baseKey
 					? (int64_t)(exKey - baseKey)
 					: -(int64_t)(baseKey - exKey);
-				S.u64[k] = noteSoaZigZag(dk);
+				S.codes[k] = noteSoaZigZag(dk);
 			}
-			ok = soaStreamAppendU64Channel(S.posBuf, S.u64.data(), count, S);
+			ok = soaStreamAppendU64Channel(S.posBuf, S.codes.data(), count, S);
 		}
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
 			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickAdaptive ? 32u : 0u));
@@ -6826,17 +6825,17 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 	if (hasDur) {
 		flags |= 2u;
 		S.u32.resize(count);
-		S.u64.clear();
+		S.codes.clear();
 		for (uint32_t k = 0; k < count; ++k) {
 			if (dur[k] > 0.0) {
 				S.u32[k] = 1u;
-				S.u64.push_back(noteSoaBits(dur[k]));
+				S.codes.push_back(noteSoaBits(dur[k]));
 			} else {
 				S.u32[k] = 0u;
 			}
 		}
 		if (!soaStreamAppendU32Channel(bytes, S.u32.data(), count, S)) return false;
-		if (!soaStreamAppendDurValues(bytes, S.u64.data(), (uint32_t)S.u64.size(), S)) return false;
+		if (!soaStreamAppendDurValues(bytes, S.codes.data(), (uint32_t)S.codes.size(), S)) return false;
 	}
 	bytes[0] = flags;
 	const size_t slots = (bytes.size() + 7u) / 8u;

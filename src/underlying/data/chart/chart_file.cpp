@@ -285,8 +285,9 @@ int64_t chartSoaViewKind(void) {
 double* chartSoaViewPack(void) {
     try {
         if (gSoaViewReader.streamMode_) {
-            std::vector<double>().swap(gSoaViewPacked);
-            if (gSoaViewReader.entries_.empty()) return nullptr;
+            if (gSoaViewPacked.capacity() != 0u) std::vector<double>().swap(gSoaViewPacked);
+            if (!gSoaViewReader.ok || !gSoaViewReader.parsed_ || gSoaViewReader.entries_.empty())
+                return nullptr;
             return reinterpret_cast<double*>(gSoaViewReader.entries_.data());
         }
         gSoaViewPacked.clear();
