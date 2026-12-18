@@ -1049,6 +1049,81 @@ static bool collectVisit(const fvc6::Note* notes, size_t count, uint32_t shardIn
 
 static bool stopVisit(const fvc6::Note*, size_t, uint32_t, void*) { return false; }
 
+struct ChunkCollect {
+	const fvc6::ParsedFile* pf = nullptr;
+	std::vector<fvc6::Note>* out = nullptr;
+	uint32_t nextShard = 0;
+	uint64_t shardSeen = 0;
+	uint64_t fileSeen = 0;
+	uint64_t chunks = 0;
+	uint64_t maxChunk = 0;
+};
+
+static bool chunkCollectVisit(const fvc6::Note* notes, size_t count, uint32_t shardIndex,
+		uint64_t shardNoteOffset, uint64_t fileNoteOffset, void* user) {
+	ChunkCollect* c = (ChunkCollect*)user;
+	if (!c->pf || !notes || count == 0 || shardIndex != c->nextShard
+			|| shardIndex >= c->pf->dirOwned.size()
+			|| shardNoteOffset != c->shardSeen || fileNoteOffset != c->fileSeen) return false;
+	const uint64_t n = c->pf->dirOwned[shardIndex].noteCount;
+	if (shardNoteOffset > n || count > n - shardNoteOffset) return false;
+	c->out->insert(c->out->end(), notes, notes + count);
+	c->shardSeen += count;
+	c->fileSeen += count;
+	if (c->shardSeen == n) {
+		c->shardSeen = 0;
+		++c->nextShard;
+	}
+	++c->chunks;
+	if (count > c->maxChunk) c->maxChunk = count;
+	return true;
+}
+
+static bool stopChunkVisit(const fvc6::Note*, size_t, uint32_t, uint64_t, uint64_t, void*) {
+	return false;
+}
+
+struct SoaChunkCollect {
+	std::vector<fvc6::Note>* out = nullptr;
+	bool includeDuration = true;
+	uint64_t fileSeen = 0;
+	uint64_t chunks = 0;
+	uint64_t maxChunk = 0;
+};
+
+static bool soaChunkCollectVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
+	SoaChunkCollect* c = (SoaChunkCollect*)user;
+	if (!h || !block || h->noteCount == 0) return false;
+	const size_t n = h->noteCount;
+	const bool signDuration = (fvc6::bitsOf(h->firstValue) >> 63) != 0;
+	const size_t posStart = (sizeof(NoteSoaHeader) + 7u) & ~size_t(7u);
+	const size_t durStart = c->includeDuration ? posStart + n * 8u : 0u;
+	const size_t idxStart = posStart + n * 8u + (c->includeDuration ? n * 8u : 0u);
+	const size_t typeStart = idxStart + n * 4u;
+	const size_t laneStart = typeStart + n * 4u;
+	const size_t blockBytes = laneStart + n;
+	if (signDuration != c->includeDuration
+			|| h->flags != (c->includeDuration ? kNoteSoaFlagDuration : 0u)
+			|| h->startNote != c->fileSeen || h->posStart != posStart
+			|| h->durStart != durStart || h->idxStart != idxStart
+			|| h->typeStart != typeStart || h->laneStart != laneStart
+			|| h->blockBytes != blockBytes) return false;
+	const double* pos = reinterpret_cast<const double*>(block + h->posStart);
+	const double* dur = c->includeDuration
+		? reinterpret_cast<const double*>(block + h->durStart) : nullptr;
+	const uint32_t* idx = reinterpret_cast<const uint32_t*>(block + h->idxStart);
+	const uint32_t* type = reinterpret_cast<const uint32_t*>(block + h->typeStart);
+	const uint8_t* lane = block + h->laneStart;
+	for (size_t k = 0; k < n; ++k) {
+		const double d = dur ? dur[k] : 0.0;
+		c->out->push_back(fvc6::makeNote(pos[k], d, idx[k], type[k], lane[k]));
+	}
+	c->fileSeen += n;
+	++c->chunks;
+	if (n > c->maxChunk) c->maxChunk = n;
+	return true;
+}
+
 static void testStreamingDecode() {
 	// Empty file: no shards, the callback is never called.
 	{
@@ -1272,6 +1347,107 @@ static void testStreamingDecode() {
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		checkPoison(notes, bytes);
+	}
+
+	// Chunked streaming: rolling Note buffer and flat SoA blocks.
+	{
+		std::vector<fvc6::Note> notes = makeChart(3000, 0.0007, true);
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		const size_t chunk = 37;
+		std::vector<fvc6::Note> got;
+		ChunkCollect cc;
+		cc.pf = &pf;
+		cc.out = &got;
+		uint64_t outNotes = 0;
+		uint32_t outShards = 0;
+		CHECK(fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &cc,
+			chunk, &outNotes, &outShards));
+		CHECK(sameNotes(notes, got));
+		CHECK(outNotes == notes.size() && outShards == pf.hdr.shardCount);
+		CHECK(cc.nextShard == pf.hdr.shardCount && cc.chunks > pf.hdr.shardCount);
+		CHECK(cc.maxChunk <= chunk && cc.fileSeen == notes.size());
+		CHECK(!fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &cc,
+			0, nullptr, nullptr));
+		CHECK(!fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), stopChunkVisit, nullptr,
+			chunk, nullptr, nullptr));
+
+		std::vector<fvc6::Note> soaGot;
+		SoaChunkCollect sc;
+		sc.out = &soaGot;
+		uint64_t soaNotes = 0;
+		uint32_t soaShards = 0;
+		CHECK(fvc6::decodeFileStreamSoaChunked(bytes.data(), bytes.size(), soaChunkCollectVisit, &sc,
+			chunk, true, &soaNotes, &soaShards));
+		CHECK(sameNotes(notes, soaGot));
+		CHECK(soaNotes == notes.size() && soaShards == pf.hdr.shardCount);
+		CHECK(sc.fileSeen == notes.size() && sc.chunks > pf.hdr.shardCount && sc.maxChunk <= chunk);
+
+		std::vector<fvc6::Note> noDurGot;
+		SoaChunkCollect scNoDur;
+		scNoDur.out = &noDurGot;
+		scNoDur.includeDuration = false;
+		CHECK(fvc6::decodeFileStreamSoaChunked(bytes.data(), bytes.size(), soaChunkCollectVisit, &scNoDur,
+			chunk, false, nullptr, nullptr));
+		CHECK(noDurGot.size() == notes.size());
+		bool noDurOk = noDurGot.size() == notes.size();
+		for (size_t k = 0; noDurOk && k < notes.size(); ++k) {
+			if (fvc6::bitsOf(noDurGot[k].pos) != fvc6::bitsOf(notes[k].pos)
+					|| noDurGot[k].dur != 0.0 || noDurGot[k].idx != notes[k].idx
+					|| noDurGot[k].kindLo != notes[k].kindLo) noDurOk = false;
+		}
+		CHECK(noDurOk);
+
+		std::vector<uint8_t> empty;
+		CHECK(fvc6::encodeFile(nullptr, 0, empty));
+		ChunkCollect ec;
+		ec.pf = &pf;
+		uint64_t eNotes = 1;
+		uint32_t eShards = 1;
+		CHECK(fvc6::decodeFileStreamChunked(empty.data(), empty.size(), chunkCollectVisit, &ec,
+			chunk, &eNotes, &eShards));
+		CHECK(eNotes == 0 && eShards == 0 && ec.chunks == 0);
+		SoaChunkCollect esc;
+		eNotes = 1;
+		eShards = 1;
+		CHECK(fvc6::decodeFileStreamSoaChunked(empty.data(), empty.size(), soaChunkCollectVisit, &esc,
+			chunk, true, &eNotes, &eShards));
+		CHECK(eNotes == 0 && eShards == 0 && esc.chunks == 0);
+	}
+	// Dense fused shard through the chunked range cursor.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.reserve(8000);
+		for (int i = 0; i < 8000; ++i) {
+			const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
+			const double dur = (i >= 3000 && i < 6000) ? 1.0 / 3.0 : 0.0;
+			notes.push_back(fvc6::makeNote(fvc6::posOfTick(tick), dur,
+				(uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
+		}
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == 1);
+		std::vector<fvc6::Note> got;
+		ChunkCollect cc;
+		cc.pf = &pf;
+		cc.out = &got;
+		uint64_t outNotes = 0;
+		uint32_t outShards = 0;
+		CHECK(fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &cc,
+			127, &outNotes, &outShards));
+		CHECK(sameNotes(notes, got));
+		CHECK(cc.chunks > 1 && cc.maxChunk <= 127 && cc.fileSeen == notes.size());
+		CHECK(outNotes == notes.size() && outShards == 1);
+		std::vector<fvc6::Note> soaGot;
+		SoaChunkCollect sc;
+		sc.out = &soaGot;
+		CHECK(fvc6::decodeFileStreamSoaChunked(bytes.data(), bytes.size(), soaChunkCollectVisit, &sc,
+			127, true, nullptr, nullptr));
+		CHECK(sameNotes(notes, soaGot));
 	}
 }
 

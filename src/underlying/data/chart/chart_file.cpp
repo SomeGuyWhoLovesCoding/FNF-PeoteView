@@ -234,3 +234,32 @@ int64_t lowerBoundPos(double position) {
 int64_t upperBoundPos(double position) {
     return core_upperBoundPos(position);
 }
+
+// === Flat structure-of-arrays note window ===
+int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration) {
+    return core_soaPrepare(start, count, includeDuration);
+}
+
+double* chartSoaFlat(void) {
+    return core_soaFlat();
+}
+
+double* chartSoaPos(void) {
+    return core_soaPos();
+}
+
+double* chartSoaDur(void) {
+    return core_soaDur();
+}
+
+uint32_t* chartSoaIdx(void) {
+    return core_soaIdx();
+}
+
+uint32_t* chartSoaType(void) {
+    return core_soaType();
+}
+
+uint8_t* chartSoaLane(void) {
+    return core_soaLane();
+}

@@ -3,6 +3,7 @@
 #include <vector>
 #include <cstdio>
 #include <cstdint>
+#include "note_soa.h"
 
 void loadChart(const char* inFile);
 // v4 note record: 24 bytes = pos:float64 seconds (exact source double) |
@@ -204,4 +205,18 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 // Both return getLength() when no note qualifies.
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
+
+// === Flat structure-of-arrays note window ===
+// Builds one flat block from the live chart store for [start, start+count):
+// header (NoteSoaHeader) followed by contiguous pos/dur/idx/type/lane arrays.
+// Returns the number of notes loaded (<= count, clamped at chart end), 0 when
+// the range is empty/out of range, or -1 on failure. The block stays valid
+// until the next chartSoaPrepare call.
+int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
+double* chartSoaFlat(void);
+double* chartSoaPos(void);
+double* chartSoaDur(void);
+uint32_t* chartSoaIdx(void);
+uint32_t* chartSoaType(void);
+uint8_t* chartSoaLane(void);
 #endif /* CHART_FILE_H */

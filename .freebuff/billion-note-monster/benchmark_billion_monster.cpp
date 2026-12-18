@@ -1,10 +1,13 @@
 // Benchmark decode paths for a billion-note FVC6 spam monster.
 //
 // Usage:
-//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--decodefile|--profile|--verify|--seek N|--store|--encode|--all]
+//   benchmark_billion_monster [chart-monster.fvc] [--meta|--stream|--stream-chunk N|--soa-chunk N|--decodefile|--profile|--verify|--seek N|--store|--encode|--all]
 //
 // --meta        print parsed file and shard-plane metadata
 // --stream      streaming full-file decode with decodeFileStream()
+// --stream-chunk chunked streaming decode with a rolling Note buffer
+// --soa-chunk   chunked streaming decode converted to a flat SoA block and
+//               consumed with the contiguous idx/type/lane predictor loop
 // --decodefile  decode all notes into one vector with decodeFile()
 // --profile     time each plane stage and the fused full-shard decode on one shard
 // --verify      compare decodeFileStream() output bit-for-bit against an
@@ -249,6 +252,277 @@ static int runStream(const uint8_t* data, size_t size) {
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),
 		mb(base.commit), mb(std::max(end.peakCommit, base.commit)), mb(end.working));
 	return streamOk ? 0 : 1;
+}
+
+struct ChunkStreamCtx {
+	const fvc6::ParsedFile* pf = nullptr;
+	uint32_t nextShard = 0;
+	uint64_t shardSeen = 0;
+	uint64_t firstPosBits = 0;
+	uint64_t lastPosBits = 0;
+	uint64_t midIdx = 0;
+	bool hasMid = false;
+	uint64_t totalNotes = 0;
+	uint64_t chunks = 0;
+	uint64_t maxChunkNotes = 0;
+	uint64_t check = 0;
+	bool ok = true;
+};
+
+static bool chunkVisit(const Note* notes, size_t count, uint32_t shardIndex,
+		uint64_t shardNoteOffset, uint64_t fileNoteOffset, void* user) {
+	ChunkStreamCtx& c = *(ChunkStreamCtx*)user;
+	if (!c.pf || !notes || count == 0 || shardIndex != c.nextShard
+			|| shardIndex >= c.pf->dirOwned.size()
+			|| shardNoteOffset != c.shardSeen
+			|| fileNoteOffset != c.totalNotes) {
+		c.ok = false;
+		return false;
+	}
+	const uint64_t shardNotes = c.pf->dirOwned[shardIndex].noteCount;
+	if (shardNoteOffset > shardNotes || count > shardNotes - shardNoteOffset) {
+		c.ok = false;
+		return false;
+	}
+	if (shardNoteOffset == 0) c.firstPosBits = fvc6::bitsOf(notes[0].pos);
+	const uint64_t mid = shardNotes / 2;
+	if (!c.hasMid && mid >= shardNoteOffset && mid < shardNoteOffset + count) {
+		c.midIdx = (uint64_t)notes[mid - shardNoteOffset].idx;
+		c.hasMid = true;
+	}
+	if (shardNoteOffset + count == shardNotes) {
+		c.lastPosBits = fvc6::bitsOf(notes[count - 1].pos);
+		if (!c.hasMid) {
+			c.ok = false;
+			return false;
+		}
+		c.check ^= c.firstPosBits ^ c.lastPosBits ^ c.midIdx;
+		c.hasMid = false;
+		c.shardSeen = 0;
+		++c.nextShard;
+	} else {
+		c.shardSeen += count;
+	}
+	c.totalNotes += count;
+	++c.chunks;
+	if (count > c.maxChunkNotes) c.maxChunkNotes = count;
+	return true;
+}
+
+static int runStreamChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
+	fvc6::ParsedFile pf;
+	if (!fvc6::parseFile(data, size, pf)) {
+		std::printf("streamChunk: parseFile failed\n");
+		return 1;
+	}
+	Mem base = readMem();
+	ChunkStreamCtx ctx;
+	ctx.pf = &pf;
+	uint64_t outNotes = 0;
+	uint32_t outShards = 0;
+	const double wallStart = secondsNow();
+	const double cpuStart = cpuSeconds();
+	bool ok = false;
+	try {
+		ok = fvc6::decodeFileStreamChunked(data, size, chunkVisit, &ctx, chunkNotes, &outNotes, &outShards);
+	} catch (...) {
+		ok = false;
+	}
+	const double wallSec = secondsNow() - wallStart;
+	const double cpuSec = cpuSeconds() - cpuStart;
+	Mem end = readMem();
+	if (ok && (!ctx.ok || outNotes != ctx.totalNotes || outNotes != pf.hdr.noteCount
+			|| outShards != pf.hdr.shardCount || ctx.nextShard != pf.hdr.shardCount)) ok = false;
+	const uint64_t notes = ctx.totalNotes;
+	std::printf("streamChunk: ok=%s api=decodeFileStreamChunked chunkNotes=%llu chunks=%llu "
+		"shards=%u notes=%llu maxChunkNotes=%llu wall=%.6f s cpu=%.6f s notes/s=%.0f "
+		"outGB/s=%.2f check=0x%016llX\n",
+		ok ? "yes" : "no", (unsigned long long)chunkNotes,
+		(unsigned long long)ctx.chunks, outShards, (unsigned long long)notes,
+		(unsigned long long)ctx.maxChunkNotes, wallSec, cpuSec,
+		wallSec > 0 ? (double)notes / wallSec : 0.0,
+		wallSec > 0 ? gb(notes * sizeof(Note)) / wallSec : 0.0,
+		(unsigned long long)ctx.check);
+	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
+		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
+		mb(base.working), mb(std::max(end.peakWorking, base.working)),
+		mb(base.commit), mb(std::max(end.peakCommit, base.commit)), mb(end.working));
+	return ok ? 0 : 1;
+}
+
+struct SoaStreamCtx {
+	const fvc6::ParsedFile* pf = nullptr;
+	bool includeDuration = true;
+	uint32_t nextShard = 0;
+	uint64_t shardSeen = 0;
+	uint64_t firstPosBits = 0;
+	uint64_t lastPosBits = 0;
+	uint64_t midIdx = 0;
+	bool hasMid = false;
+	uint64_t totalNotes = 0;
+	uint64_t chunks = 0;
+	uint64_t maxChunkNotes = 0;
+	uint64_t check = 0;
+	uint64_t hits = 0;
+	uint64_t misses = 0;
+	uint64_t loopHash = 0;
+	bool seeded = false;
+	int predIdx = 0;
+	int predType = 0;
+	int predLane = 0;
+	int64_t predKind = 0;
+	int pIdx0 = 0, pIdx1 = 0, pIdx2 = 0, pIdx3 = 0;
+	int pType0 = 0, pType1 = 0, pType2 = 0, pType3 = 0;
+	int pLane0 = 0, pLane1 = 0, pLane2 = 0, pLane3 = 0;
+	int64_t pKind0 = 0, pKind1 = 0, pKind2 = 0, pKind3 = 0;
+	int ri = 0;
+	bool ok = true;
+};
+
+static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
+	return (idx << 32) | ((type & 0xFFFFFF) << 8) | (lane & 0xFF);
+}
+
+static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
+	SoaStreamCtx& c = *(SoaStreamCtx*)user;
+	if (!c.pf || !h || !block || h->noteCount == 0 || c.nextShard >= c.pf->dirOwned.size()) {
+		c.ok = false;
+		return false;
+	}
+	const uint64_t n = h->noteCount;
+	const uint64_t shardNotes = c.pf->dirOwned[c.nextShard].noteCount;
+	const bool signDuration = (fvc6::bitsOf(h->firstValue) >> 63) != 0;
+	const size_t aligned8 = (sizeof(NoteSoaHeader) + 7u) & ~size_t(7u);
+	size_t expectedIdxStart = aligned8 + (size_t)n * 8u;
+	size_t expectedDurStart = 0;
+	if (c.includeDuration) {
+		expectedDurStart = expectedIdxStart;
+		expectedIdxStart += (size_t)n * 8u;
+	}
+	const size_t expectedTypeStart = (expectedIdxStart + (size_t)n * 4u + 3u) & ~size_t(3u);
+	const size_t expectedLaneStart = expectedTypeStart + (size_t)n * 4u;
+	const size_t expectedBytes = expectedLaneStart + (size_t)n;
+	if (signDuration != c.includeDuration || h->flags != (c.includeDuration ? kNoteSoaFlagDuration : 0u)
+			|| h->startNote != c.totalNotes || h->posStart != aligned8
+			|| h->durStart != expectedDurStart || h->idxStart != expectedIdxStart
+			|| h->typeStart != expectedTypeStart || h->laneStart != expectedLaneStart
+			|| h->blockBytes != expectedBytes || c.shardSeen + n > shardNotes) {
+		c.ok = false;
+		return false;
+	}
+	const uint64_t shardSeenStart = c.shardSeen;
+	const double* pos = reinterpret_cast<const double*>(block + h->posStart);
+	const double* dur = c.includeDuration ? reinterpret_cast<const double*>(block + h->durStart) : nullptr;
+	const uint32_t* idx = reinterpret_cast<const uint32_t*>(block + h->idxStart);
+	const uint32_t* type = reinterpret_cast<const uint32_t*>(block + h->typeStart);
+	const uint8_t* lane = block + h->laneStart;
+	if (!c.seeded) {
+		const int si = (int)idx[0];
+		const int st = (int)type[0];
+		const int sl = (int)lane[0];
+		const int64_t sk = packSoaKind(si, st, sl);
+		c.predIdx = si; c.predType = st; c.predLane = sl; c.predKind = sk;
+		c.pIdx0 = c.pIdx1 = c.pIdx2 = c.pIdx3 = si;
+		c.pType0 = c.pType1 = c.pType2 = c.pType3 = st;
+		c.pLane0 = c.pLane1 = c.pLane2 = c.pLane3 = sl;
+		c.pKind0 = c.pKind1 = c.pKind2 = c.pKind3 = sk;
+		c.seeded = true;
+	}
+	for (uint64_t k = 0; k < n; ++k) {
+		const int ai = (int)idx[k];
+		const int at = (int)type[k];
+		const int al = (int)lane[k];
+		int64_t kind;
+		if (ai == c.predIdx && at == c.predType && al == c.predLane) {
+			kind = c.predKind;
+			++c.hits;
+		} else {
+			kind = packSoaKind(ai, at, al);
+			++c.misses;
+		}
+		const double d = dur ? dur[k] : 0.0;
+		c.loopHash = (c.loopHash ^ fvc6::bitsOf(pos[k]) ^ fvc6::bitsOf(d) ^ (uint64_t)kind) * 1099511628211ull;
+		if (c.ri == 0) {
+			c.pIdx0 = ai; c.pType0 = at; c.pLane0 = al; c.pKind0 = kind; c.ri = 1;
+			c.predIdx = c.pIdx1; c.predType = c.pType1; c.predLane = c.pLane1; c.predKind = c.pKind1;
+		} else if (c.ri == 1) {
+			c.pIdx1 = ai; c.pType1 = at; c.pLane1 = al; c.pKind1 = kind; c.ri = 2;
+			c.predIdx = c.pIdx2; c.predType = c.pType2; c.predLane = c.pLane2; c.predKind = c.pKind2;
+		} else if (c.ri == 2) {
+			c.pIdx2 = ai; c.pType2 = at; c.pLane2 = al; c.pKind2 = kind; c.ri = 3;
+			c.predIdx = c.pIdx3; c.predType = c.pType3; c.predLane = c.pLane3; c.predKind = c.pKind3;
+		} else {
+			c.pIdx3 = ai; c.pType3 = at; c.pLane3 = al; c.pKind3 = kind; c.ri = 0;
+			c.predIdx = c.pIdx0; c.predType = c.pType0; c.predLane = c.pLane0; c.predKind = c.pKind0;
+		}
+	}
+	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(pos[0]);
+	const uint64_t mid = shardNotes / 2;
+	if (!c.hasMid && mid >= shardSeenStart && mid < shardSeenStart + n) {
+		c.midIdx = (uint64_t)idx[mid - shardSeenStart];
+		c.hasMid = true;
+	}
+	if (shardSeenStart + n == shardNotes) {
+		c.lastPosBits = fvc6::bitsOf(pos[n - 1]);
+		if (!c.hasMid) {
+			c.ok = false;
+			return false;
+		}
+		c.check ^= c.firstPosBits ^ c.lastPosBits ^ c.midIdx;
+		c.hasMid = false;
+		c.shardSeen = 0;
+		++c.nextShard;
+	} else {
+		c.shardSeen = shardSeenStart + n;
+	}
+	c.totalNotes += n;
+	++c.chunks;
+	if (n > c.maxChunkNotes) c.maxChunkNotes = n;
+	return c.ok;
+}
+
+static int runSoaChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
+	fvc6::ParsedFile pf;
+	if (!fvc6::parseFile(data, size, pf)) {
+		std::printf("streamSoaChunk: parseFile failed\n");
+		return 1;
+	}
+	Mem base = readMem();
+	SoaStreamCtx ctx;
+	ctx.pf = &pf;
+	ctx.includeDuration = true;
+	uint64_t outNotes = 0;
+	uint32_t outShards = 0;
+	const double wallStart = secondsNow();
+	const double cpuStart = cpuSeconds();
+	bool ok = false;
+	try {
+		ok = fvc6::decodeFileStreamSoaChunked(data, size, soaChunkVisit, &ctx, chunkNotes,
+			ctx.includeDuration, &outNotes, &outShards);
+	} catch (...) {
+		ok = false;
+	}
+	const double wallSec = secondsNow() - wallStart;
+	const double cpuSec = cpuSeconds() - cpuStart;
+	Mem end = readMem();
+	if (ok && (!ctx.ok || outNotes != ctx.totalNotes || outNotes != pf.hdr.noteCount
+			|| outShards != pf.hdr.shardCount || ctx.nextShard != pf.hdr.shardCount)) ok = false;
+	const uint64_t notes = ctx.totalNotes;
+	const uint64_t predTotal = ctx.hits + ctx.misses;
+	std::printf("streamSoaChunk: ok=%s api=decodeFileStreamSoaChunked chunkNotes=%llu chunks=%llu "
+		"shards=%u notes=%llu maxChunkNotes=%llu wall=%.6f s cpu=%.6f s notes/s=%.0f "
+		"predHits=%llu predMisses=%llu predHitRate=%.4f loopHash=0x%016llX check=0x%016llX\n",
+		ok ? "yes" : "no", (unsigned long long)chunkNotes, (unsigned long long)ctx.chunks,
+		outShards, (unsigned long long)notes, (unsigned long long)ctx.maxChunkNotes,
+		wallSec, cpuSec, wallSec > 0 ? (double)notes / wallSec : 0.0,
+		(unsigned long long)ctx.hits, (unsigned long long)ctx.misses,
+		predTotal ? (double)ctx.hits / (double)predTotal : 0.0,
+		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check);
+	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
+		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
+		mb(base.working), mb(std::max(end.peakWorking, base.working)),
+		mb(base.commit), mb(std::max(end.peakCommit, base.commit)), mb(end.working));
+	return ok ? 0 : 1;
 }
 
 static double medianOf(std::vector<double> v) {
@@ -740,6 +1014,60 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 	const uint32_t idxMid = (uint32_t)(kMid >> 32);
 	const uint32_t laneMid = (uint32_t)(kMid & 0xFFu);
 
+	// Live store SoA window: header start offsets, sign-bit duration flag,
+	// and contiguous arrays must mirror getNoteFields bit-for-bit.
+	t0 = secondsNow();
+	const int64_t soaCount = core_soaPrepare(seqBase, seqCount, true);
+	const double soaPrepareSec = secondsNow() - t0;
+	bool soaOk = soaCount == seqCount;
+	if (soaOk) {
+		const double* flat = core_soaFlat();
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
+		const size_t hn = (size_t)soaCount;
+		const size_t pStart = (sizeof(NoteSoaHeader) + 7u) & ~size_t(7u);
+		const size_t dStart = pStart + hn * 8u;
+		const size_t iStart = dStart + hn * 8u;
+		const size_t tStart = iStart + hn * 4u;
+		const size_t lStart = tStart + hn * 4u;
+		const size_t bBytes = lStart + hn;
+		soaOk = flat && ((fvc6::bitsOf(flat[0]) >> 63) != 0) && h
+			&& h->noteCount == hn && h->flags == kNoteSoaFlagDuration
+			&& h->startNote == (uint64_t)seqBase
+			&& h->posStart == pStart && h->durStart == dStart
+			&& h->idxStart == iStart && h->typeStart == tStart
+			&& h->laneStart == lStart && h->blockBytes == bBytes
+			&& core_soaPos() == reinterpret_cast<const double*>(reinterpret_cast<const uint8_t*>(flat) + pStart)
+			&& core_soaDur() == reinterpret_cast<const double*>(reinterpret_cast<const uint8_t*>(flat) + dStart)
+			&& core_soaIdx() == reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(flat) + iStart)
+			&& core_soaType() == reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(flat) + tStart)
+			&& core_soaLane() == reinterpret_cast<const uint8_t*>(flat) + lStart;
+		const double* pp = core_soaPos();
+		const double* dd = core_soaDur();
+		const uint32_t* ii = core_soaIdx();
+		const uint32_t* tt = core_soaType();
+		const uint8_t* ll = core_soaLane();
+		for (int k = 0; soaOk && k < seqCount; k += 97) {
+			double rp = 0.0, rd = 0.0;
+			uint64_t rk = 0;
+			if (!core_getNoteFields(seqBase + k, rp, rd, rk)) { soaOk = false; break; }
+			if (fvc6::bitsOf(pp[k]) != fvc6::bitsOf(rp)
+					|| fvc6::bitsOf(dd[k]) != fvc6::bitsOf(rd)
+					|| ii[k] != (uint32_t)(rk >> 32)
+					|| tt[k] != (uint32_t)((rk >> 8) & 0xFFFFFFu)
+					|| ll[k] != (uint8_t)(rk & 0xFFu)) soaOk = false;
+		}
+	}
+	const int64_t soaNoDurCount = core_soaPrepare(seqBase, 1024, false);
+	bool soaNoDurOk = soaNoDurCount == 1024;
+	if (soaNoDurOk) {
+		const double* flat = core_soaFlat();
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
+		soaNoDurOk = flat && ((fvc6::bitsOf(flat[0]) >> 63) == 0) && h
+			&& h->flags == 0u && h->noteCount == 1024u && h->durStart == 0u
+			&& h->idxStart == h->posStart + 1024u * 8u && core_soaDur() == nullptr;
+	}
+	if (!soaOk || !soaNoDurOk) ok = false;
+
 	auto perCall = [](int iters, const std::function<void(int)>& fn) {
 		fn(0);
 		const double a = secondsNow();
@@ -856,6 +1184,8 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 		"(workers=%d ok=%s) destroy=%.6f s\n",
 		lazyOpenSec, lazyOpenWorkers, lazyOpenOk ? "yes" : "no",
 		coldOpenSec, coldOpenWorkers, coldOpenOk ? "yes" : "no", destroySec);
+	std::printf("chartStore soa: prepare200k=%.6f s ok=%s noDurOk=%s\n",
+		soaPrepareSec, soaOk ? "yes" : "no", soaNoDurOk ? "yes" : "no");
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
 		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),
@@ -949,6 +1279,8 @@ static int runAll(const std::string& path, const uint8_t* data, size_t size) {
 	rc |= runProfile(data, size);
 	rc |= runEncode(data, size);
 	rc |= runStream(data, size);
+	rc |= runStreamChunk(data, size, 262144);
+	rc |= runSoaChunk(data, size, 262144);
 	rc |= runSeek(data, size, 15);
 	rc |= runChartStore(path, pf.hdr.noteCount);
 	rc |= runDecodeFile(data, size);
@@ -962,6 +1294,7 @@ int main(int argc, char** argv) {
 	std::string path = "bin/windows/bin/assets/songs/a-random-bambi-fantrack/chart-monster.fvc";
 	std::string mode = "--meta";
 	int seekCount = 15;
+	size_t chunkNotes = 262144;
 	int positional = 0;
 	for (int i = 1; i < argc; ++i) {
 		const std::string arg = argv[i];
@@ -973,6 +1306,12 @@ int main(int argc, char** argv) {
 			if (i + 1 < argc) {
 				seekCount = std::atoi(argv[++i]);
 				if (seekCount < 1) seekCount = 1;
+			}
+		} else if (arg == "--stream-chunk" || arg == "--soa-chunk") {
+			mode = arg;
+			if (i + 1 < argc && argv[i + 1][0] != '-') {
+				const long long v = std::atoll(argv[++i]);
+				if (v > 0) chunkNotes = (size_t)v;
 			}
 		} else if (positional == 0) {
 			path = arg;
@@ -1008,6 +1347,8 @@ int main(int argc, char** argv) {
 	if (mode == "--decodefile") return runDecodeFile(data, size);
 	if (mode == "--encode") return runEncode(data, size);
 	if (mode == "--stream") return runStream(data, size);
+	if (mode == "--stream-chunk") return runStreamChunk(data, size, chunkNotes);
+	if (mode == "--soa-chunk") return runSoaChunk(data, size, chunkNotes);
 	if (mode == "--profile") return runProfile(data, size);
 	if (mode == "--verify") return runVerify(data, size);
 	return runSeek(data, size, seekCount);

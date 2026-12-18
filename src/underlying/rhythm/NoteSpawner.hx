@@ -149,43 +149,152 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
+		// Structure-of-arrays note loop: each native load builds a flat
+		// block (NoteSoaHeader at offset 0, then contiguous pos/dur/idx/
+		// type/lane arrays). firstValue is float64 whose sign bit says
+		// whether the duration array is present. Seed prediction from the
+		// first (index, type, lane), then forecast the next spawn triple
+		// from the 4-note pattern ring and only pack kind on a miss.
+		var predIdx = 0;
+		var predType = 0;
+		var predLane = 0;
+		var predKind:Int64 = 0;
+		var pIdx0 = 0, pIdx1 = 0, pIdx2 = 0, pIdx3 = 0;
+		var pType0 = 0, pType1 = 0, pType2 = 0, pType3 = 0;
+		var pLane0 = 0, pLane1 = 0, pLane2 = 0, pLane3 = 0;
+		var pKind0:Int64 = 0, pKind1:Int64 = 0, pKind2:Int64 = 0, pKind3:Int64 = 0;
+		var ri = 0;
+		var seeded = false;
+		var chunkSize = 65536;
+
 		while (i < top) {
 			if (lanes == 0)
 				break; // no receptors available; nothing can be drawn
-			// Flat feed: no MetaNote allocation in the hot loop.
-			//
-			// REUSE OVER RE-READ: a note that kept its pooled binding from
-			// the previous frame is not read from the chart again — the
-			// binding proves the note at this index is unchanged, and a
-			// scroll keeps almost every visible note. That removes three
-			// FFI crossings per unchanged note per frame; only the notes
-			// that scrolled INTO the window are read.
-			var bound = parent.notePool.peekNote(i);
-			if (bound != null)
-				cmd.setFields(bound.position, bound.duration, bound.kindWord);
-			else
-				File.readCmd(i, cmd);
-			var lane = cmd.lane;
-			if (lane < 0)
-				lane = 0;
-			else if (lane >= lanes)
-				lane = lanes - 1;
-			var hp = ghostHeadPos[lane];
-			if (cmd.position > hp
-				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
-				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
-				// Same lane/type/duration and within 0.1 ms of the head:
-				// render on the head's row. Do NOT move the head, or the
-				// rest of the chain drifts off the head row.
-				cmd.renderPosition = hp;
-			} else {
-				ghostHeadPos[lane] = cmd.position;
-				ghostHeadType[lane] = cmd.type;
-				ghostHeadDur[lane] = cmd.duration;
+			var remaining = top - i;
+			var req:Int64 = remaining > chunkSize ? Int64.ofInt(chunkSize) : remaining;
+			var got:Int64 = 0;
+#if cpp
+			got = ChartSoaExtern.prepare(i, req, true);
+#end
+			var useSoa = got > 0;
+			var cnt = Int64.toInt(req);
+#if cpp
+			var posPtr:cpp.Pointer<Float> = null;
+			var durPtr:cpp.Pointer<Float> = null;
+			var idxPtr:cpp.Pointer<cpp.UInt32> = null;
+			var typePtr:cpp.Pointer<cpp.UInt32> = null;
+			var lanePtr:cpp.Pointer<cpp.UInt8> = null;
+			var includeDur = false;
+			if (useSoa) {
+				var flat = ChartSoaExtern.flatArr();
+				includeDur = haxe.io.FPHelper.doubleToI64(flat[0]) < 0;
+				posPtr = ChartSoaExtern.posArr();
+				durPtr = ChartSoaExtern.durArr();
+				idxPtr = ChartSoaExtern.idxArr();
+				typePtr = ChartSoaExtern.typeArr();
+				lanePtr = ChartSoaExtern.laneArr();
+				cnt = Int64.toInt(got);
 			}
-			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
-			parent.drawNote(pos, cmd, diff, i);
-			++i;
+#end
+			if (!seeded && cnt > 0) {
+				var si = 0, st = 0, sl = 0;
+				var sk:Int64 = 0;
+#if cpp
+				if (useSoa) {
+					si = idxPtr[0];
+					st = typePtr[0];
+					sl = lanePtr[0];
+					sk = (Int64.ofInt(si) << MetaNote.IDX_SHIFT)
+						| (Int64.ofInt(st & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
+						| Int64.ofInt(sl & 0xFF);
+				} else
+#end
+				{
+					var b0 = parent.notePool.peekNote(i);
+					if (b0 != null) {
+						si = b0.index; st = b0.type; sl = b0.lane; sk = b0.kindWord;
+					} else {
+						File.readCmd(i, cmd);
+						si = cmd.index; st = cmd.type; sl = cmd.lane; sk = cmd.kind;
+					}
+				}
+				predIdx = si; predType = st; predLane = sl; predKind = sk;
+				pIdx0 = si; pIdx1 = si; pIdx2 = si; pIdx3 = si;
+				pType0 = st; pType1 = st; pType2 = st; pType3 = st;
+				pLane0 = sl; pLane1 = sl; pLane2 = sl; pLane3 = sl;
+				pKind0 = sk; pKind1 = sk; pKind2 = sk; pKind3 = sk;
+				seeded = true;
+			}
+			for (k in 0...cnt) {
+				var gi = i + k;
+				var ai = 0, at = 0, al = 0;
+				var ak:Int64 = 0;
+				var bound = parent.notePool.peekNote(gi);
+				if (bound != null) {
+					cmd.setFields(bound.position, bound.duration, bound.kindWord);
+					ai = cmd.index; at = cmd.type; al = cmd.lane; ak = cmd.kind;
+				} else {
+#if cpp
+					if (useSoa) {
+						ai = idxPtr[k];
+						at = typePtr[k];
+						al = lanePtr[k];
+						if (ai == predIdx && at == predType && al == predLane)
+							ak = predKind;
+						else
+							ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
+								| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
+								| Int64.ofInt(al & 0xFF);
+						var pp = posPtr[k];
+						cmd.position = pp;
+						cmd.renderPosition = pp;
+						cmd.duration = includeDur ? durPtr[k] : 0.0;
+						cmd.kind = ak;
+						cmd.index = ai;
+						cmd.type = at;
+						cmd.lane = al;
+					} else
+#end
+					{
+						File.readCmd(gi, cmd);
+						ai = cmd.index; at = cmd.type; al = cmd.lane; ak = cmd.kind;
+					}
+				}
+				if (ri == 0) {
+					pIdx0 = ai; pType0 = at; pLane0 = al; pKind0 = ak; ri = 1;
+					predIdx = pIdx1; predType = pType1; predLane = pLane1; predKind = pKind1;
+				} else if (ri == 1) {
+					pIdx1 = ai; pType1 = at; pLane1 = al; pKind1 = ak; ri = 2;
+					predIdx = pIdx2; predType = pType2; predLane = pLane2; predKind = pKind2;
+				} else if (ri == 2) {
+					pIdx2 = ai; pType2 = at; pLane2 = al; pKind2 = ak; ri = 3;
+					predIdx = pIdx3; predType = pType3; predLane = pLane3; predKind = pKind3;
+				} else {
+					pIdx3 = ai; pType3 = at; pLane3 = al; pKind3 = ak; ri = 0;
+					predIdx = pIdx0; predType = pType0; predLane = pLane0; predKind = pKind0;
+				}
+				var lane = cmd.lane;
+				if (lane < 0)
+					lane = 0;
+				else if (lane >= lanes)
+					lane = lanes - 1;
+				var hp = ghostHeadPos[lane];
+				if (cmd.position > hp
+					&& cmd.position - hp <= GHOST_WINDOW_SECONDS
+					&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
+					// Same lane/type/duration and within 0.1 ms of the head:
+					// render on the head's row. Do NOT move the head, or the
+					// rest of the chain drifts off the head row.
+					cmd.renderPosition = hp;
+				} else {
+					ghostHeadPos[lane] = cmd.position;
+					ghostHeadType[lane] = cmd.type;
+					ghostHeadDur[lane] = cmd.duration;
+				}
+				var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
+				parent.drawNote(pos, cmd, diff, gi);
+			}
+			i += (useSoa ? got : req);
 		}
 
 	}
@@ -430,3 +539,15 @@ class NoteSpawner {
 		// the slot arrays at 0, so there is nothing left to compact here.)
 	}
 }
+
+#if cpp
+extern class ChartSoaExtern {
+	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
+	@:native("chartSoaFlat") static function flatArr():cpp.Pointer<Float>;
+	@:native("chartSoaPos") static function posArr():cpp.Pointer<Float>;
+	@:native("chartSoaDur") static function durArr():cpp.Pointer<Float>;
+	@:native("chartSoaIdx") static function idxArr():cpp.Pointer<cpp.UInt32>;
+	@:native("chartSoaType") static function typeArr():cpp.Pointer<cpp.UInt32>;
+	@:native("chartSoaLane") static function laneArr():cpp.Pointer<cpp.UInt8>;
+}
+#end

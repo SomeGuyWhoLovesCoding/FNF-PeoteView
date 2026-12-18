@@ -39,6 +39,7 @@
 #include "./include/rapidjson/prettywriter.h"
 #include "./include/rapidjson/error/en.h"
 #endif
+#include "./include/note_soa.h"
 
 
 
@@ -5038,7 +5039,8 @@ struct FusedShardDecoder {
 
 
 	template <bool Stream, bool Inline>
-	bool decodeChunk(Note* dst, size_t end, DecodeCursor& cur) const {
+	bool decodeChunk(Note* dst, size_t dstBase, size_t end, DecodeCursor& cur) const {
+		if (!dst || cur.at < dstBase || end < cur.at || end > n) return false;
 		while (cur.at < end) {
 			if (cur.runLeft == 0) {
 				if (cur.runsRead >= runCount) return false;
@@ -5072,8 +5074,8 @@ struct FusedShardDecoder {
 						const size_t atPos = k + j;
 						uint64_t b0 = 0, b1 = 0;
 						posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
-						emitScalar<Stream>(dst[atPos], idxBlock[j], laneBlock[j], b0, dBits, d);
-						emitScalar<Stream>(dst[atPos + 1], idxBlock[j + 1], laneBlock[j + 1], b1, dBits, d);
+						emitScalar<Stream>(dst[atPos - dstBase], idxBlock[j], laneBlock[j], b0, dBits, d);
+						emitScalar<Stream>(dst[atPos + 1 - dstBase], idxBlock[j + 1], laneBlock[j + 1], b1, dBits, d);
 						if (atPos + 2 < n) {
 							cur.tick += gap;
 							cur.tick += gap;
@@ -5081,7 +5083,7 @@ struct FusedShardDecoder {
 					}
 					if (j < block) {
 						const size_t atPos = k + j;
-						emitScalar<Stream>(dst[atPos], idxBlock[j], laneBlock[j],
+						emitScalar<Stream>(dst[atPos - dstBase], idxBlock[j], laneBlock[j],
 							bitsOf(posOfTick(cur.tick)), dBits, d);
 						if (atPos + 1 < n) cur.tick += gap;
 					}
@@ -5091,15 +5093,15 @@ struct FusedShardDecoder {
 				for (; k + 1 < stopAt; k += 2) {
 					uint64_t b0 = 0, b1 = 0;
 					posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
-					emitScalar<Stream>(dst[k], idxIds[k], laneIds[k], b0, dBits, d);
-					emitScalar<Stream>(dst[k + 1], idxIds[k + 1], laneIds[k + 1], b1, dBits, d);
+					emitScalar<Stream>(dst[k - dstBase], idxIds[k], laneIds[k], b0, dBits, d);
+					emitScalar<Stream>(dst[k + 1 - dstBase], idxIds[k + 1], laneIds[k + 1], b1, dBits, d);
 					if (k + 2 < n) {
 						cur.tick += gap;
 						cur.tick += gap;
 					}
 				}
 				for (; k < stopAt; ++k) {
-					emitScalar<Stream>(dst[k], idxIds[k], laneIds[k],
+					emitScalar<Stream>(dst[k - dstBase], idxIds[k], laneIds[k],
 						bitsOf(posOfTick(cur.tick)), dBits, d);
 					if (k + 1 < n) cur.tick += gap;
 				}
@@ -5114,17 +5116,19 @@ struct FusedShardDecoder {
 	}
 
 	template <bool Stream>
-	bool decodeChunkDyn(Note* dst, size_t end, DecodeCursor& cur) const {
-		if (inlineIds) return decodeChunk<Stream, true>(dst, end, cur);
-		return decodeChunk<Stream, false>(dst, end, cur);
+	bool decodeChunkDyn(Note* dst, size_t dstBase, size_t end, DecodeCursor& cur) const {
+		if (inlineIds) return decodeChunk<Stream, true>(dst, dstBase, end, cur);
+		return decodeChunk<Stream, false>(dst, dstBase, end, cur);
 	}
 
-	template <bool Stream>
-	bool decodeAllImpl(Note* dst) {
-		DecodeCursor c = initialCursor();
-		if (!decodeChunkDyn<Stream>(dst, n, c) || c.at != n || c.runsRead != runCount
-				|| c.runLeft != 0 || c.dp != dend
-				|| (inlineIds && (!c.idxCur.finish() || !c.laneCur.finish()))) {
+	bool decodeChunkRange(Note* dst, size_t dstBase, size_t end, DecodeCursor& cur) const {
+		if (!ok) return false;
+		return decodeChunkDyn<false>(dst, dstBase, end, cur);
+	}
+
+	bool finishCursor(DecodeCursor& c) {
+		if (!ok || c.at != n || c.runsRead != runCount || c.runLeft != 0
+				|| c.dp != dend || (inlineIds && (!c.idxCur.finish() || !c.laneCur.finish()))) {
 			ok = false;
 			return false;
 		}
@@ -5140,6 +5144,13 @@ struct FusedShardDecoder {
 		runLeft = 0;
 		dp = dend;
 		this->tick = tick + (int64_t)lastOff;
+		return true;
+	}
+
+	template <bool Stream>
+	bool decodeAllImpl(Note* dst) {
+		DecodeCursor c = initialCursor();
+		if (!decodeChunkDyn<Stream>(dst, 0, n, c) || !finishCursor(c)) return false;
 		return true;
 	}
 
@@ -5169,7 +5180,7 @@ struct FusedShardDecoder {
 		auto runRange = [&](int t) {
 			const size_t end = bounds[(size_t)t + 1];
 			DecodeCursor c = cursors[(size_t)t];
-			if (!decodeChunkDyn<true>(dst, end, c) || c.at != end) {
+			if (!decodeChunkDyn<true>(dst, 0, end, c) || c.at != end) {
 				okv[(size_t)t] = 0;
 				return;
 			}
@@ -5969,6 +5980,97 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 	return decodeFileShardBody(rec, e.basePos(), gdur, pf.globalDurBits.size(), out);
 }
 
+struct SoaBlock {
+	std::vector<uint8_t> bytes;
+	size_t count = 0;
+	bool durationIncluded = false;
+	size_t posStart = 0;
+	size_t durStart = 0;
+	size_t idxStart = 0;
+	size_t typeStart = 0;
+	size_t laneStart = 0;
+
+	static size_t aligned(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
+
+	bool prepare(size_t n, uint64_t startNote, bool includeDuration) {
+		if (n > (size_t)UINT32_MAX) return false;
+		if (n > (SIZE_MAX - 64u) / 40u) return false;
+		const size_t headerBytes = aligned(sizeof(NoteSoaHeader), 8);
+		posStart = headerBytes;
+		size_t off = posStart + n * sizeof(double);
+		if (includeDuration) {
+			durStart = aligned(off, 8);
+			off = durStart + n * sizeof(double);
+		} else {
+			durStart = 0;
+		}
+		idxStart = aligned(off, 4);
+		off = idxStart + n * sizeof(uint32_t);
+		typeStart = aligned(off, 4);
+		off = typeStart + n * sizeof(uint32_t);
+		laneStart = off;
+		off += n * sizeof(uint8_t);
+		if (off > (size_t)UINT32_MAX) return false;
+		try {
+			bytes.resize(off);
+		} catch (...) {
+			return false;
+		}
+		count = n;
+		durationIncluded = includeDuration;
+		NoteSoaHeader h{};
+		h.firstValue = includeDuration ? -1.0 : 1.0;
+		h.noteCount = (uint32_t)n;
+		h.flags = includeDuration ? kNoteSoaFlagDuration : 0u;
+		h.startNote = startNote;
+		h.posStart = (uint32_t)posStart;
+		h.durStart = (uint32_t)durStart;
+		h.idxStart = (uint32_t)idxStart;
+		h.typeStart = (uint32_t)typeStart;
+		h.laneStart = (uint32_t)laneStart;
+		h.blockBytes = (uint32_t)off;
+		std::memcpy(bytes.data(), &h, sizeof(h));
+		return true;
+	}
+
+	NoteSoaHeader* header() { return bytes.empty() ? nullptr : reinterpret_cast<NoteSoaHeader*>(bytes.data()); }
+	const NoteSoaHeader* header() const { return bytes.empty() ? nullptr : reinterpret_cast<const NoteSoaHeader*>(bytes.data()); }
+	double* posPtr() { return bytes.empty() ? nullptr : reinterpret_cast<double*>(bytes.data() + posStart); }
+	double* durPtr() { return durationIncluded && !bytes.empty() ? reinterpret_cast<double*>(bytes.data() + durStart) : nullptr; }
+	uint32_t* idxPtr() { return bytes.empty() ? nullptr : reinterpret_cast<uint32_t*>(bytes.data() + idxStart); }
+	uint32_t* typePtr() { return bytes.empty() ? nullptr : reinterpret_cast<uint32_t*>(bytes.data() + typeStart); }
+	uint8_t* lanePtr() { return bytes.empty() ? nullptr : bytes.data() + laneStart; }
+	const double* posPtr() const { return bytes.empty() ? nullptr : reinterpret_cast<const double*>(bytes.data() + posStart); }
+	const double* durPtr() const { return durationIncluded && !bytes.empty() ? reinterpret_cast<const double*>(bytes.data() + durStart) : nullptr; }
+	const uint32_t* idxPtr() const { return bytes.empty() ? nullptr : reinterpret_cast<const uint32_t*>(bytes.data() + idxStart); }
+	const uint32_t* typePtr() const { return bytes.empty() ? nullptr : reinterpret_cast<const uint32_t*>(bytes.data() + typeStart); }
+	const uint8_t* lanePtr() const { return bytes.empty() ? nullptr : bytes.data() + laneStart; }
+	const double* flatDoubles() const { return bytes.empty() ? nullptr : reinterpret_cast<const double*>(bytes.data()); }
+	double* flatDoubles() { return bytes.empty() ? nullptr : reinterpret_cast<double*>(bytes.data()); }
+
+	static uint64_t packKind(uint32_t idx, uint32_t type, uint8_t lane) {
+		return ((uint64_t)idx << 32) | ((uint64_t)(type & 0xFFFFFFu) << 8) | (uint64_t)lane;
+	}
+
+	bool buildFromNotes(const Note* notes, size_t n, uint64_t startNote, bool includeDuration) {
+		if ((n != 0 && !notes) || !prepare(n, startNote, includeDuration)) return false;
+		double* pp = posPtr();
+		double* dp = durPtr();
+		uint32_t* ip = idxPtr();
+		uint32_t* tp = typePtr();
+		uint8_t* lp = lanePtr();
+		for (size_t i = 0; i < n; ++i) {
+			const Note& q = notes[i];
+			pp[i] = q.pos;
+			if (dp) dp[i] = q.dur;
+			ip[i] = q.idx;
+			tp[i] = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
+			lp[i] = (uint8_t)(q.kindLo & 0xFFu);
+		}
+		return true;
+	}
+};
+
 using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);
 
 
@@ -6092,6 +6194,153 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 	if (outNoteCount) *outNoteCount = done;
 	if (outShardCount) *outShardCount = pf.hdr.shardCount;
 	return true;
+}
+
+using FileChunkVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex,
+		uint64_t shardNoteOffset, uint64_t fileNoteOffset, void* user);
+using FileSoaChunkVisitor = bool (*)(const NoteSoaHeader* header, const uint8_t* block, void* user);
+
+template <class EmitChunk>
+static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8_t* data, size_t size,
+		size_t chunkNotes, uint64_t* outNoteCount, uint32_t* outShardCount, EmitChunk& emit) {
+	if (!pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
+			|| pf.offsets.size() != pf.hdr.shardCount) return false;
+	if (pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (chunkNotes == 0) return false;
+	if (pf.hdr.shardCount == 0) {
+		if (pf.hdr.noteCount != 0) return false;
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		return true;
+	}
+	if (!data) return false;
+	uint64_t total = 0;
+	uint64_t maxNotes = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		if (n == 0) return false;
+		if (total > pf.hdr.noteCount || n > pf.hdr.noteCount - total) return false;
+		total += n;
+		if (n > maxNotes) maxNotes = n;
+	}
+	if (total != pf.hdr.noteCount) return false;
+	if (maxNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	const uint64_t cap64 = std::min<uint64_t>(maxNotes, (uint64_t)chunkNotes);
+	if (cap64 == 0 || cap64 > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	std::unique_ptr<Note[]> buffer;
+	try {
+		buffer.reset(new Note[(size_t)cap64]);
+	} catch (...) {
+		return false;
+	}
+	DecodeScratch scratch;
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	uint64_t done = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const DirEntry& e = pf.dirOwned[i];
+		const uint64_t n = e.noteCount;
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		FusedShardDecoder fused;
+		const int fs = initFusedFileShard(rec, e.basePos(), fused, nullptr, 0, true);
+		if (fs < 0) return false;
+		if (fs > 0) {
+			FusedShardDecoder::DecodeCursor cur = fused.initialCursor();
+			uint64_t off = 0;
+			while (off < n) {
+				const size_t take = (size_t)std::min<uint64_t>(n - off, (uint64_t)chunkNotes);
+				if (!fused.decodeChunkRange(buffer.get(), (size_t)off, (size_t)(off + take), cur)) return false;
+				if (!emit(buffer.get(), take, i, off, done + off)) return false;
+				off += take;
+			}
+			if (!fused.finishCursor(cur)) return false;
+		} else {
+			if (!scratch.ensure((size_t)n)) return false;
+			if (n <= cap64) {
+				if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+						pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
+				for (uint64_t off = 0; off < n;) {
+					const size_t take = (size_t)std::min<uint64_t>(n - off, (uint64_t)chunkNotes);
+					if (!emit(buffer.get() + (size_t)off, take, i, off, done + off)) return false;
+					off += take;
+				}
+			} else {
+				std::unique_ptr<Note[]> full;
+				try {
+					full.reset(new Note[(size_t)n]);
+				} catch (...) {
+					return false;
+				}
+				if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+						pf.globalDurBits.size(), full.get(), &scratch)) return false;
+				for (uint64_t off = 0; off < n;) {
+					const size_t take = (size_t)std::min<uint64_t>(n - off, (uint64_t)chunkNotes);
+					if (!emit(full.get() + (size_t)off, take, i, off, done + off)) return false;
+					off += take;
+				}
+			}
+		}
+		done += n;
+	}
+	if (done != total) return false;
+	if (outNoteCount) *outNoteCount = done;
+	if (outShardCount) *outShardCount = pf.hdr.shardCount;
+	return true;
+}
+
+static inline bool decodeFileStreamChunked(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileChunkVisitor visit, void* user, size_t chunkNotes = 262144,
+		uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	auto emit = [&](const Note* notes, size_t count, uint32_t shardIndex,
+			uint64_t shardNoteOffset, uint64_t fileNoteOffset) -> bool {
+		return visit(notes, count, shardIndex, shardNoteOffset, fileNoteOffset, user);
+	};
+	try {
+		return decodeFileStreamChunkedImpl(pf, data, size, chunkNotes, outNoteCount, outShardCount, emit);
+	} catch (...) {
+		return false;
+	}
+}
+
+static inline bool decodeFileStreamChunked(const uint8_t* data, size_t size,
+		FileChunkVisitor visit, void* user, size_t chunkNotes = 262144,
+		uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return false;
+	return decodeFileStreamChunked(pf, data, size, visit, user, chunkNotes, outNoteCount, outShardCount);
+}
+
+static inline bool decodeFileStreamSoaChunked(const ParsedFile& pf, const uint8_t* data, size_t size,
+		FileSoaChunkVisitor visit, void* user, size_t chunkNotes = 262144,
+		bool includeDuration = true, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	SoaBlock soa;
+	auto emit = [&](const Note* notes, size_t count, uint32_t shardIndex,
+			uint64_t shardNoteOffset, uint64_t fileNoteOffset) -> bool {
+		(void)shardIndex;
+		(void)shardNoteOffset;
+		if (!soa.buildFromNotes(notes, count, fileNoteOffset, includeDuration)) return false;
+		return visit(soa.header(), soa.bytes.data(), user);
+	};
+	try {
+		return decodeFileStreamChunkedImpl(pf, data, size, chunkNotes, outNoteCount, outShardCount, emit);
+	} catch (...) {
+		return false;
+	}
+}
+
+static inline bool decodeFileStreamSoaChunked(const uint8_t* data, size_t size,
+		FileSoaChunkVisitor visit, void* user, size_t chunkNotes = 262144,
+		bool includeDuration = true, uint64_t* outNoteCount = nullptr,
+		uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) return false;
+	return decodeFileStreamSoaChunked(pf, data, size, visit, user, chunkNotes, includeDuration,
+			outNoteCount, outShardCount);
 }
 
 static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
@@ -11616,6 +11865,7 @@ class ChartFileReader {
 private:
 	std::string filename;
 	ShardedNoteStore store;
+	fvc6::SoaBlock soaBlock;
 	bool loadedFromDisk = false;
 	bool dirty = false;
 	bool editorMode = false;
@@ -12387,6 +12637,37 @@ public:
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.getNoteFields(index, pos, dur, kind);
 	}
+
+	int64_t soaLoad(int64_t start, int64_t count, bool includeDuration) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		const int64_t len = store.size();
+		if (start < 0 || count <= 0 || start >= len) return 0;
+		if (count > len - start) count = len - start;
+		if (!soaBlock.prepare((size_t)count, (uint64_t)start, includeDuration)) return -1;
+		double* pp = soaBlock.posPtr();
+		double* dp = soaBlock.durPtr();
+		uint32_t* ip = soaBlock.idxPtr();
+		uint32_t* tp = soaBlock.typePtr();
+		uint8_t* lp = soaBlock.lanePtr();
+		for (int64_t i = 0; i < count; ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t kind = 0;
+			if (!store.getNoteFields(start + i, p, d, kind)) return -1;
+			pp[i] = p;
+			if (dp) dp[i] = d;
+			ip[i] = (uint32_t)(kind >> 32);
+			tp[i] = (uint32_t)((kind >> 8) & 0xFFFFFFu);
+			lp[i] = (uint8_t)(kind & 0xFFu);
+		}
+		return count;
+	}
+
+	double* soaFlat() { return soaBlock.flatDoubles(); }
+	double* soaPos() { return soaBlock.posPtr(); }
+	double* soaDur() { return soaBlock.durPtr(); }
+	uint32_t* soaIdx() { return soaBlock.idxPtr(); }
+	uint32_t* soaType() { return soaBlock.typePtr(); }
+	uint8_t* soaLane() { return soaBlock.lanePtr(); }
 
 
 
@@ -13296,6 +13577,16 @@ int64_t core_getNoteFields3(int64_t index) {
 }
 double core_getNoteFieldsPos() { return gNoteScratchPos; }
 double core_getNoteFieldsDur() { return gNoteScratchDur; }
+int64_t core_soaPrepare(int64_t start, int64_t count, bool includeDuration) {
+	if (!gReader) return 0;
+	return gReader->soaLoad(start, count, includeDuration);
+}
+double* core_soaFlat() { return gReader ? gReader->soaFlat() : nullptr; }
+double* core_soaPos() { return gReader ? gReader->soaPos() : nullptr; }
+double* core_soaDur() { return gReader ? gReader->soaDur() : nullptr; }
+uint32_t* core_soaIdx() { return gReader ? gReader->soaIdx() : nullptr; }
+uint32_t* core_soaType() { return gReader ? gReader->soaType() : nullptr; }
+uint8_t* core_soaLane() { return gReader ? gReader->soaLane() : nullptr; }
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {
