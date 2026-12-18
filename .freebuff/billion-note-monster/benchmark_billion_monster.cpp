@@ -6,8 +6,8 @@
 // --meta        print parsed file and shard-plane metadata
 // --stream      streaming full-file decode with decodeFileStream()
 // --stream-chunk chunked streaming decode with a rolling Note buffer
-// --soa-chunk   chunked streaming decode converted to a flat SoA block and
-//               consumed with the contiguous idx/type/lane predictor loop
+// --soa-chunk   chunked streaming decode converted to one flat command-stream
+//               array (no header) and consumed sequentially
 // --decodefile  decode all notes into one vector with decodeFile()
 // --profile     time each plane stage and the fused full-shard decode on one shard
 // --verify      compare decodeFileStream() output bit-for-bit against an
@@ -364,14 +364,10 @@ struct SoaStreamCtx {
 	uint64_t maxChunkNotes = 0;
 	uint64_t totalBlockBytes = 0;
 	uint64_t maxBlockBytes = 0;
+	uint64_t totalElemCount = 0;
+	uint64_t totalCommands = 0;
 	uint64_t check = 0;
-	uint64_t hits = 0;
-	uint64_t misses = 0;
 	uint64_t loopHash = 0;
-	bool seeded = false;
-	int64_t predKind = 0;
-	int ri = 0;
-	int64_t ringKind[4] = { 0, 0, 0, 0 };
 	bool ok = true;
 };
 
@@ -379,240 +375,53 @@ static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
 	return (idx << 32) | ((type & 0xFFFFFF) << 8) | (lane & 0xFF);
 }
 
-static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
+static bool soaChunkVisit(const double* elems, uint64_t elemCount,
+		uint64_t startNote, uint64_t noteCount, void* user) {
 	SoaStreamCtx& c = *(SoaStreamCtx*)user;
-	if (!c.pf || !h || !block || h->noteCount == 0 || c.nextShard >= c.pf->dirOwned.size()) {
+	if (!c.pf || !elems || elemCount == 0 || noteCount == 0
+			|| c.nextShard >= c.pf->dirOwned.size() || startNote != c.totalNotes) {
 		c.ok = false;
 		return false;
 	}
-	const uint64_t n = h->noteCount;
 	const uint64_t shardNotes = c.pf->dirOwned[c.nextShard].noteCount;
-	if (std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) != 0
-			|| h->reserved != 0 || h->startNote != c.totalNotes
-			|| h->dirStart != sizeof(NoteSoaHeader)
-			|| (h->orderStart & 7u) != 0 || (h->dataStart & 7u) != 0
-			|| h->dataStart > h->blockBytes || c.shardSeen + n > shardNotes) {
-		c.ok = false;
-		return false;
-	}
-	const uint64_t idxCount = h->packedCounts >> 32;
-	const uint64_t typeCount = (h->packedCounts >> 8) & 0xFFFFFFu;
-	const uint64_t laneCount = h->packedCounts & 0xFFu;
-	const uint64_t pairBytes = (idxCount + typeCount + laneCount) * 16u;
-	const uint64_t orderBytes = h->orderBits ? (n * h->orderBits + 7u) / 8u : 0u;
-	if (idxCount == 0 || typeCount == 0 || laneCount == 0 || idxCount > n
-			|| h->orderBits > 32u || h->orderStart < h->dirStart + pairBytes
-			|| h->dataStart < h->orderStart + orderBytes) {
-		c.ok = false;
-		return false;
-	}
-	const uint64_t* dir = reinterpret_cast<const uint64_t*>(block + h->dirStart);
-	const uint64_t* elems = reinterpret_cast<const uint64_t*>(block);
-	const uint8_t* ob = reinterpret_cast<const uint8_t*>(block + h->orderStart);
-	const double* const bd = reinterpret_cast<const double*>(block);
-	const uint64_t totalElems = h->blockBytes / 8u;
-	struct LeafCur {
-		const double* p;
-		const double* limit;
-		double pos;
-		double dur;
-		uint32_t rel;
-		uint32_t idx;
-		int64_t kind;
-		uint64_t orderBase;
-		uint64_t done;
-		uint64_t remain;
-		uint64_t nextStart;
-	};
-	const bool hasOrder = h->orderBits != 0;
-	const uint32_t orderBits = h->orderBits;
-	const bool includeDuration = c.includeDuration;
-	std::vector<LeafCur> cur((size_t)idxCount);
-	auto readNote = [&](LeafCur& lc) -> bool {
-		if (lc.p >= lc.limit) return false;
-		const double raw = *lc.p++;
-		const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
-		double pos = hasDur ? -raw : raw;
-		double dur = 0.0;
-		if (hasDur) {
-			if (lc.p >= lc.limit) return false;
-			const double rd = *lc.p++;
-			if ((fvc6::bitsOf(rd) >> 63) != 0) { pos = -pos; dur = -rd; }
-			else dur = rd;
-		}
-		if (!includeDuration && dur != 0.0) return false;
-		lc.pos = pos;
-		lc.dur = dur;
-		return true;
-	};
-	uint64_t elemCursor = h->dataStart / 8u;
-	uint64_t orderBase = 0;
-	for (uint64_t j = 0; j < idxCount; ++j) {
-		const uint64_t se = dir[j * 2];
-		const uint64_t len = dir[j * 2 + 1];
-		if (se != elemCursor || len == 0) { c.ok = false; return false; }
-		LeafCur& lc = cur[(size_t)j];
-		const uint64_t kw = noteSoaElemU64(block, se);
-		lc.p = bd + se + 1u;
-		lc.remain = len;
-		lc.done = 0;
-		lc.orderBase = orderBase;
-		lc.idx = (uint32_t)(kw >> 32);
-		lc.kind = packSoaKind((int64_t)lc.idx, (int64_t)((kw >> 8) & 0xFFFFFFu), (int64_t)(kw & 0xFFu));
-		lc.nextStart = (j + 1u < idxCount) ? dir[(j + 1u) * 2] : totalElems;
-		if (lc.nextStart < se + 1u + len || lc.nextStart > totalElems) { c.ok = false; return false; }
-		lc.limit = bd + lc.nextStart;
-		elemCursor = lc.nextStart;
-		orderBase += len;
-	}
-	if (elemCursor != totalElems || orderBase != n) { c.ok = false; return false; }
-	uint64_t leaf = 0;
-	for (uint64_t t = 0; t < typeCount; ++t) {
-		const uint64_t se = dir[(idxCount + t) * 2];
-		const uint64_t len = dir[(idxCount + t) * 2 + 1];
-		if (leaf >= idxCount) { c.ok = false; return false; }
-		const uint64_t kw = noteSoaElemU64(block, dir[leaf * 2]);
-		const uint32_t ty = (uint32_t)((kw >> 8) & 0xFFFFFFu);
-		const uint32_t la = (uint32_t)(kw & 0xFFu);
-		if (se != dir[leaf * 2]) { c.ok = false; return false; }
-		uint64_t sum = 0;
-		while (leaf < idxCount) {
-			const uint64_t kw2 = noteSoaElemU64(block, dir[leaf * 2]);
-			if ((uint32_t)((kw2 >> 8) & 0xFFFFFFu) != ty || (uint32_t)(kw2 & 0xFFu) != la) break;
-			sum += dir[leaf * 2 + 1];
-			++leaf;
-		}
-		if (sum != len) { c.ok = false; return false; }
-	}
-	if (leaf != idxCount) { c.ok = false; return false; }
-	leaf = 0;
-	for (uint64_t l = 0; l < laneCount; ++l) {
-		const uint64_t se = dir[(idxCount + typeCount + l) * 2];
-		const uint64_t len = dir[(idxCount + typeCount + l) * 2 + 1];
-		if (leaf >= idxCount) { c.ok = false; return false; }
-		const uint64_t kw = noteSoaElemU64(block, dir[leaf * 2]);
-		const uint32_t la = (uint32_t)(kw & 0xFFu);
-		if (se != dir[leaf * 2]) { c.ok = false; return false; }
-		uint64_t sum = 0;
-		while (leaf < idxCount) {
-			const uint64_t kw2 = noteSoaElemU64(block, dir[leaf * 2]);
-			if ((uint32_t)(kw2 & 0xFFu) != la) break;
-			sum += dir[leaf * 2 + 1];
-			++leaf;
-		}
-		if (sum != len) { c.ok = false; return false; }
-	}
-	if (leaf != idxCount) { c.ok = false; return false; }
-	(void)elems;
-	int P = 1;
-	while ((uint64_t)P < idxCount) P <<= 1;
-	std::vector<int> tree((size_t)(2 * P), -1);
-	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
-	const size_t B = (size_t)std::max(4, std::min(256, 4096 / (int)std::max<uint64_t>(1, idxCount)));
-	struct BufItem { double pos, dur; uint32_t rel; };
-	std::vector<BufItem> bufs((size_t)idxCount * B);
-	std::vector<size_t> bHead((size_t)idxCount, 0), bCount((size_t)idxCount, 0);
-	std::vector<double> curPos((size_t)idxCount, 0.0), curDur((size_t)idxCount, 0.0);
-	std::vector<uint32_t> curRel((size_t)idxCount, 0);
-	auto refill = [&](uint64_t j) -> bool {
-		LeafCur& lc = cur[(size_t)j];
-		size_t cnt = 0;
-		BufItem* dst = bufs.data() + (size_t)j * B;
-		while (cnt < B && lc.remain > 0) {
-			if (!readNote(lc)) return false;
-			const uint32_t rel = hasOrder ? noteSoaReadBits(ob, lc.orderBase + lc.done, orderBits) : 0u;
-			dst[cnt].pos = lc.pos;
-			dst[cnt].dur = lc.dur;
-			dst[cnt].rel = rel;
-			++cnt;
-			++lc.done;
-			--lc.remain;
-		}
-		bHead[(size_t)j] = 0;
-		bCount[(size_t)j] = cnt;
-		if (cnt == 0) return true;
-		curPos[(size_t)j] = dst[0].pos;
-		curDur[(size_t)j] = dst[0].dur;
-		curRel[(size_t)j] = dst[0].rel;
-		return true;
-	};
-	for (uint64_t j = 0; j < idxCount; ++j) {
-		if (!refill(j) || bCount[(size_t)j] == 0) { c.ok = false; return false; }
-	}
-	auto better = [&](int a, int b) -> int {
-		if (a < 0) return b;
-		if (b < 0) return a;
-		const double pa = curPos[(size_t)a], pb = curPos[(size_t)b];
-		if (pa < pb) return a;
-		if (pb < pa) return b;
-		if (hasOrder) return curRel[(size_t)a] < curRel[(size_t)b] ? a : b;
-		return a;
-	};
-	for (int node = P - 1; node >= 1; --node)
-		tree[(size_t)node] = better(tree[(size_t)(node * 2)], tree[(size_t)(node * 2 + 1)]);
 	const uint64_t shardSeenStart = c.shardSeen;
+	if (shardSeenStart + noteCount > shardNotes) {
+		c.ok = false;
+		return false;
+	}
+	NoteSoaReader rd;
+	rd.reset(elems, elemCount);
 	const uint64_t mid = shardNotes / 2u;
-	const int64_t midLocal = (!c.hasMid && mid >= shardSeenStart && mid < shardSeenStart + n)
+	const int64_t midLocal = (!c.hasMid && mid >= shardSeenStart && mid < shardSeenStart + noteCount)
 		? (int64_t)(mid - shardSeenStart) : -1;
 	uint32_t midIdx = 0;
-	if (tree[1] < 0) { c.ok = false; return false; }
-	double firstPos = curPos[(size_t)tree[1]], lastPos = 0.0;
-	int ri = c.ri;
-	int64_t predKind = c.predKind;
-	int64_t rKind[4];
-	for (int r = 0; r < 4; ++r) rKind[r] = c.ringKind[r];
-	bool seeded = c.seeded;
-	uint64_t loopHash = c.loopHash, hits = c.hits, misses = c.misses;
-	for (uint64_t k = 0; k < n; ++k) {
-		const int best = tree[1];
-		if (best < 0) { c.ok = false; return false; }
-		LeafCur& lc = cur[(size_t)best];
-		const double pos = curPos[(size_t)best];
-		const double dur = curDur[(size_t)best];
-		const int64_t kind = lc.kind;
-		if (kind == predKind) ++hits;
-		else ++misses;
-		loopHash = (loopHash ^ fvc6::bitsOf(pos) ^ fvc6::bitsOf(dur) ^ (uint64_t)kind) * 1099511628211ull;
-		lastPos = pos;
-		if (!seeded) {
-			predKind = kind;
-			for (int r = 0; r < 4; ++r) rKind[r] = kind;
-			seeded = true;
+	double firstPos = 0.0, lastPos = 0.0;
+	uint64_t loopHash = c.loopHash;
+	for (uint64_t k = 0; k < noteCount; ++k) {
+		NoteSoaNote q;
+		if (!rd.next(q) || !std::isfinite(q.pos) || !std::isfinite(q.dur) || q.dur < 0.0
+				|| (!c.includeDuration && q.dur != 0.0)) {
+			c.ok = false;
+			return false;
 		}
-		rKind[ri] = kind;
-		ri = (ri + 1) & 3;
-		predKind = rKind[ri];
-		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = lc.idx;
-		size_t hi = ++bHead[(size_t)best];
-		if (hi < bCount[(size_t)best]) {
-			const BufItem& it = bufs[(size_t)best * B + hi];
-			curPos[(size_t)best] = it.pos;
-			curDur[(size_t)best] = it.dur;
-			curRel[(size_t)best] = it.rel;
-			tree[(size_t)(P + best)] = best;
-		} else if (lc.remain > 0) {
-			if (!refill((uint64_t)best)) { c.ok = false; return false; }
-			tree[(size_t)(P + best)] = bCount[(size_t)best] > 0 ? best : -1;
-		} else {
-			tree[(size_t)(P + best)] = -1;
-		}
-		for (int node = (P + best) >> 1; node >= 1; node >>= 1)
-			tree[(size_t)node] = better(tree[(size_t)(node * 2)], tree[(size_t)(node * 2 + 1)]);
+		const int64_t kind = packSoaKind((int64_t)q.idx, (int64_t)q.type, (int64_t)q.lane);
+		loopHash = (loopHash ^ fvc6::bitsOf(q.pos) ^ fvc6::bitsOf(q.dur) ^ (uint64_t)kind)
+			* 1099511628211ull;
+		if (k == 0) firstPos = q.pos;
+		lastPos = q.pos;
+		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = q.idx;
 	}
-	c.ri = ri;
-	c.predKind = predKind;
-	for (int r = 0; r < 4; ++r) c.ringKind[r] = rKind[r];
-	c.seeded = seeded;
-	c.loopHash = loopHash; c.hits = hits; c.misses = misses;
-	for (uint64_t j = 0; j < idxCount; ++j) {
-		if (cur[(size_t)j].remain != 0 || cur[(size_t)j].p != cur[(size_t)j].limit) { c.ok = false; return false; }
+	if (!rd.ok || rd.at != elemCount) {
+		c.ok = false;
+		return false;
 	}
+	c.loopHash = loopHash;
 	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(firstPos);
 	if (midLocal >= 0) {
 		c.midIdx = midIdx;
 		c.hasMid = true;
 	}
-	if (shardSeenStart + n == shardNotes) {
+	if (shardSeenStart + noteCount == shardNotes) {
 		c.lastPosBits = fvc6::bitsOf(lastPos);
 		if (!c.hasMid) { c.ok = false; return false; }
 		c.check ^= c.firstPosBits ^ c.lastPosBits ^ c.midIdx;
@@ -620,13 +429,16 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		c.shardSeen = 0;
 		++c.nextShard;
 	} else {
-		c.shardSeen = shardSeenStart + n;
+		c.shardSeen = shardSeenStart + noteCount;
 	}
-	c.totalNotes += n;
-	c.totalBlockBytes += h->blockBytes;
-	if (h->blockBytes > c.maxBlockBytes) c.maxBlockBytes = h->blockBytes;
+	const uint64_t blockBytes = elemCount * 8u;
+	c.totalNotes += noteCount;
+	c.totalElemCount += elemCount;
+	c.totalCommands += rd.commands;
+	c.totalBlockBytes += blockBytes;
+	if (blockBytes > c.maxBlockBytes) c.maxBlockBytes = blockBytes;
 	++c.chunks;
-	if (n > c.maxChunkNotes) c.maxChunkNotes = n;
+	if (noteCount > c.maxChunkNotes) c.maxChunkNotes = noteCount;
 	return c.ok;
 }
 
@@ -657,17 +469,15 @@ static int runSoaChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
 	if (ok && (!ctx.ok || outNotes != ctx.totalNotes || outNotes != pf.hdr.noteCount
 			|| outShards != pf.hdr.shardCount || ctx.nextShard != pf.hdr.shardCount)) ok = false;
 	const uint64_t notes = ctx.totalNotes;
-	const uint64_t predTotal = ctx.hits + ctx.misses;
 	std::printf("streamSoaChunk: ok=%s api=decodeFileStreamSoaChunked chunkNotes=%llu chunks=%llu "
 		"shards=%u notes=%llu maxChunkNotes=%llu wall=%.6f s cpu=%.6f s notes/s=%.0f "
-		"predHits=%llu predMisses=%llu predHitRate=%.4f loopHash=0x%016llX check=0x%016llX "
+		"loopHash=0x%016llX check=0x%016llX elemTotal=%llu commandsTotal=%llu "
 		"blockBytesTotal=%llu maxBlockBytes=%llu avgBlockBytesPerNote=%.3f\n",
 		ok ? "yes" : "no", (unsigned long long)chunkNotes, (unsigned long long)ctx.chunks,
 		outShards, (unsigned long long)notes, (unsigned long long)ctx.maxChunkNotes,
 		wallSec, cpuSec, wallSec > 0 ? (double)notes / wallSec : 0.0,
-		(unsigned long long)ctx.hits, (unsigned long long)ctx.misses,
-		predTotal ? (double)ctx.hits / (double)predTotal : 0.0,
 		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check,
+		(unsigned long long)ctx.totalElemCount, (unsigned long long)ctx.totalCommands,
 		(unsigned long long)ctx.totalBlockBytes, (unsigned long long)ctx.maxBlockBytes,
 		notes > 0 ? (double)ctx.totalBlockBytes / (double)notes : 0.0);
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "

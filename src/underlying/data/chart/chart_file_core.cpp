@@ -5981,282 +5981,100 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 }
 
 struct SoaBlock {
-	struct Leaf {
-		uint64_t sortKey = 0;
-		uint64_t kindWord = 0;
-		uint32_t idx = 0;
-		uint32_t type = 0;
-		uint32_t lane = 0;
-		uint64_t noteCount = 0;
-		uint64_t cmdElems = 0;
-		uint64_t startElem = 0;
-		uint64_t orderBase = 0;
-	};
-	std::vector<uint8_t> bytes;
-	std::vector<Leaf> leaves;
-	std::vector<std::vector<double>> leafTmp;
+	std::vector<double> data;
+	uint64_t startNote = 0;
+	uint64_t noteCount = 0;
 
-	static size_t aligned(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
-
-	static uint32_t bitWidthFor(uint64_t maxValue) {
-		uint32_t bits = 0;
-		while (maxValue != 0) {
-			++bits;
-			maxValue >>= 1;
+	template <class GetNote>
+	bool build(size_t n, uint64_t start, bool includeDuration, GetNote&& get) {
+		uint64_t total = 0;
+		const uint64_t maxElems = (uint64_t)(SIZE_MAX / sizeof(double));
+		auto addCount = [&](uint64_t add) -> bool {
+			if (add > maxElems - total) return false;
+			total += add;
+			return true;
+		};
+		uint32_t curLane = 0, curType = 0, curIdx = 0;
+		for (size_t i = 0; i < n; ++i) {
+			double pos = 0.0, dur = 0.0;
+			uint32_t idx = 0, ty = 0, la = 0;
+			if (!get(i, pos, dur, idx, ty, la)) return false;
+			if (!std::isfinite(pos) || !std::isfinite(dur) || la > 0xFFu || ty > 0xFFFFFFu) return false;
+			if (curLane != la) { if (!addCount(1)) return false; curLane = la; }
+			if (curType != ty) { if (!addCount(1)) return false; curType = ty; }
+			if (curIdx != idx) { if (!addCount(1)) return false; curIdx = idx; }
+			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
+			if (!addCount((noteSoaIsNeg(pos) || storedDur > 0.0) ? 2u : 1u)) return false;
 		}
-		return bits;
-	}
-
-	static void storeBits(uint8_t* base, uint64_t bitPos, uint64_t value, uint32_t bits) {
-		if (bits == 0 || !base) return;
-		const uint32_t shift = (uint32_t)(bitPos & 7u);
-		uint8_t* p = base + (bitPos >> 3);
-		if (bits <= 8u) {
-			const uint32_t v = (uint32_t)((value & ((1ull << bits) - 1ull)) << shift);
-			p[0] |= (uint8_t)v;
-			if (shift + bits > 8u) p[1] |= (uint8_t)(v >> 8);
-			return;
-		}
-		if (bits <= 16u) {
-			const uint32_t v = (uint32_t)((value & ((1ull << bits) - 1ull)) << shift);
-			p[0] |= (uint8_t)v;
-			p[1] |= (uint8_t)(v >> 8);
-			if (shift + bits > 16u) p[2] |= (uint8_t)(v >> 16);
-			return;
-		}
-		const uint64_t mask = bits >= 64u ? ~0ull : ((1ull << bits) - 1ull);
-		const uint64_t word = (value & mask) << shift;
-		const uint32_t nbytes = (shift + bits + 7u) >> 3;
-		for (uint32_t i = 0; i < nbytes; ++i) p[i] |= (uint8_t)(word >> (8u * i));
-	}
-
-	static uint64_t kindKey(uint32_t idx, uint32_t type, uint32_t lane) {
-		return ((uint64_t)lane << 56) | ((uint64_t)(type & 0xFFFFFFu) << 32) | (uint64_t)idx;
-	}
-
-	static uint64_t kindWord(uint32_t idx, uint32_t type, uint32_t lane) {
-		return ((uint64_t)idx << 32) | ((uint64_t)(type & 0xFFFFFFu) << 8) | (uint64_t)(lane & 0xFFu);
-	}
-
-	size_t findLeaf(uint64_t key) const {
-		size_t lo = 0, hi = leaves.size();
-		while (lo < hi) {
-			size_t mid = lo + ((hi - lo) >> 1);
-			if (leaves[mid].sortKey < key) lo = mid + 1;
-			else hi = mid;
-		}
-		return lo;
-	}
-
-	void putU64(size_t byteOff, uint64_t v) { std::memcpy(bytes.data() + byteOff, &v, 8); }
-	void putDouble(size_t elem, double v) { std::memcpy(bytes.data() + elem * 8u, &v, 8); }
-
-	bool buildFromNotes(const Note* notes, size_t n, uint64_t startNote, bool includeDuration) {
-		if (n != 0 && !notes) return false;
-		if (n > 0xFFFFFFFFull) return false;
-		leaves.clear();
-		leafTmp.clear();
-		uint64_t totalCmdElems = 0;
-		uint64_t passKey[64] = {};
-		uint32_t passLeaf[64];
-		for (uint32_t& v : passLeaf) v = 0xFFFFFFFFu;
-		bool hasTies = false;
-		double prevPos = 0.0;
 		try {
-			for (size_t i = 0; i < n; ++i) {
-				const Note& q = notes[i];
-				const uint32_t idx = q.idx;
-				const uint32_t ty = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
-				const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
-				const uint64_t key = kindKey(idx, ty, la);
-				const uint64_t mix = key ^ (key >> 33);
-				const uint32_t slot = (uint32_t)((mix * 0xFF51AFD7ED558CCDull) >> 58) & 63u;
-				size_t at;
-				if (passLeaf[slot] < leaves.size() && passKey[slot] == key) {
-					at = passLeaf[slot];
-				} else {
-					at = findLeaf(key);
-					if (at == leaves.size() || leaves[at].sortKey != key) {
-						Leaf L;
-						L.sortKey = key;
-						L.kindWord = kindWord(idx, ty, la);
-						L.idx = idx; L.type = ty; L.lane = la;
-						leaves.insert(leaves.begin() + (ptrdiff_t)at, L);
-						leafTmp.insert(leafTmp.begin() + (ptrdiff_t)at, std::vector<double>());
-						for (uint32_t& v : passLeaf) {
-							if (v != 0xFFFFFFFFu && v >= at) ++v;
-						}
-					}
-					passKey[slot] = key;
-					passLeaf[slot] = (uint32_t)at;
-				}
-				if (i > 0 && q.pos == prevPos) hasTies = true;
-				prevPos = q.pos;
-				Leaf& L = leaves[at];
-				const uint64_t pbits = bitsOf(q.pos);
-				const bool neg = (pbits >> 63) != 0;
-				const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
-				const double storedDur = (includeDuration && q.dur > 0.0) ? q.dur : 0.0;
-				const bool hasDur = storedDur > 0.0;
-				std::vector<double>& tmp = leafTmp[at];
-				if (neg || hasDur) {
-					tmp.push_back(-mag);
-					tmp.push_back(neg ? -storedDur : storedDur);
-					L.cmdElems += 2u;
-					totalCmdElems += 2u;
-				} else {
-					tmp.push_back(mag);
-					++L.cmdElems;
-					++totalCmdElems;
-				}
-				L.noteCount++;
-			}
+			data.resize((size_t)total);
 		} catch (...) {
+			data.clear();
+			startNote = 0;
+			noteCount = 0;
 			return false;
 		}
-		const uint64_t idxCount = leaves.size();
-		uint64_t typeCount = 0, laneCount = 0;
-		for (size_t j = 0; j < leaves.size(); ++j) {
-			if (j == 0 || leaves[j].lane != leaves[j - 1].lane) {
-				if (laneCount >= 255u) return false;
-				++laneCount;
+		curLane = 0;
+		curType = 0;
+		curIdx = 0;
+		size_t at = 0;
+		auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) {
+			if (cur == target) return;
+			data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
+			cur = target;
+		};
+		for (size_t i = 0; i < n; ++i) {
+			double pos = 0.0, dur = 0.0;
+			uint32_t idx = 0, ty = 0, la = 0;
+			if (!get(i, pos, dur, idx, ty, la)) {
+				data.clear();
+				startNote = 0;
+				noteCount = 0;
+				return false;
 			}
-			if (j == 0 || leaves[j].lane != leaves[j - 1].lane
-					|| leaves[j].type != leaves[j - 1].type) ++typeCount;
+			putInc(kNoteSoaTagLaneInc, la, curLane);
+			putInc(kNoteSoaTagTypeInc, ty, curType);
+			putInc(kNoteSoaTagIndexInc, idx, curIdx);
+			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
+			const uint64_t pbits = bitsOf(pos);
+			const bool neg = (pbits >> 63) != 0;
+			const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
+			if (neg || storedDur > 0.0) {
+				data[at++] = -mag;
+				data[at++] = neg ? -storedDur : storedDur;
+			} else {
+				data[at++] = mag;
+			}
 		}
-		if (idxCount > 0xFFFFFFFFull || typeCount > 0xFFFFFFull || laneCount > 0xFFull) return false;
-		const uint32_t orderBits = hasTies ? bitWidthFor(n > 1 ? (uint64_t)(n - 1) : 0u) : 0u;
-		if (orderBits > 32u) return false;
-		const uint64_t pairCount = idxCount + typeCount + laneCount;
-		if (pairCount > (SIZE_MAX - sizeof(NoteSoaHeader)) / 16u) return false;
-		const size_t dirEnd = sizeof(NoteSoaHeader) + (size_t)pairCount * 16u;
-		if (dirEnd > SIZE_MAX - 7u) return false;
-		const size_t orderStart = aligned(dirEnd, 8);
-		uint64_t orderBytes = 0;
-		if (orderBits != 0) {
-			if (n > (SIZE_MAX - 7u) / (size_t)orderBits) return false;
-			orderBytes = ((uint64_t)n * orderBits + 7u) / 8u;
-		}
-		if (orderBytes > SIZE_MAX - orderStart) return false;
-		const size_t orderEnd = orderStart + (size_t)orderBytes;
-		if (orderEnd > SIZE_MAX - 7u) return false;
-		const size_t dataStart = aligned(orderEnd, 8);
-		const uint64_t dataElems = idxCount + totalCmdElems;
-		if (dataElems > (SIZE_MAX - dataStart) / 8u) return false;
-		const size_t totalBytes = dataStart + (size_t)dataElems * 8u;
-		try {
-			if (bytes.size() != totalBytes) bytes.resize(totalBytes);
-			if (orderBits != 0) std::memset(bytes.data() + orderStart, 0, dataStart - orderStart);
-		} catch (...) {
+		if (at != (size_t)total) {
+			data.clear();
+			startNote = 0;
+			noteCount = 0;
 			return false;
 		}
-		NoteSoaHeader h{};
-		std::memcpy(h.magic, kNoteSoaMagic, sizeof(h.magic));
-		h.packedCounts = noteSoaPackCounts(idxCount, typeCount, laneCount);
-		h.startNote = startNote;
-		h.noteCount = (uint64_t)n;
-		h.dirStart = sizeof(NoteSoaHeader);
-		h.orderStart = (uint64_t)orderStart;
-		h.orderBits = orderBits;
-		h.reserved = 0;
-		h.dataStart = (uint64_t)dataStart;
-		h.blockBytes = (uint64_t)totalBytes;
-		std::memcpy(bytes.data(), &h, sizeof(h));
-		uint64_t elemCursor = dataStart / 8u;
-		uint64_t orderCursor = 0;
-		for (size_t j = 0; j < leaves.size(); ++j) {
-			leaves[j].startElem = elemCursor;
-			leaves[j].orderBase = orderCursor;
-			elemCursor += 1u + leaves[j].cmdElems;
-			orderCursor += leaves[j].noteCount;
-		}
-		for (size_t j = 0; j < leaves.size(); ++j) {
-			const size_t off = sizeof(NoteSoaHeader) + j * 16u;
-			putU64(off, leaves[j].startElem);
-			putU64(off + 8u, leaves[j].noteCount);
-		}
-		size_t l = 0;
-		uint64_t tGroup = 0;
-		while (l < leaves.size()) {
-			size_t e = l + 1;
-			uint64_t len = leaves[l].noteCount;
-			while (e < leaves.size() && leaves[e].lane == leaves[l].lane && leaves[e].type == leaves[l].type) {
-				len += leaves[e].noteCount;
-				++e;
-			}
-			const size_t off = sizeof(NoteSoaHeader) + (size_t)(idxCount + tGroup) * 16u;
-			putU64(off, leaves[l].startElem);
-			putU64(off + 8u, len);
-			++tGroup;
-			l = e;
-		}
-		l = 0;
-		uint64_t lGroup = 0;
-		while (l < leaves.size()) {
-			size_t e = l + 1;
-			uint64_t len = leaves[l].noteCount;
-			while (e < leaves.size() && leaves[e].lane == leaves[l].lane) {
-				len += leaves[e].noteCount;
-				++e;
-			}
-			const size_t off = sizeof(NoteSoaHeader) + (size_t)(idxCount + typeCount + lGroup) * 16u;
-			putU64(off, leaves[l].startElem);
-			putU64(off + 8u, len);
-			++lGroup;
-			l = e;
-		}
-		double* out = reinterpret_cast<double*>(bytes.data());
-		for (size_t j = 0; j < leaves.size(); ++j) {
-			if (leafTmp[j].size() != leaves[j].cmdElems) return false;
-			putU64((size_t)leaves[j].startElem * 8u, leaves[j].kindWord);
-			if (leaves[j].cmdElems != 0) {
-				std::memcpy(out + leaves[j].startElem + 1u, leafTmp[j].data(),
-						(size_t)leaves[j].cmdElems * sizeof(double));
-			}
-		}
-		if (orderBits != 0) {
-			uint8_t* orderPtr = bytes.data() + orderStart;
-			uint64_t passKey[64] = {};
-			uint32_t passLeaf[64];
-			for (uint32_t& v : passLeaf) v = 0xFFFFFFFFu;
-			std::vector<uint64_t> leafOrderAt(leaves.size(), 0);
-			for (size_t i = 0; i < n; ++i) {
-				const Note& q = notes[i];
-				const uint64_t key = kindKey(q.idx, (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu,
-						(uint32_t)(q.kindLo & 0xFFu));
-				const uint64_t mix = key ^ (key >> 33);
-				const uint32_t slot = (uint32_t)((mix * 0xFF51AFD7ED558CCDull) >> 58) & 63u;
-				size_t at;
-				if (passLeaf[slot] < leaves.size() && passKey[slot] == key && leaves[passLeaf[slot]].sortKey == key) {
-					at = passLeaf[slot];
-				} else {
-					at = findLeaf(key);
-					if (at >= leaves.size() || leaves[at].sortKey != key) return false;
-					passKey[slot] = key;
-					passLeaf[slot] = (uint32_t)at;
-				}
-				const Leaf& L = leaves[at];
-				const uint64_t orderIndex = L.orderBase + leafOrderAt[at]++;
-				storeBits(orderPtr, orderIndex * orderBits, i, orderBits);
-			}
-			for (size_t j = 0; j < leaves.size(); ++j) {
-				if (leafOrderAt[j] != leaves[j].noteCount) return false;
-			}
-		}
+		startNote = start;
+		noteCount = (uint64_t)n;
 		return true;
 	}
 
-	NoteSoaHeader* header() { return bytes.empty() ? nullptr : reinterpret_cast<NoteSoaHeader*>(bytes.data()); }
-	const NoteSoaHeader* header() const { return bytes.empty() ? nullptr : reinterpret_cast<const NoteSoaHeader*>(bytes.data()); }
-	double* flatDoubles() { return bytes.empty() ? nullptr : reinterpret_cast<double*>(bytes.data()); }
-	const double* flatDoubles() const { return bytes.empty() ? nullptr : reinterpret_cast<const double*>(bytes.data()); }
-	uint64_t* elems() { return bytes.empty() ? nullptr : reinterpret_cast<uint64_t*>(bytes.data()); }
-	const uint64_t* elems() const { return bytes.empty() ? nullptr : reinterpret_cast<const uint64_t*>(bytes.data()); }
-	uint64_t* dir() { return bytes.empty() ? nullptr : reinterpret_cast<uint64_t*>(bytes.data() + sizeof(NoteSoaHeader)); }
-	const uint64_t* dir() const { return bytes.empty() ? nullptr : reinterpret_cast<const uint64_t*>(bytes.data() + sizeof(NoteSoaHeader)); }
-	uint8_t* orderBytes() { const NoteSoaHeader* h = header(); return (!h || h->orderBits == 0) ? nullptr : bytes.data() + (size_t)h->orderStart; }
-	const uint8_t* orderBytes() const { const NoteSoaHeader* h = header(); return (!h || h->orderBits == 0) ? nullptr : bytes.data() + (size_t)h->orderStart; }
-	uint64_t blockBytes() const { const NoteSoaHeader* h = header(); return h ? h->blockBytes : 0u; }
+	bool buildFromNotes(const Note* notes, size_t n, uint64_t start, bool includeDuration) {
+		if (n != 0 && !notes) return false;
+		auto get = [notes](size_t i, double& pos, double& dur, uint32_t& idx, uint32_t& ty, uint32_t& la) -> bool {
+			const Note& q = notes[i];
+			pos = q.pos;
+			dur = q.dur;
+			idx = q.idx;
+			ty = (uint32_t)(q.kindLo >> 8) & 0xFFFFFFu;
+			la = (uint32_t)(q.kindLo & 0xFFu);
+			return true;
+		};
+		return build(n, start, includeDuration, get);
+	}
+
+	double* flatDoubles() { return data.empty() ? nullptr : data.data(); }
+	const double* flatDoubles() const { return data.empty() ? nullptr : data.data(); }
+	uint64_t elemCount() const { return (uint64_t)data.size(); }
+	uint64_t blockBytes() const { return (uint64_t)data.size() * sizeof(double); }
 };
 
 using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);
@@ -6386,7 +6204,8 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 
 using FileChunkVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex,
 		uint64_t shardNoteOffset, uint64_t fileNoteOffset, void* user);
-using FileSoaChunkVisitor = bool (*)(const NoteSoaHeader* header, const uint8_t* block, void* user);
+using FileSoaChunkVisitor = bool (*)(const double* elems, uint64_t elemCount,
+		uint64_t startNote, uint64_t noteCount, void* user);
 
 template <class EmitChunk>
 static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8_t* data, size_t size,
@@ -6518,7 +6337,7 @@ static inline bool decodeFileStreamSoaChunked(const ParsedFile& pf, const uint8_
 		(void)shardIndex;
 		(void)shardNoteOffset;
 		if (!soa.buildFromNotes(notes, count, fileNoteOffset, includeDuration)) return false;
-		return visit(soa.header(), soa.bytes.data(), user);
+		return visit(soa.flatDoubles(), soa.elemCount(), fileNoteOffset, (uint64_t)count, user);
 	};
 	try {
 		return decodeFileStreamChunkedImpl(pf, data, size, chunkNotes, outNoteCount, outShardCount, emit);
@@ -12061,7 +11880,6 @@ private:
 	std::string filename;
 	ShardedNoteStore store;
 	fvc6::SoaBlock soaBlock;
-	std::vector<fvc6::Note> soaNotes;
 	bool loadedFromDisk = false;
 	bool dirty = false;
 	bool editorMode = false;
@@ -12839,31 +12657,22 @@ public:
 		const int64_t len = store.size();
 		if (start < 0 || count <= 0 || start >= len) return 0;
 		if (count > len - start) count = len - start;
-		try {
-			soaNotes.resize((size_t)count);
-		} catch (...) {
-			return -1;
-		}
-		for (int64_t i = 0; i < count; ++i) {
-			double p = 0.0, d = 0.0;
+		auto get = [this, start](size_t i, double& p, double& d,
+				uint32_t& idx, uint32_t& ty, uint32_t& la) -> bool {
 			uint64_t kind = 0;
-			if (!store.getNoteFields(start + i, p, d, kind)) return -1;
-			fvc6::Note& q = soaNotes[(size_t)i];
-			q.pos = p;
-			q.dur = d;
-			q.idx = (uint32_t)(kind >> 32);
-			q.kindLo = (uint32_t)(kind & 0xFFFFFFFFu);
-		}
-		if (!soaBlock.buildFromNotes(soaNotes.data(), (size_t)count, (uint64_t)start, includeDuration)) return -1;
+			if (!store.getNoteFields(start + (int64_t)i, p, d, kind)) return false;
+			idx = (uint32_t)(kind >> 32);
+			ty = (uint32_t)((kind >> 8) & 0xFFFFFFu);
+			la = (uint32_t)(kind & 0xFFu);
+			return true;
+		};
+		if (!soaBlock.build((size_t)count, (uint64_t)start, includeDuration, get)) return -1;
 		return count;
 	}
 
 	double* soaFlat() { return soaBlock.flatDoubles(); }
-	uint64_t* soaElems() { return soaBlock.elems(); }
-	uint64_t* soaDir() { return soaBlock.dir(); }
-	uint8_t* soaOrderBytes() { return soaBlock.orderBytes(); }
+	uint64_t soaElemCount() const { return soaBlock.elemCount(); }
 	uint64_t soaBlockBytes() const { return soaBlock.blockBytes(); }
-	const fvc6::SoaBlock& soaConst() const { return soaBlock; }
 
 
 
@@ -13778,14 +13587,8 @@ int64_t core_soaPrepare(int64_t start, int64_t count, bool includeDuration) {
 	return gReader->soaLoad(start, count, includeDuration);
 }
 double* core_soaFlat() { return gReader ? gReader->soaFlat() : nullptr; }
-uint64_t* core_soaElems() { return gReader ? gReader->soaElems() : nullptr; }
-uint64_t* core_soaDir() { return gReader ? gReader->soaDir() : nullptr; }
-uint8_t* core_soaOrderBytes() { return gReader ? gReader->soaOrderBytes() : nullptr; }
+uint64_t core_soaElemCount() { return gReader ? gReader->soaElemCount() : 0u; }
 uint64_t core_soaBlockBytes() { return gReader ? gReader->soaBlockBytes() : 0u; }
-uint32_t core_soaIndexCount() { const fvc6::SoaBlock* b = gReader ? &gReader->soaConst() : nullptr; return b && b->header() ? (uint32_t)(b->header()->packedCounts >> 32) : 0u; }
-uint32_t core_soaTypeCount() { const fvc6::SoaBlock* b = gReader ? &gReader->soaConst() : nullptr; return b && b->header() ? (uint32_t)((b->header()->packedCounts >> 8) & 0xFFFFFFu) : 0u; }
-uint32_t core_soaLaneCount() { const fvc6::SoaBlock* b = gReader ? &gReader->soaConst() : nullptr; return b && b->header() ? (uint32_t)(b->header()->packedCounts & 0xFFu) : 0u; }
-uint32_t core_soaOrderBits() { const fvc6::SoaBlock* b = gReader ? &gReader->soaConst() : nullptr; return b && b->header() ? b->header()->orderBits : 0u; }
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {

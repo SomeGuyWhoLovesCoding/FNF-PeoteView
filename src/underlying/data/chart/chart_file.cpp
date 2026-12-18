@@ -244,30 +244,10 @@ double* chartSoaFlat(void) {
     return core_soaFlat();
 }
 
-uint64_t* chartSoaElems(void) {
-    return core_soaElems();
+uint64_t chartSoaElemCount(void) {
+    return core_soaElemCount();
 }
 
-uint64_t* chartSoaDir(void) {
-    return core_soaDir();
-}
-
-uint8_t* chartSoaOrderBytes(void) {
-    return core_soaOrderBytes();
-}
-
-uint32_t chartSoaIndexCount(void) {
-    return core_soaIndexCount();
-}
-
-uint32_t chartSoaTypeCount(void) {
-    return core_soaTypeCount();
-}
-
-uint32_t chartSoaLaneCount(void) {
-    return core_soaLaneCount();
-}
-
-uint32_t chartSoaOrderBits(void) {
-    return core_soaOrderBits();
+uint64_t chartSoaBlockBytes(void) {
+    return core_soaBlockBytes();
 }

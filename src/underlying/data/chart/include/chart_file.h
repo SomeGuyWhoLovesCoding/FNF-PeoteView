@@ -206,26 +206,20 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
 
-// === Structure SoA note window ===
-// Builds one flat block from the live chart store for [start, start+count):
-// a 128-byte header starting with the 512-bit magic, one packed counts word,
-// then start-element/length pairs for every index, type, and lane structure.
-// Leaf structures are packed kind words followed by float64 position/duration
-// commands, grouped in ascending (lane, type, index) order. When a block has
-// equal-position notes, a bit-packed original-relative-order array keeps
-// exact note order; otherwise it is empty. The duration sign carries the
-// original position sign (negative-zero duration for a negative tap). Returns
-// the number of notes loaded (<= count, clamped at chart end), 0 when the
-// range is empty/out of range, or -1 on failure. The block stays valid until
-// the next chartSoaPrepare call. includeDuration=false emits no durations;
-// includeDuration=true emits one only when duration > 0.
+// === Flat command-stream note window ===
+// Builds one double array from the live chart store for [start, start+count).
+// There is no header or directory. The block starts with lane=0, type=0,
+// index=0. Inline LANEINC/TYPEINC/INDEXINC command slots add signed deltas
+// to the current lane/type/index. Every other slot is a position; a negative
+// position sign means the next slot is a duration whose sign carries the
+// original position sign (a negative tap stores a -0.0 carrier). Taps take one
+// 8-byte slot and sustains take two. Returns the number of notes loaded (<= count,
+// clamped at chart end), 0 when the range is empty/out of range, or -1 on failure.
+// The array stays valid until the next chartSoaPrepare call.
+// includeDuration=false emits no durations except sign carriers for negative
+// positions; includeDuration=true emits durations only when duration > 0.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);
-uint64_t* chartSoaElems(void);
-uint64_t* chartSoaDir(void);
-uint8_t* chartSoaOrderBytes(void);
-uint32_t chartSoaIndexCount(void);
-uint32_t chartSoaTypeCount(void);
-uint32_t chartSoaLaneCount(void);
-uint32_t chartSoaOrderBits(void);
+uint64_t chartSoaElemCount(void);
+uint64_t chartSoaBlockBytes(void);
 #endif /* CHART_FILE_H */
