@@ -925,83 +925,24 @@ static int runSeek(const uint8_t* data, size_t size, int count) {
 	return allOk ? 0 : 1;
 }
 
-static bool validateSoaRange(const double* flat, int64_t seqBase, int64_t seqCount, bool includeDuration) {
-	if (!flat) return false;
-	const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
-	if (std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) != 0 || h->reserved != 0
-			|| h->startNote != (uint64_t)seqBase || h->noteCount != (uint64_t)seqCount
-			|| h->dirStart != sizeof(NoteSoaHeader)) return false;
-	const uint64_t idxCount = h->packedCounts >> 32;
-	const uint64_t typeCount = (h->packedCounts >> 8) & 0xFFFFFFu;
-	const uint64_t laneCount = h->packedCounts & 0xFFu;
-	const uint64_t pairBytes = (idxCount + typeCount + laneCount) * 16u;
-	const uint64_t orderBytes = h->orderBits ? ((uint64_t)seqCount * h->orderBits + 7u) / 8u : 0u;
-	if (idxCount == 0 || typeCount == 0 || laneCount == 0 || idxCount > (uint64_t)seqCount
-			|| (h->orderStart & 7u) != 0 || (h->dataStart & 7u) != 0
-			|| h->orderStart < h->dirStart + pairBytes
-			|| h->dataStart < h->orderStart + orderBytes) return false;
-	const uint64_t* dir = reinterpret_cast<const uint64_t*>(reinterpret_cast<const uint8_t*>(flat) + h->dirStart);
-	struct Row { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<Row> rows;
-	rows.reserve((size_t)seqCount);
-	const uint8_t* ob = reinterpret_cast<const uint8_t*>(flat) + h->orderStart;
-	uint64_t orderIndex = 0;
-	uint64_t elemCursor = h->dataStart / 8u;
-	for (uint64_t j = 0; j < idxCount; ++j) {
-		const uint64_t se = dir[j * 2];
-		const uint64_t len = dir[j * 2 + 1];
-		if (se != elemCursor || len == 0) return false;
-		const uint64_t kw = noteSoaElemU64(flat, se);
-		const uint32_t idx = (uint32_t)(kw >> 32);
-		const uint32_t type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
-		const uint32_t lane = (uint32_t)(kw & 0xFFu);
-		uint64_t elem = se + 1u;
-		for (uint64_t k = 0; k < len; ++k) {
-			const double raw = noteSoaElemDouble(flat, elem++);
-			const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
-			double pos = hasDur ? -raw : raw;
-			double dur = 0.0;
-			if (hasDur) {
-				const double rawDur = noteSoaElemDouble(flat, elem++);
-				if ((fvc6::bitsOf(rawDur) >> 63) != 0) { pos = -pos; dur = -rawDur; }
-				else dur = rawDur;
-			}
-			if (!includeDuration && dur != 0.0) return false;
-			rows.push_back({ pos, dur, idx, type, lane });
-		}
-		orderIndex += len;
-		elemCursor = elem;
-	}
-	if (orderIndex != (uint64_t)seqCount || elemCursor * 8u != h->blockBytes) return false;
-	if (h->orderBits) {
-		std::vector<Row> ordered((size_t)seqCount);
-		std::vector<uint8_t> seen((size_t)seqCount, 0);
-		uint64_t oi = 0;
-		for (uint64_t j = 0; j < idxCount; ++j) {
-			const uint64_t len = dir[j * 2 + 1];
-			for (uint64_t k = 0; k < len; ++k) {
-				const uint64_t rel = noteSoaReadBits(ob, oi++, h->orderBits);
-				if (rel >= (uint64_t)seqCount || seen[(size_t)rel]) return false;
-				seen[(size_t)rel] = 1;
-				ordered[(size_t)rel] = rows[(size_t)(oi - 1u)];
-			}
-		}
-		rows.swap(ordered);
-	} else {
-		std::sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.pos < b.pos; });
-	}
+static bool validateSoaRange(const double* flat, uint64_t elemCount,
+		int64_t seqBase, int64_t seqCount, bool includeDuration) {
+	if (!flat || elemCount == 0 || seqCount <= 0) return false;
+	NoteSoaReader rd;
+	rd.reset(flat, elemCount);
 	for (int64_t k = 0; k < seqCount; ++k) {
-		double rp = 0.0, rd = 0.0;
+		NoteSoaNote q;
+		if (!rd.next(q)) return false;
+		double rp = 0.0, rdur = 0.0;
 		uint64_t rk = 0;
-		if (!core_getNoteFields(seqBase + k, rp, rd, rk)) return false;
-		const Row& q = rows[(size_t)k];
+		if (!core_getNoteFields(seqBase + k, rp, rdur, rk)) return false;
 		if (fvc6::bitsOf(q.pos) != fvc6::bitsOf(rp)
-				|| fvc6::bitsOf(q.dur) != fvc6::bitsOf(includeDuration ? rd : 0.0)
+				|| fvc6::bitsOf(q.dur) != fvc6::bitsOf(includeDuration ? rdur : 0.0)
 				|| q.idx != (uint32_t)(rk >> 32)
 				|| q.type != (uint32_t)((rk >> 8) & 0xFFFFFFu)
 				|| q.lane != (uint32_t)(rk & 0xFFu)) return false;
 	}
-	return true;
+	return rd.ok && rd.at == elemCount;
 }
 
 static int runChartStore(const std::string& path, uint64_t expectedNotes) {
@@ -1059,10 +1000,10 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 	const int64_t soaCount = core_soaPrepare(seqBase, seqCount, true);
 	const double soaPrepareSec = secondsNow() - t0;
 	bool soaOk = soaCount == seqCount;
-	if (soaOk) soaOk = validateSoaRange(core_soaFlat(), seqBase, seqCount, true);
+	if (soaOk) soaOk = validateSoaRange(core_soaFlat(), core_soaElemCount(), seqBase, seqCount, true);
 	const int64_t soaNoDurCount = core_soaPrepare(seqBase, 1024, false);
 	bool soaNoDurOk = soaNoDurCount == 1024;
-	if (soaNoDurOk) soaNoDurOk = validateSoaRange(core_soaFlat(), seqBase, 1024, false);
+	if (soaNoDurOk) soaNoDurOk = validateSoaRange(core_soaFlat(), core_soaElemCount(), seqBase, 1024, false);
 	if (!soaOk || !soaNoDurOk) ok = false;
 
 	auto perCall = [](int iters, const std::function<void(int)>& fn) {
