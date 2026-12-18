@@ -47,10 +47,10 @@
 // notes, and 128-note blocks otherwise. RANGE commands are independent of
 // LANEINC/TYPEINC/INDEXINC: they only carry note positions and durations.
 // For a RANGE command, bits 0..7 of the low 32 bits hold noteCount-1 (8..256
-// notes, or a short tail block), bits 8..15 hold the number of following
-// 64-bit payload slots, and bits
-// 16..23 hold flags (bit 0: payload starts with a duration bitmap and raw
-// duration slots; bit 1: positions use exact 1e-13 tick deltas, otherwise
+// notes, or a short tail block), bits 8..15 and 24..31 hold the 16-bit count
+// of following 64-bit payload slots (high byte zero in older files), and
+// bits 16..23 hold flags (bit 0: payload starts with a duration bitmap and
+// raw duration slots; bit 1: positions use exact 1e-13 tick deltas, otherwise
 // they use 64-bit double-key deltas). The payload slots are opaque
 // little-endian bytes.
 //
@@ -187,7 +187,7 @@ static inline uint32_t noteSoaRangeCountBits(uint64_t bits) {
 }
 
 static inline uint32_t noteSoaRangeSlotsBits(uint64_t bits) {
-	return (uint32_t)((bits >> 8) & 0xFFu);
+	return (uint32_t)(((bits >> 8) & 0xFFu) | (((bits >> 24) & 0xFFu) << 8u));
 }
 
 static inline uint32_t noteSoaRangeFlagsBits(uint64_t bits) {
@@ -196,7 +196,7 @@ static inline uint32_t noteSoaRangeFlagsBits(uint64_t bits) {
 
 static inline uint64_t noteSoaRangeMeta(uint32_t count, uint32_t slots, uint32_t flags) {
 	return (uint64_t)((count - 1u) & 0xFFu) | ((uint64_t)(slots & 0xFFu) << 8)
-		| ((uint64_t)(flags & 0xFFu) << 16);
+		| ((uint64_t)(flags & 0xFFu) << 16) | ((uint64_t)((slots >> 8) & 0xFFu) << 24);
 }
 
 static inline uint32_t noteSoaRangeScaleBits(uint32_t paletteSize) {

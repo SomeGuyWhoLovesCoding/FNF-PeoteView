@@ -283,26 +283,32 @@ int64_t chartSoaViewKind(void) {
 }
 
 double* chartSoaViewPack(void) {
-    gSoaViewPacked.clear();
-    const size_t expect = gSoaViewReader.entries_.size();
-    gSoaViewPacked.reserve(expect * 3u);
-    NoteSoaNote n;
-    while (gSoaViewReader.next(n)) {
-        gSoaViewPacked.push_back(n.pos);
-        gSoaViewPacked.push_back(n.dur);
-        const uint64_t kind = ((uint64_t)n.idx << 32)
-            | ((uint64_t)(n.type & 0xFFFFFFu) << 8)
-            | (uint64_t)(n.lane & 0xFFu);
-        double kd = 0.0;
-        std::memcpy(&kd, &kind, 8);
-        gSoaViewPacked.push_back(kd);
-    }
-    if (gSoaViewReader.emitted_ != (uint64_t)expect || gSoaViewReader.at != gSoaViewReader.elemCount) {
+    try {
+        gSoaViewPacked.clear();
+        const size_t expect = gSoaViewReader.entries_.size();
+        if (expect > SIZE_MAX / 3u) return nullptr;
+        gSoaViewPacked.reserve(expect * 3u);
+        NoteSoaNote n;
+        while (gSoaViewReader.next(n)) {
+            gSoaViewPacked.push_back(n.pos);
+            gSoaViewPacked.push_back(n.dur);
+            const uint64_t kind = ((uint64_t)n.idx << 32)
+                | ((uint64_t)(n.type & 0xFFFFFFu) << 8)
+                | (uint64_t)(n.lane & 0xFFu);
+            double kd = 0.0;
+            std::memcpy(&kd, &kind, 8);
+            gSoaViewPacked.push_back(kd);
+        }
+        if (gSoaViewReader.emitted_ != (uint64_t)expect || gSoaViewReader.at != gSoaViewReader.elemCount) {
+            gSoaViewPacked.clear();
+            return nullptr;
+        }
+        if (gSoaViewPacked.empty()) return nullptr;
+        return gSoaViewPacked.data();
+    } catch (...) {
         gSoaViewPacked.clear();
         return nullptr;
     }
-    if (gSoaViewPacked.empty()) return nullptr;
-    return gSoaViewPacked.data();
 }
 
 int64_t chartSoaViewPackedCount(void) {

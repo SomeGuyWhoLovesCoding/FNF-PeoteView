@@ -6084,7 +6084,7 @@ struct SoaRangeRansEncoder {
 };
 
 struct SoaRangeStackOut {
-	double v[256];
+	double v[1024];
 	uint32_t n = 0;
 	void push_back(double x) { v[n++] = x; }
 	size_t size() const { return n; }
@@ -6247,7 +6247,7 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 		}
 	}
 	const size_t slots = (bytes.size() + 7u) / 8u;
-	if (slots == 0u || slots > 255u) return false;
+	if (slots == 0u || slots > 65535u) return false;
 	bytes.resize(slots * 8u, 0u);
 	out.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange,
 		(int32_t)noteSoaRangeMeta(L, (uint32_t)slots, (uint32_t)flags))));
@@ -6273,25 +6273,16 @@ static bool soaEncodeRangeValues(const std::vector<double>& pos, const std::vect
 	if (chunkNotes == 0u || chunkNotes > kNoteSoaRangeMaxNotes)
 		chunkNotes = kNoteSoaRangeMaxNotes;
 	for (size_t at = 0; at < count;) {
-		size_t take = std::min<size_t>((size_t)chunkNotes, count - at);
-		while (true) {
-			double pc[kNoteSoaRangeMaxNotes];
-			double dc[kNoteSoaRangeMaxNotes];
-			for (size_t j = 0; j < take; ++j) {
-				const uint32_t ni = getIndex(at + j);
-				pc[j] = pos[ni];
-				dc[j] = dur[ni];
-			}
-			if (soaEncodeRangeChunk(pc, dc, (uint32_t)take, out)) {
-				at += take;
-				break;
-			}
-			if (take > kNoteSoaRangeSmallChunkNotes) {
-				take = kNoteSoaRangeSmallChunkNotes;
-				continue;
-			}
-			return false;
+		const size_t take = std::min<size_t>((size_t)chunkNotes, count - at);
+		double pc[kNoteSoaRangeMaxNotes];
+		double dc[kNoteSoaRangeMaxNotes];
+		for (size_t j = 0; j < take; ++j) {
+			const uint32_t ni = getIndex(at + j);
+			pc[j] = pos[ni];
+			dc[j] = dur[ni];
 		}
+		if (!soaEncodeRangeChunk(pc, dc, (uint32_t)take, out)) return false;
+		at += take;
 	}
 	return true;
 }

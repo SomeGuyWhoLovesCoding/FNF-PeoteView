@@ -71,6 +71,10 @@ class NoteSOAComponent {
 		return FPHelper.i64ToDouble(b.low, b.high);
 	}
 
+	static inline function rangeChunkForSlice(sliceNotes:Int):Int {
+		return sliceNotes >= 1024 ? 256 : 128;
+	}
+
 	static inline function appendInc(out:Array<Float>, tag:Int64, target:Int, current:Int):Int {
 		if (target == current)
 			return current;
@@ -288,12 +292,12 @@ class NoteSOAComponent {
 			}
 		}
 		var slots = (bytes.length + 7) >> 3;
-		if (slots == 0 || slots > 255)
+		if (slots == 0 || slots > 65535)
 			return false;
 		var padded = slots * 8;
 		while (bytes.length < padded)
 			bytes.push(0);
-		var meta = (L - 1) | (slots << 8) | (flags << 16);
+		var meta = (L - 1) | ((slots & 0xFF) << 8) | (flags << 16) | ((slots >>> 8) << 24);
 		out.push(fromBits(TAG_RANGE | Int64.make(0, meta)));
 		for (s in 0...slots) {
 			var o = s * 8;
@@ -307,27 +311,26 @@ class NoteSOAComponent {
 	}
 
 	static function encodeRangeSlabRange(list:Array<MetaNote>, start:Int, end:Int,
-			includeDuration:Bool, chunkLimit:Int = 128):Array<Float> {
+			includeDuration:Bool, chunkLimit:Int = -1):Array<Float> {
+		if (chunkLimit <= 0)
+			chunkLimit = rangeChunkForSlice(list.length);
 		var out:Array<Float> = [];
 		var at = start;
 		while (at < end) {
 			var take = end - at;
 			if (take > chunkLimit)
 				take = chunkLimit;
-			if (!encodeRangeChunk(list, at, take, includeDuration, out)) {
-				if (take <= 128)
-					return null;
-				take = 128;
-				if (!encodeRangeChunk(list, at, take, includeDuration, out))
-					return null;
-			}
+			if (!encodeRangeChunk(list, at, take, includeDuration, out))
+				return null;
 			at += take;
 		}
 		return out;
 	}
 
 	static function encodeRangeSlab(list:Array<MetaNote>, includeDuration:Bool,
-			chunkLimit:Int = 128):Array<Float> {
+			chunkLimit:Int = -1):Array<Float> {
+		if (chunkLimit <= 0)
+			chunkLimit = rangeChunkForSlice(list.length);
 		return encodeRangeSlabRange(list, 0, list.length, includeDuration, chunkLimit);
 	}
 
@@ -359,7 +362,7 @@ class NoteSOAComponent {
 
 	static function encodeInline(notes:Array<MetaNote>, includeDuration:Bool, marker:Bool):Array<Float> {
 		var out:Array<Float> = [];
-		var chunkLimit = notes.length >= 1024 ? 256 : 128;
+		var chunkLimit = rangeChunkForSlice(notes.length);
 		if (marker)
 			out.push(fromBits(TAG_ORDER));
 		var cl = 0, ct = 0, ci = 0;
@@ -565,7 +568,7 @@ class NoteSOAComponent {
 		var n = notes.length;
 		if (n == 0)
 			return [];
-		var chunkLimit = n >= 1024 ? 256 : 128;
+		var chunkLimit = rangeChunkForSlice(n);
 		var slabs:Array<Array<MetaNote>> = [];
 		var slabLane:Array<Int> = [];
 		var slabType:Array<Int> = [];

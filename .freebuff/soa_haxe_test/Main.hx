@@ -21,7 +21,8 @@ class Main {
 			var b = bits(out[i]);
 			if ((b & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE) {
 				++n;
-				i += 1 + ((b.low >>> 8) & 0xFF);
+				var slots = ((b.low >>> 8) & 0xFF) | (((b.low >>> 24) & 0xFF) << 8);
+				i += 1 + slots;
 			} else {
 				++i;
 			}
@@ -190,8 +191,29 @@ class Main {
 		var allDurOut = NoteSOAComponent.encodeNotes(allDur, true);
 		var allDurH = bits(allDurOut[0]);
 		check((allDurH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "all duration range tag");
-		check((allDurH.low & 0xFF) == 127, "full 256 payload splits to 128");
-		check(countRangeBlocks(allDurOut) == 8, "all duration blocks " + countRangeBlocks(allDurOut));
+		check((allDurH.low & 0xFF) == 255, "sustain-heavy 256 block");
+		check(((allDurH.low >>> 24) & 0xFF) != 0, "sustain-heavy high slot byte");
+		check(countRangeBlocks(allDurOut) == 4, "all duration blocks " + countRangeBlocks(allDurOut));
+
+		var bigPal = [];
+		var tick = 0;
+		for (c in 0...4) {
+			for (j in 0...256) {
+				if (c == 0) {
+					if (j > 0)
+						tick += j;
+				} else {
+					tick += 1;
+				}
+				var p = ((tick / 1e10) / 1000.0);
+				bigPal.push(new MetaNote(p, 0.0, 0, 0, 0));
+			}
+		}
+		var bigPalOut = NoteSOAComponent.encodeNotes(bigPal, true);
+		var bigPalH = bits(bigPalOut[0]);
+		check((bigPalH & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "big palette range tag len=" + bigPalOut.length);
+		check((bigPalH.low & 0xFF) == 255, "big palette 256 block");
+		check(countRangeBlocks(bigPalOut) == 4, "big palette blocks " + countRangeBlocks(bigPalOut));
 
 		Sys.println("SOA_HAXE_ENCODER_OK");
 	}
