@@ -235,7 +235,7 @@ int64_t upperBoundPos(double position) {
     return core_upperBoundPos(position);
 }
 
-// === Flat structure-of-arrays note window ===
+// === Flat command-stream note window ===
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration) {
     return core_soaPrepare(start, count, includeDuration);
 }
@@ -244,22 +244,38 @@ double* chartSoaFlat(void) {
     return core_soaFlat();
 }
 
-double* chartSoaPos(void) {
-    return core_soaPos();
+double* chartSoaCmd(void) {
+    return core_soaCmd();
 }
 
-double* chartSoaDur(void) {
-    return core_soaDur();
+uint8_t* chartSoaIdxBytes(void) {
+    return core_soaIdxBytes();
 }
 
-uint32_t* chartSoaIdx(void) {
-    return core_soaIdx();
+uint8_t* chartSoaTypeBytes(void) {
+    return core_soaTypeBytes();
 }
 
-uint32_t* chartSoaType(void) {
-    return core_soaType();
+uint8_t* chartSoaLaneBytes(void) {
+    return core_soaLaneBytes();
 }
 
-uint8_t* chartSoaLane(void) {
-    return core_soaLane();
+uint8_t* chartSoaNegBits(void) {
+    return core_soaNegBits();
+}
+
+uint32_t chartSoaIdxWidth(void) {
+    return core_soaIdxWidth();
+}
+
+uint32_t chartSoaTypeWidth(void) {
+    return core_soaTypeWidth();
+}
+
+uint32_t chartSoaLaneWidth(void) {
+    return core_soaLaneWidth();
+}
+
+bool chartSoaHasNeg(void) {
+    return core_soaHasNeg();
 }

@@ -206,17 +206,25 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
 
-// === Flat structure-of-arrays note window ===
+// === Flat command-stream note window ===
 // Builds one flat block from the live chart store for [start, start+count):
-// header (NoteSoaHeader) followed by contiguous pos/dur/idx/type/lane arrays.
+// 512-bit magic header (NoteSoaHeader), then a command stream of positions
+// (a sign bit 1 means a duration float64 follows), then compact little-endian
+// index/type/lane arrays sized from each field's highest value, then an
+// optional 1-bit-per-note plane that restores negative position signs.
 // Returns the number of notes loaded (<= count, clamped at chart end), 0 when
 // the range is empty/out of range, or -1 on failure. The block stays valid
-// until the next chartSoaPrepare call.
+// until the next chartSoaPrepare call. includeDuration=false emits no
+// durations at all; includeDuration=true emits one only when duration > 0.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);
-double* chartSoaPos(void);
-double* chartSoaDur(void);
-uint32_t* chartSoaIdx(void);
-uint32_t* chartSoaType(void);
-uint8_t* chartSoaLane(void);
+double* chartSoaCmd(void);
+uint8_t* chartSoaIdxBytes(void);
+uint8_t* chartSoaTypeBytes(void);
+uint8_t* chartSoaLaneBytes(void);
+uint8_t* chartSoaNegBits(void);
+uint32_t chartSoaIdxWidth(void);
+uint32_t chartSoaTypeWidth(void);
+uint32_t chartSoaLaneWidth(void);
+bool chartSoaHasNeg(void);
 #endif /* CHART_FILE_H */

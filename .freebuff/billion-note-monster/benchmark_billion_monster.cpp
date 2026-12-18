@@ -362,6 +362,8 @@ struct SoaStreamCtx {
 	uint64_t totalNotes = 0;
 	uint64_t chunks = 0;
 	uint64_t maxChunkNotes = 0;
+	uint64_t totalBlockBytes = 0;
+	uint64_t maxBlockBytes = 0;
 	uint64_t check = 0;
 	uint64_t hits = 0;
 	uint64_t misses = 0;
@@ -383,6 +385,20 @@ static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
 	return (idx << 32) | ((type & 0xFFFFFF) << 8) | (lane & 0xFF);
 }
 
+static uint32_t readSoaWidth(const uint8_t* p, uint32_t width) {
+	uint32_t v = 0;
+	for (uint32_t i = 0; i < width; ++i) v |= (uint32_t)p[i] << (8u * i);
+	return v;
+}
+
+static uint32_t soaWidthFor(uint32_t maxValue) {
+	if (maxValue == 0) return 0;
+	if (maxValue <= 0xFFu) return 1;
+	if (maxValue <= 0xFFFFu) return 2;
+	if (maxValue <= 0xFFFFFFu) return 3;
+	return 4;
+}
+
 static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
 	SoaStreamCtx& c = *(SoaStreamCtx*)user;
 	if (!c.pf || !h || !block || h->noteCount == 0 || c.nextShard >= c.pf->dirOwned.size()) {
@@ -391,79 +407,112 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	}
 	const uint64_t n = h->noteCount;
 	const uint64_t shardNotes = c.pf->dirOwned[c.nextShard].noteCount;
-	const bool signDuration = (fvc6::bitsOf(h->firstValue) >> 63) != 0;
-	const size_t aligned8 = (sizeof(NoteSoaHeader) + 7u) & ~size_t(7u);
-	size_t expectedIdxStart = aligned8 + (size_t)n * 8u;
-	size_t expectedDurStart = 0;
-	if (c.includeDuration) {
-		expectedDurStart = expectedIdxStart;
-		expectedIdxStart += (size_t)n * 8u;
-	}
-	const size_t expectedTypeStart = (expectedIdxStart + (size_t)n * 4u + 3u) & ~size_t(3u);
-	const size_t expectedLaneStart = expectedTypeStart + (size_t)n * 4u;
-	const size_t expectedBytes = expectedLaneStart + (size_t)n;
-	if (signDuration != c.includeDuration || h->flags != (c.includeDuration ? kNoteSoaFlagDuration : 0u)
-			|| h->startNote != c.totalNotes || h->posStart != aligned8
-			|| h->durStart != expectedDurStart || h->idxStart != expectedIdxStart
-			|| h->typeStart != expectedTypeStart || h->laneStart != expectedLaneStart
-			|| h->blockBytes != expectedBytes || c.shardSeen + n > shardNotes) {
+	if (std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) != 0
+			|| h->reserved != 0 || h->startNote != c.totalNotes
+			|| h->cmdStart != sizeof(NoteSoaHeader) || (h->cmdLength & 7u) != 0
+			|| h->idxWidth > 4u || h->typeWidth > 3u || h->laneWidth > 1u
+			|| h->idxLength != n * h->idxWidth
+			|| h->typeLength != n * h->typeWidth
+			|| h->laneLength != n * h->laneWidth
+			|| h->idxStart != h->cmdStart + h->cmdLength
+			|| h->typeStart != h->idxStart + h->idxLength
+			|| h->laneStart != h->typeStart + h->typeLength
+			|| (h->negLength == 0 ? h->negStart != 0
+				: (h->negLength != (n + 7u) / 8u || h->negStart != h->laneStart + h->laneLength))
+			|| h->blockBytes != h->laneStart + h->laneLength + h->negLength
+			|| c.shardSeen + n > shardNotes) {
 		c.ok = false;
 		return false;
 	}
 	const uint64_t shardSeenStart = c.shardSeen;
-	const double* pos = reinterpret_cast<const double*>(block + h->posStart);
-	const double* dur = c.includeDuration ? reinterpret_cast<const double*>(block + h->durStart) : nullptr;
-	const uint32_t* idx = reinterpret_cast<const uint32_t*>(block + h->idxStart);
-	const uint32_t* type = reinterpret_cast<const uint32_t*>(block + h->typeStart);
+	const double* cmd = reinterpret_cast<const double*>(block + h->cmdStart);
+	const size_t cmdSlots = (size_t)(h->cmdLength / 8u);
+	size_t ci = 0;
+	const uint8_t* idx = block + h->idxStart;
+	const uint8_t* type = block + h->typeStart;
 	const uint8_t* lane = block + h->laneStart;
-	if (!c.seeded) {
-		const int si = (int)idx[0];
-		const int st = (int)type[0];
-		const int sl = (int)lane[0];
-		const int64_t sk = packSoaKind(si, st, sl);
-		c.predIdx = si; c.predType = st; c.predLane = sl; c.predKind = sk;
-		c.pIdx0 = c.pIdx1 = c.pIdx2 = c.pIdx3 = si;
-		c.pType0 = c.pType1 = c.pType2 = c.pType3 = st;
-		c.pLane0 = c.pLane1 = c.pLane2 = c.pLane3 = sl;
-		c.pKind0 = c.pKind1 = c.pKind2 = c.pKind3 = sk;
-		c.seeded = true;
-	}
+	uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
+	bool anyNeg = false, anyDur = false;
+	double firstPos = 0.0, lastPos = 0.0;
+	uint32_t midIdx = 0;
+	bool hasMid = false;
+	const uint64_t mid = shardNotes / 2;
 	for (uint64_t k = 0; k < n; ++k) {
-		const int ai = (int)idx[k];
-		const int at = (int)type[k];
-		const int al = (int)lane[k];
+		if (ci >= cmdSlots) { c.ok = false; return false; }
+		const double raw = cmd[ci++];
+		const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+		if (hasDur && !c.includeDuration) { c.ok = false; return false; }
+		if (hasDur && ci >= cmdSlots) { c.ok = false; return false; }
+		double pos = hasDur ? -raw : raw;
+		const double dur = hasDur ? cmd[ci++] : 0.0;
+		if (hasDur) anyDur = true;
+		if (h->negLength != 0 && ((block[h->negStart + (k >> 3)] >> (k & 7u)) & 1u) != 0) {
+			pos = -pos;
+			anyNeg = true;
+		}
+		const uint32_t ai = readSoaWidth(idx + k * h->idxWidth, h->idxWidth);
+		const uint32_t at = readSoaWidth(type + k * h->typeWidth, h->typeWidth);
+		const uint32_t al = readSoaWidth(lane + k * h->laneWidth, h->laneWidth);
+		if (ai > maxIdx) maxIdx = ai;
+		if (at > maxType) maxType = at;
+		if (al > maxLane) maxLane = al;
 		int64_t kind;
-		if (ai == c.predIdx && at == c.predType && al == c.predLane) {
+		if ((int)ai == c.predIdx && (int)at == c.predType && (int)al == c.predLane) {
 			kind = c.predKind;
 			++c.hits;
 		} else {
 			kind = packSoaKind(ai, at, al);
 			++c.misses;
 		}
-		const double d = dur ? dur[k] : 0.0;
-		c.loopHash = (c.loopHash ^ fvc6::bitsOf(pos[k]) ^ fvc6::bitsOf(d) ^ (uint64_t)kind) * 1099511628211ull;
+		c.loopHash = (c.loopHash ^ fvc6::bitsOf(pos) ^ fvc6::bitsOf(dur) ^ (uint64_t)kind) * 1099511628211ull;
+		if (k == 0) firstPos = pos;
+		lastPos = pos;
+		if (!c.seeded) {
+			const int si = (int)ai, st = (int)at, sl = (int)al;
+			const int64_t sk = packSoaKind(si, st, sl);
+			c.predIdx = si; c.predType = st; c.predLane = sl; c.predKind = sk;
+			c.pIdx0 = c.pIdx1 = c.pIdx2 = c.pIdx3 = si;
+			c.pType0 = c.pType1 = c.pType2 = c.pType3 = st;
+			c.pLane0 = c.pLane1 = c.pLane2 = c.pLane3 = sl;
+			c.pKind0 = c.pKind1 = c.pKind2 = c.pKind3 = sk;
+			c.seeded = true;
+		}
 		if (c.ri == 0) {
-			c.pIdx0 = ai; c.pType0 = at; c.pLane0 = al; c.pKind0 = kind; c.ri = 1;
+			c.pIdx0 = (int)ai; c.pType0 = (int)at; c.pLane0 = (int)al; c.pKind0 = kind; c.ri = 1;
 			c.predIdx = c.pIdx1; c.predType = c.pType1; c.predLane = c.pLane1; c.predKind = c.pKind1;
 		} else if (c.ri == 1) {
-			c.pIdx1 = ai; c.pType1 = at; c.pLane1 = al; c.pKind1 = kind; c.ri = 2;
+			c.pIdx1 = (int)ai; c.pType1 = (int)at; c.pLane1 = (int)al; c.pKind1 = kind; c.ri = 2;
 			c.predIdx = c.pIdx2; c.predType = c.pType2; c.predLane = c.pLane2; c.predKind = c.pKind2;
 		} else if (c.ri == 2) {
-			c.pIdx2 = ai; c.pType2 = at; c.pLane2 = al; c.pKind2 = kind; c.ri = 3;
+			c.pIdx2 = (int)ai; c.pType2 = (int)at; c.pLane2 = (int)al; c.pKind2 = kind; c.ri = 3;
 			c.predIdx = c.pIdx3; c.predType = c.pType3; c.predLane = c.pLane3; c.predKind = c.pKind3;
 		} else {
-			c.pIdx3 = ai; c.pType3 = at; c.pLane3 = al; c.pKind3 = kind; c.ri = 0;
+			c.pIdx3 = (int)ai; c.pType3 = (int)at; c.pLane3 = (int)al; c.pKind3 = kind; c.ri = 0;
 			c.predIdx = c.pIdx0; c.predType = c.pType0; c.predLane = c.pLane0; c.predKind = c.pKind0;
 		}
+		if (!hasMid && mid >= shardSeenStart + k && mid < shardSeenStart + k + 1) {
+			midIdx = ai;
+			hasMid = true;
+		}
 	}
-	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(pos[0]);
-	const uint64_t mid = shardNotes / 2;
-	if (!c.hasMid && mid >= shardSeenStart && mid < shardSeenStart + n) {
-		c.midIdx = (uint64_t)idx[mid - shardSeenStart];
+	if (ci != cmdSlots) { c.ok = false; return false; }
+	const uint64_t packed = (uint64_t)maxIdx | ((uint64_t)(maxType & 0xFFFFFFu) << 32)
+		| ((uint64_t)(maxLane & 0xFFu) << 56);
+	if (h->packedTotals != packed || h->idxWidth != soaWidthFor(maxIdx)
+			|| h->typeWidth != soaWidthFor(maxType & 0xFFFFFFu)
+			|| h->laneWidth != soaWidthFor(maxLane & 0xFFu)
+			|| ((h->negLength != 0) != anyNeg)
+			|| (!c.includeDuration && anyDur)) {
+		c.ok = false;
+		return false;
+	}
+	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(firstPos);
+	if (!c.hasMid && hasMid) {
+		c.midIdx = midIdx;
 		c.hasMid = true;
 	}
 	if (shardSeenStart + n == shardNotes) {
-		c.lastPosBits = fvc6::bitsOf(pos[n - 1]);
+		c.lastPosBits = fvc6::bitsOf(lastPos);
 		if (!c.hasMid) {
 			c.ok = false;
 			return false;
@@ -476,6 +525,8 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		c.shardSeen = shardSeenStart + n;
 	}
 	c.totalNotes += n;
+	c.totalBlockBytes += h->blockBytes;
+	if (h->blockBytes > c.maxBlockBytes) c.maxBlockBytes = h->blockBytes;
 	++c.chunks;
 	if (n > c.maxChunkNotes) c.maxChunkNotes = n;
 	return c.ok;
@@ -511,13 +562,16 @@ static int runSoaChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
 	const uint64_t predTotal = ctx.hits + ctx.misses;
 	std::printf("streamSoaChunk: ok=%s api=decodeFileStreamSoaChunked chunkNotes=%llu chunks=%llu "
 		"shards=%u notes=%llu maxChunkNotes=%llu wall=%.6f s cpu=%.6f s notes/s=%.0f "
-		"predHits=%llu predMisses=%llu predHitRate=%.4f loopHash=0x%016llX check=0x%016llX\n",
+		"predHits=%llu predMisses=%llu predHitRate=%.4f loopHash=0x%016llX check=0x%016llX "
+		"blockBytesTotal=%llu maxBlockBytes=%llu avgBlockBytesPerNote=%.3f\n",
 		ok ? "yes" : "no", (unsigned long long)chunkNotes, (unsigned long long)ctx.chunks,
 		outShards, (unsigned long long)notes, (unsigned long long)ctx.maxChunkNotes,
 		wallSec, cpuSec, wallSec > 0 ? (double)notes / wallSec : 0.0,
 		(unsigned long long)ctx.hits, (unsigned long long)ctx.misses,
 		predTotal ? (double)ctx.hits / (double)predTotal : 0.0,
-		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check);
+		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check,
+		(unsigned long long)ctx.totalBlockBytes, (unsigned long long)ctx.maxBlockBytes,
+		notes > 0 ? (double)ctx.totalBlockBytes / (double)notes : 0.0);
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
 		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),
@@ -1014,57 +1068,128 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 	const uint32_t idxMid = (uint32_t)(kMid >> 32);
 	const uint32_t laneMid = (uint32_t)(kMid & 0xFFu);
 
-	// Live store SoA window: header start offsets, sign-bit duration flag,
-	// and contiguous arrays must mirror getNoteFields bit-for-bit.
+	// Live store command block: magic header, packed field maxima, per-note
+	// duration sign bit, and variable-width arrays must mirror
+	// getNoteFields bit-for-bit.
 	t0 = secondsNow();
 	const int64_t soaCount = core_soaPrepare(seqBase, seqCount, true);
 	const double soaPrepareSec = secondsNow() - t0;
 	bool soaOk = soaCount == seqCount;
 	if (soaOk) {
 		const double* flat = core_soaFlat();
-		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
-		const size_t hn = (size_t)soaCount;
-		const size_t pStart = (sizeof(NoteSoaHeader) + 7u) & ~size_t(7u);
-		const size_t dStart = pStart + hn * 8u;
-		const size_t iStart = dStart + hn * 8u;
-		const size_t tStart = iStart + hn * 4u;
-		const size_t lStart = tStart + hn * 4u;
-		const size_t bBytes = lStart + hn;
-		soaOk = flat && ((fvc6::bitsOf(flat[0]) >> 63) != 0) && h
-			&& h->noteCount == hn && h->flags == kNoteSoaFlagDuration
-			&& h->startNote == (uint64_t)seqBase
-			&& h->posStart == pStart && h->durStart == dStart
-			&& h->idxStart == iStart && h->typeStart == tStart
-			&& h->laneStart == lStart && h->blockBytes == bBytes
-			&& core_soaPos() == reinterpret_cast<const double*>(reinterpret_cast<const uint8_t*>(flat) + pStart)
-			&& core_soaDur() == reinterpret_cast<const double*>(reinterpret_cast<const uint8_t*>(flat) + dStart)
-			&& core_soaIdx() == reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(flat) + iStart)
-			&& core_soaType() == reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(flat) + tStart)
-			&& core_soaLane() == reinterpret_cast<const uint8_t*>(flat) + lStart;
-		const double* pp = core_soaPos();
-		const double* dd = core_soaDur();
-		const uint32_t* ii = core_soaIdx();
-		const uint32_t* tt = core_soaType();
-		const uint8_t* ll = core_soaLane();
-		for (int k = 0; soaOk && k < seqCount; k += 97) {
-			double rp = 0.0, rd = 0.0;
-			uint64_t rk = 0;
-			if (!core_getNoteFields(seqBase + k, rp, rd, rk)) { soaOk = false; break; }
-			if (fvc6::bitsOf(pp[k]) != fvc6::bitsOf(rp)
-					|| fvc6::bitsOf(dd[k]) != fvc6::bitsOf(rd)
-					|| ii[k] != (uint32_t)(rk >> 32)
-					|| tt[k] != (uint32_t)((rk >> 8) & 0xFFFFFFu)
-					|| ll[k] != (uint8_t)(rk & 0xFFu)) soaOk = false;
+		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(fb);
+		const uint64_t hn = (uint64_t)soaCount;
+		soaOk = flat && h && std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) == 0
+			&& h->reserved == 0 && h->noteCount == hn && h->startNote == (uint64_t)seqBase
+			&& h->cmdStart == sizeof(NoteSoaHeader) && (h->cmdLength & 7u) == 0
+			&& h->idxWidth <= 4u && h->typeWidth <= 3u && h->laneWidth <= 1u
+			&& h->idxLength == hn * h->idxWidth
+			&& h->typeLength == hn * h->typeWidth
+			&& h->laneLength == hn * h->laneWidth
+			&& h->idxStart == h->cmdStart + h->cmdLength
+			&& h->typeStart == h->idxStart + h->idxLength
+			&& h->laneStart == h->typeStart + h->typeLength
+			&& (h->negLength == 0 ? h->negStart == 0
+				: (h->negLength == (hn + 7u) / 8u && h->negStart == h->laneStart + h->laneLength))
+			&& h->blockBytes == h->laneStart + h->laneLength + h->negLength;
+		if (soaOk) {
+			const uint8_t* cmdBytes = fb + h->cmdStart;
+			const double* cmd = reinterpret_cast<const double*>(cmdBytes);
+			const uint8_t* idx = fb + h->idxStart;
+			const uint8_t* type = fb + h->typeStart;
+			const uint8_t* lane = fb + h->laneStart;
+			soaOk = core_soaCmd() == cmd
+				&& core_soaIdxBytes() == idx
+				&& core_soaTypeBytes() == type
+				&& core_soaLaneBytes() == lane
+				&& (h->negLength == 0 ? core_soaNegBits() == nullptr
+					: core_soaNegBits() == fb + h->negStart)
+				&& core_soaHasNeg() == (h->negLength != 0)
+				&& core_soaIdxWidth() == h->idxWidth
+				&& core_soaTypeWidth() == h->typeWidth
+				&& core_soaLaneWidth() == h->laneWidth;
+			const size_t cmdSlots = (size_t)(h->cmdLength / 8u);
+			size_t ci = 0;
+			uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
+			bool anyNeg = false, anyDur = false;
+			for (uint64_t k = 0; soaOk && k < hn; ++k) {
+				if (ci >= cmdSlots) { soaOk = false; break; }
+				const double raw = cmd[ci++];
+				const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+				if (hasDur && ci >= cmdSlots) { soaOk = false; break; }
+				double pp = hasDur ? -raw : raw;
+				const double dd = hasDur ? cmd[ci++] : 0.0;
+				if (hasDur) anyDur = true;
+				if (h->negLength != 0 && ((fb[h->negStart + (k >> 3)] >> (k & 7u)) & 1u) != 0) {
+					pp = -pp;
+					anyNeg = true;
+				}
+				const uint32_t ii = readSoaWidth(idx + k * h->idxWidth, h->idxWidth);
+				const uint32_t tt = readSoaWidth(type + k * h->typeWidth, h->typeWidth);
+				const uint32_t ll = readSoaWidth(lane + k * h->laneWidth, h->laneWidth);
+				if (ii > maxIdx) maxIdx = ii;
+				if (tt > maxType) maxType = tt;
+				if (ll > maxLane) maxLane = ll;
+				if (k % 97u == 0) {
+					double rp = 0.0, rd = 0.0;
+					uint64_t rk = 0;
+					if (!core_getNoteFields(seqBase + (int64_t)k, rp, rd, rk)
+							|| fvc6::bitsOf(pp) != fvc6::bitsOf(rp)
+							|| fvc6::bitsOf(dd) != fvc6::bitsOf(rd)
+							|| ii != (uint32_t)(rk >> 32)
+							|| tt != (uint32_t)((rk >> 8) & 0xFFFFFFu)
+							|| ll != (uint8_t)(rk & 0xFFu)) soaOk = false;
+				}
+			}
+			const uint64_t packed = (uint64_t)maxIdx | ((uint64_t)(maxType & 0xFFFFFFu) << 32)
+				| ((uint64_t)(maxLane & 0xFFu) << 56);
+			if (ci != cmdSlots || h->packedTotals != packed
+					|| h->idxWidth != soaWidthFor(maxIdx)
+					|| h->typeWidth != soaWidthFor(maxType & 0xFFFFFFu)
+					|| h->laneWidth != soaWidthFor(maxLane & 0xFFu)
+					|| ((h->negLength != 0) != anyNeg)) soaOk = false;
 		}
 	}
 	const int64_t soaNoDurCount = core_soaPrepare(seqBase, 1024, false);
 	bool soaNoDurOk = soaNoDurCount == 1024;
 	if (soaNoDurOk) {
 		const double* flat = core_soaFlat();
-		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
-		soaNoDurOk = flat && ((fvc6::bitsOf(flat[0]) >> 63) == 0) && h
-			&& h->flags == 0u && h->noteCount == 1024u && h->durStart == 0u
-			&& h->idxStart == h->posStart + 1024u * 8u && core_soaDur() == nullptr;
+		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(fb);
+		const uint64_t hn = 1024u;
+		soaNoDurOk = flat && h && std::memcmp(h->magic, kNoteSoaMagic, sizeof(h->magic)) == 0
+			&& h->noteCount == hn && h->cmdStart == sizeof(NoteSoaHeader)
+			&& h->cmdLength == hn * 8u && h->idxStart == h->cmdStart + h->cmdLength
+			&& h->idxLength == hn * h->idxWidth
+			&& h->typeStart == h->idxStart + h->idxLength
+			&& h->typeLength == hn * h->typeWidth
+			&& h->laneStart == h->typeStart + h->typeLength
+			&& h->laneLength == hn * h->laneWidth
+			&& h->blockBytes == h->laneStart + h->laneLength + h->negLength;
+		if (soaNoDurOk) {
+			const double* cmd = core_soaCmd();
+			const uint8_t* idx = fb + h->idxStart;
+			const uint8_t* type = fb + h->typeStart;
+			const uint8_t* lane = fb + h->laneStart;
+			for (uint64_t k = 0; soaNoDurOk && k < hn; ++k) {
+				const double raw = cmd[k];
+				if ((fvc6::bitsOf(raw) >> 63) != 0) { soaNoDurOk = false; break; }
+				double pp = raw;
+				if (h->negLength != 0 && ((fb[h->negStart + (k >> 3)] >> (k & 7u)) & 1u) != 0)
+					pp = -pp;
+				const uint32_t ii = readSoaWidth(idx + k * h->idxWidth, h->idxWidth);
+				const uint32_t tt = readSoaWidth(type + k * h->typeWidth, h->typeWidth);
+				const uint32_t ll = readSoaWidth(lane + k * h->laneWidth, h->laneWidth);
+				double rp = 0.0, rd = 0.0;
+				uint64_t rk = 0;
+				if (!core_getNoteFields(seqBase + (int64_t)k, rp, rd, rk)
+						|| fvc6::bitsOf(pp) != fvc6::bitsOf(rp) || rd != 0.0
+						|| ii != (uint32_t)(rk >> 32)
+						|| tt != (uint32_t)((rk >> 8) & 0xFFFFFFu)
+						|| ll != (uint8_t)(rk & 0xFFu)) soaNoDurOk = false;
+			}
+		}
 	}
 	if (!soaOk || !soaNoDurOk) ok = false;
 

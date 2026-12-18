@@ -149,12 +149,15 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
-		// Structure-of-arrays note loop: each native load builds a flat
-		// block (NoteSoaHeader at offset 0, then contiguous pos/dur/idx/
-		// type/lane arrays). firstValue is float64 whose sign bit says
-		// whether the duration array is present. Seed prediction from the
-		// first (index, type, lane), then forecast the next spawn triple
-		// from the 4-note pattern ring and only pack kind on a miss.
+		// Flat command-stream note loop: each native load builds one block.
+		// The header starts with a 512-bit magic and lists packed field
+		// maxima, every array start/length, and byte widths. Positions and
+		// optional durations share one float64 command stream: a position
+		// with its sign bit set is followed by its duration float64. Index,
+		// type, and lane arrays use only the byte width needed by the block's
+		// highest value. Seed prediction from the first (index, type, lane),
+		// then forecast the next spawn triple from the 4-note pattern ring and
+		// only pack kind on a miss.
 		var predIdx = 0;
 		var predType = 0;
 		var predLane = 0;
@@ -179,20 +182,23 @@ class NoteSpawner {
 			var useSoa = got > 0;
 			var cnt = Int64.toInt(req);
 #if cpp
-			var posPtr:cpp.Pointer<Float> = null;
-			var durPtr:cpp.Pointer<Float> = null;
-			var idxPtr:cpp.Pointer<cpp.UInt32> = null;
-			var typePtr:cpp.Pointer<cpp.UInt32> = null;
+			var cmdPtr:cpp.Pointer<Float> = null;
+			var idxPtr:cpp.Pointer<cpp.UInt8> = null;
+			var typePtr:cpp.Pointer<cpp.UInt8> = null;
 			var lanePtr:cpp.Pointer<cpp.UInt8> = null;
-			var includeDur = false;
+			var negPtr:cpp.Pointer<cpp.UInt8> = null;
+			var idxW = 0, typeW = 0, laneW = 0;
+			var hasNeg = false;
 			if (useSoa) {
-				var flat = ChartSoaExtern.flatArr();
-				includeDur = haxe.io.FPHelper.doubleToI64(flat[0]) < 0;
-				posPtr = ChartSoaExtern.posArr();
-				durPtr = ChartSoaExtern.durArr();
-				idxPtr = ChartSoaExtern.idxArr();
-				typePtr = ChartSoaExtern.typeArr();
-				lanePtr = ChartSoaExtern.laneArr();
+				cmdPtr = ChartSoaExtern.cmdArr();
+				idxPtr = ChartSoaExtern.idxBytes();
+				typePtr = ChartSoaExtern.typeBytes();
+				lanePtr = ChartSoaExtern.laneBytes();
+				negPtr = ChartSoaExtern.negBits();
+				idxW = ChartSoaExtern.idxWidth();
+				typeW = ChartSoaExtern.typeWidth();
+				laneW = ChartSoaExtern.laneWidth();
+				hasNeg = ChartSoaExtern.hasNeg();
 				cnt = Int64.toInt(got);
 			}
 #end
@@ -201,9 +207,23 @@ class NoteSpawner {
 				var sk:Int64 = 0;
 #if cpp
 				if (useSoa) {
-					si = idxPtr[0];
-					st = typePtr[0];
-					sl = lanePtr[0];
+					if (idxW == 4) {
+						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16) | (idxPtr[3] << 24);
+					} else if (idxW == 3) {
+						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16);
+					} else if (idxW == 2) {
+						si = idxPtr[0] | (idxPtr[1] << 8);
+					} else if (idxW == 1) {
+						si = idxPtr[0];
+					}
+					if (typeW == 3) {
+						st = typePtr[0] | (typePtr[1] << 8) | (typePtr[2] << 16);
+					} else if (typeW == 2) {
+						st = typePtr[0] | (typePtr[1] << 8);
+					} else if (typeW == 1) {
+						st = typePtr[0];
+					}
+					sl = laneW == 0 ? 0 : lanePtr[0];
 					sk = (Int64.ofInt(si) << MetaNote.IDX_SHIFT)
 						| (Int64.ofInt(st & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 						| Int64.ofInt(sl & 0xFF);
@@ -225,6 +245,9 @@ class NoteSpawner {
 				pKind0 = sk; pKind1 = sk; pKind2 = sk; pKind3 = sk;
 				seeded = true;
 			}
+#if cpp
+			var ci = 0;
+#end
 			for (k in 0...cnt) {
 				var gi = i + k;
 				var ai = 0, at = 0, al = 0;
@@ -236,19 +259,48 @@ class NoteSpawner {
 				} else {
 #if cpp
 					if (useSoa) {
-						ai = idxPtr[k];
-						at = typePtr[k];
-						al = lanePtr[k];
+						if (idxW == 4) {
+							var io = k * 4;
+							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16) | (idxPtr[io + 3] << 24);
+						} else if (idxW == 3) {
+							var io = k * 3;
+							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16);
+						} else if (idxW == 2) {
+							var io = k * 2;
+							ai = idxPtr[io] | (idxPtr[io + 1] << 8);
+						} else if (idxW == 1) {
+							ai = idxPtr[k];
+						}
+						if (typeW == 3) {
+							var to = k * 3;
+							at = typePtr[to] | (typePtr[to + 1] << 8) | (typePtr[to + 2] << 16);
+						} else if (typeW == 2) {
+							var to = k * 2;
+							at = typePtr[to] | (typePtr[to + 1] << 8);
+						} else if (typeW == 1) {
+							at = typePtr[k];
+						}
+						al = laneW == 0 ? 0 : lanePtr[k];
 						if (ai == predIdx && at == predType && al == predLane)
 							ak = predKind;
 						else
 							ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
 								| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 								| Int64.ofInt(al & 0xFF);
-						var pp = posPtr[k];
+						var rawPos = cmdPtr[ci];
+						var hasDur = haxe.io.FPHelper.doubleToI64(rawPos) < 0;
+						var pp = hasDur ? -rawPos : rawPos;
+						var dd = 0.0;
+						if (hasDur) {
+							dd = cmdPtr[ci + 1];
+							ci += 2;
+						} else
+							ci += 1;
+						if (hasNeg && (negPtr[k >> 3] & (1 << (k & 7))) != 0)
+							pp = -pp;
 						cmd.position = pp;
 						cmd.renderPosition = pp;
-						cmd.duration = includeDur ? durPtr[k] : 0.0;
+						cmd.duration = dd;
 						cmd.kind = ak;
 						cmd.index = ai;
 						cmd.type = at;
@@ -543,11 +595,14 @@ class NoteSpawner {
 #if cpp
 extern class ChartSoaExtern {
 	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
-	@:native("chartSoaFlat") static function flatArr():cpp.Pointer<Float>;
-	@:native("chartSoaPos") static function posArr():cpp.Pointer<Float>;
-	@:native("chartSoaDur") static function durArr():cpp.Pointer<Float>;
-	@:native("chartSoaIdx") static function idxArr():cpp.Pointer<cpp.UInt32>;
-	@:native("chartSoaType") static function typeArr():cpp.Pointer<cpp.UInt32>;
-	@:native("chartSoaLane") static function laneArr():cpp.Pointer<cpp.UInt8>;
+	@:native("chartSoaCmd") static function cmdArr():cpp.Pointer<Float>;
+	@:native("chartSoaIdxBytes") static function idxBytes():cpp.Pointer<cpp.UInt8>;
+	@:native("chartSoaTypeBytes") static function typeBytes():cpp.Pointer<cpp.UInt8>;
+	@:native("chartSoaLaneBytes") static function laneBytes():cpp.Pointer<cpp.UInt8>;
+	@:native("chartSoaNegBits") static function negBits():cpp.Pointer<cpp.UInt8>;
+	@:native("chartSoaIdxWidth") static function idxWidth():Int;
+	@:native("chartSoaTypeWidth") static function typeWidth():Int;
+	@:native("chartSoaLaneWidth") static function laneWidth():Int;
+	@:native("chartSoaHasNeg") static function hasNeg():Bool;
 }
 #end
