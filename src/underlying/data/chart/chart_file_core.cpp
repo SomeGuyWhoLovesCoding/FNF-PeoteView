@@ -1158,11 +1158,14 @@ struct PosPlan {
 	std::vector<uint64_t> q;
 };
 
+static inline double pow2Scale(int e) {
+	return doubleOf((uint64_t)(1023 + e) << 52);
+}
 static inline int64_t kOfPos(double pos, int E) {
-	return (int64_t)std::llround(pos * std::ldexp(1.0, E));
+	return (int64_t)std::llround(pos * pow2Scale(E));
 }
 static inline double posOfK(int64_t k, int E) {
-	return (double)k * std::ldexp(1.0, -E);
+	return (double)k * pow2Scale(-E);
 }
 
 static void chooseScale(const Note* notes, size_t n, double basePos, int& E, bool& anyEscape, PosPlan& plan) {
@@ -1595,7 +1598,7 @@ static void bwtWriteGapRanks(ArithCoder& ac, const std::vector<uint8_t>& ranks, 
 	bwtPutGamma(ac, pUnary, pRem, run);
 }
 static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t primary,
-							std::vector<uint32_t>& syms) {
+							std::vector<uint8_t>& syms) {
 	if (K < 2 || K > 64) return false;
 	if ((uint64_t)gapLen > kMaxNoteCount - 1u) return false;
 	const size_t m = gapLen + 1u;
@@ -1652,7 +1655,7 @@ static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t 
 			if (v != 0) return false;
 		} else {
 			if (v == 0 || v > K) return false;
-			syms[k] = (uint32_t)v - 1u;
+			syms[k] = (uint8_t)(v - 1u);
 		}
 		row = nextBuf[(size_t)row];
 	}
@@ -2149,6 +2152,88 @@ static bool encodePosTickBwt(const Note* notes, size_t n, double basePos, size_t
 }
 
 template <class Target>
+static bool fillUniformTicks(int64_t firstTick, uint64_t gap, size_t r, uint64_t count,
+							 size_t n, Target& out) {
+	if (r == 0 || count == 0 || (uint64_t)r > (uint64_t)n || count > (uint64_t)n / (uint64_t)r)
+		return false;
+	if ((uint64_t)r * count != (uint64_t)n) return false;
+	if (r > 1) {
+		const uint64_t steps = (uint64_t)(r - 1);
+		if (gap == 0 || steps > ((uint64_t)INT64_MAX - (uint64_t)firstTick) / gap) return false;
+	}
+	size_t at = 0;
+	if (count == 1) {
+		size_t i = 0;
+		int64_t tick = firstTick;
+		const int64_t step = (int64_t)gap;
+		for (; i + 3 < n; i += 4) {
+			const int64_t t0 = tick;
+			const int64_t t1 = t0 + step;
+			const int64_t t2 = t1 + step;
+			const int64_t t3 = t2 + step;
+			uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+			posBitsOfTickPair(t0, t1, b0, b1);
+			posBitsOfTickPair(t2, t3, b2, b3);
+			out.setPos(i, doubleOf(b0));
+			out.setPos(i + 1, doubleOf(b1));
+			out.setPos(i + 2, doubleOf(b2));
+			out.setPos(i + 3, doubleOf(b3));
+			if (i + 4 < n) tick = t3 + step;
+		}
+		for (; i + 1 < n; i += 2) {
+			uint64_t b0 = 0, b1 = 0;
+			posBitsOfTickPair(tick, tick + step, b0, b1);
+			out.setPos(i, doubleOf(b0));
+			out.setPos(i + 1, doubleOf(b1));
+			if (i + 2 < n) { tick += step; tick += step; }
+		}
+		if (i < n) out.setPos(i, posOfTick(tick));
+		return true;
+	}
+	size_t k = 0;
+	int64_t tick = firstTick;
+	for (; k + 1 < r; k += 2) {
+		uint64_t b0 = 0, b1 = 0;
+		posBitsOfTickPair(tick, tick + (int64_t)gap, b0, b1);
+		const double p0 = doubleOf(b0);
+		const double p1 = doubleOf(b1);
+		for (uint64_t t = 0; t < count; ++t) out.setPos(at++, p0);
+		for (uint64_t t = 0; t < count; ++t) out.setPos(at++, p1);
+		if (k + 2 < r) { tick += (int64_t)gap; tick += (int64_t)gap; }
+	}
+	if (k < r) {
+		const double p = posOfTick(tick);
+		for (uint64_t t = 0; t < count; ++t) out.setPos(at++, p);
+	}
+	return at == n;
+}
+
+template <class Target>
+static bool fillSingleRowTicks(int64_t firstTick, size_t r, const std::vector<uint8_t>& gapSyms,
+							   bool useGapSyms, const std::vector<uint64_t>& gapPal, Target& out) {
+	size_t i = 0;
+	int64_t tick = firstTick;
+	while (i + 1 < r) {
+		const uint64_t g0 = useGapSyms ? gapPal[gapSyms[i]] : gapPal[0];
+		if (tick > INT64_MAX - (int64_t)g0) return false;
+		const int64_t t1 = tick + (int64_t)g0;
+		uint64_t b0 = 0, b1 = 0;
+		posBitsOfTickPair(tick, t1, b0, b1);
+		out.setPos(i, doubleOf(b0));
+		out.setPos(i + 1, doubleOf(b1));
+		tick = t1;
+		if (i + 2 < r) {
+			const uint64_t g1 = useGapSyms ? gapPal[gapSyms[i + 1]] : gapPal[0];
+			if (tick > INT64_MAX - (int64_t)g1) return false;
+			tick += (int64_t)g1;
+		}
+		i += 2;
+	}
+	if (i < r) out.setPos(i, posOfTick(tick));
+	return true;
+}
+
+template <class Target>
 static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int64_t firstDelta,
 								 size_t r, size_t n, uint8_t countMode, double basePos, Target& out) {
 	if (countMode > 4) return false;
@@ -2158,11 +2243,11 @@ static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int
 			|| (firstDelta < 0 && baseTick < INT64_MIN - firstDelta)) return false;
 	const int64_t firstTick = baseTick + firstDelta;
 	std::vector<uint64_t> cntPal;
-	std::vector<uint64_t> counts(r, 0);
-	if (countMode == 3) {
-		uint64_t c = 0;
-		if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
-		for (size_t k = 0; k < r; ++k) counts[k] = c;
+	std::vector<uint64_t> counts;
+	uint64_t constCount = 0;
+	const bool constCountMode = (countMode == 3);
+	if (constCountMode) {
+		if (!getVar(p, end, constCount) || constCount == 0 || constCount > (uint64_t)n) return false;
 	} else if (countMode == 0 || countMode == 2) {
 		uint64_t pc = 0;
 		if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
@@ -2176,6 +2261,7 @@ static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int
 		if (countMode == 2) {
 			uint64_t runs = 0;
 			if (!getVar(p, end, runs) || runs == 0 || runs > (uint64_t)r) return false;
+			counts.assign(r, 0);
 			size_t at = 0;
 			for (uint64_t ri = 0; ri < runs; ++ri) {
 				uint64_t len = 0, id = 0;
@@ -2212,12 +2298,18 @@ static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int
 	if (gapBwt) {
 		if (!getVar(p, end, primaryv) || primaryv > (uint64_t)gapLen) return false;
 	}
+	if (!gapBwt && constCountMode) {
+		if (p != end) return false;
+		return fillUniformTicks(firstTick, gapLen ? gapPal[0] : 0, r, constCount, n, out);
+	}
 	const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
 	const bool needArith = countArith || gapBwt;
-	std::vector<uint32_t> gapSyms(gapLen, 0);
+	std::vector<uint8_t> gapSyms;
+	if (gapBwt) gapSyms.assign(gapLen, 0);
 	if (!needArith) {
 		if (p != end) return false;
 	} else {
+		if (countArith) counts.assign(r, 0);
 		ArithCoder ac;
 		ac.decInit(p, end);
 		if (countMode == 0) {
@@ -2249,20 +2341,31 @@ static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int
 		if (ac.bad()) return false;
 	}
 	uint64_t total = 0;
-	for (uint64_t c : counts) {
-		if (c == 0) return false;
-		total += c;
-		if (total > n) return false;
+	if (constCountMode) {
+		if (constCount > (uint64_t)n / (uint64_t)r) return false;
+		total = constCount * (uint64_t)r;
+		if (total != n) return false;
+	} else {
+		for (uint64_t c : counts) {
+			if (c == 0) return false;
+			total += c;
+			if (total > n) return false;
+		}
+		if (total != n) return false;
 	}
-	if (total != n) return false;
+	if (constCountMode && constCount == 1) {
+		if (r != n) return false;
+		return fillSingleRowTicks(firstTick, r, gapSyms, gapBwt, gapPal, out);
+	}
 	size_t ni = 0;
 	int64_t tick = firstTick;
 	for (size_t k = 0; k < r; ++k) {
-		if (counts[k] > n - ni) return false;
+		const uint64_t c = constCountMode ? constCount : counts[k];
+		if (c > n - ni) return false;
 		const double rowPos = posOfTick(tick);
-		for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos);
+		for (uint64_t t = 0; t < c; ++t) out.setPos(ni++, rowPos);
 		if (k + 1 < r) {
-			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			const uint64_t g = gapBwt ? gapPal[gapSyms[k]] : gapPal[0];
 			if (tick > INT64_MAX - (int64_t)g) return false;
 			tick += (int64_t)g;
 		}
@@ -2289,11 +2392,11 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 	const uint8_t countMode = modeByte;
 	if (countMode > 4) return false;
 	std::vector<uint64_t> cntPal;
-	std::vector<uint64_t> counts(r, 0);
-	if (countMode == 3) {
-		uint64_t c = 0;
-		if (!getVar(p, end, c) || c == 0 || c > (uint64_t)n) return false;
-		for (size_t k = 0; k < r; ++k) counts[k] = c;
+	std::vector<uint64_t> counts;
+	uint64_t constCount = 0;
+	const bool constCountMode = (countMode == 3);
+	if (constCountMode) {
+		if (!getVar(p, end, constCount) || constCount == 0 || constCount > (uint64_t)n) return false;
 	} else if (countMode == 0 || countMode == 2) {
 		uint64_t pc = 0;
 		if (!getVar(p, end, pc) || pc == 0 || pc > 64) return false;
@@ -2307,6 +2410,7 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 		if (countMode == 2) {
 			uint64_t runs = 0;
 			if (!getVar(p, end, runs) || runs == 0 || runs > (uint64_t)r) return false;
+			counts.assign(r, 0);
 			size_t at = 0;
 			for (uint64_t ri = 0; ri < runs; ++ri) {
 				uint64_t len = 0, id = 0;
@@ -2344,11 +2448,19 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 	const size_t gapLen = r > 1 ? r - 1 : 0;
 	if (lag > 0 && (gapLen == 0 || K < 2 || lag > gapLen)) return false;
 	if (gapLen > 0 && K == 1 && lag != 0) return false;
-	const bool needArith = (countMode == 0 || countMode == 1 || countMode == 4) || (gapLen > 0 && K > 1);
-	std::vector<uint32_t> gapSyms(gapLen, 0);
+	const bool gapArith = gapLen > 0 && K > 1;
+	const bool countArith = (countMode == 0 || countMode == 1 || countMode == 4);
+	const bool needArith = countArith || gapArith;
+	if (constCountMode && !gapArith) {
+		if (p != end) return false;
+		return fillUniformTicks(firstTick, gapLen ? gapPal[0] : 0, r, constCount, n, out);
+	}
+	std::vector<uint8_t> gapSyms;
+	if (gapArith) gapSyms.assign(gapLen, 0);
 	if (!needArith) {
 		if (p != end) return false;
 	} else {
+		if (countArith) counts.assign(r, 0);
 		ArithCoder ac;
 		ac.decInit(p, end);
 		if (countMode == 0) {
@@ -2374,7 +2486,7 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 				counts[k] = c;
 			}
 		}
-		if (gapLen > 0 && K > 1) {
+		if (gapArith) {
 			const uint32_t Ku = (uint32_t)K;
 			if (lag == 0) {
 				Tree16 gt;
@@ -2383,7 +2495,7 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 				for (size_t i = 0; i < gapLen; ++i) {
 					uint32_t sym = 0;
 					if (!gt.get(ac, prevSym, sym) || sym >= Ku) return false;
-					gapSyms[i] = sym;
+					gapSyms[i] = (uint8_t)sym;
 					prevSym = sym;
 				}
 			} else {
@@ -2393,7 +2505,7 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 				for (size_t i = 0; i < lag; ++i) {
 					uint32_t sym = 0;
 					if (!initTree.get(ac, prevSym, sym) || sym >= Ku) return false;
-					gapSyms[i] = sym;
+					gapSyms[i] = (uint8_t)sym;
 					prevSym = sym;
 				}
 				Tree16 deltaTree;
@@ -2415,27 +2527,38 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 						if (sv < 0 || sv >= (int64_t)Ku) return false;
 						sym = (uint32_t)sv;
 					}
-					gapSyms[i] = sym;
+					gapSyms[i] = (uint8_t)sym;
 				}
 			}
 		}
 		if (ac.bad()) return false;
 	}
 	uint64_t total = 0;
-	for (uint64_t c : counts) {
-		if (c == 0) return false;
-		total += c;
-		if (total > n) return false;
+	if (constCountMode) {
+		if (constCount > (uint64_t)n / (uint64_t)r) return false;
+		total = constCount * (uint64_t)r;
+		if (total != n) return false;
+	} else {
+		for (uint64_t c : counts) {
+			if (c == 0) return false;
+			total += c;
+			if (total > n) return false;
+		}
+		if (total != n) return false;
 	}
-	if (total != n) return false;
+	if (constCountMode && constCount == 1) {
+		if (r != n) return false;
+		return fillSingleRowTicks(firstTick, r, gapSyms, gapArith, gapPal, out);
+	}
 	size_t ni = 0;
 	int64_t tick = firstTick;
 	for (size_t k = 0; k < r; ++k) {
-		if (counts[k] > n - ni) return false;
+		const uint64_t c = constCountMode ? constCount : counts[k];
+		if (c > n - ni) return false;
 		const double rowPos = posOfTick(tick);
-		for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos);
+		for (uint64_t t = 0; t < c; ++t) out.setPos(ni++, rowPos);
 		if (k + 1 < r) {
-			const uint64_t g = gapLen && !gapSyms.empty() ? gapPal[gapSyms[k]] : gapPal[0];
+			const uint64_t g = gapArith ? gapPal[gapSyms[k]] : gapPal[0];
 			if (tick > INT64_MAX - (int64_t)g) return false;
 			tick += (int64_t)g;
 		}
@@ -2477,22 +2600,35 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 				if (uniformTick) {
 					uint64_t prevBits = 0;
 					size_t i = 0;
-					for (; i + 1 < n; i += 2) {
-						const uint64_t off0 = (uint64_t)i * (uint64_t)gap;
-						const uint64_t off1 = (uint64_t)(i + 1) * (uint64_t)gap;
+					int64_t tickIter = tickFirst;
+					const int64_t step = gap;
+					for (; i + 3 < n; i += 4) {
+						uint64_t b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+						posBitsOfTickPair(tickIter, tickIter + step, b0, b1);
+						posBitsOfTickPair(tickIter + step * 2, tickIter + step * 3, b2, b3);
+						if (b0 != bitsOf(notes[i].pos) || b1 != bitsOf(notes[i + 1].pos)
+								|| b2 != bitsOf(notes[i + 2].pos) || b3 != bitsOf(notes[i + 3].pos)
+								|| b1 == b0 || b2 == b1 || b3 == b2
+								|| (i > 0 && b0 == prevBits)) {
+							uniformTick = false;
+							break;
+						}
+						prevBits = b3;
+						tickIter += step * 4;
+					}
+					for (; uniformTick && i + 1 < n; i += 2) {
 						uint64_t b0 = 0, b1 = 0;
-						posBitsOfTickPair(tickFirst + (int64_t)off0,
-							tickFirst + (int64_t)off1, b0, b1);
+						posBitsOfTickPair(tickIter, tickIter + step, b0, b1);
 						if (b0 != bitsOf(notes[i].pos) || b1 != bitsOf(notes[i + 1].pos)
 								|| b1 == b0 || (i > 0 && b0 == prevBits)) {
 							uniformTick = false;
 							break;
 						}
 						prevBits = b1;
+						tickIter += step * 2;
 					}
 					if (uniformTick && i < n) {
-						const uint64_t b = bitsOf(posOfTick(tickFirst
-							+ (int64_t)((uint64_t)i * (uint64_t)gap)));
+						const uint64_t b = bitsOf(posOfTick(tickIter));
 						if (b != bitsOf(notes[i].pos) || b == prevBits) uniformTick = false;
 					}
 				}
@@ -2760,24 +2896,24 @@ static bool decodePosIntoTarget(const uint8_t* data, size_t bytes, size_t n, int
 			}
 		}
 		if (ac.bad()) return false;
-		std::vector<double> rowPos(r);
 		for (size_t k = 0; k < r; ++k) {
 			if (rowQ[k] > (UINT64_MAX - R) / G) return false;
 			const uint64_t uk = rowQ[k] * G + R;
 			if (uk > (uint64_t)INT64_MAX) return false;
-			rowPos[k] = basePos + posOfK((int64_t)uk, E);
+			rowQ[k] = bitsOf(basePos + posOfK((int64_t)uk, E));
 		}
 		if (flags & kFlagPosEscapes) {
 			uint16_t escP = 1024;
 			for (size_t k = 0; k < r; ++k) {
-				if (ac.decBit(escP)) rowPos[k] = doubleOf(arithRawGet(ac, 64));
+				if (ac.decBit(escP)) rowQ[k] = arithRawGet(ac, 64);
 			}
 		}
 		if (ac.bad()) return false;
 		size_t ni = 0;
 		for (size_t k = 0; k < r; ++k) {
 			if (counts[k] > (uint64_t)(n - ni)) return false;
-			for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, rowPos[k]);
+			const double p = doubleOf(rowQ[k]);
+			for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, p);
 		}
 		if (ni != n) return false;
 	}
@@ -4070,6 +4206,9 @@ struct DecodeScratch {
 
 	bool ensure(size_t n) {
 		if (n <= capacity) return true;
+		idxIds.reset();
+		laneIds.reset();
+		capacity = 0;
 		try {
 			std::unique_ptr<uint8_t[]> a(new uint8_t[n]);
 			std::unique_ptr<uint8_t[]> b(new uint8_t[n]);
@@ -4182,6 +4321,184 @@ static inline bool parseConstTickSingleRows(const uint8_t* data, size_t bytes, s
 	return true;
 }
 
+struct InlineLzpCursor {
+	BitReader r;
+	size_t bitBytes = 0;
+	uint8_t window[64] = {};
+	uint32_t lag = 0;
+	uint32_t count = 0;
+	int pbits = 0;
+	size_t n = 0;
+	size_t pos = 0;
+	uint32_t wi = 0;
+	size_t prefixLeft = 0;
+	uint64_t eventsLeft = 0;
+	uint64_t runLeft = 0;
+	bool needMismatch = false;
+	bool ready = false;
+
+	bool init(const uint8_t* data, size_t bytes, size_t total) {
+		ready = false;
+		if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		const uint8_t meta = *p++;
+		const uint32_t palMode = (uint32_t)(meta >> 6);
+		const uint32_t cnt = (uint32_t)(meta & 0x3Fu) + 1u;
+		if (palMode != 0 || cnt < 2 || cnt > 64) return false;
+		uint64_t lagv = 0, misv = 0;
+		if (!getVar(p, end, lagv) || !getVar(p, end, misv)) return false;
+		if (lagv < 1 || lagv > 64 || lagv > (uint64_t)total) return false;
+		if (misv > (uint64_t)total - lagv) return false;
+		n = total;
+		lag = (uint32_t)lagv;
+		count = cnt;
+		pbits = ceilLog2(cnt);
+		eventsLeft = misv;
+		bitBytes = (size_t)(end - p);
+		r = BitReader(p, bitBytes);
+		std::memset(window, 0, sizeof(window));
+		for (uint32_t i = 0; i < lag; ++i) {
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count) return false;
+			window[i] = (uint8_t)id;
+		}
+		pos = 0;
+		wi = 0;
+		prefixLeft = lag;
+		runLeft = 0;
+		needMismatch = false;
+		ready = true;
+		return true;
+	}
+
+	void writeCycle(uint8_t* out, size_t need) {
+		if (need == 0) return;
+		if (lag == 1) {
+			std::memset(out, window[0], need);
+			return;
+		}
+		size_t done = 0;
+		const size_t first = std::min<size_t>((size_t)(lag - wi), need);
+		std::memcpy(out, window + wi, first);
+		done = first;
+		if (done < need) {
+			const size_t second = std::min<size_t>((size_t)wi, need - done);
+			std::memcpy(out + done, window, second);
+			done += second;
+		}
+		while (done < need) {
+			const size_t take = std::min<size_t>(done, need - done);
+			std::memcpy(out + done, out, take);
+			done += take;
+		}
+		wi = (uint32_t)((wi + (uint32_t)(need % lag)) % lag);
+	}
+
+	bool readBlock(uint8_t* out, size_t need) {
+		if (!ready || need > n - pos) return false;
+		while (need > 0) {
+			if (prefixLeft > 0) {
+				const size_t take = std::min(need, prefixLeft);
+				writeCycle(out, take);
+				out += take;
+				need -= take;
+				prefixLeft -= take;
+				pos += take;
+				continue;
+			}
+			if (eventsLeft > 0) {
+				if (needMismatch) {
+					const uint32_t id = r.get(pbits);
+					if (!r.ok || id >= count) return false;
+					window[wi] = (uint8_t)id;
+					*out++ = (uint8_t)id;
+					if (++wi == lag) wi = 0;
+					++pos;
+					--need;
+					--eventsLeft;
+					needMismatch = false;
+					continue;
+				}
+				if (runLeft > 0) {
+					const size_t take = std::min<uint64_t>(runLeft, (uint64_t)need);
+					writeCycle(out, take);
+					out += take;
+					need -= take;
+					pos += take;
+					runLeft -= take;
+					if (runLeft == 0) needMismatch = true;
+					continue;
+				}
+				const uint64_t run = r.getU();
+				if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+				if (run > 0) { runLeft = run; continue; }
+				needMismatch = true;
+				continue;
+			}
+			writeCycle(out, need);
+			out += need;
+			pos += need;
+			need = 0;
+		}
+		return true;
+	}
+
+	bool advanceTo(size_t target) {
+		if (!ready || target < pos || target > n) return false;
+		size_t want = target - pos;
+		if (want == 0) return true;
+		if (prefixLeft > 0) {
+			const size_t take = std::min(want, prefixLeft);
+			prefixLeft -= take;
+			pos += take;
+			wi = (uint32_t)((wi + (uint32_t)(take % lag)) % lag);
+			want -= take;
+			if (want == 0) return true;
+		}
+		while (want > 0) {
+			if (eventsLeft > 0) {
+				if (needMismatch) {
+					const uint32_t id = r.get(pbits);
+					if (!r.ok || id >= count) return false;
+					window[wi] = (uint8_t)id;
+					if (++wi == lag) wi = 0;
+					++pos;
+					--eventsLeft;
+					needMismatch = false;
+					--want;
+					continue;
+				}
+				if (runLeft > 0) {
+					const uint64_t take = std::min<uint64_t>(runLeft, (uint64_t)want);
+					runLeft -= take;
+					pos += (size_t)take;
+					want -= (size_t)take;
+					wi = (uint32_t)((wi + (uint32_t)(take % lag)) % lag);
+					if (runLeft == 0) needMismatch = true;
+					continue;
+				}
+				const uint64_t run = r.getU();
+				if (!r.ok || pos >= n || run >= (uint64_t)(n - pos)) return false;
+				if (run > 0) { runLeft = run; continue; }
+				needMismatch = true;
+				continue;
+			}
+			pos += want;
+			wi = (uint32_t)((wi + (uint32_t)(want % lag)) % lag);
+			want = 0;
+			return true;
+		}
+		return true;
+	}
+
+	bool finish() const {
+		if (!ready || pos != n || prefixLeft != 0 || eventsLeft != 0
+				|| runLeft != 0 || needMismatch) return false;
+		return r.ok && (r.bit + 7u) / 8u == (uint64_t)bitBytes;
+	}
+};
+
 template <class T, class = void>
 struct Fvc6HasTargetThreadCap : std::false_type {};
 template <class T>
@@ -4200,6 +4517,9 @@ struct Fvc6HasTargetWorkerReport<T, std::void_t<decltype(std::declval<T&>().deco
 
 struct FusedShardDecoder {
 	DecodeScratch ownedScratch;
+	InlineLzpCursor idxInline;
+	InlineLzpCursor laneInline;
+	bool inlineIds = false;
 	const uint8_t* idxIds = nullptr;
 	const uint8_t* laneIds = nullptr;
 	const uint8_t* dp = nullptr;
@@ -4228,6 +4548,8 @@ struct FusedShardDecoder {
 		double runDur = 0.0;
 		size_t at = 0;
 		int64_t tick = 0;
+		InlineLzpCursor idxCur;
+		InlineLzpCursor laneCur;
 	};
 
 
@@ -4265,8 +4587,9 @@ struct FusedShardDecoder {
 	int initProfile(const uint8_t* ps, size_t posBytes, const uint8_t* ds, size_t durBytes,
 			const uint8_t* is, size_t idxBytes, const uint8_t* ls, size_t laneBytes,
 			size_t count, uint32_t cType, double base, DecodeScratch* scratch = nullptr,
-			double end = 0.0, int maxThreads = 0) {
+			double end = 0.0, int maxThreads = 0, bool inlineIdsMode = false) {
 		ok = false;
+		inlineIds = false;
 		if (count < 2) return 0;
 		int64_t firstDelta = 0;
 		uint64_t gapValue = 0;
@@ -4287,16 +4610,23 @@ struct FusedShardDecoder {
 		uint64_t rcount = 0;
 		if (!getVar(durp, durend, rcount) || rcount == 0 || rcount > (uint64_t)count) return 0;
 		if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
-		DecodeScratch* sc = scratch ? scratch : &ownedScratch;
-		if (!sc->ensure(count)) return -1;
-		if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads)) return 0;
+		DecodeScratch* sc = nullptr;
+		if (inlineIdsMode) {
+			if (!idxInline.init(is, idxBytes, count) || !laneInline.init(ls, laneBytes, count))
+				return 0;
+			inlineIds = true;
+		} else {
+			sc = scratch ? scratch : &ownedScratch;
+			if (!sc->ensure(count)) return -1;
+			if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads)) return 0;
+		}
 
 		int64_t baseTick = 0;
 		if (!tickOfPos(base, baseTick)) return -1;
 		if ((firstDelta > 0 && baseTick > INT64_MAX - firstDelta)
 				|| (firstDelta < 0 && baseTick < INT64_MIN - firstDelta)) return -1;
-		idxIds = sc->idxIds.get();
-		laneIds = sc->laneIds.get();
+		idxIds = sc ? sc->idxIds.get() : nullptr;
+		laneIds = sc ? sc->laneIds.get() : nullptr;
 		dp = durp;
 		dend = durend;
 		dc = dcount;
@@ -4366,7 +4696,23 @@ struct FusedShardDecoder {
 			const double d = doubleOf(dictBits[id]);
 			if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
 			++runsRead;
-			for (uint64_t k = 0; k < len; ++k) {
+			uint64_t k = 0;
+			for (; k + 1 < len; k += 2) {
+				double p0 = 0.0, p1 = 0.0;
+				posOfTickPair(tick, tick + gap, p0, p1);
+				const size_t a0 = at, a1 = at + 1;
+				out.setPos(a0, p0);
+				out.setDur(a0, d);
+				out.setIdx(a0, (uint32_t)idxIds[a0]);
+				out.setLane(a0, (uint32_t)laneIds[a0]);
+				out.setPos(a1, p1);
+				out.setDur(a1, d);
+				out.setIdx(a1, (uint32_t)idxIds[a1]);
+				out.setLane(a1, (uint32_t)laneIds[a1]);
+				at += 2;
+				if (at < n) { tick += gap; tick += gap; }
+			}
+			for (; k < len; ++k) {
 				const double p = posOfTick(tick);
 				out.setPos(at, p);
 				out.setDur(at, d);
@@ -4630,6 +4976,10 @@ struct FusedShardDecoder {
 		c.dp = dp;
 		c.at = 0;
 		c.tick = tick;
+		if (inlineIds) {
+			c.idxCur = idxInline;
+			c.laneCur = laneInline;
+		}
 		return c;
 	}
 
@@ -4659,16 +5009,19 @@ struct FusedShardDecoder {
 			if (c.runLeft == 0) c.runDur = 0.0;
 		}
 		c.tick = tick + (int64_t)((uint64_t)split * (uint64_t)gap);
+		if (inlineIds) {
+			if (!c.idxCur.advanceTo(split) || !c.laneCur.advanceTo(split)) return false;
+		}
 		return true;
 	}
 
 	template <bool Stream>
-	inline void emitScalar(Note& q, size_t pos, uint64_t posBits, uint64_t durBits,
-			double d) const {
+	inline void emitScalar(Note& q, uint32_t idxVal, uint32_t laneVal,
+			uint64_t posBits, uint64_t durBits, double d) const {
 #if defined(FVC6_HAVE_SSE2)
 		if constexpr (Stream) {
-			const uint64_t tail = (uint64_t)idxIds[pos]
-				| ((uint64_t)(typeKind | laneIds[pos]) << 32);
+			const uint64_t tail = (uint64_t)idxVal
+				| ((uint64_t)(typeKind | laneVal) << 32);
 			_mm_stream_si64(reinterpret_cast<long long*>(&q.pos), (long long)posBits);
 			_mm_stream_si64(reinterpret_cast<long long*>(&q.dur), (long long)durBits);
 			_mm_stream_si64(reinterpret_cast<long long*>(&q.idx), (long long)tail);
@@ -4677,14 +5030,14 @@ struct FusedShardDecoder {
 		{
 			q.pos = doubleOf(posBits);
 			q.dur = d;
-			q.idx = idxIds[pos];
-			q.kindLo = typeKind | laneIds[pos];
+			q.idx = idxVal;
+			q.kindLo = typeKind | laneVal;
 		}
 	}
 
 
 
-	template <bool Stream>
+	template <bool Stream, bool Inline>
 	bool decodeChunk(Note* dst, size_t end, DecodeCursor& cur) const {
 		while (cur.at < end) {
 			if (cur.runLeft == 0) {
@@ -4706,37 +5059,50 @@ struct FusedShardDecoder {
 			const double d = cur.runDur;
 			const uint64_t dBits = bitsOf(d);
 			size_t k = cur.at;
-			for (; k + 1 < stopAt; k += 2) {
-				uint64_t b0 = 0, b1 = 0;
-				posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
-#if defined(FVC6_HAVE_SSE2)
-				if constexpr (Stream) {
-					emitScalar<true>(dst[k], k, b0, dBits, d);
-					emitScalar<true>(dst[k + 1], k + 1, b1, dBits, d);
-				} else
-#endif
-				{
-					Note& q0 = dst[k];
-					Note& q1 = dst[k + 1];
-					q0.pos = doubleOf(b0);
-					q0.dur = d;
-					q0.idx = idxIds[k];
-					q0.kindLo = typeKind | laneIds[k];
-					q1.pos = doubleOf(b1);
-					q1.dur = d;
-					q1.idx = idxIds[k + 1];
-					q1.kindLo = typeKind | laneIds[k + 1];
+			if constexpr (Inline) {
+				constexpr size_t kInlineBlock = 1024;
+				uint8_t idxBlock[kInlineBlock];
+				uint8_t laneBlock[kInlineBlock];
+				while (k < stopAt) {
+					const size_t block = std::min<size_t>(kInlineBlock, stopAt - k);
+					if (!cur.idxCur.readBlock(idxBlock, block)
+							|| !cur.laneCur.readBlock(laneBlock, block)) return false;
+					size_t j = 0;
+					for (; j + 1 < block; j += 2) {
+						const size_t atPos = k + j;
+						uint64_t b0 = 0, b1 = 0;
+						posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
+						emitScalar<Stream>(dst[atPos], idxBlock[j], laneBlock[j], b0, dBits, d);
+						emitScalar<Stream>(dst[atPos + 1], idxBlock[j + 1], laneBlock[j + 1], b1, dBits, d);
+						if (atPos + 2 < n) {
+							cur.tick += gap;
+							cur.tick += gap;
+						}
+					}
+					if (j < block) {
+						const size_t atPos = k + j;
+						emitScalar<Stream>(dst[atPos], idxBlock[j], laneBlock[j],
+							bitsOf(posOfTick(cur.tick)), dBits, d);
+						if (atPos + 1 < n) cur.tick += gap;
+					}
+					k += block;
 				}
-
-
-				if (k + 2 < n) {
-					cur.tick += gap;
-					cur.tick += gap;
+			} else {
+				for (; k + 1 < stopAt; k += 2) {
+					uint64_t b0 = 0, b1 = 0;
+					posBitsOfTickPair(cur.tick, cur.tick + gap, b0, b1);
+					emitScalar<Stream>(dst[k], idxIds[k], laneIds[k], b0, dBits, d);
+					emitScalar<Stream>(dst[k + 1], idxIds[k + 1], laneIds[k + 1], b1, dBits, d);
+					if (k + 2 < n) {
+						cur.tick += gap;
+						cur.tick += gap;
+					}
 				}
-			}
-			for (; k < stopAt; ++k) {
-				emitScalar<Stream>(dst[k], k, bitsOf(posOfTick(cur.tick)), dBits, d);
-				if (k + 1 < n) cur.tick += gap;
+				for (; k < stopAt; ++k) {
+					emitScalar<Stream>(dst[k], idxIds[k], laneIds[k],
+						bitsOf(posOfTick(cur.tick)), dBits, d);
+					if (k + 1 < n) cur.tick += gap;
+				}
 			}
 			cur.at = stopAt;
 			cur.runLeft -= take;
@@ -4748,10 +5114,17 @@ struct FusedShardDecoder {
 	}
 
 	template <bool Stream>
+	bool decodeChunkDyn(Note* dst, size_t end, DecodeCursor& cur) const {
+		if (inlineIds) return decodeChunk<Stream, true>(dst, end, cur);
+		return decodeChunk<Stream, false>(dst, end, cur);
+	}
+
+	template <bool Stream>
 	bool decodeAllImpl(Note* dst) {
 		DecodeCursor c = initialCursor();
-		if (!decodeChunk<Stream>(dst, n, c) || c.at != n || c.runsRead != runCount
-				|| c.runLeft != 0 || c.dp != dend) {
+		if (!decodeChunkDyn<Stream>(dst, n, c) || c.at != n || c.runsRead != runCount
+				|| c.runLeft != 0 || c.dp != dend
+				|| (inlineIds && (!c.idxCur.finish() || !c.laneCur.finish()))) {
 			ok = false;
 			return false;
 		}
@@ -4796,12 +5169,13 @@ struct FusedShardDecoder {
 		auto runRange = [&](int t) {
 			const size_t end = bounds[(size_t)t + 1];
 			DecodeCursor c = cursors[(size_t)t];
-			if (!decodeChunk<true>(dst, end, c) || c.at != end) {
+			if (!decodeChunkDyn<true>(dst, end, c) || c.at != end) {
 				okv[(size_t)t] = 0;
 				return;
 			}
 			if (t == T - 1
-					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend))
+					&& (c.runsRead != runCount || c.runLeft != 0 || c.dp != dend
+						|| (inlineIds && (!c.idxCur.finish() || !c.laneCur.finish()))))
 				okv[(size_t)t] = 0;
 		};
 		std::vector<std::thread> ts;
@@ -4860,7 +5234,7 @@ struct FusedShardDecoder {
 
 static inline int initFusedFileShard(const ParsedFileShardRecord& r, double basePos,
 									 FusedShardDecoder& dec, DecodeScratch* scratch = nullptr,
-									 int maxThreads = 0) {
+									 int maxThreads = 0, bool inlineIdsMode = false) {
 	const size_t n = r.noteCount;
 	if (n < 2) return 0;
 	const FileShardMeta& m = r.meta;
@@ -4884,7 +5258,7 @@ static inline int initFusedFileShard(const ParsedFileShardRecord& r, double base
 		: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
 			* kShardUnitSeconds;
 	return dec.initProfile(ps, m.posBytes, ds, m.durBytes, is, m.idxBytes,
-		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads);
+		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads, inlineIdsMode);
 }
 
 
@@ -5695,15 +6069,22 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 		return false;
 	}
 	DecodeScratch scratch;
-	if (!scratch.ensure((size_t)maxNotes)) return false;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	uint64_t done = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dirOwned[i];
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
-		if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
-				pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
+		FusedShardDecoder fused;
+		const int fs = initFusedFileShard(rec, e.basePos(), fused, nullptr, 0, true);
+		if (fs < 0) return false;
+		if (fs > 0) {
+			if (!fused.decodeAll(buffer.get())) return false;
+		} else {
+			if (!scratch.ensure((size_t)e.noteCount)) return false;
+			if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+					pf.globalDurBits.size(), buffer.get(), &scratch)) return false;
+		}
 		if (!visit(buffer.get(), e.noteCount, i, user)) return false;
 		done += e.noteCount;
 	}
