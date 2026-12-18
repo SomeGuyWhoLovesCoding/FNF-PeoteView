@@ -388,10 +388,10 @@ class NoteSOAComponent {
 	}
 
 	/**
-	 * Haxe-side encoder for the flat slab stream. Notes with the same
-	 * lane/type/index form one slab in first-appearance order. If merging the
-	 * sorted slabs cannot reproduce the original order, the exact inline
-	 * order is emitted instead.
+	 * Haxe-side encoder for the legacy flat slab/RANGE format. Notes with the
+	 * same lane/type/index form one slab in first-appearance order. If merging
+	 * the sorted slabs cannot reproduce the original order, the exact inline
+	 * order is emitted instead. Runtime prepare() uses the C++ STREAM encoder.
 	 */
 	static function encodeNotes(notes:Array<MetaNote>, includeDuration:Bool = true):Array<Float> {
 		var n = notes.length;

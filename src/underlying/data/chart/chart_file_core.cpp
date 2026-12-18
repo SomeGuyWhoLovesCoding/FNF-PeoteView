@@ -6460,8 +6460,8 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 }
 
 static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t* codes,
-		uint32_t count, bool sortedNonneg, bool* outLz) {
-	if (outLz) *outLz = false;
+		uint32_t count, bool sortedNonneg, bool* outAdaptive) {
+	if (outAdaptive) *outAdaptive = false;
 	if (!codes || count == 0u) return false;
 	static thread_local SoaStreamScratch S;
 	S.table.reset();
@@ -6532,11 +6532,11 @@ static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t*
 		size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
 		for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
 		if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
-		const size_t lzExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
-		if (lzExtra < plainExtra) {
+		const size_t adaptExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
+		if (adaptExtra < plainExtra) {
 			soaPutVarU64(S.chan, S.lz.size());
 			S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
-			if (outLz) *outLz = true;
+			if (outAdaptive) *outAdaptive = true;
 		} else {
 			for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
 			soaPutVarU64(S.chan, S.stream.size());
@@ -6759,13 +6759,13 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		S.posBuf.clear();
 		soaPutVarU64(S.posBuf, noteSoaZigZag(S.ticks[0]));
 		bool ok = true;
-		bool tickLz = false;
+		bool tickAdaptive = false;
 		if (count >= 2u)
-			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickLz);
+			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickAdaptive);
 		if (ok && anyResidual)
 			ok = soaStreamAppendU64Channel(S.posBuf, S.resid.data(), count);
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
-			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickLz ? 32u : 0u));
+			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickAdaptive ? 32u : 0u));
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
 			posDone = true;
 		}
@@ -6782,10 +6782,10 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		}
 		soaPutLE64(S.posBuf, firstKey);
 		bool ok = true;
-		bool keyLz = false;
-		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyLz);
+		bool keyAdaptive = false;
+		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyAdaptive);
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
-			flags |= (uint8_t)(keyLz ? 32u : 0u);
+			flags |= (uint8_t)(keyAdaptive ? 32u : 0u);
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
 			posDone = true;
 		}

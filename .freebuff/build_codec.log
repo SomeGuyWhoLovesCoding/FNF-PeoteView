@@ -1,16 +1,16 @@
 'vswhere.exe' is not recognized as an internal or external command,
 operable program or batch file.
 test_fvc6_codec.cpp
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9267): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9268): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9269): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9270): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9646): warning C4305: 'initializing': truncation from 'int' to 'bool'
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10869): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10870): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10871): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10872): warning C4310: cast truncates constant value
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(12987): warning C4100: 'P': unreferenced parameter
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9181): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9182): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9183): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9184): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9560): warning C4305: 'initializing': truncation from 'int' to 'bool'
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10783): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10784): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10785): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10786): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(12901): warning C4100: 'P': unreferenced parameter
 test_fvc6_codec.cpp(2018): warning C4244: 'argument': conversion from 'uint64_t' to 'int32_t', possible loss of data
 F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(2917): warning C4456: declaration of 'p' hides previous local declaration
 F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(2819): note: see declaration of 'p'
@@ -26,7 +26,7 @@ C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.3520
             _Ty=int
         ]
 C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): note: the template instantiation context (the oldest one first) is
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8235): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8149): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
         with
         [
             _Ty=uint8_t,
@@ -38,7 +38,7 @@ C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.3520
             _Ty=int
         ]
 C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): note: the template instantiation context (the oldest one first) is
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8235): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8149): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
         with
         [
             _Ty=uint8_t,
@@ -50,10 +50,9 @@ C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.3520
             _Ty=int,
             _CtgIt=unsigned char *
         ]
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(6279): warning C4505: 'fvc6::soaStreamLzEncode': unreferenced function with internal linkage has been removed
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8326): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10045): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
-F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10070): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8240): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9959): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9984): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
 step 0.125: 12000 notes, 31204 bytes, 2.60 B/note, 375 shards
 step 0.100: 12000 notes, 28846 bytes, 2.40 B/note, 300 shards
 step 0.075: 12000 notes, 23841 bytes, 1.99 B/note, 225 shards

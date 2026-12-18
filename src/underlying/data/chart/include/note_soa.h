@@ -68,6 +68,11 @@ static constexpr uint64_t kNoteSoaTagIndexInc = 0x7FFB000000000000ull;
 static constexpr uint64_t kNoteSoaTagDurMask = 0x7FFC000000000000ull;
 static constexpr uint64_t kNoteSoaTagOrder = 0x7FFD000000000000ull;
 static constexpr uint64_t kNoteSoaTagRange = 0x7FFE000000000000ull;
+// STREAM blocks carry count, positions (raw, tick palette, or key palette),
+// fields (three U32 channels or one combined U64 channel), and optional
+// duration support and values. Symbol channels use byte-rANS or an adaptive
+// order-1 arithmetic coder. Flag bit 5 selects adaptive position symbols;
+// flag bit 6 selects combined fields.
 static constexpr uint64_t kNoteSoaTagStream = 0x7FFF000000000000ull;
 
 static constexpr uint32_t kNoteSoaRangeMinNotes = 8;
@@ -692,7 +697,7 @@ struct NoteSoaReader {
 	std::vector<uint32_t> u32Scratch_;
 	std::vector<uint64_t> u64Scratch_;
 	std::vector<uint32_t> durIdx_;
-	std::vector<uint8_t> lzSyms_;
+	std::vector<uint8_t> posAdaptiveSyms_;
 
 	static bool heapLess(const HeapNode& a, const HeapNode& b) {
 		if (a.pos < b.pos) return true;
@@ -842,17 +847,17 @@ struct NoteSoaReader {
 		const bool posRaw = (flags & 4u) != 0u;
 		const bool tickSorted = (flags & 8u) != 0u;
 		const bool tickResidual = (flags & 16u) != 0u;
-		const bool posLz = (flags & 32u) != 0u;
+		const bool posAdaptive = (flags & 32u) != 0u;
 		const bool fieldsCombined = (flags & 64u) != 0u;
 		if (posRaw && tickMode) return false;
 		if (tickSorted && (!tickMode || posRaw)) return false;
 		if (tickResidual && (!tickMode || posRaw)) return false;
-		if (posLz && posRaw) return false;
+		if (posAdaptive && posRaw) return false;
 		uint64_t lv = 0;
 		if (!noteSoaReadVarU64(p, end, lv)) return false;
 		if (lv == 0u || lv > (uint64_t)kNoteSoaStreamMaxNotes) return false;
 		const uint32_t count = (uint32_t)lv;
-		if (posLz && count < 2u) return false;
+		if (posAdaptive && count < 3u) return false;
 		if (entries_.size() + count > 0xFFFFFFFFu) return false;
 		const size_t oldSize = entries_.size();
 		entries_.resize(oldSize + count);
@@ -878,6 +883,7 @@ struct NoteSoaReader {
 				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
 						|| kv > count - 1u) return false;
 				K = (uint32_t)kv;
+				if (posAdaptive && K == 1u) return false;
 				if (tickSorted) {
 					if (K == 1u) {
 						if (!noteSoaReadVarU64(p, end, pal[0])) return false;
@@ -914,12 +920,12 @@ struct NoteSoaReader {
 					}
 				}
 				if (K > 1u) {
-					if (posLz) {
-						uint64_t lvLz = 0;
-						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz == 0u || lvLz > (uint64_t)(end - p)) return false;
-						lzSyms_.resize(count - 1u);
-						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvLz, count - 1u, K, lzSyms_.data())) return false;
-						p += (size_t)lvLz;
+					if (posAdaptive) {
+						uint64_t lvAdapt = 0;
+						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u || lvAdapt > (uint64_t)(end - p)) return false;
+						posAdaptiveSyms_.resize(count - 1u);
+						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvAdapt, count - 1u, K, posAdaptiveSyms_.data())) return false;
+						p += (size_t)lvAdapt;
 					} else {
 						uint32_t counts[256];
 						uint32_t sum = 0;
@@ -948,7 +954,7 @@ struct NoteSoaReader {
 					uint64_t code;
 					if (K == 1u) code = pal[0];
 					else {
-						const uint32_t sym = posLz ? (uint32_t)lzSyms_[k - 1u] : dec.next();
+						const uint32_t sym = posAdaptive ? (uint32_t)posAdaptiveSyms_[k - 1u] : dec.next();
 						if (sym >= K) return false;
 						code = pal[sym];
 					}
@@ -979,7 +985,7 @@ struct NoteSoaReader {
 					havePending = true;
 				}
 			}
-			if (K > 1u && !posLz && !dec.done()) return false;
+			if (K > 1u && !posAdaptive && !dec.done()) return false;
 			if (tickResidual) {
 				u64Scratch_.resize(count);
 				if (!noteSoaDecodeU64Channel(p, end, count, u64Scratch_.data())) return false;
@@ -1004,6 +1010,7 @@ struct NoteSoaReader {
 				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
 						|| kv > count - 1u) return false;
 				K = (uint32_t)kv;
+				if (posAdaptive && K == 1u) return false;
 				uint64_t prev = 0;
 				for (uint32_t s = 0; s < K; ++s) {
 					uint64_t v = 0;
@@ -1017,12 +1024,12 @@ struct NoteSoaReader {
 					pal[s] = prev;
 				}
 				if (K > 1u) {
-					if (posLz) {
-						uint64_t lvLz = 0;
-						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz == 0u || lvLz > (uint64_t)(end - p)) return false;
-						lzSyms_.resize(count - 1u);
-						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvLz, count - 1u, K, lzSyms_.data())) return false;
-						p += (size_t)lvLz;
+					if (posAdaptive) {
+						uint64_t lvAdapt = 0;
+						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u || lvAdapt > (uint64_t)(end - p)) return false;
+						posAdaptiveSyms_.resize(count - 1u);
+						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvAdapt, count - 1u, K, posAdaptiveSyms_.data())) return false;
+						p += (size_t)lvAdapt;
 					} else {
 						uint32_t counts[256];
 						uint32_t sum = 0;
@@ -1047,7 +1054,7 @@ struct NoteSoaReader {
 				if (k > 0u) {
 					if (K == 1u) key += pal[0];
 					else {
-						const uint32_t sym = posLz ? (uint32_t)lzSyms_[k - 1u] : dec.next();
+						const uint32_t sym = posAdaptive ? (uint32_t)posAdaptiveSyms_[k - 1u] : dec.next();
 						if (sym >= K) return false;
 						key += pal[sym];
 					}
@@ -1056,7 +1063,7 @@ struct NoteSoaReader {
 				if (!std::isfinite(pos)) return false;
 				outE[k].pos = pos;
 			}
-			if (K > 1u && !posLz && !dec.done()) return false;
+			if (K > 1u && !posAdaptive && !dec.done()) return false;
 		}
 		if (fieldsCombined) {
 			u64Scratch_.resize(count);
