@@ -1505,8 +1505,9 @@ static void testStreamingDecode() {
 		CHECK(fvc6::decodeFileStreamSoaChunked(bytes.data(), bytes.size(), soaChunkCollectVisit, &sc,
 			64, true, nullptr, nullptr));
 		CHECK(sameNotes(notes, got));
-		CHECK(sc.lastCommands == 0u && sc.lastElemCount == sc.lastNoteCount);
-		CHECK(sc.lastBlockBytes == sc.lastNoteCount * 8u);
+		CHECK(sc.lastCommands == 0u);
+		CHECK(sc.lastElemCount < sc.lastNoteCount);
+		CHECK(sc.lastBlockBytes == sc.lastElemCount * 8u);
 	}
 	// One flat array, no header, exact slab layout:
 	// LANEINC TYPEINC INDXINC POS POS DURATION POS POS INDXINC POS DURATION POS
@@ -1606,12 +1607,62 @@ static void testStreamingDecode() {
 		CHECK(q.idx == 7u && q.type == 0u && q.lane == 0u);
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 6u && rd.masks == 0u);
 	}
-	// Long unchanged field runs refresh the 16-note duration mask when needed.
+	// Long unchanged field runs use a RANGE block for positions and durations.
 	{
 		std::vector<fvc6::Note> notes;
 		for (int i = 0; i < 40; ++i) {
 			const double dur = (i == 20 || i == 37) ? 0.25 : 0.0;
 			notes.push_back(fvc6::makeNote((double)i * 0.5, dur, 0u, 0u, 0u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size() && sb.elemCount() < 44u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 40u);
+		CHECK(noteSoaRangeSlotsBits(noteSoaBits(d[0])) >= 1u);
+		CHECK((noteSoaRangeFlagsBits(noteSoaBits(d[0])) & 1u) != 0u);
+		CHECK((noteSoaRangeFlagsBits(noteSoaBits(d[0])) & 2u) != 0u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(notes[k].dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 0u);
+		CHECK(rd.ranges == 1u);
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, false));
+		CHECK(sb.elemCount() < 40u);
+		d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK((noteSoaRangeFlagsBits(noteSoaBits(d[0])) & 1u) == 0u);
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(q.dur == 0.0);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 0u);
+		CHECK(rd.ranges == 1u);
+	}
+	// Incompressible values still use the raw layout and refresh DURMASK.
+	{
+		std::vector<fvc6::Note> notes;
+		uint64_t x = 0x243F6A8885A308D3ull;
+		for (int i = 0; i < 40; ++i) {
+			x = x * 6364136223846793005ull + 1442695040888963407ull;
+			uint64_t b = 0x3FF0000000000000ull | (x >> 12u);
+			double p = 0.0;
+			std::memcpy(&p, &b, 8);
+			const double dur = (i == 20 || i == 37) ? 0.25 : 0.0;
+			notes.push_back(fvc6::makeNote(p, dur, 0u, 0u, 0u));
 		}
 		fvc6::SoaBlock sb;
 		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
@@ -1632,16 +1683,7 @@ static void testStreamingDecode() {
 			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(notes[k].dur));
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 2u);
-		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, false));
-		CHECK(sb.elemCount() == 40u && sb.blockBytes() == 320u);
-		rd.reset(sb.flatDoubles(), sb.elemCount());
-		for (size_t k = 0; k < notes.size(); ++k) {
-			NoteSoaNote q;
-			CHECK(rd.next(q));
-			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
-			CHECK(q.dur == 0.0);
-		}
-		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 0u);
+		CHECK(rd.ranges == 0u);
 	}
 	// Non-contiguous fields group into whole slabs: both positions for index 0
 	// come together, then both positions for index 1, and the reader merges
@@ -1734,6 +1776,192 @@ static void testStreamingDecode() {
 			CHECK(q.idx == notes[k].idx);
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 2u && rd.masks == 0u);
+	}
+}
+
+static void testSoaRangeCoder() {
+	// Block-size ladder 8, 16, 32, 64, 128: each fits one RANGE block.
+	for (int sz : { 8, 16, 32, 64, 128 }) {
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < sz; ++i)
+			notes.push_back(fvc6::makeNote(10.0 + (double)i * 0.25, 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < (uint64_t)sz);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == (uint32_t)sz);
+		CHECK((noteSoaRangeFlagsBits(noteSoaBits(d[0])) & ~3u) == 0u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (int i = 0; i < sz; ++i) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[(size_t)i].pos));
+			CHECK(q.dur == 0.0);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 1u && rd.commands == 0u && rd.masks == 0u);
+	}
+	// Repeating one position gives the same tiny payload across the ladder,
+	// so bytes per note falls from 8 to 16, 32, 64, then 128 notes.
+	double prevBpn = 0.0;
+	for (int sz : { 8, 16, 32, 64, 128 }) {
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < sz; ++i)
+			notes.push_back(fvc6::makeNote(2.5, 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr && noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (int i = 0; i < sz; ++i) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(2.5));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 1u);
+		const double bpn = (double)sb.elemCount() * 8.0 / (double)sz;
+		if (sz > 8) CHECK(bpn < prevBpn);
+		prevBpn = bpn;
+	}
+	// More than 128 notes splits into 128-note RANGE chunks with a tail chunk.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 300; ++i) {
+			const double dur = (i == 7 || i == 130 || i == 299) ? 0.75 : 0.0;
+			notes.push_back(fvc6::makeNote(5.0 + (double)i * 0.5, dur, 0u, 0u, 0u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size());
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 128u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 3u && rd.commands == 0u && rd.masks == 0u);
+	}
+	// Range coding is independent of lane/type/index overrides: each long
+	// field slab is coded by itself and the reader merges them back.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 100; ++i) {
+			const double durA = (i % 13 == 0) ? 0.125 : 0.0;
+			notes.push_back(fvc6::makeNote((double)i, durA, 3u, 2u, 1u));
+			const double durB = (i % 17 == 0) ? 0.5 : 0.0;
+			notes.push_back(fvc6::makeNote((double)i + 0.5, durB, 6u, 5u, 4u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size());
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+			CHECK(q.idx == want.idx && q.type == ((want.kindLo >> 8) & 0xFFFFFFu)
+				&& q.lane == (want.kindLo & 0xFFu));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 2u && rd.commands == 6u && rd.masks == 0u);
+	}
+	// Non-tick doubles use the exact key-delta mode, including -0.0.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 64; ++i)
+			notes.push_back(fvc6::makeNote(-0.0, (i % 9 == 0) ? 0.125 : 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr && sb.elemCount() < notes.size());
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK((noteSoaRangeFlagsBits(noteSoaBits(d[0])) & 3u) == 1u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 1u);
+	}
+	// Mixed arbitrary finite bit patterns also round-trip exactly.
+	{
+		const double pat[] = { -3.141592653589793, 1e-300, -0.0, 0.0,
+			2.718281828459045, -1e300, 12345.678901234567, 1.0000000000000002 };
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 64; ++i)
+			notes.push_back(fvc6::makeNote(pat[i % 8], (i % 11 == 0) ? 1e-300 : 0.0, 0u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		NoteSoaReader rd;
+		rd.reset(sb.flatDoubles(), sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount());
+	}
+	// Inline-ordered fallback with repeated field keys still range-codes its
+	// long same-field runs.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int pass = 0; pass < 8; ++pass)
+			notes.push_back(fvc6::makeNote(0.0, (pass == 1) ? 0.25 : 0.0, 1u, 1u, 1u));
+		for (int pass = 0; pass < 8; ++pass)
+			notes.push_back(fvc6::makeNote(0.0, 0.0, 2u, 2u, 2u));
+		for (int pass = 0; pass < 8; ++pass)
+			notes.push_back(fvc6::makeNote(1.0, 0.0, 2u, 2u, 2u));
+		for (int pass = 0; pass < 8; ++pass)
+			notes.push_back(fvc6::makeNote(1.0, (pass == 4) ? 0.5 : 0.0, 1u, 1u, 1u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size());
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+			CHECK(q.idx == want.idx && q.type == ((want.kindLo >> 8) & 0xFFFFFFu)
+				&& q.lane == (want.kindLo & 0xFFu));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 3u);
+	}
+	// Malformed RANGE commands fail safely.
+	{
+		std::vector<double> bad;
+		bad.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange, noteSoaRangeMeta(8u, 2u, 0u))));
+		bad.push_back(0.0);
+		NoteSoaReader rd;
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad[0] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange, noteSoaRangeMeta(8u, 0u, 0u)));
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
 	}
 }
 
@@ -2033,6 +2261,7 @@ int main() {
 	testAdaptiveAnd63Bit();
 	testConstantShards();
 	testSoaPlanes();
+	testSoaRangeCoder();
 	testIndexPlaneLzp();
 	testSeekTables();
 	testLegacyShardHeaders();

@@ -73,10 +73,16 @@ class Main {
 			longRun.push(new MetaNote(i * 0.5, d, 0, 0, 0));
 		}
 		var longOut = NoteSOAComponent.encodeNotes(longRun, true);
-		check(longOut.length == 44, "long run length " + longOut.length);
-		check(bits(longOut[20]) == (NoteSOAComponent.TAG_DURMASK | Int64.make(1, 0)), "first refresh");
-		check(bits(longOut[39]) == (NoteSOAComponent.TAG_DURMASK | Int64.make(1, 0)), "second refresh");
-		check(same(longOut[21], 10.0) && same(longOut[22], 0.25), "first long duration raw");
+		check(longOut.length < 44, "long run compressed length " + longOut.length);
+		var lh = bits(longOut[0]);
+		check((lh & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "long run range tag");
+		check((lh.low & 0xFF) == 39, "long run count");
+		check(((lh.low >>> 16) & 1) == 1, "long run duration flag");
+		var longNoDur = NoteSOAComponent.encodeNotes(longRun, false);
+		check(longNoDur.length < 40, "long nd compressed length " + longNoDur.length);
+		var lnh = bits(longNoDur[0]);
+		check((lnh & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "long nd range tag");
+		check(((lnh.low >>> 16) & 1) == 0, "long nd duration flag");
 
 		var wide = [
 			new MetaNote(1.0, 0.0, -2147483648, 0xABCDEF, 255),

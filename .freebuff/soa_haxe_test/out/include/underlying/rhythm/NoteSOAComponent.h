@@ -59,7 +59,17 @@ class HXCPP_CLASS_ATTRIBUTES NoteSOAComponent_obj : public ::hx::Object
 		static ::cpp::Int64 TAG_INDEX;
 		static ::cpp::Int64 TAG_DURMASK;
 		static ::cpp::Int64 TAG_ORDER;
+		static ::cpp::Int64 TAG_RANGE;
 		static bool sameNoteBits( ::underlying::data::chart::MetaNoteImpl a, ::underlying::data::chart::MetaNoteImpl b);
+
+		static bool encodeRangeChunk(::Array< Float > pc,::Array< Float > dc,::Array< Float > out);
+		static ::Dynamic encodeRangeChunk_dyn();
+
+		static ::Array< Float > encodeRangeSlab(::Array< ::Dynamic> list,bool includeDuration);
+		static ::Dynamic encodeRangeSlab_dyn();
+
+		static int rawSlabElems(::Array< ::Dynamic> list,int fieldChanges,bool includeDuration);
+		static ::Dynamic rawSlabElems_dyn();
 
 		static ::Array< Float > encodeInline(::Array< ::Dynamic> notes,bool includeDuration,bool marker);
 		static ::Dynamic encodeInline_dyn();

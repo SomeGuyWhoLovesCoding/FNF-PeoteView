@@ -976,6 +976,12 @@ static void testNoteSpawnerSoaLoop() {
 		if (!flat) break;
 		for (uint64_t e = 0; e < ecount; ++e) {
 			const uint32_t ck = noteSoaCmdKind(flat[e]);
+			if (ck == kNoteSoaCmdRange) {
+				const uint64_t slots = noteSoaRangeSlotsBits(noteSoaBits(flat[e]));
+				CHECK(e + slots < ecount);
+				e += slots;
+				continue;
+			}
 			if (ck == kNoteSoaCmdIndexInc) {
 				const int32_t d = noteSoaSigned32((uint32_t)noteSoaBits(flat[e]));
 				if (d < 0) sawNegDelta = true;

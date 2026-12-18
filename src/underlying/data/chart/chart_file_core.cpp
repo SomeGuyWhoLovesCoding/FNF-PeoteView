@@ -5981,6 +5981,322 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 	return decodeFileShardBody(rec, e.basePos(), gdur, pf.globalDurBits.size(), out);
 }
 
+static inline void soaPutVarU64(std::vector<uint8_t>& out, uint64_t v) {
+	while (v >= 0x80u) {
+		out.push_back((uint8_t)((v & 0x7Fu) | 0x80u));
+		v >>= 7;
+	}
+	out.push_back((uint8_t)v);
+}
+
+static inline void soaPutLE32(std::vector<uint8_t>& out, uint32_t v) {
+	out.push_back((uint8_t)(v & 0xFFu));
+	out.push_back((uint8_t)((v >> 8u) & 0xFFu));
+	out.push_back((uint8_t)((v >> 16u) & 0xFFu));
+	out.push_back((uint8_t)((v >> 24u) & 0xFFu));
+}
+
+static inline void soaPutLE64(std::vector<uint8_t>& out, uint64_t v) {
+	for (int i = 0; i < 8; ++i) out.push_back((uint8_t)((v >> (i * 8)) & 0xFFu));
+}
+
+struct SoaRangePaletteTable {
+	uint64_t keys[256];
+	uint32_t tags[256];
+	uint16_t ids[256];
+	uint32_t gen = 0;
+
+	void reset() {
+		++gen;
+		if (gen == 0u) {
+			std::memset(tags, 0, sizeof(tags));
+			gen = 1u;
+		}
+	}
+
+	static uint32_t home(uint64_t k) {
+		return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 56u);
+	}
+
+	int find(uint64_t k) const {
+		uint32_t h = home(k);
+		for (uint32_t n = 0; n < 256u; ++n) {
+			if (tags[h] != gen) return -1;
+			if (keys[h] == k) return (int)ids[h];
+			h = (h + 1u) & 255u;
+		}
+		return -1;
+	}
+
+	void insert(uint64_t k, uint16_t id) {
+		uint32_t h = home(k);
+		for (uint32_t n = 0; n < 256u; ++n) {
+			if (tags[h] != gen) {
+				tags[h] = gen;
+				keys[h] = k;
+				ids[h] = id;
+				return;
+			}
+			if (keys[h] == k) {
+				ids[h] = id;
+				return;
+			}
+			h = (h + 1u) & 255u;
+		}
+	}
+};
+
+struct SoaRangeRansEncoder {
+	uint32_t x = kNoteSoaRangeRansL;
+	uint8_t buf[1024];
+	uint8_t* ptr = buf + sizeof(buf);
+
+	void put(uint32_t cum, uint32_t freq, uint32_t scaleBits, uint32_t rcp) {
+		const uint32_t xMax = (((1u << 23u) >> scaleBits) << 8u) * freq;
+		while (x >= xMax) {
+			*--ptr = (uint8_t)(x & 0xFFu);
+			x >>= 8u;
+		}
+		uint32_t q = 0, r = 0;
+		if (freq == 1u) {
+			q = x;
+			r = 0;
+		} else {
+			q = (uint32_t)(((uint64_t)x * (uint64_t)rcp) >> 32u);
+			r = x - q * freq;
+			if (r >= freq) {
+				++q;
+				r -= freq;
+			}
+		}
+		x = (q << scaleBits) + r + cum;
+	}
+
+	void finish(std::vector<uint8_t>& out) {
+		const size_t used = (size_t)((buf + sizeof(buf)) - ptr);
+		out.resize(used + 4u);
+		out[0] = (uint8_t)(x & 0xFFu);
+		out[1] = (uint8_t)((x >> 8u) & 0xFFu);
+		out[2] = (uint8_t)((x >> 16u) & 0xFFu);
+		out[3] = (uint8_t)((x >> 24u) & 0xFFu);
+		std::memcpy(out.data() + 4u, ptr, used);
+	}
+};
+
+static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t L,
+		bool tickMode, std::vector<double>& out) {
+	if (!pc || !dc || L == 0u || L > kNoteSoaRangeMaxNotes) return false;
+	uint64_t keys[kNoteSoaRangeMaxNotes];
+	int64_t ticks[kNoteSoaRangeMaxNotes];
+	uint64_t deltas[kNoteSoaRangeMaxNotes - 1u];
+	if (tickMode) {
+		bool ticksReady = false;
+		if (L >= 2u) {
+			int64_t t0 = 0, t1 = 0;
+			if (noteSoaTickOfPos(pc[0], t0) && noteSoaTickOfPos(pc[1], t1) && t1 >= t0) {
+				const uint64_t gap = (uint64_t)t1 - (uint64_t)t0;
+				int64_t tickVals[kNoteSoaRangeMaxNotes];
+				tickVals[0] = t0;
+				tickVals[1] = t1;
+				bool uniform = true;
+				for (uint32_t i = 2u; i < L; ++i) {
+					const int64_t prev = tickVals[i - 1u];
+					if (gap > (uint64_t)INT64_MAX - (uint64_t)prev) {
+						uniform = false;
+						break;
+					}
+					tickVals[i] = (int64_t)((uint64_t)prev + gap);
+				}
+				if (uniform) {
+					for (uint32_t i = 0; i < L; i += 2u) {
+						if (i + 1u < L) {
+							double p0 = 0.0, p1 = 0.0;
+							noteSoaPosOfTickPair(tickVals[i], tickVals[i + 1u], p0, p1);
+							if (bitsOf(p0) != bitsOf(pc[i]) || bitsOf(p1) != bitsOf(pc[i + 1u])) {
+								uniform = false;
+								break;
+							}
+						} else if (bitsOf(noteSoaPosOfTick(tickVals[i])) != bitsOf(pc[i])) {
+							uniform = false;
+							break;
+						}
+					}
+				}
+				if (uniform) {
+					for (uint32_t i = 0; i < L; ++i) ticks[i] = tickVals[i];
+					ticksReady = true;
+				}
+			}
+		}
+		if (!ticksReady) {
+			for (uint32_t i = 0; i < L; ++i) {
+				if (!noteSoaTickOfPos(pc[i], ticks[i])
+						|| (i > 0u && ticks[i] < ticks[i - 1u])) return false;
+			}
+		}
+		for (uint32_t i = 1u; i < L; ++i)
+			deltas[i - 1u] = (uint64_t)ticks[i] - (uint64_t)ticks[i - 1u];
+	} else {
+		for (uint32_t i = 0; i < L; ++i) keys[i] = noteSoaKeyFromBits(bitsOf(pc[i]));
+		for (uint32_t i = 1u; i < L; ++i) deltas[i - 1u] = keys[i] - keys[i - 1u];
+	}
+	uint64_t palVal[128];
+	uint8_t palCount[128];
+	uint32_t K = 0;
+	static thread_local SoaRangePaletteTable table;
+	if (L >= 2u) {
+		bool allSame = true;
+		for (uint32_t j = 1u; j < L - 1u; ++j) {
+			if (deltas[j] != deltas[0]) {
+				allSame = false;
+				break;
+			}
+		}
+		if (allSame) {
+			palVal[0] = deltas[0];
+			palCount[0] = (uint8_t)(L - 1u);
+			K = 1u;
+		} else {
+			table.reset();
+			for (uint32_t j = 0; j < L - 1u; ++j) {
+				const uint64_t d = deltas[j];
+				const int found = table.find(d);
+				if (found < 0) {
+					palVal[K] = d;
+					palCount[K] = 1u;
+					table.insert(d, (uint16_t)K);
+					++K;
+				} else {
+					++palCount[found];
+				}
+			}
+			for (uint32_t i = 1u; i < K; ++i) {
+				const uint64_t v = palVal[i];
+				const uint8_t c = palCount[i];
+				uint32_t j = i;
+				while (j > 0u && (palCount[j - 1u] < c
+						|| (palCount[j - 1u] == c && palVal[j - 1u] > v))) {
+					palVal[j] = palVal[j - 1u];
+					palCount[j] = palCount[j - 1u];
+					--j;
+				}
+				palVal[j] = v;
+				palCount[j] = c;
+			}
+			table.reset();
+			for (uint32_t s = 0; s < K; ++s) table.insert(palVal[s], (uint16_t)s);
+		}
+	}
+	uint8_t flags = tickMode ? 2u : 0u;
+	std::vector<uint8_t> bytes;
+	bytes.reserve(256);
+	bool hasDur = false;
+	for (uint32_t i = 0; i < L; ++i) {
+		if (bitsOf(dc[i]) != 0u) {
+			hasDur = true;
+			break;
+		}
+	}
+	if (hasDur) {
+		flags |= 1u;
+		const uint32_t bmBytes = (L + 7u) / 8u;
+		uint8_t bm[(kNoteSoaRangeMaxNotes + 7u) / 8u] = {};
+		for (uint32_t i = 0; i < L; ++i) {
+			if (bitsOf(dc[i]) != 0u) bm[i >> 3u] |= (uint8_t)(1u << (i & 7u));
+		}
+		bytes.insert(bytes.end(), bm, bm + bmBytes);
+		for (uint32_t i = 0; i < L; ++i) {
+			const uint64_t db = bitsOf(dc[i]);
+			if (db != 0u) soaPutLE64(bytes, db);
+		}
+	}
+	if (tickMode) soaPutVarU64(bytes, noteSoaZigZag(ticks[0]));
+	else soaPutLE64(bytes, keys[0]);
+	if (L >= 2u) {
+		bytes.push_back((uint8_t)K);
+		for (uint32_t s = 0; s < K; ++s) soaPutVarU64(bytes, palVal[s]);
+		if (K > 1u) {
+			for (uint32_t s = 0; s < K; ++s) bytes.push_back(palCount[s]);
+			const uint32_t scaleBits = noteSoaRangeScaleBits(K);
+			uint16_t freq[128];
+			uint16_t cum[128];
+			uint8_t counts[128];
+			for (uint32_t s = 0; s < K; ++s) counts[s] = palCount[s];
+			if (!noteSoaBuildFreqs(counts, K, L - 1u, scaleBits, freq, cum)) return false;
+			uint32_t rcp[128];
+			for (uint32_t s = 0; s < K; ++s)
+				rcp[s] = freq[s] <= 1u ? 0u : (uint32_t)(0x100000000ull / (uint64_t)freq[s]);
+			SoaRangeRansEncoder enc;
+			for (uint32_t j = L - 1u; j-- > 0u;) {
+				const int id = table.find(deltas[j]);
+				if (id < 0) return false;
+				enc.put(cum[id], freq[id], scaleBits, rcp[id]);
+			}
+			std::vector<uint8_t> stream;
+			enc.finish(stream);
+			bytes.insert(bytes.end(), stream.begin(), stream.end());
+		}
+	}
+	const size_t slots = (bytes.size() + 7u) / 8u;
+	if (slots == 0u || slots > 255u) return false;
+	bytes.resize(slots * 8u, 0u);
+	out.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange,
+		(int32_t)noteSoaRangeMeta(L, (uint32_t)slots, (uint32_t)flags))));
+	for (size_t s = 0; s < slots; ++s)
+		out.push_back(noteSoaDouble(noteSoaReadLE64(bytes.data() + s * 8u)));
+	return true;
+}
+
+static bool soaEncodeRangeChunk(const double* pc, const double* dc, uint32_t L,
+		std::vector<double>& out) {
+	std::vector<double> tickOut;
+	if (soaEncodeRangeChunkMode(pc, dc, L, true, tickOut)) {
+		out.insert(out.end(), tickOut.begin(), tickOut.end());
+		return true;
+	}
+	return soaEncodeRangeChunkMode(pc, dc, L, false, out);
+}
+
+template <class GetIndex>
+static bool soaEncodeRangeValues(const std::vector<double>& pos, const std::vector<double>& dur,
+		size_t count, GetIndex&& getIndex, std::vector<double>& out) {
+	out.clear();
+	for (size_t at = 0; at < count;) {
+		const size_t take = std::min<size_t>((size_t)kNoteSoaRangeChunkNotes, count - at);
+		double pc[kNoteSoaRangeChunkNotes];
+		double dc[kNoteSoaRangeChunkNotes];
+		for (size_t j = 0; j < take; ++j) {
+			const uint32_t ni = getIndex(at + j);
+			pc[j] = pos[ni];
+			dc[j] = dur[ni];
+		}
+		if (!soaEncodeRangeChunk(pc, dc, (uint32_t)take, out)) return false;
+		at += take;
+	}
+	return true;
+}
+
+static inline size_t soaRawSlabElems(const std::vector<double>& dur, const std::vector<uint32_t>& noteOrder,
+		const std::vector<uint32_t>& noteSlab, size_t noteStart, size_t noteCount, bool ordered,
+		size_t slabOffset, uint32_t fieldChanges) {
+	size_t elems = fieldChanges;
+	uint32_t mu = fieldChanges > 0u ? 0u : 16u;
+	bool mv = fieldChanges > 0u;
+	for (size_t k = 0; k < noteCount; ++k) {
+		const uint32_t ni = ordered ? noteOrder[slabOffset + k] : noteSlab[noteStart + k];
+		const bool hd = dur[ni] > 0.0;
+		if (hd && (!mv || mu >= 16u)) {
+			++elems;
+			mv = true;
+			mu = 0;
+		}
+		++elems;
+		if (hd) ++elems;
+		if (mu < 16u) ++mu;
+	}
+	return elems;
+}
+
 struct SoaBlock {
 	std::vector<double> data;
 	uint64_t startNote = 0;
@@ -6148,8 +6464,8 @@ struct SoaBlock {
 						if (maskUsed < 16u) ++maskUsed;
 					}
 				}
-				data.resize((size_t)total);
-				size_t at = 0;
+				data.clear();
+				data.reserve((size_t)std::min<uint64_t>(total, maxElems));
 				cl = 0;
 				ct = 0;
 				ci = 0;
@@ -6157,18 +6473,38 @@ struct SoaBlock {
 				size_t maskSlot = (size_t)-1;
 				auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
 					if (cur == target) return false;
-					data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
+					data.push_back(noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur))));
 					cur = target;
 					return true;
 				};
+				std::vector<double> rangeOut;
 				for (size_t oi = 0; oi < slabOrder.size(); ++oi) {
 					const SlabBuild& s = slabs[slabOrder[oi]];
+					const uint32_t fieldChanges = (uint32_t)((cl != s.lane) + (ct != s.type) + (ci != s.idx));
+					const size_t rawElems = soaRawSlabElems(dur, noteOrder, noteSlab, 0,
+						s.count, true, s.offset, fieldChanges);
+					bool useRange = false;
+					if (s.count >= (size_t)kNoteSoaRangeMinNotes) {
+						auto idx = [&](size_t k) -> uint32_t { return noteOrder[s.offset + k]; };
+						if (soaEncodeRangeValues(pos, dur, s.count, idx, rangeOut)
+								&& (size_t)fieldChanges + rangeOut.size() < rawElems) useRange = true;
+						else rangeOut.clear();
+					}
+					if (useRange) {
+						putInc(kNoteSoaTagLaneInc, s.lane, cl);
+						putInc(kNoteSoaTagTypeInc, s.type, ct);
+						putInc(kNoteSoaTagIndexInc, s.idx, ci);
+						data.insert(data.end(), rangeOut.begin(), rangeOut.end());
+						maskSlot = (size_t)-1;
+						maskUsed = 16;
+						continue;
+					}
 					bool anyCmd = false;
 					if (putInc(kNoteSoaTagLaneInc, s.lane, cl)) anyCmd = true;
 					if (putInc(kNoteSoaTagTypeInc, s.type, ct)) anyCmd = true;
 					if (putInc(kNoteSoaTagIndexInc, s.idx, ci)) anyCmd = true;
 					if (anyCmd) {
-						maskSlot = at - 1u;
+						maskSlot = data.size() - 1u;
 						maskUsed = 0;
 					} else {
 						maskSlot = (size_t)-1;
@@ -6179,22 +6515,18 @@ struct SoaBlock {
 						const double p = pos[ni];
 						const double d = dur[ni];
 						if (d > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16u)) {
-							data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
-							maskSlot = at++;
+							data.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0)));
+							maskSlot = data.size() - 1u;
 							maskUsed = 0;
 						}
 						if (d > 0.0) {
 							const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
 							data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
 						}
-						data[at++] = noteSoaDouble(bitsOf(p));
-						if (d > 0.0) data[at++] = noteSoaDouble(bitsOf(d));
+						data.push_back(noteSoaDouble(bitsOf(p)));
+						if (d > 0.0) data.push_back(noteSoaDouble(bitsOf(d)));
 						if (maskUsed < 16u) ++maskUsed;
 					}
-				}
-				if (at != (size_t)total) {
-					data.clear();
-					return false;
 				}
 				startNote = start;
 				noteCount = (uint64_t)n;
@@ -6221,11 +6553,9 @@ struct SoaBlock {
 				}
 				if (maskUsed < 16u) ++maskUsed;
 			}
-			data.resize((size_t)total);
-			size_t at = 0;
-			if (marker) {
-				data[at++] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagOrder, 0));
-			}
+			data.clear();
+			data.reserve((size_t)std::min<uint64_t>(total, maxElems));
+			if (marker) data.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagOrder, 0)));
 			cl = 0;
 			ct = 0;
 			ci = 0;
@@ -6233,38 +6563,66 @@ struct SoaBlock {
 			size_t maskSlot = (size_t)-1;
 			auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
 				if (cur == target) return false;
-				data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
+				data.push_back(noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur))));
 				cur = target;
 				return true;
 			};
-			for (size_t i = 0; i < n; ++i) {
-				const SlabBuild& s = slabs[noteSlab[i]];
-				bool changed = false;
-				if (putInc(kNoteSoaTagLaneInc, s.lane, cl)) changed = true;
-				if (putInc(kNoteSoaTagTypeInc, s.type, ct)) changed = true;
-				if (putInc(kNoteSoaTagIndexInc, s.idx, ci)) changed = true;
-				if (changed) {
-					maskSlot = at - 1u;
+			std::vector<double> rangeOut;
+			for (size_t runStart = 0; runStart < n;) {
+				const uint32_t sid = noteSlab[runStart];
+				size_t runEnd = runStart + 1u;
+				while (runEnd < n && noteSlab[runEnd] == sid) ++runEnd;
+				const size_t runCount = runEnd - runStart;
+				const SlabBuild& s = slabs[sid];
+				const uint32_t fieldChanges = (uint32_t)((cl != s.lane) + (ct != s.type) + (ci != s.idx));
+				const size_t rawElems = soaRawSlabElems(dur, noteOrder, noteSlab, runStart,
+					runCount, false, 0, fieldChanges);
+				bool useRange = false;
+				if (runCount >= (size_t)kNoteSoaRangeMinNotes) {
+					auto idx = [&](size_t k) -> uint32_t { return (uint32_t)(runStart + k); };
+					if (soaEncodeRangeValues(pos, dur, runCount, idx, rangeOut)
+							&& (size_t)fieldChanges + rangeOut.size() < rawElems) useRange = true;
+					else rangeOut.clear();
+				}
+				if (useRange) {
+					putInc(kNoteSoaTagLaneInc, s.lane, cl);
+					putInc(kNoteSoaTagTypeInc, s.type, ct);
+					putInc(kNoteSoaTagIndexInc, s.idx, ci);
+					data.insert(data.end(), rangeOut.begin(), rangeOut.end());
+					maskSlot = (size_t)-1;
+					maskUsed = 16;
+					runStart = runEnd;
+					continue;
+				}
+				bool anyCmd = false;
+				if (putInc(kNoteSoaTagLaneInc, s.lane, cl)) anyCmd = true;
+				if (putInc(kNoteSoaTagTypeInc, s.type, ct)) anyCmd = true;
+				if (putInc(kNoteSoaTagIndexInc, s.idx, ci)) anyCmd = true;
+				if (anyCmd) {
+					maskSlot = data.size() - 1u;
 					maskUsed = 0;
+				} else {
+					maskSlot = (size_t)-1;
+					maskUsed = 16;
 				}
-				const double p = pos[i];
-				const double d = dur[i];
-				if (d > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16u)) {
-					data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
-					maskSlot = at++;
-					maskUsed = 0;
+				for (size_t k = 0; k < runCount; ++k) {
+					const size_t i = runStart + k;
+					const double p = pos[i];
+					const double d = dur[i];
+					if (d > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16u)) {
+						data.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0)));
+						maskSlot = data.size() - 1u;
+						maskUsed = 0;
+					}
+					if (d > 0.0) {
+						const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
+						data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
+					}
+					data.push_back(noteSoaDouble(bitsOf(p)));
+					if (d > 0.0) data.push_back(noteSoaDouble(bitsOf(d)));
+					if (maskUsed < 16u) ++maskUsed;
 				}
-				if (d > 0.0) {
-					const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
-					data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
-				}
-				data[at++] = noteSoaDouble(bitsOf(p));
-				if (d > 0.0) data[at++] = noteSoaDouble(bitsOf(d));
-				if (maskUsed < 16u) ++maskUsed;
-			}
-			if (at != (size_t)total) {
-				data.clear();
-				return false;
+				runStart = runEnd;
 			}
 			startNote = start;
 			noteCount = (uint64_t)n;
