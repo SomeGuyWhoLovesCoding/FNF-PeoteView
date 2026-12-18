@@ -5982,11 +5982,6 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 
 struct SoaBlock {
 	std::vector<uint8_t> bytes;
-	size_t count = 0;
-	bool durationIncluded = false;
-	uint32_t idxMax = 0;
-	uint32_t typeMax = 0;
-	uint32_t laneMax = 0;
 	uint32_t idxWidth = 0;
 	uint32_t typeWidth = 0;
 	uint32_t laneWidth = 0;
@@ -6062,18 +6057,15 @@ struct SoaBlock {
 			return false;
 		}
 		if (negLength != 0) std::memset(bytes.data() + negStart, 0, negLength);
-		count = n;
-		durationIncluded = includeDuration;
-		idxMax = maxIdx;
-		typeMax = maxType & 0xFFFFFFu;
-		laneMax = maxLane & 0xFFu;
+		const uint32_t packedType = maxType & 0xFFFFFFu;
+		const uint32_t packedLane = maxLane & 0xFFu;
 		NoteSoaHeader h{};
 		std::memcpy(h.magic, kNoteSoaMagic, sizeof(h.magic));
 		h.startNote = startNote;
 		h.noteCount = (uint64_t)n;
-		h.packedTotals = (uint64_t)idxMax
-			| ((uint64_t)typeMax << 32)
-			| ((uint64_t)laneMax << 56);
+		h.packedTotals = (uint64_t)maxIdx
+			| ((uint64_t)packedType << 32)
+			| ((uint64_t)packedLane << 56);
 		h.cmdStart = (uint64_t)cmdStart;
 		h.cmdLength = (uint64_t)cmdLength;
 		h.idxStart = (uint64_t)idxStart;
@@ -6139,9 +6131,9 @@ struct SoaBlock {
 			if (ty > maxType) maxType = ty;
 			const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
 			if (la > maxLane) maxLane = la;
-			if (includeDuration && q.dur > 0.0) commandDoubles += 2;
-			else commandDoubles += 1;
-			if (commandDoubles > (SIZE_MAX / sizeof(double))) return false;
+			const size_t addDoubles = (includeDuration && q.dur > 0.0) ? 2u : 1u;
+			if (commandDoubles > SIZE_MAX - addDoubles) return false;
+			commandDoubles += addDoubles;
 			if ((bitsOf(q.pos) >> 63) != 0) negBitsNeeded = true;
 		}
 		if (!prepareLayout(n, startNote, includeDuration, maxIdx, maxType, maxLane,
@@ -12749,9 +12741,9 @@ public:
 			if (idx > maxIdx) maxIdx = idx;
 			if (ty > maxType) maxType = ty;
 			if (la > maxLane) maxLane = la;
-			if (includeDuration && d > 0.0) commandDoubles += 2;
-			else commandDoubles += 1;
-			if (commandDoubles > (SIZE_MAX / sizeof(double))) return -1;
+			const size_t addDoubles = (includeDuration && d > 0.0) ? 2u : 1u;
+			if (commandDoubles > SIZE_MAX - addDoubles) return -1;
+			commandDoubles += addDoubles;
 			if (std::signbit(p)) negBitsNeeded = true;
 		}
 		if (!soaBlock.prepareLayout((size_t)count, (uint64_t)start, includeDuration,

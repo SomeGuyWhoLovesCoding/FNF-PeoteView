@@ -256,6 +256,22 @@ class NoteSpawner {
 				var gi = i + k;
 				var ai = 0, at = 0, al = 0;
 				var ak:Int64 = 0;
+#if cpp
+				var soaPos = 0.0;
+				var soaDur = 0.0;
+				if (useSoa) {
+					var rawPos = cmdPtr[ci];
+					var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
+					soaPos = hasDur ? -rawPos : rawPos;
+					if (hasDur) {
+						soaDur = cmdPtr[ci + 1];
+						ci += 2;
+					} else
+						ci += 1;
+					if (hasNeg && (negPtr[k >> 3] & (1 << (k & 7))) != 0)
+						soaPos = -soaPos;
+				}
+#end
 				var bound = parent.notePool.peekNote(gi);
 				if (bound != null) {
 					cmd.setFields(bound.position, bound.duration, bound.kindWord);
@@ -295,20 +311,9 @@ class NoteSpawner {
 							ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
 								| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 								| Int64.ofInt(al & 0xFF);
-						var rawPos = cmdPtr[ci];
-						var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
-						var pp = hasDur ? -rawPos : rawPos;
-						var dd = 0.0;
-						if (hasDur) {
-							dd = cmdPtr[ci + 1];
-							ci += 2;
-						} else
-							ci += 1;
-						if (hasNeg && (negPtr[k >> 3] & (1 << (k & 7))) != 0)
-							pp = -pp;
-						cmd.position = pp;
-						cmd.renderPosition = pp;
-						cmd.duration = dd;
+						cmd.position = soaPos;
+						cmd.renderPosition = soaPos;
+						cmd.duration = soaDur;
 						cmd.kind = ak;
 						cmd.index = ai;
 						cmd.type = at;

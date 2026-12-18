@@ -40,7 +40,7 @@ static constexpr uint8_t kNoteSoaMagic[64] = {
 };
 
 struct NoteSoaHeader {
-	uint8_t magic[64];
+	uint8_t magic[kNoteSoaMagicBytes];
 	uint64_t startNote;
 	uint64_t noteCount;
 	uint64_t packedTotals;
