@@ -1,0 +1,93 @@
+import underlying.data.chart.MetaNote;
+import underlying.rhythm.NoteSOAComponent;
+import haxe.io.FPHelper;
+import haxe.Int64;
+
+@:access(underlying.rhythm.NoteSOAComponent)
+class Main {
+	static function bits(v:Float):Int64 return FPHelper.doubleToI64(v);
+	static function same(a:Float, b:Float):Bool return bits(a) == bits(b);
+	static function fail(msg:String):Void {
+		Sys.println("FAIL: " + msg);
+		Sys.exit(1);
+	}
+	static function check(cond:Bool, msg:String):Void {
+		if (!cond) fail(msg);
+	}
+
+	static function main() {
+		var notes = [
+			new MetaNote(0.0, 0.0, 1, 1, 1),
+			new MetaNote(1.0, 0.5, 1, 1, 1),
+			new MetaNote(2.0, 0.0, 1, 1, 1),
+			new MetaNote(3.0, 0.0, 1, 1, 1),
+			new MetaNote(4.0, 0.25, 2, 1, 1),
+			new MetaNote(5.0, 0.0, 2, 1, 1),
+			new MetaNote(6.0, 0.0, 2, 2, 1)
+		];
+		var out = NoteSOAComponent.encodeNotes(notes, true);
+		check(out.length == 14, "example length " + out.length);
+		check(bits(out[0]) == (NoteSOAComponent.TAG_LANE | Int64.ofInt(1)), "lane inc");
+		check(bits(out[1]) == (NoteSOAComponent.TAG_TYPE | Int64.ofInt(1)), "type inc");
+		check(bits(out[2]) == (NoteSOAComponent.TAG_INDEX | (Int64.make(2, 0)) | Int64.ofInt(1)), "index inc mask 2");
+		check(same(out[3], 0.0), "pos 0 raw");
+		check(same(out[4], 1.0), "pos 1 raw");
+		check(same(out[5], 0.5), "dur 0.5 raw");
+		check(same(out[6], 2.0), "pos 2 raw");
+		check(same(out[7], 3.0), "pos 3 raw");
+		check(bits(out[8]) == (NoteSOAComponent.TAG_INDEX | (Int64.make(1, 0)) | Int64.ofInt(1)), "index inc mask 1");
+		check(same(out[9], 4.0), "pos 4 raw");
+		check(same(out[10], 0.25), "dur 0.25 raw");
+		check(same(out[11], 5.0), "pos 5 raw");
+		check(bits(out[12]) == (NoteSOAComponent.TAG_TYPE | Int64.ofInt(1)), "type inc mask 0");
+		check(same(out[13], 6.0), "pos 6 raw");
+
+		var neg = [
+			new MetaNote(-0.0, 0.0, 3, 2, 1),
+			new MetaNote(-3.5, 0.5, 7, 0, 0),
+			new MetaNote(2.0, 0.0, 0, 0, 0),
+			new MetaNote(2.0, 1.25, 0, 0, 0)
+		];
+		var negOut = NoteSOAComponent.encodeNotes(neg, true);
+		check(negOut.length == 13, "neg length " + negOut.length);
+		check(bits(negOut[0]) == Int64.make(0x7FF90000, 1), "neg lane inc");
+		check(bits(negOut[1]) == Int64.make(0x7FFA0000, 2), "neg type inc");
+		check(bits(negOut[2]) == Int64.make(0x7FFB0000, 3), "neg index inc");
+		check(bits(negOut[3]) == bits(-0.0), "neg zero raw bits");
+		check(bits(negOut[4]) == Int64.make(0x7FF90000, -1), "second lane inc");
+		check(bits(negOut[5]) == Int64.make(0x7FFA0000, -2), "second type inc");
+		check(bits(negOut[6]) == (Int64.make(0x7FFB0000, 4) | Int64.make(1, 0)), "second index inc mask1");
+		check(same(negOut[7], -3.5), "neg pos raw");
+		check(same(negOut[8], 0.5), "neg pos duration raw");
+		check(bits(negOut[9]) == Int64.make(0x7FFB0000, -7), "third index inc");
+		check(same(negOut[10], 2.0), "pos 2 raw");
+		check(same(negOut[11], 2.0), "pos 2b raw");
+		check(same(negOut[12], 1.25), "dur 1.25 raw");
+		var negNoDur = NoteSOAComponent.encodeNotes(neg, false);
+		check(negNoDur.length == 11, "neg no duration length " + negNoDur.length);
+
+		var longRun = [];
+		for (i in 0...40) {
+			var d = (i == 20 || i == 37) ? 0.25 : 0.0;
+			longRun.push(new MetaNote(i * 0.5, d, 0, 0, 0));
+		}
+		var longOut = NoteSOAComponent.encodeNotes(longRun, true);
+		check(longOut.length == 44, "long run length " + longOut.length);
+		check(bits(longOut[20]) == NoteSOAComponent.TAG_DURMASK, "first refresh");
+		check(bits(longOut[39]) == NoteSOAComponent.TAG_DURMASK, "second refresh");
+		check(same(longOut[21], 10.0) && same(longOut[22], 0.25), "first long duration raw");
+
+		var wide = [
+			new MetaNote(1.0, 0.0, -2147483648, 0xABCDEF, 255),
+			new MetaNote(2.0, 0.0, -2147483648, 0xABCDEF, 255)
+		];
+		var wideOut = NoteSOAComponent.encodeNotes(wide, true);
+		check(wideOut.length == 5, "wide length " + wideOut.length);
+		check(bits(wideOut[0]) == Int64.make(0x7FF90000, 255), "wide lane inc");
+		check(bits(wideOut[1]) == Int64.make(0x7FFA0000, 0xABCDEF), "wide type inc");
+		check(bits(wideOut[2]) == Int64.make(0x7FFB0000, 0x80000000), "wide index inc");
+		check(same(wideOut[3], 1.0) && same(wideOut[4], 2.0), "wide positions raw");
+
+		Sys.println("SOA_HAXE_ENCODER_OK");
+	}
+}

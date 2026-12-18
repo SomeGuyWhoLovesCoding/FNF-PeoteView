@@ -209,15 +209,18 @@ int64_t upperBoundPos(double position);
 // === Flat command-stream note window ===
 // Builds one double array from the live chart store for [start, start+count).
 // There is no header or directory. The block starts with lane=0, type=0,
-// index=0. Inline LANEINC/TYPEINC/INDEXINC command slots add signed deltas
-// to the current lane/type/index. Every other slot is a position; a negative
-// position sign means the next slot is a duration whose sign carries the
-// original position sign (a negative tap stores a -0.0 carrier). Taps take one
-// 8-byte slot and sustains take two. Returns the number of notes loaded (<= count,
-// clamped at chart end), 0 when the range is empty/out of range, or -1 on failure.
-// The array stays valid until the next chartSoaPrepare call.
-// includeDuration=false emits no durations except sign carriers for negative
-// positions; includeDuration=true emits durations only when duration > 0.
+// index=0. Inline LANEINC/TYPEINC/INDEXINC command slots add signed deltas to
+// the current lane/type/index. Each command applies to the whole run of notes
+// until the next command changes that field. Command bits 32..47 hold a 16-bit
+// duration mask for the next 16 notes; bit k means note k has a duration slot.
+// DURMASK command slots refresh that mask when a duration is needed farther
+// along a run. Every note has one raw 64-bit position slot, followed by one raw
+// 64-bit duration slot when its mask bit is set. Positions and durations are
+// stored bit-exact with no sign-flip carriers. Returns the number of notes
+// loaded (<= count, clamped at chart end), 0 when the range is empty/out of
+// range, or -1 on failure. The array stays valid until the next chartSoaPrepare
+// call. includeDuration=false emits no duration slots; includeDuration=true
+// emits a duration slot only when duration > 0.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);
 uint64_t chartSoaElemCount(void);

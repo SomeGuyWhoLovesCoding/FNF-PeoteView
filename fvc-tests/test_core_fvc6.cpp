@@ -774,7 +774,8 @@ static void testLiveStoreSoa() {
 		CHECK(rd.ok && rd.at == ecount);
 		if (start == 0 && count == (int64_t)notes.size()) {
 			CHECK(rd.commands == 21u);
-			CHECK(ecount == (includeDuration ? 36u : 35u));
+			CHECK(rd.masks == 0u);
+			CHECK(ecount == (includeDuration ? 33u : 30u));
 		}
 	};
 	verifyRange(0, 9, true);
@@ -788,7 +789,7 @@ static void testLiveStoreSoa() {
 	{
 		CHECK(core_soaPrepare(1, 1, true) == 1);
 		const double* flat = core_soaFlat();
-		CHECK(flat != nullptr && core_soaElemCount() == 5u && core_soaBlockBytes() == 40u);
+		CHECK(flat != nullptr && core_soaElemCount() == 4u && core_soaBlockBytes() == 32u);
 		if (flat) {
 			CHECK(noteSoaCmdKind(flat[0]) == kNoteSoaCmdLaneInc);
 			CHECK(noteSoaSigned32((uint32_t)noteSoaBits(flat[0])) == 255);
@@ -797,33 +798,44 @@ static void testLiveStoreSoa() {
 			CHECK(noteSoaCmdKind(flat[2]) == kNoteSoaCmdIndexInc);
 			CHECK(noteSoaSigned32((uint32_t)noteSoaBits(flat[2])) == (int32_t)0xDEADBEEF);
 			CHECK(fvc6::bitsOf(flat[3]) == fvc6::bitsOf(-2.0));
-			CHECK((fvc6::bitsOf(flat[4]) >> 63) != 0);
 		}
 	}
 	core_destroyChart();
 	core_createChart(path.c_str());
 	{
 		std::vector<double> ex;
+		int maskSlot = -1, maskUsed = 16;
 		auto cmd = [&](uint64_t tag, int32_t d) {
 			ex.push_back(noteSoaDouble(noteSoaIncBits(tag, d)));
+			maskSlot = (int)ex.size() - 1;
+			maskUsed = 0;
 		};
-		auto tap = [&](double p) { ex.push_back(p); };
-		auto hold = [&](double p, double d) {
-			ex.push_back(-p);
-			ex.push_back(d);
+		auto note = [&](double p, double d) {
+			if (d > 0.0 && (maskSlot < 0 || maskUsed >= 16)) {
+				ex.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0)));
+				maskSlot = (int)ex.size() - 1;
+				maskUsed = 0;
+			}
+			if (d > 0.0) {
+				const uint64_t mb = (uint64_t)1u << (32u + (uint32_t)maskUsed);
+				ex[(size_t)maskSlot] = noteSoaDouble(noteSoaBits(ex[(size_t)maskSlot]) | mb);
+			}
+			ex.push_back(p);
+			if (d > 0.0) ex.push_back(d);
+			if (maskUsed < 16) ++maskUsed;
 		};
 		cmd(kNoteSoaTagLaneInc, 1);
 		cmd(kNoteSoaTagTypeInc, 1);
 		cmd(kNoteSoaTagIndexInc, 1);
-		tap(0.0);
-		hold(1.0, 0.5);
-		tap(2.0);
+		note(0.0, 0.0);
+		note(1.0, 0.5);
+		note(2.0, 0.0);
 		cmd(kNoteSoaTagIndexInc, 1);
-		tap(3.0);
+		note(3.0, 0.0);
 		cmd(kNoteSoaTagIndexInc, 1);
 		cmd(kNoteSoaTagIndexInc, 1);
-		hold(4.0, 0.25);
-		tap(5.0);
+		note(4.0, 0.25);
+		note(5.0, 0.0);
 		NoteSoaReader rd;
 		rd.reset(ex.data(), (uint64_t)ex.size());
 		const double wantPos[] = { 0.0, 1.0, 2.0, 3.0, 4.0, 5.0 };
@@ -835,7 +847,7 @@ static void testLiveStoreSoa() {
 			CHECK(q.pos == wantPos[k] && q.dur == wantDur[k]);
 			CHECK(q.idx == wantIdx[k] && q.type == 1u && q.lane == 1u);
 		}
-		CHECK(rd.ok && rd.at == ex.size() && rd.commands == 6u);
+		CHECK(rd.ok && rd.at == ex.size() && rd.commands == 6u && rd.masks == 0u);
 	}
 	core_destroyChart();
 	core_createChart(path.c_str());
@@ -857,8 +869,8 @@ static void testLiveStoreSoa() {
 			CHECK(noteSoaCmdKind(flat[0]) == kNoteSoaCmdLaneInc);
 			CHECK(noteSoaCmdKind(flat[1]) == kNoteSoaCmdTypeInc);
 			CHECK(noteSoaCmdKind(flat[2]) == kNoteSoaCmdIndexInc);
-			CHECK((fvc6::bitsOf(flat[3]) >> 63) != 0);
-			CHECK((fvc6::bitsOf(flat[4]) >> 63) != 0);
+			CHECK(fvc6::bitsOf(flat[3]) == fvc6::bitsOf(-0.0));
+			CHECK(fvc6::bitsOf(flat[4]) == fvc6::bitsOf(0.5));
 			NoteSoaReader rd;
 			rd.reset(flat, core_soaElemCount());
 			NoteSoaNote q;

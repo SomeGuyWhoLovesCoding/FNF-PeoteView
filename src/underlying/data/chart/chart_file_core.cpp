@@ -5995,16 +5995,24 @@ struct SoaBlock {
 			return true;
 		};
 		uint32_t curLane = 0, curType = 0, curIdx = 0;
+		uint32_t maskUsed = 16;
 		for (size_t i = 0; i < n; ++i) {
 			double pos = 0.0, dur = 0.0;
 			uint32_t idx = 0, ty = 0, la = 0;
 			if (!get(i, pos, dur, idx, ty, la)) return false;
 			if (!std::isfinite(pos) || !std::isfinite(dur) || la > 0xFFu || ty > 0xFFFFFFu) return false;
-			if (curLane != la) { if (!addCount(1)) return false; curLane = la; }
-			if (curType != ty) { if (!addCount(1)) return false; curType = ty; }
-			if (curIdx != idx) { if (!addCount(1)) return false; curIdx = idx; }
+			bool changed = false;
+			if (curLane != la) { if (!addCount(1)) return false; curLane = la; changed = true; }
+			if (curType != ty) { if (!addCount(1)) return false; curType = ty; changed = true; }
+			if (curIdx != idx) { if (!addCount(1)) return false; curIdx = idx; changed = true; }
+			if (changed) maskUsed = 0;
+			if (!addCount(1)) return false;
 			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
-			if (!addCount((noteSoaIsNeg(pos) || storedDur > 0.0) ? 2u : 1u)) return false;
+			if (storedDur > 0.0) {
+				if (!addCount(1)) return false;
+				if (maskUsed >= 16) { if (!addCount(1)) return false; maskUsed = 0; }
+			}
+			if (maskUsed < 16) ++maskUsed;
 		}
 		try {
 			data.resize((size_t)total);
@@ -6018,10 +6026,13 @@ struct SoaBlock {
 		curType = 0;
 		curIdx = 0;
 		size_t at = 0;
-		auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) {
-			if (cur == target) return;
+		maskUsed = 16;
+		size_t maskSlot = (size_t)-1;
+		auto putInc = [&](uint64_t tag, uint32_t target, uint32_t& cur) -> bool {
+			if (cur == target) return false;
 			data[at++] = noteSoaDouble(noteSoaIncBits(tag, noteSoaDelta32(target, cur)));
 			cur = target;
+			return true;
 		};
 		for (size_t i = 0; i < n; ++i) {
 			double pos = 0.0, dur = 0.0;
@@ -6032,19 +6043,27 @@ struct SoaBlock {
 				noteCount = 0;
 				return false;
 			}
-			putInc(kNoteSoaTagLaneInc, la, curLane);
-			putInc(kNoteSoaTagTypeInc, ty, curType);
-			putInc(kNoteSoaTagIndexInc, idx, curIdx);
-			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
-			const uint64_t pbits = bitsOf(pos);
-			const bool neg = (pbits >> 63) != 0;
-			const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
-			if (neg || storedDur > 0.0) {
-				data[at++] = -mag;
-				data[at++] = neg ? -storedDur : storedDur;
-			} else {
-				data[at++] = mag;
+			bool changed = false;
+			changed = putInc(kNoteSoaTagLaneInc, la, curLane) || changed;
+			changed = putInc(kNoteSoaTagTypeInc, ty, curType) || changed;
+			changed = putInc(kNoteSoaTagIndexInc, idx, curIdx) || changed;
+			if (changed) {
+				maskSlot = at - 1;
+				maskUsed = 0;
 			}
+			const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
+			if (storedDur > 0.0 && (maskSlot == (size_t)-1 || maskUsed >= 16)) {
+				data[at] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0));
+				maskSlot = at++;
+				maskUsed = 0;
+			}
+			if (storedDur > 0.0) {
+				const uint64_t mb = (uint64_t)1u << (32u + maskUsed);
+				data[maskSlot] = noteSoaDouble(noteSoaBits(data[maskSlot]) | mb);
+			}
+			data[at++] = noteSoaDouble(bitsOf(pos));
+			if (storedDur > 0.0) data[at++] = noteSoaDouble(bitsOf(storedDur));
+			if (maskUsed < 16) ++maskUsed;
 		}
 		if (at != (size_t)total) {
 			data.clear();

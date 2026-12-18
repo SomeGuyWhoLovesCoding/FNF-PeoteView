@@ -1508,8 +1508,63 @@ static void testStreamingDecode() {
 		CHECK(sc.lastCommands == 0u && sc.lastElemCount == sc.lastNoteCount);
 		CHECK(sc.lastBlockBytes == sc.lastNoteCount * 8u);
 	}
-	// One flat array, no header: commands are inline and negative zero keeps
-	// its sign through the position/duration carrier.
+	// One flat array, no header, exact slab layout:
+	// LANEINC TYPEINC INDXINC POS POS DURATION POS POS INDXINC POS DURATION POS
+	// TYPEINC POS. Positions and durations are raw; command mask bits mark
+	// which following notes own a duration slot.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(0.0, 0.0, 1u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(1.0, 0.5, 1u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(2.0, 0.0, 1u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(3.0, 0.0, 1u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(4.0, 0.25, 2u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(5.0, 0.0, 2u, 1u, 1u));
+		notes.push_back(fvc6::makeNote(6.0, 0.0, 2u, 2u, 1u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 123, true));
+		CHECK(sb.startNote == 123u && sb.noteCount == notes.size());
+		CHECK(sb.elemCount() == 14u && sb.blockBytes() == 112u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdLaneInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[0])) == 1);
+		CHECK(noteSoaCmdMask(d[0]) == 0u);
+		CHECK(noteSoaCmdKind(d[1]) == kNoteSoaCmdTypeInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[1])) == 1);
+		CHECK(noteSoaCmdMask(d[1]) == 0u);
+		CHECK(noteSoaCmdKind(d[2]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[2])) == 1);
+		CHECK(noteSoaCmdMask(d[2]) == 2u);
+		CHECK(fvc6::bitsOf(d[3]) == fvc6::bitsOf(0.0));
+		CHECK(fvc6::bitsOf(d[4]) == fvc6::bitsOf(1.0));
+		CHECK(fvc6::bitsOf(d[5]) == fvc6::bitsOf(0.5));
+		CHECK(fvc6::bitsOf(d[6]) == fvc6::bitsOf(2.0));
+		CHECK(fvc6::bitsOf(d[7]) == fvc6::bitsOf(3.0));
+		CHECK(noteSoaCmdKind(d[8]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[8])) == 1);
+		CHECK(noteSoaCmdMask(d[8]) == 1u);
+		CHECK(fvc6::bitsOf(d[9]) == fvc6::bitsOf(4.0));
+		CHECK(fvc6::bitsOf(d[10]) == fvc6::bitsOf(0.25));
+		CHECK(fvc6::bitsOf(d[11]) == fvc6::bitsOf(5.0));
+		CHECK(noteSoaCmdKind(d[12]) == kNoteSoaCmdTypeInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[12])) == 1);
+		CHECK(noteSoaCmdMask(d[12]) == 0u);
+		CHECK(fvc6::bitsOf(d[13]) == fvc6::bitsOf(6.0));
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(notes[k].dur));
+			CHECK(q.idx == notes[k].idx && q.type == ((uint32_t)(notes[k].kindLo >> 8) & 0xFFFFFFu)
+				&& q.lane == (notes[k].kindLo & 0xFFu));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 5u && rd.masks == 0u);
+	}
+	// Negative positions and -0.0 keep their exact bits as raw positions.
 	{
 		std::vector<fvc6::Note> notes;
 		notes.push_back(fvc6::makeNote(-0.0, 0.0, 3u, 2u, 1u));
@@ -1517,7 +1572,7 @@ static void testStreamingDecode() {
 		fvc6::SoaBlock sb;
 		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 123, true));
 		CHECK(sb.startNote == 123u && sb.noteCount == 2u);
-		CHECK(sb.elemCount() == 10u && sb.blockBytes() == 80u);
+		CHECK(sb.elemCount() == 9u && sb.blockBytes() == 72u);
 		const double* d = sb.flatDoubles();
 		CHECK(d != nullptr);
 		if (!d) return;
@@ -1527,16 +1582,17 @@ static void testStreamingDecode() {
 		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[1])) == 2);
 		CHECK(noteSoaCmdKind(d[2]) == kNoteSoaCmdIndexInc);
 		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[2])) == 3);
-		CHECK((fvc6::bitsOf(d[3]) >> 63) != 0);
-		CHECK((fvc6::bitsOf(d[4]) >> 63) != 0);
-		CHECK(noteSoaCmdKind(d[5]) == kNoteSoaCmdLaneInc);
-		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[5])) == -1);
-		CHECK(noteSoaCmdKind(d[6]) == kNoteSoaCmdTypeInc);
-		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[6])) == -2);
-		CHECK(noteSoaCmdKind(d[7]) == kNoteSoaCmdIndexInc);
-		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[7])) == 4);
-		CHECK((fvc6::bitsOf(d[8]) >> 63) != 0);
-		CHECK((fvc6::bitsOf(d[9]) >> 63) != 0);
+		CHECK(noteSoaCmdMask(d[2]) == 0u);
+		CHECK(fvc6::bitsOf(d[3]) == fvc6::bitsOf(-0.0));
+		CHECK(noteSoaCmdKind(d[4]) == kNoteSoaCmdLaneInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[4])) == -1);
+		CHECK(noteSoaCmdKind(d[5]) == kNoteSoaCmdTypeInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[5])) == -2);
+		CHECK(noteSoaCmdKind(d[6]) == kNoteSoaCmdIndexInc);
+		CHECK(noteSoaSigned32((uint32_t)noteSoaBits(d[6])) == 4);
+		CHECK(noteSoaCmdMask(d[6]) == 1u);
+		CHECK(fvc6::bitsOf(d[7]) == fvc6::bitsOf(-0.0));
+		CHECK(fvc6::bitsOf(d[8]) == fvc6::bitsOf(0.5));
 		NoteSoaReader rd;
 		rd.reset(d, sb.elemCount());
 		NoteSoaNote q;
@@ -1548,7 +1604,44 @@ static void testStreamingDecode() {
 		CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[1].pos));
 		CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(notes[1].dur));
 		CHECK(q.idx == 7u && q.type == 0u && q.lane == 0u);
-		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 6u);
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 6u && rd.masks == 0u);
+	}
+	// Long unchanged field runs refresh the 16-note duration mask when needed.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 40; ++i) {
+			const double dur = (i == 20 || i == 37) ? 0.25 : 0.0;
+			notes.push_back(fvc6::makeNote((double)i * 0.5, dur, 0u, 0u, 0u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() == 44u && sb.blockBytes() == 352u);
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[20]) == kNoteSoaCmdDurMask);
+		CHECK(noteSoaCmdMask(d[20]) == 1u);
+		CHECK(noteSoaCmdKind(d[39]) == kNoteSoaCmdDurMask);
+		CHECK(noteSoaCmdMask(d[39]) == 1u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(notes[k].dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 2u);
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, false));
+		CHECK(sb.elemCount() == 40u && sb.blockBytes() == 320u);
+		rd.reset(sb.flatDoubles(), sb.elemCount());
+		for (size_t k = 0; k < notes.size(); ++k) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(notes[k].pos));
+			CHECK(q.dur == 0.0);
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.commands == 0u && rd.masks == 0u);
 	}
 }
 
