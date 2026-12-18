@@ -6089,6 +6089,7 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 	uint64_t keys[kNoteSoaRangeMaxNotes];
 	int64_t ticks[kNoteSoaRangeMaxNotes];
 	uint64_t deltas[kNoteSoaRangeMaxNotes - 1u];
+	bool allSame = true;
 	if (tickMode) {
 		bool ticksReady = false;
 		if (L >= 2u) {
@@ -6134,24 +6135,24 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 						|| (i > 0u && ticks[i] < ticks[i - 1u])) return false;
 			}
 		}
-		for (uint32_t i = 1u; i < L; ++i)
-			deltas[i - 1u] = (uint64_t)ticks[i] - (uint64_t)ticks[i - 1u];
+		for (uint32_t i = 1u; i < L; ++i) {
+			const uint64_t d = (uint64_t)ticks[i] - (uint64_t)ticks[i - 1u];
+			deltas[i - 1u] = d;
+			if (i > 1u && d != deltas[0]) allSame = false;
+		}
 	} else {
 		for (uint32_t i = 0; i < L; ++i) keys[i] = noteSoaKeyFromBits(bitsOf(pc[i]));
-		for (uint32_t i = 1u; i < L; ++i) deltas[i - 1u] = keys[i] - keys[i - 1u];
+		for (uint32_t i = 1u; i < L; ++i) {
+			const uint64_t d = keys[i] - keys[i - 1u];
+			deltas[i - 1u] = d;
+			if (i > 1u && d != deltas[0]) allSame = false;
+		}
 	}
 	uint64_t palVal[128];
 	uint8_t palCount[128];
 	uint32_t K = 0;
 	static thread_local SoaRangePaletteTable table;
 	if (L >= 2u) {
-		bool allSame = true;
-		for (uint32_t j = 1u; j < L - 1u; ++j) {
-			if (deltas[j] != deltas[0]) {
-				allSame = false;
-				break;
-			}
-		}
 		if (allSame) {
 			palVal[0] = deltas[0];
 			palCount[0] = (uint8_t)(L - 1u);
