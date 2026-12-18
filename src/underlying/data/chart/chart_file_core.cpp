@@ -6083,16 +6083,8 @@ struct SoaRangeRansEncoder {
 	}
 };
 
-struct SoaRangeStackOut {
-	double v[256];
-	uint32_t n = 0;
-	void push_back(double x) { v[n++] = x; }
-	size_t size() const { return n; }
-};
-
-template <class Out>
 static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t L,
-		bool tickMode, Out& out) {
+		bool tickMode, std::vector<double>& out) {
 	if (!pc || !dc || L == 0u || L > kNoteSoaRangeMaxNotes) return false;
 	uint64_t keys[kNoteSoaRangeMaxNotes];
 	int64_t ticks[kNoteSoaRangeMaxNotes];
@@ -6258,9 +6250,9 @@ static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t
 
 static bool soaEncodeRangeChunk(const double* pc, const double* dc, uint32_t L,
 		std::vector<double>& out) {
-	SoaRangeStackOut tickOut;
+	std::vector<double> tickOut;
 	if (soaEncodeRangeChunkMode(pc, dc, L, true, tickOut)) {
-		out.insert(out.end(), tickOut.v, tickOut.v + tickOut.n);
+		out.insert(out.end(), tickOut.begin(), tickOut.end());
 		return true;
 	}
 	return soaEncodeRangeChunkMode(pc, dc, L, false, out);
