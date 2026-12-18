@@ -213,9 +213,9 @@ int64_t upperBoundPos(double position);
 // current lane/type/index. Normal blocks hold one slab per lane/type/index
 // combination: the command run announces the slab, then all raw positions (and
 // optional raw durations) for that slab follow. Slabs are in first-appearance
-// order and the reader merges them by position. Tie orders that cannot merge
-// cleanly fall back to the inline command stream with an ORDER marker when
-// needed. Command bits 32..47 hold a 16-bit duration mask for the next up to
+// order, or sorted lane/type/index order when needed to match ties, and the
+// reader merges them by position. Tie orders that cannot merge cleanly fall
+// back to the inline command stream with an ORDER marker when needed. Command bits 32..47 hold a 16-bit duration mask for the next up to
 // 16 notes; bit k means note k has a duration slot. DURMASK refreshes that mask
 // when a duration is needed farther along a slab. Every note has one raw
 // 64-bit position slot, followed by one raw 64-bit duration slot when its mask

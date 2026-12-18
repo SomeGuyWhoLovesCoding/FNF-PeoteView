@@ -20,11 +20,12 @@
 //   ORDER    marks an inline-ordered block (fallback for unsorted/tie-conflict input)
 // Each prepared block starts with lane=0, type=0, index=0.
 //
-// Normal blocks are field slabs in first-appearance order: one LANEINC/TYPEINC/
-// INDEXINC run announces a slab's fields, then the whole slab of raw positions
-// (and optional raw durations) for that field combination follows. The reader
-// merges the sorted slabs by position, breaking equal-position ties by slab
-// order, so the original chart order comes back. A tie order that cannot merge
+// Normal blocks are field slabs in first-appearance order (or sorted
+// lane/type/index order when that is needed to match equal-position ties): one
+// LANEINC/TYPEINC/INDEXINC run announces a slab's fields, then the whole slab
+// of raw positions (and optional raw durations) for that field combination
+// follows. The reader merges the sorted slabs by position, breaking
+// equal-position ties by slab order, so the original chart order comes back. A tie order that cannot merge
 // cleanly falls back to the inline command stream, where a field change starts
 // the next note immediately; that stream always carries an ORDER marker when
 // its slab keys are unique, otherwise repeated slab keys select inline order.

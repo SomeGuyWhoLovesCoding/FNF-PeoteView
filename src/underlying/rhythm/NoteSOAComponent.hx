@@ -12,10 +12,12 @@ import underlying.data.chart.MetaNote;
  * LANEINC, TYPEINC, INDEXINC, DURMASK, plus ORDER for an inline fallback.
  * Every block starts at lane=0, type=0, index=0.
  *
- * Normal blocks are field slabs in first-appearance order. Each slab starts
- * with its changed field commands and then holds every raw position (and raw
- * duration when its mask bit is set) for that lane/type/index combination.
- * The reader merges slabs by position and breaks ties by slab order.
+ * Normal blocks are field slabs in first-appearance order, or sorted
+ * lane/type/index order when that is needed to match equal-position ties.
+ * Each slab starts with its changed field commands and then holds every raw
+ * position (and raw duration when its mask bit is set) for that
+ * lane/type/index combination. The reader merges slabs by position and breaks
+ * ties by slab order.
  *
  * Bit k of a command's duration mask says whether note k after that command
  * has a duration slot. A DURMASK command refreshes the mask before a duration
