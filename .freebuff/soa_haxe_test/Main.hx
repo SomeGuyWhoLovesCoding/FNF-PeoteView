@@ -84,6 +84,28 @@ class Main {
 		check((lnh & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "long nd range tag");
 		check(((lnh.low >>> 16) & 1) == 0, "long nd duration flag");
 
+		var ladder = [];
+		for (i in 0...128) {
+			var d = (i == 0 || i == 127) ? 0.375 : 0.0;
+			ladder.push(new MetaNote(i * 0.25, d, 0, 0, 0));
+		}
+		var ladOut = NoteSOAComponent.encodeNotes(ladder, true);
+		check(ladOut.length < 128, "128 ladder compressed " + ladOut.length);
+		var ladh = bits(ladOut[0]);
+		check((ladh & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "128 ladder range tag");
+		check((ladh.low & 0xFF) == 127, "128 ladder count");
+		check(((ladh.low >>> 16) & 1) == 1, "128 ladder duration flag");
+		var tail = [];
+		for (i in 0...129) {
+			var d = (i == 0 || i == 127 || i == 128) ? 0.375 : 0.0;
+			tail.push(new MetaNote(-1.0 + i * 0.125, d, 0, 0, 0));
+		}
+		var tailOut = NoteSOAComponent.encodeNotes(tail, true);
+		check(tailOut.length < 129, "129 tail compressed " + tailOut.length);
+		var tailh = bits(tailOut[0]);
+		check((tailh & Int64.make(-65536, 0)) == NoteSOAComponent.TAG_RANGE, "129 tail range tag");
+		check((tailh.low & 0xFF) == 127, "129 tail first count");
+
 		var wide = [
 			new MetaNote(1.0, 0.0, -2147483648, 0xABCDEF, 255),
 			new MetaNote(2.0, 0.0, -2147483648, 0xABCDEF, 255)

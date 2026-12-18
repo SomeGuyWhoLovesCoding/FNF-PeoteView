@@ -1852,6 +1852,67 @@ static void testSoaRangeCoder() {
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 3u && rd.commands == 0u && rd.masks == 0u);
 	}
+	// A 129-note slab splits into 128 plus a count-1 tail, with negative
+	// tick positions and non-zero durations staying bit-exact.
+	{
+		std::vector<fvc6::Note> notes;
+		for (int i = 0; i < 129; ++i) {
+			const double dur = (i == 0 || i == 127 || i == 128) ? 0.375 : 0.0;
+			notes.push_back(fvc6::makeNote(-1.0 + (double)i * 0.125, dur, 0u, 0u, 0u));
+		}
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		CHECK(sb.elemCount() < notes.size());
+		const double* d = sb.flatDoubles();
+		CHECK(d != nullptr);
+		if (!d) return;
+		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 128u);
+		NoteSoaReader rd;
+		rd.reset(d, sb.elemCount());
+		for (const fvc6::Note& want : notes) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
+		}
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 2u && rd.commands == 0u && rd.masks == 0u);
+	}
+	// Override commands in front of a slab do not change its RANGE payload.
+	{
+		auto buildFlat = [](uint32_t lane, uint32_t type, uint32_t idx, std::vector<double>& out) {
+			const double pat[] = { -0.0, 2.5, -3.5, 1e-300, -3.5, 7.25, -0.0, 1.0000000000000002 };
+			std::vector<fvc6::Note> notes;
+			for (int i = 0; i < 40; ++i)
+				notes.push_back(fvc6::makeNote(pat[i % 8], (i % 7 == 0) ? 0.125 : 0.0, idx, type, lane));
+			fvc6::SoaBlock sb;
+			CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+			const double* d = sb.flatDoubles();
+			CHECK(d != nullptr);
+			if (!d) return;
+			out.assign(d, d + sb.elemCount());
+		};
+		std::vector<double> plain, overridden;
+		buildFlat(0u, 0u, 0u, plain);
+		buildFlat(5u, 777u, 123456u, overridden);
+		size_t ai = 0, bi = 0;
+		while (ai < plain.size() && noteSoaCmdKind(plain[ai]) != kNoteSoaCmdRange) ++ai;
+		while (bi < overridden.size() && noteSoaCmdKind(overridden[bi]) != kNoteSoaCmdRange) ++bi;
+		CHECK(ai < plain.size() && bi < overridden.size());
+		CHECK(plain.size() - ai == overridden.size() - bi);
+		if (ai < plain.size() && bi < overridden.size() && plain.size() - ai == overridden.size() - bi) {
+			for (size_t k = 0; k < plain.size() - ai; ++k)
+				CHECK(fvc6::bitsOf(plain[ai + k]) == fvc6::bitsOf(overridden[bi + k]));
+		}
+		NoteSoaReader rd;
+		rd.reset(overridden.data(), overridden.size());
+		for (int i = 0; i < 40; ++i) {
+			NoteSoaNote q;
+			CHECK(rd.next(q));
+			CHECK(q.lane == 5u && q.type == 777u && q.idx == 123456u);
+		}
+		CHECK(rd.ok && rd.at == overridden.size() && rd.ranges == 1u);
+	}
 	// Range coding is independent of lane/type/index overrides: each long
 	// field slab is coded by itself and the reader merges them back.
 	{
@@ -1953,13 +2014,69 @@ static void testSoaRangeCoder() {
 	}
 	// Malformed RANGE commands fail safely.
 	{
-		std::vector<double> bad;
-		bad.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange, noteSoaRangeMeta(8u, 2u, 0u))));
-		bad.push_back(0.0);
+		auto hdr = [](uint32_t count, uint32_t slots, uint32_t flags) {
+			return noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange, noteSoaRangeMeta(count, slots, flags)));
+		};
+		auto setSlot = [](std::vector<double>& v, size_t slot, const uint8_t* b) {
+			if (v.size() <= slot + 1u) v.resize(slot + 2u, 0.0);
+			v[slot + 1u] = noteSoaDouble(noteSoaReadLE64(b));
+		};
 		NoteSoaReader rd;
+		std::vector<double> bad;
+		uint8_t p[16];
+		bad.push_back(hdr(8u, 2u, 0u));
+		bad.push_back(0.0);
 		rd.reset(bad.data(), bad.size());
 		CHECK(!rd.ok);
-		bad[0] = noteSoaDouble(noteSoaIncBits(kNoteSoaTagRange, noteSoaRangeMeta(8u, 0u, 0u)));
+		bad.assign(1u, hdr(8u, 0u, 0u));
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(8u, 1u, 4u));
+		std::memset(p, 0, sizeof(p));
+		setSlot(bad, 0u, p);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(2u, 2u, 2u));
+		std::memset(p, 0, sizeof(p));
+		setSlot(bad, 0u, p);
+		setSlot(bad, 1u, p + 8u);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(2u, 1u, 2u));
+		std::memset(p, 0, sizeof(p));
+		p[1] = 2u;
+		setSlot(bad, 0u, p);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(3u, 1u, 2u));
+		std::memset(p, 0, sizeof(p));
+		p[1] = 2u;
+		p[4] = 1u;
+		p[5] = 1u;
+		setSlot(bad, 0u, p);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(2u, 2u, 2u));
+		std::memset(p, 0, sizeof(p));
+		p[0] = 1u;
+		p[1] = 1u;
+		for (int k = 0; k < 9; ++k) p[2 + k] = 0xFFu;
+		p[11] = 1u;
+		setSlot(bad, 0u, p);
+		setSlot(bad, 1u, p + 8u);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(2u, 1u, 3u));
+		std::memset(p, 0, sizeof(p));
+		p[0] = 1u;
+		setSlot(bad, 0u, p);
+		rd.reset(bad.data(), bad.size());
+		CHECK(!rd.ok);
+		bad.assign(1u, hdr(1u, 1u, 0u));
+		std::memset(p, 0, sizeof(p));
+		const uint64_t nanKey = noteSoaKeyFromBits(fvc6::bitsOf(std::numeric_limits<double>::quiet_NaN()));
+		for (int k = 0; k < 8; ++k) p[k] = (uint8_t)(nanKey >> (8 * k));
+		setSlot(bad, 0u, p);
 		rd.reset(bad.data(), bad.size());
 		CHECK(!rd.ok);
 	}

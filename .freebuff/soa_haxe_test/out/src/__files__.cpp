@@ -18,7 +18,7 @@ const char *__hxcpp_all_files[] = {
 
 const char *__hxcpp_all_files_fullpath[] = {
 #ifdef HXCPP_DEBUGGER
-"F:\\jerem\\Downloads+\\FNF-PeoteView\\?",
+"F:\\jerem\\Downloads+\\FNF-PeoteView\\.freebuff\\soa_haxe_test\\?",
 "C:\\HaxeToolkit\\haxe\\std\\cpp\\_std\\Std.hx",
 "C:\\HaxeToolkit\\haxe\\std\\cpp\\_std\\Sys.hx",
 "C:\\HaxeToolkit\\haxe\\std\\cpp\\_std\\haxe\\ds\\StringMap.hx",

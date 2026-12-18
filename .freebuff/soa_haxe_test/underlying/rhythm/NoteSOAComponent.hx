@@ -27,10 +27,12 @@ import underlying.data.chart.MetaNote;
  *
  * Slabs with fewer than 8 notes keep one raw 64-bit position slot per note
  * and one raw duration slot when the mask bit is set. Longer slabs use RANGE
- * blocks of up to 128 notes; a RANGE block stores exact double-key delta
- * palettes plus byte-rANS range-coded symbols and carries positions and
- * durations independently of LANEINC/TYPEINC/INDEXINC overrides. Positions
- * and durations are never sign-flipped, so all bits stay exact.
+ * blocks of up to 128 notes; this encoder writes RANGE blocks with exact
+ * double-key delta palettes plus byte-rANS range-coded symbols (the C++
+ * reader also accepts a 1e-13 tick-delta position mode), and carries
+ * positions and durations independently of LANEINC/TYPEINC/INDEXINC
+ * overrides. Positions and durations are never sign-flipped, so all bits
+ * stay exact.
  */
 @:publicFields
 class NoteSOAComponent {
