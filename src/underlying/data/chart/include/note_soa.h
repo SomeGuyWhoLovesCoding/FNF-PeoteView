@@ -22,7 +22,7 @@
 //   INDEXINC adds delta to the current index
 //   DURMASK  adds no field delta; only supplies the next 16 duration bits
 //   ORDER    marks an inline-ordered block (fallback for unsorted/tie-conflict input)
-//   RANGE    holds a range-coded note value block of 8..256 notes
+//   RANGE    holds a range-coded note value block of 8..128 notes
 // Each prepared block starts with lane=0, type=0, index=0.
 //
 // Normal blocks are field slabs in first-appearance order (or sorted
@@ -42,13 +42,11 @@
 // consume the active mask. If a duration is needed after those 16 notes, a
 // DURMASK command refreshes the mask before that note.
 //
-// Slabs with 8 or more notes can replace their raw values with RANGE blocks.
-// The encoder uses 256-note blocks when the current slice has at least 1024
-// notes, and 128-note blocks otherwise. RANGE commands are independent of
-// LANEINC/TYPEINC/INDEXINC: they only carry note positions and durations.
-// For a RANGE command, bits 0..7 of the low 32 bits hold noteCount-1 (8..256
-// notes, or a short tail block), bits 8..15 hold the number of following
-// 64-bit payload slots, and bits
+// Slabs with 8..128 or more notes can replace their raw values with RANGE
+// blocks. RANGE commands are independent of LANEINC/TYPEINC/INDEXINC: they
+// only carry note positions and durations. For a RANGE command, bits 0..7 of
+// the low 32 bits hold noteCount-1 (8..128 notes, or a short tail block),
+// bits 8..15 hold the number of following 64-bit payload slots, and bits
 // 16..23 hold flags (bit 0: payload starts with a duration bitmap and raw
 // duration slots; bit 1: positions use exact 1e-13 tick deltas, otherwise
 // they use 64-bit double-key deltas). The payload slots are opaque
@@ -72,15 +70,8 @@ static constexpr uint64_t kNoteSoaTagOrder = 0x7FFD000000000000ull;
 static constexpr uint64_t kNoteSoaTagRange = 0x7FFE000000000000ull;
 
 static constexpr uint32_t kNoteSoaRangeMinNotes = 8;
-static constexpr uint32_t kNoteSoaRangeMaxNotes = 256;
-static constexpr uint32_t kNoteSoaRangeChunkNotes = 256;
-static constexpr uint32_t kNoteSoaRangeSmallChunkNotes = 128;
-static constexpr uint64_t kNoteSoaRangeWideChunkMinSlice = 1024;
-
-static inline uint32_t noteSoaRangeChunkForSlice(uint64_t sliceNotes) {
-	return sliceNotes >= kNoteSoaRangeWideChunkMinSlice
-		? kNoteSoaRangeChunkNotes : kNoteSoaRangeSmallChunkNotes;
-}
+static constexpr uint32_t kNoteSoaRangeMaxNotes = 128;
+static constexpr uint32_t kNoteSoaRangeChunkNotes = 128;
 static constexpr uint32_t kNoteSoaRangeRansL = 1u << 23;
 
 enum NoteSoaCmdKind : uint32_t {
@@ -207,7 +198,7 @@ static inline uint32_t noteSoaRangeScaleBits(uint32_t paletteSize) {
 
 static inline bool noteSoaBuildFreqs(const uint8_t* counts, uint32_t K, uint32_t totalCount,
 		uint32_t scaleBits, uint16_t* freq, uint16_t* cum) {
-	if (K == 0 || K > 255u || scaleBits < 5u || scaleBits > 8u) return false;
+	if (K == 0 || K > 127u || scaleBits < 5u || scaleBits > 8u) return false;
 	const uint32_t M = 1u << scaleBits;
 	if (M < K) return false;
 	if (K == 1u) {
@@ -453,8 +444,8 @@ struct NoteSoaReader {
 		if (count >= 2u) {
 			if (p >= end) return false;
 			const uint32_t K = (uint32_t)*p++;
-			if (K == 0u || K > count - 1u || K > 255u) return false;
-			uint64_t pal[256];
+			if (K == 0u || K > count - 1u || K > 127u) return false;
+			uint64_t pal[128];
 			for (uint32_t s = 0; s < K; ++s) {
 				if (!noteSoaReadVarU64(p, end, pal[s])) return false;
 			}
@@ -489,13 +480,13 @@ struct NoteSoaReader {
 				const uint32_t scaleBits = noteSoaRangeScaleBits(K);
 				const uint32_t M = 1u << scaleBits;
 				if ((size_t)(end - p) < K) return false;
-				uint8_t countsBuf[256];
+				uint8_t countsBuf[128];
 				for (uint32_t s = 0; s < K; ++s) {
 					countsBuf[s] = *p++;
 					if (countsBuf[s] == 0u) return false;
 				}
-				uint16_t freq[256];
-				uint16_t cum[256];
+				uint16_t freq[128];
+				uint16_t cum[128];
 				if (!noteSoaBuildFreqs(countsBuf, K, count - 1u, scaleBits, freq, cum))
 					return false;
 				if ((size_t)(end - p) < 4u) return false;

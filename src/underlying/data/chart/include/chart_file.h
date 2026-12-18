@@ -212,10 +212,8 @@ int64_t upperBoundPos(double position);
 // index=0. LANEINC/TYPEINC/INDEXINC command slots add signed deltas to the
 // current lane/type/index. Normal blocks hold one slab per lane/type/index
 // combination: the command run announces the slab, then its positions and
-// optional durations follow. Slabs with 8 or more notes use RANGE blocks of
-// up to 256 notes when the current slice has at least 1024 notes, and up to
-// 128 notes otherwise: exact double-key or 1e-13 tick delta palettes coded
-// with a byte-rANS range coder.
+// optional durations follow. Slabs with 8..128 notes use RANGE blocks: exact
+// double-key or 1e-13 tick delta palettes coded with a byte-rANS range coder.
 // Each RANGE block is independent of LANEINC/TYPEINC/INDEXINC overrides and
 // holds only note positions and durations. Shorter slabs keep raw 64-bit
 // position slots. Slabs are in first-appearance order, or sorted
@@ -238,13 +236,9 @@ uint64_t chartSoaBlockBytes(void);
 
 // Cursor view over the block built by chartSoaPrepare, used by the Haxe
 // component. chartSoaViewBegin parses the block and prepares ordered output.
-// chartSoaViewPack writes three doubles per ordered note (position, duration,
-// and kind bits); chartSoaViewPackedCount returns the note count.
 bool chartSoaViewBegin(void);
 bool chartSoaViewNext(void);
 double chartSoaViewPos(void);
 double chartSoaViewDur(void);
 int64_t chartSoaViewKind(void);
-double* chartSoaViewPack(void);
-int64_t chartSoaViewPackedCount(void);
 #endif /* CHART_FILE_H */
