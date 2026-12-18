@@ -208,24 +208,24 @@ int64_t upperBoundPos(double position);
 
 // === Flat command-stream note window ===
 // Builds one flat block from the live chart store for [start, start+count):
-// 192-byte header starting with the 512-bit magic (NoteSoaHeader), compact
-// little-endian index/type/lane arrays sized from each field's highest value,
-// an optional 1-bit-per-note plane that restores negative position signs,
-// and at the end a command stream of float64 positions (a sign bit 1 means a
-// duration float64 follows). The command stream is the last region of the
-// block. Returns the number of notes loaded (<= count, clamped at chart end),
-// 0 when the range is empty/out of range, or -1 on failure. The block stays
-// valid until the next chartSoaPrepare call. includeDuration=false emits no
-// durations at all; includeDuration=true emits one only when duration > 0.
+// 176-byte header starting with the 512-bit magic (NoteSoaHeader), bit-packed
+// little-endian index/type/lane arrays whose widths in bits come from each
+// field's highest value (0..32, 0..24, 0..8 bits), then zero padding and at
+// the end a command stream of float64 positions. A position with sign bit 1
+// is followed by a float64 duration; the duration sign carries the original
+// position sign (negative duration = negative position, negative-zero
+// duration for a negative tap). There is no separate sign plane. Returns the
+// number of notes loaded (<= count, clamped at chart end), 0 when the range
+// is empty/out of range, or -1 on failure. The block stays valid until the
+// next chartSoaPrepare call. includeDuration=false emits no note durations;
+// includeDuration=true emits one only when duration > 0.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);
 double* chartSoaCmd(void);
 uint8_t* chartSoaIdxBytes(void);
 uint8_t* chartSoaTypeBytes(void);
 uint8_t* chartSoaLaneBytes(void);
-uint8_t* chartSoaNegBits(void);
-uint32_t chartSoaIdxWidth(void);
-uint32_t chartSoaTypeWidth(void);
-uint32_t chartSoaLaneWidth(void);
-bool chartSoaHasNeg(void);
+uint32_t chartSoaIdxBits(void);
+uint32_t chartSoaTypeBits(void);
+uint32_t chartSoaLaneBits(void);
 #endif /* CHART_FILE_H */

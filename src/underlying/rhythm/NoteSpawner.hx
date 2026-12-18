@@ -151,13 +151,14 @@ class NoteSpawner {
 
 		// Flat command-stream note loop: each native load builds one block.
 		// The header starts with a 512-bit magic and lists packed field
-		// maxima, every array start/length, and byte widths. Positions and
+		// maxima, every array start/count, and bit widths. Positions and
 		// optional durations share one float64 command stream: a position
-		// with its sign bit set is followed by its duration float64. Index,
-		// type, and lane arrays use only the byte width needed by the block's
-		// highest value. Seed prediction from the first (index, type, lane),
-		// then forecast the next spawn triple from the 4-note pattern ring and
-		// only pack kind on a miss.
+		// with its sign bit set is followed by its duration float64, whose
+		// sign carries the original position sign. Index, type, and lane
+		// arrays are bit-packed with widths from the block's highest value.
+		// Seed prediction from the first (index, type, lane), then forecast
+		// the next spawn triple from the 4-note pattern ring and only pack
+		// kind on a miss.
 		var predIdx = 0;
 		var predType = 0;
 		var predLane = 0;
@@ -186,19 +187,15 @@ class NoteSpawner {
 			var idxPtr:cpp.Pointer<cpp.UInt8> = null;
 			var typePtr:cpp.Pointer<cpp.UInt8> = null;
 			var lanePtr:cpp.Pointer<cpp.UInt8> = null;
-			var negPtr:cpp.Pointer<cpp.UInt8> = null;
-			var idxW = 0, typeW = 0, laneW = 0;
-			var hasNeg = false;
+			var idxBits = 0, typeBits = 0, laneBits = 0;
 			if (useSoa) {
 				cmdPtr = ChartSoaExtern.cmdArr();
 				idxPtr = ChartSoaExtern.idxBytes();
 				typePtr = ChartSoaExtern.typeBytes();
 				lanePtr = ChartSoaExtern.laneBytes();
-				negPtr = ChartSoaExtern.negBits();
-				idxW = ChartSoaExtern.idxWidth();
-				typeW = ChartSoaExtern.typeWidth();
-				laneW = ChartSoaExtern.laneWidth();
-				hasNeg = ChartSoaExtern.hasNeg();
+				idxBits = ChartSoaExtern.idxBits();
+				typeBits = ChartSoaExtern.typeBits();
+				laneBits = ChartSoaExtern.laneBits();
 				cnt = Int64.toInt(got);
 			}
 #end
@@ -207,27 +204,9 @@ class NoteSpawner {
 				var sk:Int64 = 0;
 #if cpp
 				if (useSoa) {
-					if (idxW == 1) {
-						si = idxPtr[0];
-					} else if (idxW == 0) {
-						si = 0;
-					} else if (idxW == 2) {
-						si = idxPtr[0] | (idxPtr[1] << 8);
-					} else if (idxW == 3) {
-						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16);
-					} else {
-						si = idxPtr[0] | (idxPtr[1] << 8) | (idxPtr[2] << 16) | (idxPtr[3] << 24);
-					}
-					if (typeW == 1) {
-						st = typePtr[0];
-					} else if (typeW == 0) {
-						st = 0;
-					} else if (typeW == 2) {
-						st = typePtr[0] | (typePtr[1] << 8);
-					} else {
-						st = typePtr[0] | (typePtr[1] << 8) | (typePtr[2] << 16);
-					}
-					sl = laneW == 1 ? lanePtr[0] : 0;
+					si = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', idxPtr, idxBits);
+					st = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', typePtr, typeBits);
+					sl = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', lanePtr, laneBits);
 					sk = (Int64.ofInt(si) << MetaNote.IDX_SHIFT)
 						| (Int64.ofInt(st & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 						| Int64.ofInt(sl & 0xFF);
@@ -264,12 +243,17 @@ class NoteSpawner {
 					var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
 					soaPos = hasDur ? -rawPos : rawPos;
 					if (hasDur) {
-						soaDur = cmdPtr[ci + 1];
+						var rawDur = cmdPtr[ci + 1];
+						var durNeg = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawDur);
+						if (durNeg) {
+							soaPos = -soaPos;
+							soaDur = -rawDur;
+						} else {
+							soaDur = rawDur;
+						}
 						ci += 2;
 					} else
 						ci += 1;
-					if (hasNeg && (negPtr[k >> 3] & (1 << (k & 7))) != 0)
-						soaPos = -soaPos;
 				}
 #end
 				var bound = parent.notePool.peekNote(gi);
@@ -279,32 +263,9 @@ class NoteSpawner {
 				} else {
 #if cpp
 					if (useSoa) {
-						if (idxW == 1) {
-							ai = idxPtr[k];
-						} else if (idxW == 0) {
-							ai = 0;
-						} else if (idxW == 2) {
-							var io = k * 2;
-							ai = idxPtr[io] | (idxPtr[io + 1] << 8);
-						} else if (idxW == 3) {
-							var io = k * 3;
-							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16);
-						} else {
-							var io = k * 4;
-							ai = idxPtr[io] | (idxPtr[io + 1] << 8) | (idxPtr[io + 2] << 16) | (idxPtr[io + 3] << 24);
-						}
-						if (typeW == 1) {
-							at = typePtr[k];
-						} else if (typeW == 0) {
-							at = 0;
-						} else if (typeW == 2) {
-							var to = k * 2;
-							at = typePtr[to] | (typePtr[to + 1] << 8);
-						} else {
-							var to = k * 3;
-							at = typePtr[to] | (typePtr[to + 1] << 8) | (typePtr[to + 2] << 16);
-						}
-						al = laneW == 1 ? lanePtr[k] : 0;
+						ai = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', idxPtr, k, idxBits, idxBits);
+						at = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', typePtr, k, typeBits, typeBits);
+						al = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', lanePtr, k, laneBits, laneBits);
 						if (ai == predIdx && at == predType && al == predLane)
 							ak = predKind;
 						else
@@ -612,10 +573,8 @@ extern class ChartSoaExtern {
 	@:native("chartSoaIdxBytes") static function idxBytes():cpp.Pointer<cpp.UInt8>;
 	@:native("chartSoaTypeBytes") static function typeBytes():cpp.Pointer<cpp.UInt8>;
 	@:native("chartSoaLaneBytes") static function laneBytes():cpp.Pointer<cpp.UInt8>;
-	@:native("chartSoaNegBits") static function negBits():cpp.Pointer<cpp.UInt8>;
-	@:native("chartSoaIdxWidth") static function idxWidth():Int;
-	@:native("chartSoaTypeWidth") static function typeWidth():Int;
-	@:native("chartSoaLaneWidth") static function laneWidth():Int;
-	@:native("chartSoaHasNeg") static function hasNeg():Bool;
+	@:native("chartSoaIdxBits") static function idxBits():Int;
+	@:native("chartSoaTypeBits") static function typeBits():Int;
+	@:native("chartSoaLaneBits") static function laneBits():Int;
 }
 #end

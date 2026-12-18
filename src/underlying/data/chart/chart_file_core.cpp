@@ -5982,9 +5982,9 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 
 struct SoaBlock {
 	std::vector<uint8_t> bytes;
-	uint32_t idxWidth = 0;
-	uint32_t typeWidth = 0;
-	uint32_t laneWidth = 0;
+	uint32_t idxBits = 0;
+	uint32_t typeBits = 0;
+	uint32_t laneBits = 0;
 	size_t cmdStart = 0;
 	size_t cmdLength = 0;
 	size_t idxStart = 0;
@@ -5993,60 +5993,74 @@ struct SoaBlock {
 	size_t typeLength = 0;
 	size_t laneStart = 0;
 	size_t laneLength = 0;
-	size_t negStart = 0;
-	size_t negLength = 0;
 
 	static size_t aligned(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
-	static uint32_t widthFor(uint32_t maxValue) {
-		if (maxValue == 0) return 0;
-		if (maxValue <= 0xFFu) return 1;
-		if (maxValue <= 0xFFFFu) return 2;
-		if (maxValue <= 0xFFFFFFu) return 3;
-		return 4;
+	static uint32_t bitWidthFor(uint32_t maxValue) {
+		uint32_t bits = 0;
+		while (maxValue != 0) {
+			++bits;
+			maxValue >>= 1;
+		}
+		return bits;
 	}
 
-	static void storeLE(uint8_t* dst, uint32_t value, uint32_t width) {
-		switch (width) {
-		case 4: dst[3] = (uint8_t)(value >> 24); [[fallthrough]];
-		case 3: dst[2] = (uint8_t)(value >> 16); [[fallthrough]];
-		case 2: dst[1] = (uint8_t)(value >> 8); [[fallthrough]];
-		case 1: dst[0] = (uint8_t)value; break;
-		default: break;
+	static void storeBits(uint8_t* base, uint64_t bitPos, uint32_t value, uint32_t bits) {
+		if (bits == 0 || !base) return;
+		const uint32_t shift = (uint32_t)(bitPos & 7u);
+		uint8_t* p = base + (bitPos >> 3);
+		if (bits <= 8u) {
+			const uint32_t v = (value & ((1u << bits) - 1u)) << shift;
+			p[0] |= (uint8_t)v;
+			if (shift + bits > 8u) p[1] |= (uint8_t)(v >> 8);
+			return;
 		}
+		if (bits <= 16u) {
+			const uint32_t v = (value & ((1u << bits) - 1u)) << shift;
+			p[0] |= (uint8_t)v;
+			p[1] |= (uint8_t)(v >> 8);
+			if (shift + bits > 16u) p[2] |= (uint8_t)(v >> 16);
+			return;
+		}
+		const uint64_t mask = bits >= 32u ? 0xFFFFFFFFull : ((1ull << bits) - 1ull);
+		const uint64_t word = ((uint64_t)value & mask) << shift;
+		const uint32_t nbytes = (shift + bits + 7u) >> 3;
+		for (uint32_t i = 0; i < nbytes; ++i) p[i] |= (uint8_t)(word >> (8u * i));
 	}
 
 	bool prepareLayout(size_t n, uint64_t startNote,
 			uint32_t maxIdx, uint32_t maxType, uint32_t maxLane,
-			size_t commandDoubles, bool negBitsNeeded) {
+			size_t commandDoubles) {
 		if (n > (size_t)(SIZE_MAX / 2u)) return false;
 		size_t off = aligned(sizeof(NoteSoaHeader), 8);
-		idxWidth = widthFor(maxIdx);
-		typeWidth = widthFor(maxType & 0xFFFFFFu);
-		laneWidth = widthFor(maxLane & 0xFFu);
-		if (laneWidth > 1u) laneWidth = 1u;
+		idxBits = bitWidthFor(maxIdx);
+		typeBits = bitWidthFor(maxType & 0xFFFFFFu);
+		laneBits = bitWidthFor(maxLane & 0xFFu);
+		if (laneBits > 8u) laneBits = 8u;
 		idxStart = off;
-		if (idxWidth != 0 && n > (SIZE_MAX - off) / (size_t)idxWidth) return false;
-		idxLength = n * (size_t)idxWidth;
+		idxLength = 0;
+		if (idxBits != 0) {
+			if (n > (SIZE_MAX - 7u) / (size_t)idxBits) return false;
+			idxLength = (n * (size_t)idxBits + 7u) / 8u;
+		}
+		if (idxLength > SIZE_MAX - off) return false;
 		off += idxLength;
 		typeStart = off;
-		if (typeWidth != 0 && n > (SIZE_MAX - off) / (size_t)typeWidth) return false;
-		typeLength = n * (size_t)typeWidth;
+		typeLength = 0;
+		if (typeBits != 0) {
+			if (n > (SIZE_MAX - 7u) / (size_t)typeBits) return false;
+			typeLength = (n * (size_t)typeBits + 7u) / 8u;
+		}
+		if (typeLength > SIZE_MAX - off) return false;
 		off += typeLength;
 		laneStart = off;
-		if (laneWidth != 0 && n > (SIZE_MAX - off) / (size_t)laneWidth) return false;
-		laneLength = n * (size_t)laneWidth;
-		off += laneLength;
-		if (negBitsNeeded) {
-			if (n > (SIZE_MAX - 7u) / 1u) return false;
-			negStart = off;
-			negLength = (n + 7u) / 8u;
-			if (negLength > SIZE_MAX - off) return false;
-			off += negLength;
-		} else {
-			negStart = 0;
-			negLength = 0;
+		laneLength = 0;
+		if (laneBits != 0) {
+			if (n > (SIZE_MAX - 7u) / (size_t)laneBits) return false;
+			laneLength = (n * (size_t)laneBits + 7u) / 8u;
 		}
+		if (laneLength > SIZE_MAX - off) return false;
+		off += laneLength;
 		const size_t regionsEnd = off;
 		if (regionsEnd > SIZE_MAX - 7u) return false;
 		cmdStart = aligned(regionsEnd, 8);
@@ -6056,13 +6070,10 @@ struct SoaBlock {
 		if (cmdLength > SIZE_MAX - cmdStart) return false;
 		off = cmdStart + cmdLength;
 		try {
-			bytes.resize(off);
+			bytes.assign(off, 0);
 		} catch (...) {
 			return false;
 		}
-		if (negLength != 0) std::memset(bytes.data() + negStart, 0, negLength);
-		if (cmdStart > regionsEnd)
-			std::memset(bytes.data() + regionsEnd, 0, cmdStart - regionsEnd);
 		const uint32_t packedType = maxType & 0xFFFFFFu;
 		const uint32_t packedLane = maxLane & 0xFFu;
 		NoteSoaHeader h{};
@@ -6072,20 +6083,18 @@ struct SoaBlock {
 		h.packedTotals = (uint64_t)maxIdx
 			| ((uint64_t)packedType << 32)
 			| ((uint64_t)packedLane << 56);
-		h.cmdStart = (uint64_t)cmdStart;
-		h.cmdLength = (uint64_t)cmdLength;
 		h.idxStart = (uint64_t)idxStart;
 		h.idxCount = (uint64_t)n;
 		h.typeStart = (uint64_t)typeStart;
 		h.typeCount = (uint64_t)n;
 		h.laneStart = (uint64_t)laneStart;
 		h.laneCount = (uint64_t)n;
-		h.negStart = (uint64_t)negStart;
-		h.negLength = (uint64_t)negLength;
+		h.cmdStart = (uint64_t)cmdStart;
+		h.cmdLength = (uint64_t)cmdLength;
 		h.blockBytes = (uint64_t)off;
-		h.idxWidth = idxWidth;
-		h.typeWidth = typeWidth;
-		h.laneWidth = laneWidth;
+		h.idxBits = idxBits;
+		h.typeBits = typeBits;
+		h.laneBits = laneBits;
 		h.reserved = 0;
 		std::memcpy(bytes.data(), &h, sizeof(h));
 		return true;
@@ -6100,36 +6109,33 @@ struct SoaBlock {
 	uint8_t* idxBytes() { return bytes.empty() ? nullptr : bytes.data() + idxStart; }
 	uint8_t* typeBytes() { return bytes.empty() ? nullptr : bytes.data() + typeStart; }
 	uint8_t* laneBytes() { return bytes.empty() ? nullptr : bytes.data() + laneStart; }
-	uint8_t* negBytes() { return negLength == 0 || bytes.empty() ? nullptr : bytes.data() + negStart; }
 	const uint8_t* idxBytes() const { return bytes.empty() ? nullptr : bytes.data() + idxStart; }
 	const uint8_t* typeBytes() const { return bytes.empty() ? nullptr : bytes.data() + typeStart; }
 	const uint8_t* laneBytes() const { return bytes.empty() ? nullptr : bytes.data() + laneStart; }
-	const uint8_t* negBytes() const { return negLength == 0 || bytes.empty() ? nullptr : bytes.data() + negStart; }
 
 	void writeNote(size_t k, double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane,
 			bool includeDuration, size_t& cmdCursor) {
 		const uint64_t pbits = bitsOf(pos);
 		const bool neg = (pbits >> 63) != 0;
 		const double mag = doubleOf(pbits & 0x7FFFFFFFFFFFFFFFull);
-		const bool hasDur = includeDuration && dur > 0.0;
+		const double storedDur = (includeDuration && dur > 0.0) ? dur : 0.0;
+		const bool hasDur = storedDur > 0.0;
 		double* cmd = cmdPtr();
-		if (hasDur) {
+		if (neg || hasDur) {
 			cmd[cmdCursor++] = -mag;
-			cmd[cmdCursor++] = dur;
+			cmd[cmdCursor++] = neg ? -storedDur : storedDur;
 		} else {
 			cmd[cmdCursor++] = mag;
 		}
-		if (neg) negBytes()[k >> 3] |= (uint8_t)(1u << (k & 7u));
-		if (idxWidth != 0) storeLE(idxBytes() + k * (size_t)idxWidth, idx, idxWidth);
-		if (typeWidth != 0) storeLE(typeBytes() + k * (size_t)typeWidth, type & 0xFFFFFFu, typeWidth);
-		if (laneWidth != 0) storeLE(laneBytes() + k * (size_t)laneWidth, lane & 0xFFu, laneWidth);
+		if (idxBits != 0) storeBits(idxBytes(), (uint64_t)k * idxBits, idx, idxBits);
+		if (typeBits != 0) storeBits(typeBytes(), (uint64_t)k * typeBits, type & 0xFFFFFFu, typeBits);
+		if (laneBits != 0) storeBits(laneBytes(), (uint64_t)k * laneBits, lane & 0xFFu, laneBits);
 	}
 
 	bool buildFromNotes(const Note* notes, size_t n, uint64_t startNote, bool includeDuration) {
 		if (n != 0 && !notes) return false;
 		uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
 		size_t commandDoubles = 0;
-		bool negBitsNeeded = false;
 		for (size_t i = 0; i < n; ++i) {
 			const Note& q = notes[i];
 			if (q.idx > maxIdx) maxIdx = q.idx;
@@ -6137,13 +6143,14 @@ struct SoaBlock {
 			if (ty > maxType) maxType = ty;
 			const uint32_t la = (uint32_t)(q.kindLo & 0xFFu);
 			if (la > maxLane) maxLane = la;
-			const size_t addDoubles = (includeDuration && q.dur > 0.0) ? 2u : 1u;
+			const bool neg = (bitsOf(q.pos) >> 63) != 0;
+			const bool hasDur = includeDuration && q.dur > 0.0;
+			const size_t addDoubles = (neg || hasDur) ? 2u : 1u;
 			if (commandDoubles > SIZE_MAX - addDoubles) return false;
 			commandDoubles += addDoubles;
-			if ((bitsOf(q.pos) >> 63) != 0) negBitsNeeded = true;
 		}
 		if (!prepareLayout(n, startNote, maxIdx, maxType, maxLane,
-				commandDoubles, negBitsNeeded)) return false;
+				commandDoubles)) return false;
 		size_t cmdCursor = 0;
 		for (size_t i = 0; i < n; ++i) {
 			const Note& q = notes[i];
@@ -12736,7 +12743,6 @@ public:
 		if (count > len - start) count = len - start;
 		uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
 		size_t commandDoubles = 0;
-		bool negBitsNeeded = false;
 		for (int64_t i = 0; i < count; ++i) {
 			double p = 0.0, d = 0.0;
 			uint64_t kind = 0;
@@ -12747,13 +12753,14 @@ public:
 			if (idx > maxIdx) maxIdx = idx;
 			if (ty > maxType) maxType = ty;
 			if (la > maxLane) maxLane = la;
-			const size_t addDoubles = (includeDuration && d > 0.0) ? 2u : 1u;
+			const bool neg = std::signbit(p);
+			const bool hasDur = includeDuration && d > 0.0;
+			const size_t addDoubles = (neg || hasDur) ? 2u : 1u;
 			if (commandDoubles > SIZE_MAX - addDoubles) return -1;
 			commandDoubles += addDoubles;
-			if (std::signbit(p)) negBitsNeeded = true;
 		}
 		if (!soaBlock.prepareLayout((size_t)count, (uint64_t)start,
-				maxIdx, maxType, maxLane, commandDoubles, negBitsNeeded)) return -1;
+				maxIdx, maxType, maxLane, commandDoubles)) return -1;
 		size_t cmdCursor = 0;
 		for (int64_t i = 0; i < count; ++i) {
 			double p = 0.0, d = 0.0;
@@ -12771,11 +12778,9 @@ public:
 	uint8_t* soaIdxBytes() { return soaBlock.idxBytes(); }
 	uint8_t* soaTypeBytes() { return soaBlock.typeBytes(); }
 	uint8_t* soaLaneBytes() { return soaBlock.laneBytes(); }
-	uint8_t* soaNegBits() { return soaBlock.negBytes(); }
-	uint32_t soaIdxWidth() const { return soaBlock.idxWidth; }
-	uint32_t soaTypeWidth() const { return soaBlock.typeWidth; }
-	uint32_t soaLaneWidth() const { return soaBlock.laneWidth; }
-	bool soaHasNeg() const { return soaBlock.negLength != 0; }
+	uint32_t soaIdxBits() const { return soaBlock.idxBits; }
+	uint32_t soaTypeBits() const { return soaBlock.typeBits; }
+	uint32_t soaLaneBits() const { return soaBlock.laneBits; }
 
 
 
@@ -13694,11 +13699,9 @@ double* core_soaCmd() { return gReader ? gReader->soaCmd() : nullptr; }
 uint8_t* core_soaIdxBytes() { return gReader ? gReader->soaIdxBytes() : nullptr; }
 uint8_t* core_soaTypeBytes() { return gReader ? gReader->soaTypeBytes() : nullptr; }
 uint8_t* core_soaLaneBytes() { return gReader ? gReader->soaLaneBytes() : nullptr; }
-uint8_t* core_soaNegBits() { return gReader ? gReader->soaNegBits() : nullptr; }
-uint32_t core_soaIdxWidth() { return gReader ? gReader->soaIdxWidth() : 0u; }
-uint32_t core_soaTypeWidth() { return gReader ? gReader->soaTypeWidth() : 0u; }
-uint32_t core_soaLaneWidth() { return gReader ? gReader->soaLaneWidth() : 0u; }
-bool core_soaHasNeg() { return gReader ? gReader->soaHasNeg() : false; }
+uint32_t core_soaIdxBits() { return gReader ? gReader->soaIdxBits() : 0u; }
+uint32_t core_soaTypeBits() { return gReader ? gReader->soaTypeBits() : 0u; }
+uint32_t core_soaLaneBits() { return gReader ? gReader->soaLaneBits() : 0u; }
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {

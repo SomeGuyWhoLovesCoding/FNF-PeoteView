@@ -1,4 +1,4 @@
-// Include the core implementation. 
+// Include the core implementation.
 #include "chart_file_core.cpp"
 
 // ============================================================================
@@ -260,22 +260,14 @@ uint8_t* chartSoaLaneBytes(void) {
     return core_soaLaneBytes();
 }
 
-uint8_t* chartSoaNegBits(void) {
-    return core_soaNegBits();
+uint32_t chartSoaIdxBits(void) {
+    return core_soaIdxBits();
 }
 
-uint32_t chartSoaIdxWidth(void) {
-    return core_soaIdxWidth();
+uint32_t chartSoaTypeBits(void) {
+    return core_soaTypeBits();
 }
 
-uint32_t chartSoaTypeWidth(void) {
-    return core_soaTypeWidth();
-}
-
-uint32_t chartSoaLaneWidth(void) {
-    return core_soaLaneWidth();
-}
-
-bool chartSoaHasNeg(void) {
-    return core_soaHasNeg();
+uint32_t chartSoaLaneBits(void) {
+    return core_soaLaneBits();
 }
