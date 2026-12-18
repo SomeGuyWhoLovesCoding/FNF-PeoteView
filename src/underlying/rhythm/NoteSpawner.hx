@@ -50,6 +50,8 @@ class NoteSpawner {
 	// ONE flat feed record for the whole loop. File.readCmd refills it
 	// per note; NotePool copies it into the stable per-slot MetaNote.
 	var cmd = new MetaNoteCmd();
+	// Flat command-stream note reader shared across frames; no per-frame alloc.
+	var soa = new NoteSOAComponent();
 	// One ghost head per lane, reset each frame. A separate cmd for the
 	// cull probes so they do not allocate a MetaNote per note.
 	var cullCmd = new MetaNoteCmd();
@@ -149,16 +151,7 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
-		// Flat command-stream note block: one native array, no header.
-		// Starting from lane=0, type=0, index=0, LANEINC/TYPEINC/INDEXINC
-		// slots add signed deltas to the current field. A non-command slot
-		// is the note position; a negative position sign means the next slot
-		// is a duration whose sign carries the original position sign.
 		var chunkSize = 65536;
-#if cpp
-		var basePtr:cpp.Pointer<Float> = null;
-#end
-
 		while (i < top) {
 			if (lanes == 0)
 				break;
@@ -166,18 +159,16 @@ class NoteSpawner {
 			var req:Int64 = remaining > chunkSize ? Int64.ofInt(chunkSize) : remaining;
 			var got:Int64 = 0;
 #if cpp
-			got = ChartSoaExtern.prepare(i, req, true);
+			got = soa.prepare(i, req, true);
 #end
 			var useSoa = got > 0;
 			var cnt = Int64.toInt(req);
 #if cpp
-			var elem = 0;
-			var curLane = 0;
-			var curType = 0;
-			var curIndex = 0;
 			if (useSoa) {
-				basePtr = ChartSoaExtern.flatArr();
-				cnt = Int64.toInt(got);
+				if (soa.begin(got))
+					cnt = Int64.toInt(got);
+				else
+					useSoa = false;
 			}
 #end
 			for (k in 0...cnt) {
@@ -188,37 +179,12 @@ class NoteSpawner {
 				var soaDur = 0.0;
 #if cpp
 				if (useSoa) {
-					while (true) {
-						var ck:Int = untyped __cpp__('(int)noteSoaCmdKindAt({0}, (uint64_t)({1}))', basePtr, elem);
-						if (ck == 0)
-							break;
-						var dv:Int = untyped __cpp__('(int)noteSoaCmdDeltaAt({0}, (uint64_t)({1}))', basePtr, elem);
-						if (ck == 1)
-							curLane = untyped __cpp__('noteSoaAdd32({0}, {1})', curLane, dv);
-						else if (ck == 2)
-							curType = untyped __cpp__('noteSoaAdd32({0}, {1})', curType, dv);
-						else
-							curIndex = untyped __cpp__('noteSoaAdd32({0}, {1})', curIndex, dv);
-						++elem;
-					}
-					var rawPos:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, elem);
-					++elem;
-					var hasDur = untyped __cpp__('noteSoaIsNeg({0})', rawPos);
-					soaPos = hasDur ? -rawPos : rawPos;
-					soaDur = 0.0;
-					if (hasDur) {
-						var rawDur:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, elem);
-						++elem;
-						var durNeg = untyped __cpp__('noteSoaIsNeg({0})', rawDur);
-						if (durNeg) {
-							soaPos = -soaPos;
-							soaDur = -rawDur;
-						} else
-							soaDur = rawDur;
-					}
-					ai = curIndex;
-					at = curType;
-					al = curLane;
+					soa.next();
+					soaPos = soa.position;
+					soaDur = soa.duration;
+					ai = soa.index;
+					at = soa.type;
+					al = soa.lane;
 					ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
 						| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
 						| Int64.ofInt(al & 0xFF);
@@ -509,9 +475,3 @@ class NoteSpawner {
 	}
 }
 
-#if cpp
-extern class ChartSoaExtern {
-	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
-	@:native("chartSoaFlat") static function flatArr():cpp.Pointer<Float>;
-}
-#end
