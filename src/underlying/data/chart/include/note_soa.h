@@ -68,11 +68,14 @@ static constexpr uint64_t kNoteSoaTagIndexInc = 0x7FFB000000000000ull;
 static constexpr uint64_t kNoteSoaTagDurMask = 0x7FFC000000000000ull;
 static constexpr uint64_t kNoteSoaTagOrder = 0x7FFD000000000000ull;
 static constexpr uint64_t kNoteSoaTagRange = 0x7FFE000000000000ull;
+static constexpr uint64_t kNoteSoaTagStream = 0x7FFF000000000000ull;
 
 static constexpr uint32_t kNoteSoaRangeMinNotes = 8;
 static constexpr uint32_t kNoteSoaRangeMaxNotes = 128;
 static constexpr uint32_t kNoteSoaRangeChunkNotes = 128;
 static constexpr uint32_t kNoteSoaRangeRansL = 1u << 23;
+static constexpr uint32_t kNoteSoaStreamMaxNotes = 65536;
+static constexpr uint32_t kNoteSoaStreamMaxPalette = 255;
 
 enum NoteSoaCmdKind : uint32_t {
 	kNoteSoaCmdNone = 0,
@@ -81,7 +84,8 @@ enum NoteSoaCmdKind : uint32_t {
 	kNoteSoaCmdIndexInc = 3,
 	kNoteSoaCmdDurMask = 4,
 	kNoteSoaCmdOrder = 5,
-	kNoteSoaCmdRange = 6
+	kNoteSoaCmdRange = 6,
+	kNoteSoaCmdStream = 7
 };
 
 static inline uint64_t noteSoaBits(double v) {
@@ -158,6 +162,7 @@ static inline uint32_t noteSoaCmdKindBits(uint64_t bits) {
 	if (tag == kNoteSoaTagDurMask) return kNoteSoaCmdDurMask;
 	if (tag == kNoteSoaTagOrder) return kNoteSoaCmdOrder;
 	if (tag == kNoteSoaTagRange) return kNoteSoaCmdRange;
+	if (tag == kNoteSoaTagStream) return kNoteSoaCmdStream;
 	return kNoteSoaCmdNone;
 }
 
@@ -233,6 +238,266 @@ static inline bool noteSoaBuildFreqs(const uint8_t* counts, uint32_t K, uint32_t
 		acc += freq[s];
 	}
 	return acc == M;
+}
+
+static inline bool noteSoaReadVarU64(const uint8_t*& p, const uint8_t* end, uint64_t& v);
+static inline uint32_t noteSoaReadLE32(const uint8_t* p);
+static inline uint64_t noteSoaReadLE64(const uint8_t* p);
+
+static inline uint32_t noteSoaFreqScaleBits(uint32_t K) {
+	if (K <= 16u) return 6u;
+	if (K <= 64u) return 7u;
+	return 8u;
+}
+
+static inline bool noteSoaBuildFreqsCounts(const uint32_t* counts, uint32_t K,
+		uint32_t totalCount, uint32_t scaleBits, uint16_t* freq, uint16_t* cum) {
+	if (K == 0u || K > 255u || scaleBits < 6u || scaleBits > 8u || totalCount == 0u) return false;
+	const uint32_t M = 1u << scaleBits;
+	if (M < K) return false;
+	uint32_t sum = 0;
+	for (uint32_t s = 0; s < K; ++s) {
+		if (!counts || counts[s] == 0u) return false;
+		if (counts[s] > totalCount - sum) return false;
+		sum += counts[s];
+		freq[s] = 1;
+	}
+	if (sum != totalCount) return false;
+	const uint32_t rem = M - K;
+	uint32_t used = 0;
+	for (uint32_t s = 0; s < K; ++s) {
+		const uint32_t add = (uint32_t)(((uint64_t)counts[s] * (uint64_t)rem) / (uint64_t)totalCount);
+		freq[s] = (uint16_t)(freq[s] + add);
+		used += add;
+	}
+	uint32_t extra = rem - used;
+	for (uint32_t s = 0; s < K && extra > 0u; ++s) {
+		++freq[s];
+		--extra;
+	}
+	if (extra != 0u) return false;
+	uint32_t acc = 0;
+	for (uint32_t s = 0; s < K; ++s) {
+		cum[s] = (uint16_t)acc;
+		acc += freq[s];
+	}
+	return acc == M;
+}
+
+struct NoteSoaRansDecoder {
+	uint32_t x = 0;
+	uint32_t scaleBits = 0;
+	uint32_t M = 0;
+	const uint8_t* rp = nullptr;
+	const uint8_t* rend = nullptr;
+	uint16_t freq[256];
+	uint16_t cum[256];
+	uint8_t lut[256];
+	bool bad = false;
+
+	bool begin(const uint8_t*& p, const uint8_t* end, uint32_t K,
+			const uint16_t* f, const uint16_t* c) {
+		uint64_t len = 0;
+		if (!noteSoaReadVarU64(p, end, len)) return false;
+		if (len < 4u || len > (uint64_t)(end - p)) return false;
+		rp = p;
+		p += (size_t)len;
+		rend = p;
+		x = noteSoaReadLE32(rp);
+		rp += 4;
+		if (x < kNoteSoaRangeRansL || x >= (kNoteSoaRangeRansL << 8u)) return false;
+		scaleBits = noteSoaFreqScaleBits(K);
+		M = 1u << scaleBits;
+		if (K == 0u || K > 255u) return false;
+		for (uint32_t j = 0; j < M; ++j) lut[j] = 0xFFu;
+		for (uint32_t s = 0; s < K; ++s) {
+			freq[s] = f[s];
+			cum[s] = c[s];
+			const uint32_t off = c[s];
+			const uint32_t fn = f[s];
+			if (off + fn > M) return false;
+			for (uint32_t j = 0; j < fn; ++j) lut[off + j] = (uint8_t)s;
+		}
+		bad = false;
+		return true;
+	}
+
+	inline uint32_t next() {
+		if (bad) return 0u;
+		const uint32_t slot = x & (M - 1u);
+		const uint32_t sym = lut[slot];
+		x = (uint32_t)freq[sym] * (x >> scaleBits) + slot - (uint32_t)cum[sym];
+		while (x < kNoteSoaRangeRansL) {
+			if (rp >= rend) {
+				bad = true;
+				return sym;
+			}
+			x = (x << 8u) | (uint32_t)(*rp++);
+		}
+		return sym;
+	}
+
+	bool done() const {
+		return !bad && x == kNoteSoaRangeRansL && rp == rend;
+	}
+};
+
+static inline bool noteSoaDecodeLzSymbols(const uint8_t* src, size_t srcLen,
+		uint32_t count, uint8_t* out) {
+	const uint8_t* p = src;
+	const uint8_t* end = src + srcLen;
+	uint32_t produced = 0;
+	while (produced < count) {
+		if (p >= end) return false;
+		const uint8_t ctrl = *p++;
+		if (ctrl < 0x80u) {
+			const uint32_t len = (uint32_t)ctrl + 1u;
+			if (len > count - produced || (size_t)(end - p) < len) return false;
+			std::memcpy(out + produced, p, len);
+			p += len;
+			produced += len;
+		} else {
+			const uint32_t len = (uint32_t)(ctrl - 0x80u) + 4u;
+			uint64_t off = 0;
+			if (!noteSoaReadVarU64(p, end, off) || off == 0u || off > produced) return false;
+			if (len > count - produced) return false;
+			const size_t distance = (size_t)off;
+			for (uint32_t i = 0; i < len; ++i) {
+				out[produced] = out[produced - distance];
+				++produced;
+			}
+		}
+	}
+	return p == end;
+}
+
+static inline bool noteSoaDecodeU32Channel(const uint8_t*& p, const uint8_t* end,
+		uint32_t count, uint32_t* out) {
+	if (p >= end || !out) return false;
+	const uint8_t mode = *p++;
+	if (mode == 0u) {
+		uint64_t v = 0;
+		if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+		for (uint32_t k = 0; k < count; ++k) out[k] = (uint32_t)v;
+		return true;
+	}
+	if (mode == 1u) {
+		uint64_t kv = 0;
+		if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette
+				|| kv > count) return false;
+		const uint32_t K = (uint32_t)kv;
+		uint32_t pal[256];
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[s] = (uint32_t)v;
+			if (s > 0u && pal[s] <= pal[s - 1u]) return false;
+		}
+		uint32_t counts[256];
+		uint32_t sum = 0;
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t c = 0;
+			if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count) return false;
+			if ((uint32_t)c > count - sum) return false;
+			counts[s] = (uint32_t)c;
+			sum += (uint32_t)c;
+		}
+		if (sum != count) return false;
+		const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+		uint16_t freq[256];
+		uint16_t cum[256];
+		if (!noteSoaBuildFreqsCounts(counts, K, count, scaleBits, freq, cum)) return false;
+		NoteSoaRansDecoder dec;
+		if (!dec.begin(p, end, K, freq, cum)) return false;
+		for (uint32_t k = 0; k < count; ++k) {
+			const uint32_t sym = dec.next();
+			if (sym >= K) return false;
+			out[k] = pal[sym];
+		}
+		return dec.done();
+	}
+	if (mode == 2u) {
+		for (uint32_t k = 0; k < count; ++k) {
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+			out[k] = (uint32_t)v;
+		}
+		return true;
+	}
+	return false;
+}
+
+static inline bool noteSoaDecodeU64Channel(const uint8_t*& p, const uint8_t* end,
+		uint32_t count, uint64_t* out) {
+	if (p >= end || !out) return false;
+	const uint8_t mode = *p++;
+	if (mode == 0u) {
+		uint64_t v = 0;
+		if (!noteSoaReadVarU64(p, end, v)) return false;
+		for (uint32_t k = 0; k < count; ++k) out[k] = v;
+		return true;
+	}
+	if (mode == 1u || mode == 3u) {
+		uint64_t kv = 0;
+		if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette
+				|| kv > count) return false;
+		const uint32_t K = (uint32_t)kv;
+		uint64_t pal[256];
+		uint64_t prev = 0;
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(p, end, v)) return false;
+			if (s > 0u) {
+				if (v == 0u || v > UINT64_MAX - prev) return false;
+				prev += v;
+			} else {
+				prev = v;
+			}
+			pal[s] = prev;
+		}
+		if (mode == 1u) {
+			uint32_t counts[256];
+			uint32_t sum = 0;
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t c = 0;
+				if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count) return false;
+				if ((uint32_t)c > count - sum) return false;
+				counts[s] = (uint32_t)c;
+				sum += (uint32_t)c;
+			}
+			if (sum != count) return false;
+			const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+			uint16_t freq[256];
+			uint16_t cum[256];
+			if (!noteSoaBuildFreqsCounts(counts, K, count, scaleBits, freq, cum)) return false;
+			NoteSoaRansDecoder dec;
+			if (!dec.begin(p, end, K, freq, cum)) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint32_t sym = dec.next();
+				if (sym >= K) return false;
+				out[k] = pal[sym];
+			}
+			return dec.done();
+		}
+		uint64_t lv = 0;
+		if (!noteSoaReadVarU64(p, end, lv) || lv > (uint64_t)(end - p)) return false;
+		static thread_local std::vector<uint8_t> ids;
+		ids.resize(count);
+		if (!noteSoaDecodeLzSymbols(p, (size_t)lv, count, ids.data())) return false;
+		p += (size_t)lv;
+		for (uint32_t k = 0; k < count; ++k) {
+			if (ids[k] >= K) return false;
+			out[k] = pal[ids[k]];
+		}
+		return true;
+	}
+	if (mode == 2u) {
+		for (uint32_t k = 0; k < count; ++k) {
+			if (!noteSoaReadVarU64(p, end, out[k])) return false;
+		}
+		return true;
+	}
+	return false;
 }
 
 static inline bool noteSoaReadVarU64(const uint8_t*& p, const uint8_t* end, uint64_t& v) {
@@ -324,6 +589,9 @@ struct NoteSoaReader {
 	struct Entry {
 		double pos = 0.0;
 		double dur = 0.0;
+		uint32_t idx = 0;
+		uint32_t type = 0;
+		uint32_t lane = 0;
 	};
 	struct HeapNode {
 		double pos = 0.0;
@@ -337,6 +605,7 @@ struct NoteSoaReader {
 	uint64_t commands = 0;
 	uint64_t masks = 0;
 	uint64_t ranges = 0;
+	uint64_t streams = 0;
 	bool ok = true;
 
 	std::vector<Slab> slabs_;
@@ -344,9 +613,14 @@ struct NoteSoaReader {
 	std::vector<HeapNode> heap_;
 	bool parsed_ = false;
 	bool inlineMode_ = false;
+	bool streamMode_ = false;
 	uint64_t emitted_ = 0;
 	uint64_t inlineEntry_ = 0;
 	uint32_t inlineSlab_ = 0;
+	std::vector<uint32_t> u32Scratch_;
+	std::vector<uint64_t> u64Scratch_;
+	std::vector<uint32_t> durIdx_;
+	std::vector<uint8_t> lzSyms_;
 
 	static bool heapLess(const HeapNode& a, const HeapNode& b) {
 		if (a.pos < b.pos) return true;
@@ -376,9 +650,391 @@ struct NoteSoaReader {
 		heap_.clear();
 		parsed_ = false;
 		inlineMode_ = false;
+		streamMode_ = false;
 		emitted_ = 0;
 		inlineEntry_ = 0;
 		inlineSlab_ = 0;
+	}
+
+	bool decodeDurChannel(const uint8_t*& p, const uint8_t* end, uint32_t count, uint64_t* out) {
+		if (p >= end || !out || count == 0u) return false;
+		const uint8_t mode = *p++;
+		if (mode == 0u) {
+			if ((size_t)(end - p) < 8u) return false;
+			const uint64_t bits = noteSoaReadLE64(p);
+			p += 8;
+			for (uint32_t k = 0; k < count; ++k) out[k] = bits;
+			return true;
+		}
+		if (mode == 1u) {
+			uint64_t tv = 0;
+			if (!noteSoaReadVarU64(p, end, tv) || tv == 0u || tv > (uint64_t)INT64_MAX) return false;
+			const double d = noteSoaPosOfTick((int64_t)tv);
+			if (!std::isfinite(d) || !(d > 0.0)) return false;
+			const uint64_t bits = noteSoaBits(d);
+			for (uint32_t k = 0; k < count; ++k) out[k] = bits;
+			return true;
+		}
+		if (mode == 2u || mode == 3u) {
+			uint64_t kv = 0;
+			if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette || kv > count)
+				return false;
+			const uint32_t K = (uint32_t)kv;
+			uint64_t pal[256];
+			if (mode == 2u) {
+				for (uint32_t s = 0; s < K; ++s) {
+					if ((size_t)(end - p) < 8u) return false;
+					pal[s] = noteSoaReadLE64(p);
+					p += 8;
+					if (s > 0u && pal[s] <= pal[s - 1u]) return false;
+				}
+			} else {
+				uint64_t unit = 0;
+				if (!noteSoaReadVarU64(p, end, unit) || unit == 0u) return false;
+				uint64_t prevTick = 0;
+				uint64_t prevScaled = 0;
+				for (uint32_t s = 0; s < K; ++s) {
+					uint64_t v = 0;
+					if (!noteSoaReadVarU64(p, end, v)) return false;
+					if (s > 0u) {
+						if (v == 0u || v > UINT64_MAX - prevScaled) return false;
+						prevScaled += v;
+					} else {
+						prevScaled = v;
+					}
+					if (prevScaled == 0u || prevScaled > (uint64_t)INT64_MAX / unit) return false;
+					const uint64_t tick = prevScaled * unit;
+					if (s > 0u && tick <= prevTick) return false;
+					prevTick = tick;
+					const double d = noteSoaPosOfTick((int64_t)tick);
+					if (!std::isfinite(d) || !(d > 0.0)) return false;
+					pal[s] = noteSoaBits(d);
+				}
+			}
+			uint32_t counts[256];
+			uint32_t sum = 0;
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t c = 0;
+				if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count) return false;
+				if ((uint32_t)c > count - sum) return false;
+				counts[s] = (uint32_t)c;
+				sum += (uint32_t)c;
+			}
+			if (sum != count) return false;
+			const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+			uint16_t freq[256];
+			uint16_t cum[256];
+			if (!noteSoaBuildFreqsCounts(counts, K, count, scaleBits, freq, cum)) return false;
+			NoteSoaRansDecoder dec;
+			if (!dec.begin(p, end, K, freq, cum)) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint32_t sym = dec.next();
+				if (sym >= K) return false;
+				out[k] = pal[sym];
+			}
+			return dec.done();
+		}
+		if (mode == 4u) {
+			if ((uint64_t)count * 8u > (uint64_t)(end - p)) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				out[k] = noteSoaReadLE64(p);
+				p += 8;
+			}
+			return true;
+		}
+		if (mode == 5u) {
+			for (uint32_t k = 0; k < count; ++k) {
+				uint64_t tv = 0;
+				if (!noteSoaReadVarU64(p, end, tv) || tv == 0u || tv > (uint64_t)INT64_MAX) return false;
+				const double d = noteSoaPosOfTick((int64_t)tv);
+				if (!std::isfinite(d) || !(d > 0.0)) return false;
+				out[k] = noteSoaBits(d);
+			}
+			return true;
+		}
+		return false;
+	}
+
+	bool decodeStream(uint64_t bits, uint64_t& next) {
+		if (((bits >> 32u) & 0xFFFFull) != 0u) return false;
+		const uint32_t slots = (uint32_t)(bits & 0xFFFFFFFFull);
+		if (slots == 0u) return false;
+		if (next > elemCount || (uint64_t)slots > elemCount - next - 1u) return false;
+		const uint8_t* p = reinterpret_cast<const uint8_t*>(elems + next + 1u);
+		const uint8_t* end = p + (size_t)slots * 8u;
+		if (p >= end) return false;
+				const uint8_t flags = *p++;
+		if ((flags & ~0x7Fu) != 0u) return false;
+		const bool tickMode = (flags & 1u) != 0u;
+		const bool hasDur = (flags & 2u) != 0u;
+		const bool posRaw = (flags & 4u) != 0u;
+		const bool tickSorted = (flags & 8u) != 0u;
+		const bool tickResidual = (flags & 16u) != 0u;
+		const bool posLz = (flags & 32u) != 0u;
+		const bool fieldsCombined = (flags & 64u) != 0u;
+		if (posRaw && tickMode) return false;
+		if (tickSorted && (!tickMode || posRaw)) return false;
+		if (tickResidual && (!tickMode || posRaw)) return false;
+		if (posLz && posRaw) return false;
+		uint64_t lv = 0;
+		if (!noteSoaReadVarU64(p, end, lv)) return false;
+		if (lv == 0u || lv > (uint64_t)kNoteSoaStreamMaxNotes) return false;
+		const uint32_t count = (uint32_t)lv;
+		if (posLz && count < 2u) return false;
+		if (entries_.size() + count > 0xFFFFFFFFu) return false;
+		const size_t oldSize = entries_.size();
+		entries_.resize(oldSize + count);
+		Entry* const outE = entries_.data() + oldSize;
+		for (uint32_t k = 0; k < count; ++k) outE[k].dur = 0.0;
+		if (posRaw) {
+			if ((uint64_t)count * 8u > (uint64_t)(end - p)) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				const double pos = noteSoaDouble(noteSoaReadLE64(p));
+				p += 8;
+				if (!std::isfinite(pos)) return false;
+				outE[k].pos = pos;
+			}
+		} else if (tickMode) {
+			uint64_t zz = 0;
+			if (!noteSoaReadVarU64(p, end, zz)) return false;
+			const int64_t firstTick = noteSoaUnZigZag(zz);
+			uint64_t pal[256];
+			uint32_t K = 0;
+			NoteSoaRansDecoder dec;
+			if (count >= 2u) {
+				uint64_t kv = 0;
+				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
+						|| kv > count - 1u) return false;
+				K = (uint32_t)kv;
+				if (tickSorted) {
+					if (K == 1u) {
+						if (!noteSoaReadVarU64(p, end, pal[0])) return false;
+					} else {
+						uint64_t unit = 0;
+						if (!noteSoaReadVarU64(p, end, unit) || unit == 0u) return false;
+						uint64_t prevScaled = 0;
+						for (uint32_t s = 0; s < K; ++s) {
+							uint64_t v = 0;
+							if (!noteSoaReadVarU64(p, end, v)) return false;
+							if (s > 0u) {
+								if (v == 0u || v > UINT64_MAX - prevScaled) return false;
+								prevScaled += v;
+							} else {
+								prevScaled = v;
+							}
+							if (prevScaled > UINT64_MAX / unit) return false;
+							pal[s] = prevScaled * unit;
+							if (s > 0u && pal[s] <= pal[s - 1u]) return false;
+						}
+					}
+				} else {
+					uint64_t prev = 0;
+					for (uint32_t s = 0; s < K; ++s) {
+						uint64_t v = 0;
+						if (!noteSoaReadVarU64(p, end, v)) return false;
+						if (s > 0u) {
+							if (v == 0u || v > UINT64_MAX - prev) return false;
+							prev += v;
+						} else {
+							prev = v;
+						}
+						pal[s] = prev;
+					}
+				}
+				if (K > 1u) {
+					if (posLz) {
+						uint64_t lvLz = 0;
+						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz > (uint64_t)(end - p)) return false;
+						lzSyms_.resize(count - 1u);
+						if (!noteSoaDecodeLzSymbols(p, (size_t)lvLz, count - 1u, lzSyms_.data())) return false;
+						p += (size_t)lvLz;
+					} else {
+						uint32_t counts[256];
+						uint32_t sum = 0;
+						for (uint32_t s = 0; s < K; ++s) {
+							uint64_t c = 0;
+							if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count - 1u) return false;
+							if ((uint32_t)c > (count - 1u) - sum) return false;
+							counts[s] = (uint32_t)c;
+							sum += (uint32_t)c;
+						}
+						if (sum != count - 1u) return false;
+						const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+						uint16_t freq[256];
+						uint16_t cum[256];
+						if (!noteSoaBuildFreqsCounts(counts, K, count - 1u, scaleBits, freq, cum)) return false;
+						if (!dec.begin(p, end, K, freq, cum)) return false;
+					}
+				}
+			}
+			int64_t cur = firstTick;
+			int64_t pendingTick = 0;
+			uint32_t pendingIndex = 0;
+			bool havePending = false;
+			for (uint32_t k = 0; k < count; ++k) {
+				if (k > 0u) {
+					uint64_t code;
+					if (K == 1u) code = pal[0];
+					else {
+						const uint32_t sym = posLz ? (uint32_t)lzSyms_[k - 1u] : dec.next();
+						if (sym >= K) return false;
+						code = pal[sym];
+					}
+					if (tickSorted) {
+						const uint64_t room = (uint64_t)INT64_MAX - (uint64_t)cur;
+						if (code > room) return false;
+						cur = (int64_t)((uint64_t)cur + code);
+					} else {
+						const int64_t d = noteSoaUnZigZag(code);
+						if ((d > 0 && cur > INT64_MAX - d) || (d < 0 && cur < INT64_MIN - d)) return false;
+						cur += d;
+					}
+				}
+				if (havePending) {
+					double p0 = 0.0, p1 = 0.0;
+					noteSoaPosOfTickPair(pendingTick, cur, p0, p1);
+					if (!std::isfinite(p0) || !std::isfinite(p1)) return false;
+					outE[pendingIndex].pos = p0;
+					outE[k].pos = p1;
+					havePending = false;
+				} else if (k + 1u == count) {
+					const double p0 = noteSoaPosOfTick(cur);
+					if (!std::isfinite(p0)) return false;
+					outE[k].pos = p0;
+				} else {
+					pendingTick = cur;
+					pendingIndex = k;
+					havePending = true;
+				}
+			}
+			if (K > 1u && !posLz && !dec.done()) return false;
+			if (tickResidual) {
+				u64Scratch_.resize(count);
+				if (!noteSoaDecodeU64Channel(p, end, count, u64Scratch_.data())) return false;
+				for (uint32_t k = 0; k < count; ++k) {
+					uint64_t key = noteSoaKeyFromBits(noteSoaBits(outE[k].pos));
+					const int64_t d = noteSoaUnZigZag(u64Scratch_[k]);
+					key += (uint64_t)d;
+					const double ex = noteSoaDouble(noteSoaBitsFromKey(key));
+					if (!std::isfinite(ex)) return false;
+					outE[k].pos = ex;
+				}
+			}
+		} else {
+			if ((size_t)(end - p) < 8u) return false;
+			const uint64_t firstKey = noteSoaReadLE64(p);
+			p += 8;
+			uint64_t pal[256];
+			uint32_t K = 0;
+			NoteSoaRansDecoder dec;
+			if (count >= 2u) {
+				uint64_t kv = 0;
+				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
+						|| kv > count - 1u) return false;
+				K = (uint32_t)kv;
+				uint64_t prev = 0;
+				for (uint32_t s = 0; s < K; ++s) {
+					uint64_t v = 0;
+					if (!noteSoaReadVarU64(p, end, v)) return false;
+					if (s > 0u) {
+						if (v == 0u || v > UINT64_MAX - prev) return false;
+						prev += v;
+					} else {
+						prev = v;
+					}
+					pal[s] = prev;
+				}
+				if (K > 1u) {
+					if (posLz) {
+						uint64_t lvLz = 0;
+						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz > (uint64_t)(end - p)) return false;
+						lzSyms_.resize(count - 1u);
+						if (!noteSoaDecodeLzSymbols(p, (size_t)lvLz, count - 1u, lzSyms_.data())) return false;
+						p += (size_t)lvLz;
+					} else {
+						uint32_t counts[256];
+						uint32_t sum = 0;
+						for (uint32_t s = 0; s < K; ++s) {
+							uint64_t c = 0;
+							if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count - 1u) return false;
+							if ((uint32_t)c > (count - 1u) - sum) return false;
+							counts[s] = (uint32_t)c;
+							sum += (uint32_t)c;
+						}
+						if (sum != count - 1u) return false;
+						const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+						uint16_t freq[256];
+						uint16_t cum[256];
+						if (!noteSoaBuildFreqsCounts(counts, K, count - 1u, scaleBits, freq, cum)) return false;
+						if (!dec.begin(p, end, K, freq, cum)) return false;
+					}
+				}
+			}
+			uint64_t key = firstKey;
+			for (uint32_t k = 0; k < count; ++k) {
+				if (k > 0u) {
+					if (K == 1u) key += pal[0];
+					else {
+						const uint32_t sym = posLz ? (uint32_t)lzSyms_[k - 1u] : dec.next();
+						if (sym >= K) return false;
+						key += pal[sym];
+					}
+				}
+				const double pos = noteSoaDouble(noteSoaBitsFromKey(key));
+				if (!std::isfinite(pos)) return false;
+				outE[k].pos = pos;
+			}
+			if (K > 1u && !posLz && !dec.done()) return false;
+		}
+		if (fieldsCombined) {
+			u64Scratch_.resize(count);
+			if (!noteSoaDecodeU64Channel(p, end, count, u64Scratch_.data())) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint64_t v = u64Scratch_[k];
+				outE[k].lane = (uint32_t)(v & 0xFFu);
+				outE[k].type = (uint32_t)((v >> 8u) & 0xFFFFFFu);
+				outE[k].idx = (uint32_t)(v >> 32u);
+			}
+		} else {
+			u32Scratch_.resize(count);
+			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				if (u32Scratch_[k] > 0xFFu) return false;
+				outE[k].lane = u32Scratch_[k];
+			}
+			u32Scratch_.resize(count);
+			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
+			for (uint32_t k = 0; k < count; ++k) {
+				if (u32Scratch_[k] > 0xFFFFFFu) return false;
+				outE[k].type = u32Scratch_[k];
+			}
+			u32Scratch_.resize(count);
+			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
+			for (uint32_t k = 0; k < count; ++k) outE[k].idx = u32Scratch_[k];
+		}
+		if (hasDur) {
+			u32Scratch_.resize(count);
+			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
+			durIdx_.clear();
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint32_t v = u32Scratch_[k];
+				if (v > 1u) return false;
+				if (v == 1u) durIdx_.push_back(k);
+			}
+			if (durIdx_.empty()) return false;
+			u64Scratch_.resize(durIdx_.size());
+			if (!decodeDurChannel(p, end, (uint32_t)durIdx_.size(), u64Scratch_.data())) return false;
+			for (size_t j = 0; j < durIdx_.size(); ++j) {
+				const double d = noteSoaDouble(u64Scratch_[j]);
+				if (!std::isfinite(d) || !(d > 0.0)) return false;
+				outE[durIdx_[j]].dur = d;
+			}
+		}
+		for (const uint8_t* q = p; q < end; ++q)
+			if (*q != 0u) return false;
+		++streams;
+		next += 1u + (uint64_t)slots;
+		return true;
 	}
 
 	bool decodeRange(uint64_t bits, uint64_t& next, uint32_t& durMask, uint32_t& durLeft,
@@ -560,6 +1216,7 @@ struct NoteSoaReader {
 		commands = 0;
 		masks = 0;
 		ranges = 0;
+		streams = 0;
 		ok = true;
 		clearScan();
 		if (count == 0) {
@@ -577,6 +1234,26 @@ struct NoteSoaReader {
 			while (i < elemCount) {
 				const uint64_t bits = noteSoaElemU64(elems, i);
 				const uint32_t kind = noteSoaCmdKindBits(bits);
+				if (kind == kNoteSoaCmdStream) {
+					if (!streamMode_) {
+						if (!slabs_.empty() || !entries_.empty()) {
+							ok = false;
+							return;
+						}
+						streamMode_ = true;
+					}
+					uint64_t next = i;
+					if (!decodeStream(bits, next)) {
+						ok = false;
+						return;
+					}
+					i = next;
+					continue;
+				}
+				if (streamMode_) {
+					ok = false;
+					return;
+				}
 				if (kind == kNoteSoaCmdOrder) {
 					inlineMode_ = true;
 					++i;
@@ -693,6 +1370,16 @@ struct NoteSoaReader {
 				entries_.push_back(e);
 				slabs_.back().end = (uint32_t)entries_.size();
 			}
+			if (streamMode_) {
+				if (entries_.empty()) {
+					ok = false;
+					return;
+				}
+				at = elemCount;
+				emitted_ = 0;
+				parsed_ = true;
+				return;
+			}
 			for (size_t si = 0; si < slabs_.size(); ++si) {
 				if (slabs_[si].end <= slabs_[si].begin || slabs_[si].end > entries_.size()) {
 					ok = false;
@@ -738,6 +1425,21 @@ struct NoteSoaReader {
 		if (!ok || !parsed_ || !elems) {
 			ok = false;
 			return false;
+		}
+		if (streamMode_) {
+			if (inlineEntry_ >= entries_.size()) {
+				ok = false;
+				return false;
+			}
+			const Entry& e = entries_[(size_t)inlineEntry_];
+			out.pos = e.pos;
+			out.dur = e.dur;
+			out.idx = e.idx;
+			out.type = e.type;
+			out.lane = e.lane;
+			++inlineEntry_;
+			++emitted_;
+			return true;
 		}
 		if (inlineMode_) {
 			if (inlineEntry_ >= entries_.size()) {

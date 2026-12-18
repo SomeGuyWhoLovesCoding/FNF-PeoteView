@@ -6083,6 +6083,762 @@ struct SoaRangeRansEncoder {
 	}
 };
 
+struct SoaStreamPaletteTable {
+	uint64_t keys[512];
+	uint32_t tags[512];
+	uint16_t ids[512];
+	uint32_t gen = 0;
+
+	void reset() {
+		++gen;
+		if (gen == 0u) {
+			std::memset(tags, 0, sizeof(tags));
+			gen = 1u;
+		}
+	}
+
+	static uint32_t home(uint64_t k) {
+		return (uint32_t)((k * 0x9E3779B97F4A7C15ull) >> 55u);
+	}
+
+	int find(uint64_t k) const {
+		uint32_t h = home(k);
+		for (uint32_t n = 0; n < 512u; ++n) {
+			if (tags[h] != gen) return -1;
+			if (keys[h] == k) return (int)ids[h];
+			h = (h + 1u) & 511u;
+		}
+		return -1;
+	}
+
+	void insert(uint64_t k, uint16_t id) {
+		uint32_t h = home(k);
+		for (uint32_t n = 0; n < 512u; ++n) {
+			if (tags[h] != gen) {
+				tags[h] = gen;
+				keys[h] = k;
+				ids[h] = id;
+				return;
+			}
+			if (keys[h] == k) {
+				ids[h] = id;
+				return;
+			}
+			h = (h + 1u) & 511u;
+		}
+	}
+};
+
+struct SoaStreamScratch {
+	SoaStreamPaletteTable table;
+	std::vector<uint8_t> syms;
+	std::vector<uint8_t> chan;
+	std::vector<uint8_t> rev;
+	std::vector<uint8_t> stream;
+	std::vector<uint8_t> posBuf;
+	std::vector<int64_t> ticks;
+	std::vector<uint64_t> codes;
+	std::vector<uint32_t> u32;
+	std::vector<uint64_t> u64;
+	std::vector<uint64_t> resid;
+	std::vector<uint8_t> lz;
+	std::vector<uint8_t> alt;
+	std::vector<uint8_t> alt2;
+	std::vector<uint64_t> keys;
+};
+
+static inline size_t soaVarSizeU64(uint64_t v) {
+	size_t n = 1u;
+	while (v >= 0x80u) {
+		v >>= 7u;
+		++n;
+	}
+	return n;
+}
+
+static bool soaStreamRansEncode(SoaStreamScratch& S, uint32_t count, uint32_t K,
+		const uint32_t* counts, uint32_t scaleBits) {
+	uint16_t freq[256];
+	uint16_t cum[256];
+	if (!noteSoaBuildFreqsCounts(counts, K, count, scaleBits, freq, cum)) return false;
+	uint32_t rcp[256];
+	for (uint32_t s = 0; s < K; ++s)
+		rcp[s] = freq[s] <= 1u ? 0u : (uint32_t)(0x100000000ull / (uint64_t)freq[s]);
+	S.rev.clear();
+	S.rev.reserve((size_t)count + 16u);
+	uint32_t x = kNoteSoaRangeRansL;
+	for (uint32_t idx = count; idx-- > 0u;) {
+		const uint32_t id = S.syms[idx];
+		if (id >= K) return false;
+		const uint32_t f = freq[id];
+		const uint32_t xMax = ((((1u << 23u) >> scaleBits) << 8u) * f);
+		while (x >= xMax) {
+			S.rev.push_back((uint8_t)(x & 0xFFu));
+			x >>= 8u;
+		}
+		uint32_t q = 0, r = 0;
+		if (f == 1u) {
+			q = x;
+		} else {
+			q = (uint32_t)(((uint64_t)x * (uint64_t)rcp[id]) >> 32u);
+			r = x - q * f;
+			if (r >= f) {
+				++q;
+				r -= f;
+			}
+		}
+		x = (q << scaleBits) + r + cum[id];
+	}
+	const size_t used = S.rev.size();
+	S.stream.resize(4u + used);
+	S.stream[0] = (uint8_t)(x & 0xFFu);
+	S.stream[1] = (uint8_t)((x >> 8u) & 0xFFu);
+	S.stream[2] = (uint8_t)((x >> 16u) & 0xFFu);
+	S.stream[3] = (uint8_t)((x >> 24u) & 0xFFu);
+	for (size_t i = 0; i < used; ++i)
+		S.stream[4u + i] = S.rev[used - 1u - i];
+	return true;
+}
+
+static bool soaStreamLzEncode(const uint8_t* syms, uint32_t count, std::vector<uint8_t>& out) {
+	out.clear();
+	if (!syms || count == 0u) return false;
+	out.reserve((size_t)count + (size_t)(count / 64u) + 16u);
+	static thread_local int32_t table[4096];
+	std::memset(table, 0xFF, sizeof(table));
+	uint32_t pos = 0u;
+	uint32_t litStart = 0u;
+	while (pos + 4u <= count) {
+		const uint32_t v = (uint32_t)syms[pos] | ((uint32_t)syms[pos + 1u] << 8u)
+			| ((uint32_t)syms[pos + 2u] << 16u);
+		const uint32_t h = (v * 2654435761u) >> 20u;
+		const int32_t prev = table[h];
+		table[h] = (int32_t)pos;
+		if (prev >= 0) {
+			const uint32_t pv = (uint32_t)prev;
+			if (pv < pos && syms[pv] == syms[pos] && syms[pv + 1u] == syms[pos + 1u]
+					&& syms[pv + 2u] == syms[pos + 2u] && syms[pv + 3u] == syms[pos + 3u]) {
+				uint32_t maxLen = count - pos;
+				if (maxLen > 131u) maxLen = 131u;
+				uint32_t mlen = 4u;
+				while (mlen < maxLen && syms[pv + mlen] == syms[pos + mlen]) ++mlen;
+				uint32_t lit = pos - litStart;
+				while (lit > 0u) {
+					const uint32_t chunk = lit > 128u ? 128u : lit;
+					out.push_back((uint8_t)(chunk - 1u));
+					out.insert(out.end(), syms + litStart, syms + litStart + chunk);
+					litStart += chunk;
+					lit -= chunk;
+				}
+				out.push_back((uint8_t)(0x80u + (mlen - 4u)));
+				uint32_t dist = pos - pv;
+				while (dist >= 0x80u) {
+					out.push_back((uint8_t)((dist & 0x7Fu) | 0x80u));
+					dist >>= 7u;
+				}
+				out.push_back((uint8_t)dist);
+				pos += mlen;
+				litStart = pos;
+				continue;
+			}
+		}
+		++pos;
+	}
+	uint32_t rem = count - litStart;
+	while (rem > 0u) {
+		const uint32_t chunk = rem > 128u ? 128u : rem;
+		out.push_back((uint8_t)(chunk - 1u));
+		out.insert(out.end(), syms + litStart, syms + litStart + chunk);
+		litStart += chunk;
+		rem -= chunk;
+	}
+	return true;
+}
+
+static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t* vals, uint32_t count) {
+	if (!vals || count == 0u) return false;
+	const uint32_t first = vals[0];
+	bool same = true;
+	for (uint32_t i = 1u; i < count; ++i)
+		if (vals[i] != first) {
+			same = false;
+			break;
+		}
+	if (same) {
+		out.push_back(0u);
+		soaPutVarU64(out, first);
+		return true;
+	}
+	static thread_local SoaStreamScratch S;
+	S.table.reset();
+	S.syms.resize(count);
+	uint32_t pal[256];
+	uint32_t cnt[256];
+	uint32_t K = 0;
+	bool overflow = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint32_t v = vals[i];
+		const int found = S.table.find(v);
+		if (found < 0) {
+			if (K >= kNoteSoaStreamMaxPalette) {
+				overflow = true;
+				break;
+			}
+			pal[K] = v;
+			cnt[K] = 1u;
+			S.table.insert(v, (uint16_t)K);
+			S.syms[i] = (uint8_t)K;
+			++K;
+		} else {
+			++cnt[found];
+			S.syms[i] = (uint8_t)found;
+		}
+	}
+	if (overflow) {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+		return true;
+	}
+	uint16_t order[256];
+	for (uint32_t i = 0; i < K; ++i) order[i] = (uint16_t)i;
+	std::sort(order, order + K, [&](uint16_t a, uint16_t b) { return pal[a] < pal[b]; });
+	uint32_t palSorted[256];
+	uint32_t cntSorted[256];
+	uint8_t remap[256];
+	for (uint32_t s = 0; s < K; ++s) {
+		const uint32_t old = order[s];
+		palSorted[s] = pal[old];
+		cntSorted[s] = cnt[old];
+		remap[old] = (uint8_t)s;
+	}
+	for (uint32_t i = 0; i < count; ++i) S.syms[i] = remap[S.syms[i]];
+	const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+	if (!soaStreamRansEncode(S, count, K, cntSorted, scaleBits)) {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+		return true;
+	}
+	S.chan.clear();
+	S.chan.push_back(1u);
+	soaPutVarU64(S.chan, K);
+	for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, palSorted[s]);
+	for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
+	soaPutVarU64(S.chan, S.stream.size());
+	S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
+	size_t rawSize = 1u;
+	for (uint32_t i = 0; i < count; ++i) rawSize += soaVarSizeU64(vals[i]);
+	if (S.chan.size() < rawSize) {
+		out.insert(out.end(), S.chan.begin(), S.chan.end());
+	} else {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+	}
+	return true;
+}
+
+static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t* vals, uint32_t count) {
+	if (!vals || count == 0u) return false;
+	const uint64_t first = vals[0];
+	bool same = true;
+	for (uint32_t i = 1u; i < count; ++i)
+		if (vals[i] != first) {
+			same = false;
+			break;
+		}
+	if (same) {
+		out.push_back(0u);
+		soaPutVarU64(out, first);
+		return true;
+	}
+	static thread_local SoaStreamScratch S;
+	S.table.reset();
+	S.syms.resize(count);
+	uint64_t pal[256];
+	uint32_t cnt[256];
+	uint32_t K = 0;
+	bool overflow = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint64_t v = vals[i];
+		const int found = S.table.find(v);
+		if (found < 0) {
+			if (K >= kNoteSoaStreamMaxPalette) {
+				overflow = true;
+				break;
+			}
+			pal[K] = v;
+			cnt[K] = 1u;
+			S.table.insert(v, (uint16_t)K);
+			S.syms[i] = (uint8_t)K;
+			++K;
+		} else {
+			++cnt[found];
+			S.syms[i] = (uint8_t)found;
+		}
+	}
+	if (overflow) {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+		return true;
+	}
+	uint16_t order[256];
+	for (uint32_t i = 0; i < K; ++i) order[i] = (uint16_t)i;
+	std::sort(order, order + K, [&](uint16_t a, uint16_t b) { return pal[a] < pal[b]; });
+	uint64_t palSorted[256];
+	uint32_t cntSorted[256];
+	uint8_t remap[256];
+	for (uint32_t s = 0; s < K; ++s) {
+		const uint32_t old = order[s];
+		palSorted[s] = pal[old];
+		cntSorted[s] = cnt[old];
+		remap[old] = (uint8_t)s;
+	}
+	for (uint32_t i = 0; i < count; ++i) S.syms[i] = remap[S.syms[i]];
+	const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+	if (!soaStreamRansEncode(S, count, K, cntSorted, scaleBits)) {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+		return true;
+	}
+	size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
+	for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
+	if (!soaStreamLzEncode(S.syms.data(), count, S.lz)) return false;
+	const size_t lzExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
+	const bool useLz = lzExtra < plainExtra;
+	if (std::getenv("FVC_SOA_DEBUG"))
+		std::printf("u64 ch K=%u plain=%zu lz=%zu useLz=%u\n", K, plainExtra, lzExtra, useLz ? 1u : 0u);
+	S.chan.clear();
+	S.chan.push_back(useLz ? 3u : 1u);
+	soaPutVarU64(S.chan, K);
+	soaPutVarU64(S.chan, palSorted[0]);
+	for (uint32_t s = 1u; s < K; ++s) soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
+	if (useLz) {
+		soaPutVarU64(S.chan, S.lz.size());
+		S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
+	} else {
+		for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
+		soaPutVarU64(S.chan, S.stream.size());
+		S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
+	}
+	size_t rawSize = 1u;
+	for (uint32_t i = 0; i < count; ++i) rawSize += soaVarSizeU64(vals[i]);
+	if (S.chan.size() < rawSize) {
+		out.insert(out.end(), S.chan.begin(), S.chan.end());
+	} else {
+		out.push_back(2u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
+	}
+	return true;
+}
+
+static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t* codes,
+		uint32_t count, bool sortedNonneg, bool* outLz) {
+	if (outLz) *outLz = false;
+	if (!codes || count == 0u) return false;
+	static thread_local SoaStreamScratch S;
+	S.table.reset();
+	S.syms.resize(count);
+	uint64_t pal[256];
+	uint32_t cnt[256];
+	uint32_t K = 0;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint64_t v = codes[i];
+		const int found = S.table.find(v);
+		if (found < 0) {
+			if (K >= kNoteSoaStreamMaxPalette) return false;
+			pal[K] = v;
+			cnt[K] = 1u;
+			S.table.insert(v, (uint16_t)K);
+			S.syms[i] = (uint8_t)K;
+			++K;
+		} else {
+			++cnt[found];
+			S.syms[i] = (uint8_t)found;
+		}
+	}
+	uint16_t order[256];
+	for (uint32_t i = 0; i < K; ++i) order[i] = (uint16_t)i;
+	std::sort(order, order + K, [&](uint16_t a, uint16_t b) { return pal[a] < pal[b]; });
+	uint64_t palSorted[256];
+	uint32_t cntSorted[256];
+	uint8_t remap[256];
+	for (uint32_t s = 0; s < K; ++s) {
+		const uint32_t old = order[s];
+		palSorted[s] = pal[old];
+		cntSorted[s] = cnt[old];
+		remap[old] = (uint8_t)s;
+	}
+	for (uint32_t i = 0; i < count; ++i) S.syms[i] = remap[S.syms[i]];
+	if (K > 1u) {
+		const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+		if (!soaStreamRansEncode(S, count, K, cntSorted, scaleBits)) return false;
+	}
+	S.chan.clear();
+	soaPutVarU64(S.chan, K);
+	if (sortedNonneg) {
+		if (K == 1u) {
+			soaPutVarU64(S.chan, palSorted[0]);
+		} else {
+			uint64_t unit = 0;
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t a = unit, b = palSorted[s];
+				while (b != 0u) {
+					const uint64_t t = a % b;
+					a = b;
+					b = t;
+				}
+				unit = a;
+			}
+			if (unit == 0u) unit = 1u;
+			soaPutVarU64(S.chan, unit);
+			soaPutVarU64(S.chan, palSorted[0] / unit);
+			for (uint32_t s = 1u; s < K; ++s)
+				soaPutVarU64(S.chan, (palSorted[s] - palSorted[s - 1u]) / unit);
+		}
+	} else {
+		soaPutVarU64(S.chan, palSorted[0]);
+		for (uint32_t s = 1u; s < K; ++s)
+			soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
+	}
+	if (K > 1u) {
+		size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
+		for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
+		if (!soaStreamLzEncode(S.syms.data(), count, S.lz)) return false;
+		const size_t lzExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
+		if (std::getenv("FVC_SOA_DEBUG"))
+			std::printf("pos pal K=%u plain=%zu lz=%zu\n", K, plainExtra, lzExtra);
+		if (lzExtra < plainExtra) {
+			soaPutVarU64(S.chan, S.lz.size());
+			S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
+			if (outLz) *outLz = true;
+		} else {
+			for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
+			soaPutVarU64(S.chan, S.stream.size());
+			S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
+		}
+	}
+	out.insert(out.end(), S.chan.begin(), S.chan.end());
+	return true;
+}
+
+static bool soaStreamAppendDurValues(std::vector<uint8_t>& out, const uint64_t* bitsArr, uint32_t count) {
+	if (!bitsArr || count == 0u) return false;
+	const uint64_t first = bitsArr[0];
+	bool same = true;
+	for (uint32_t i = 1u; i < count; ++i)
+		if (bitsArr[i] != first) {
+			same = false;
+			break;
+		}
+	if (same) {
+		int64_t tick = 0;
+		const double d = noteSoaDouble(first);
+		if (noteSoaTickOfPos(d, tick) && tick > 0) {
+			out.push_back(1u);
+			soaPutVarU64(out, (uint64_t)tick);
+		} else {
+			out.push_back(0u);
+			soaPutLE64(out, first);
+		}
+		return true;
+	}
+	static thread_local SoaStreamScratch S;
+	S.table.reset();
+	S.syms.resize(count);
+	uint64_t palBits[256];
+	uint64_t palTicks[256];
+	uint32_t cnt[256];
+	uint32_t K = 0;
+	bool allTick = true;
+	bool overflow = false;
+	for (uint32_t i = 0; i < count; ++i) {
+		const uint64_t bits = bitsArr[i];
+		const int found = S.table.find(bits);
+		if (found < 0) {
+			if (K >= kNoteSoaStreamMaxPalette) {
+				overflow = true;
+				break;
+			}
+			palBits[K] = bits;
+			int64_t tick = 0;
+			if (allTick) {
+				if (!noteSoaTickOfPos(noteSoaDouble(bits), tick) || tick <= 0) allTick = false;
+				else palTicks[K] = (uint64_t)tick;
+			}
+			cnt[K] = 1u;
+			S.table.insert(bits, (uint16_t)K);
+			S.syms[i] = (uint8_t)K;
+			++K;
+		} else {
+			++cnt[found];
+			S.syms[i] = (uint8_t)found;
+		}
+	}
+	if (overflow) {
+		out.push_back(4u);
+		for (uint32_t i = 0; i < count; ++i) soaPutLE64(out, bitsArr[i]);
+		return true;
+	}
+	uint16_t order[256];
+	for (uint32_t i = 0; i < K; ++i) order[i] = (uint16_t)i;
+	if (allTick) {
+		std::sort(order, order + K, [&](uint16_t a, uint16_t b) { return palTicks[a] < palTicks[b]; });
+	} else {
+		std::sort(order, order + K, [&](uint16_t a, uint16_t b) { return palBits[a] < palBits[b]; });
+	}
+	uint64_t palSorted[256];
+	uint64_t tickSorted[256];
+	uint32_t cntSorted[256];
+	uint8_t remap[256];
+	for (uint32_t s = 0; s < K; ++s) {
+		const uint32_t old = order[s];
+		palSorted[s] = palBits[old];
+		if (allTick) tickSorted[s] = palTicks[old];
+		cntSorted[s] = cnt[old];
+		remap[old] = (uint8_t)s;
+	}
+	for (uint32_t i = 0; i < count; ++i) S.syms[i] = remap[S.syms[i]];
+	const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+	if (!soaStreamRansEncode(S, count, K, cntSorted, scaleBits)) return false;
+	S.chan.clear();
+	if (allTick) {
+		uint64_t unit = 0;
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t a = unit, b = tickSorted[s];
+			while (b != 0u) {
+				const uint64_t t = a % b;
+				a = b;
+				b = t;
+			}
+			unit = a;
+		}
+		if (unit == 0u) unit = 1u;
+		S.chan.push_back(3u);
+		soaPutVarU64(S.chan, K);
+		soaPutVarU64(S.chan, unit);
+		soaPutVarU64(S.chan, tickSorted[0] / unit);
+		for (uint32_t s = 1u; s < K; ++s)
+			soaPutVarU64(S.chan, (tickSorted[s] - tickSorted[s - 1u]) / unit);
+	} else {
+		S.chan.push_back(2u);
+		soaPutVarU64(S.chan, K);
+		for (uint32_t s = 0; s < K; ++s) soaPutLE64(S.chan, palSorted[s]);
+	}
+	for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
+	soaPutVarU64(S.chan, S.stream.size());
+	S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
+	size_t raw64Size = 1u + (size_t)count * 8u;
+	size_t rawTickSize = 1u;
+	if (allTick) {
+		for (uint32_t i = 0; i < count; ++i) rawTickSize += soaVarSizeU64(tickSorted[S.syms[i]]);
+	}
+	const bool useRawTick = allTick && rawTickSize <= raw64Size;
+	const size_t bestRaw = useRawTick ? rawTickSize : raw64Size;
+	if (S.chan.size() < bestRaw) {
+		out.insert(out.end(), S.chan.begin(), S.chan.end());
+	} else if (useRawTick) {
+		out.push_back(5u);
+		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, tickSorted[S.syms[i]]);
+	} else {
+		out.push_back(4u);
+		for (uint32_t i = 0; i < count; ++i) soaPutLE64(out, bitsArr[i]);
+	}
+	return true;
+}
+
+static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uint32_t* la,
+		const uint32_t* ty, const uint32_t* ix, uint32_t count, bool includeDuration,
+		std::vector<uint8_t>& bytes) {
+	if (!pos || !dur || !la || !ty || !ix || count == 0u || count > kNoteSoaStreamMaxNotes) return false;
+	bytes.clear();
+	bytes.reserve((size_t)count + 64u);
+	bytes.push_back(0u);
+	soaPutVarU64(bytes, count);
+	uint8_t flags = 0u;
+	static thread_local SoaStreamScratch S;
+	S.ticks.resize(count);
+	S.resid.resize(count);
+	bool tickPossible = true;
+	bool anyResidual = false;
+	for (uint32_t k = 0; k < count; ++k) {
+		const double p = pos[k];
+		if (!std::isfinite(p)) {
+			tickPossible = false;
+			break;
+		}
+		const double scaled = p * 1e13;
+		if (!(scaled >= -9.0e18 && scaled <= 9.0e18)) {
+			tickPossible = false;
+			break;
+		}
+		const int64_t t = (int64_t)std::llround(scaled);
+		const double base = noteSoaPosOfTick(t);
+		if (!std::isfinite(base)) {
+			tickPossible = false;
+			break;
+		}
+		S.ticks[k] = t;
+		const uint64_t exKey = noteSoaKeyFromBits(noteSoaBits(p));
+		const uint64_t baseKey = noteSoaKeyFromBits(noteSoaBits(base));
+		int64_t dk = 0;
+		if (exKey >= baseKey) {
+			const uint64_t d = exKey - baseKey;
+			if (d > (uint64_t)INT64_MAX) {
+				tickPossible = false;
+				break;
+			}
+			dk = (int64_t)d;
+		} else {
+			const uint64_t d = baseKey - exKey;
+			if (d > (uint64_t)INT64_MAX) {
+				tickPossible = false;
+				break;
+			}
+			dk = -(int64_t)d;
+		}
+		if (dk != 0) anyResidual = true;
+		S.resid[k] = noteSoaZigZag(dk);
+	}
+	bool nonneg = true;
+	bool overflow = false;
+	if (tickPossible) {
+		for (uint32_t k = 1u; k < count; ++k) {
+			const int64_t a = S.ticks[k - 1u];
+			const int64_t b = S.ticks[k];
+			if (b < a) nonneg = false;
+		}
+		if (count >= 2u) S.codes.resize(count - 1u);
+		for (uint32_t k = 1u; k < count; ++k) {
+			const int64_t a = S.ticks[k - 1u];
+			const int64_t b = S.ticks[k];
+			if (b >= a) {
+				const uint64_t d = (uint64_t)b - (uint64_t)a;
+				if (d > (uint64_t)INT64_MAX) {
+					overflow = true;
+					break;
+				}
+				S.codes[k - 1u] = nonneg ? d : noteSoaZigZag((int64_t)d);
+			} else {
+				const uint64_t d = (uint64_t)a - (uint64_t)b;
+				if (d > (uint64_t)INT64_MAX) {
+					overflow = true;
+					break;
+				}
+				S.codes[k - 1u] = noteSoaZigZag(-(int64_t)d);
+			}
+		}
+	}
+	bool posDone = false;
+	if (tickPossible && !overflow) {
+		S.posBuf.clear();
+		soaPutVarU64(S.posBuf, noteSoaZigZag(S.ticks[0]));
+		bool ok = true;
+		bool tickLz = false;
+		if (count >= 2u)
+			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickLz);
+		const size_t dbgTick = S.posBuf.size();
+		if (ok && anyResidual)
+			ok = soaStreamAppendU64Channel(S.posBuf, S.resid.data(), count);
+		if (std::getenv("FVC_SOA_DEBUG"))
+			std::printf("tick pos count=%u base=%zu resid=%zu\n", count, dbgTick, S.posBuf.size() - dbgTick);
+		if (ok && S.posBuf.size() < (size_t)count * 8u) {
+			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickLz ? 32u : 0u));
+			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
+			posDone = true;
+		}
+	}
+	if (!posDone) {
+		S.posBuf.clear();
+		uint64_t keyPrev = noteSoaKeyFromBits(noteSoaBits(pos[0]));
+		const uint64_t firstKey = keyPrev;
+		if (count >= 2u) S.codes.resize(count - 1u);
+		for (uint32_t k = 1u; k < count; ++k) {
+			const uint64_t key = noteSoaKeyFromBits(noteSoaBits(pos[k]));
+			S.codes[k - 1u] = key - keyPrev;
+			keyPrev = key;
+		}
+		soaPutLE64(S.posBuf, firstKey);
+		bool ok = true;
+		bool keyLz = false;
+		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyLz);
+		if (ok && S.posBuf.size() < (size_t)count * 8u) {
+			flags |= (uint8_t)(keyLz ? 32u : 0u);
+			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
+			posDone = true;
+		}
+	}
+	if (!posDone) {
+		flags |= 4u;
+		for (uint32_t k = 0; k < count; ++k) soaPutLE64(bytes, noteSoaBits(pos[k]));
+	}
+	const size_t dbgPos = bytes.size();
+	S.keys.resize(count);
+	for (uint32_t k = 0; k < count; ++k)
+		S.keys[k] = ((uint64_t)ix[k] << 32u) | ((uint64_t)ty[k] << 8u) | (uint64_t)la[k];
+	if (std::getenv("FVC_SOA_DEBUG") && count == 3919u) {
+		std::printf("keys:");
+		for (uint32_t k = 0; k < 64u && k < count; ++k)
+			std::printf(" %u:%u:%u", la[k], ty[k], ix[k]);
+		std::printf("\n");
+		if (tickPossible) {
+			std::printf("ticks:");
+			for (uint32_t k = 0; k < 64u && k < count; ++k)
+				std::printf(" %lld", (long long)S.ticks[k]);
+			std::printf("\nresid:");
+			for (uint32_t k = 0; k < 64u && k < count; ++k)
+				std::printf(" %llu", (unsigned long long)S.resid[k]);
+			std::printf("\n");
+		}
+	}
+	S.alt.clear();
+	if (!soaStreamAppendU64Channel(S.alt, S.keys.data(), count)) return false;
+	S.alt2.clear();
+	if (!soaStreamAppendU32Channel(S.alt2, la, count)) return false;
+	if (!soaStreamAppendU32Channel(S.alt2, ty, count)) return false;
+	if (!soaStreamAppendU32Channel(S.alt2, ix, count)) return false;
+	if (S.alt.size() <= S.alt2.size()) {
+		flags |= 64u;
+		bytes.insert(bytes.end(), S.alt.begin(), S.alt.end());
+	} else {
+		bytes.insert(bytes.end(), S.alt2.begin(), S.alt2.end());
+	}
+	const size_t dbgFields = bytes.size();
+	size_t dbgSupport = dbgFields;
+	bool hasDur = false;
+	if (includeDuration) {
+		for (uint32_t k = 0; k < count; ++k)
+			if (dur[k] > 0.0) {
+				hasDur = true;
+				break;
+			}
+	}
+	if (hasDur) {
+		flags |= 2u;
+		S.u32.resize(count);
+		S.u64.clear();
+		S.u64.reserve(count);
+		for (uint32_t k = 0; k < count; ++k) {
+			if (dur[k] > 0.0) {
+				S.u32[k] = 1u;
+				S.u64.push_back(noteSoaBits(dur[k]));
+			} else {
+				S.u32[k] = 0u;
+			}
+		}
+		if (!soaStreamAppendU32Channel(bytes, S.u32.data(), count)) return false;
+		dbgSupport = bytes.size();
+		if (!soaStreamAppendDurValues(bytes, S.u64.data(), (uint32_t)S.u64.size())) return false;
+	}
+	bytes[0] = flags;
+	if (std::getenv("FVC_SOA_DEBUG"))
+		std::printf("stream count=%u flags=%u pos=%zu fields=%zu support=%zu dur=%zu total=%zu\n",
+			count, (unsigned)flags, dbgPos, dbgFields - dbgPos, dbgSupport - dbgFields,
+			bytes.size() - dbgSupport, bytes.size());
+	const size_t slots = (bytes.size() + 7u) / 8u;
+	if (slots == 0u || slots > 0xFFFFFFFFu) return false;
+	bytes.resize(slots * 8u, 0u);
+	return true;
+}
+
 static bool soaEncodeRangeChunkMode(const double* pc, const double* dc, uint32_t L,
 		bool tickMode, std::vector<double>& out) {
 	if (!pc || !dc || L == 0u || L > kNoteSoaRangeMaxNotes) return false;
@@ -6298,6 +7054,27 @@ static inline size_t soaRawSlabElems(const std::vector<double>& dur, const std::
 	return elems;
 }
 
+static bool soaBuildStreamBlock(const std::vector<double>& pos, const std::vector<double>& dur,
+		const std::vector<uint32_t>& la, const std::vector<uint32_t>& ty,
+		const std::vector<uint32_t>& ix, size_t n, bool includeDuration,
+		std::vector<double>& data) {
+	data.clear();
+	static thread_local std::vector<uint8_t> bytes;
+	for (size_t at = 0; at < n;) {
+		const size_t take = std::min<size_t>((size_t)kNoteSoaStreamMaxNotes, n - at);
+		if (!soaEncodeStreamChunk(pos.data() + at, dur.data() + at, la.data() + at,
+				ty.data() + at, ix.data() + at, (uint32_t)take, includeDuration, bytes))
+			return false;
+		const size_t slots = bytes.size() / 8u;
+		if (slots == 0u || slots > 0xFFFFFFFFu) return false;
+		data.push_back(noteSoaDouble(kNoteSoaTagStream | (uint64_t)(uint32_t)slots));
+		for (size_t s = 0; s < slots; ++s)
+			data.push_back(noteSoaDouble(noteSoaReadLE64(bytes.data() + s * 8u)));
+		at += take;
+	}
+	return !data.empty();
+}
+
 struct SoaBlock {
 	std::vector<double> data;
 	uint64_t startNote = 0;
@@ -6328,6 +7105,8 @@ struct SoaBlock {
 			std::vector<uint32_t> noteSlab(n);
 			std::vector<double> pos(n);
 			std::vector<double> dur(n);
+			uint64_t sampleKeys[9];
+			uint32_t sampleCount = 0;
 			std::unordered_map<uint64_t, uint32_t> keyToSlab;
 			keyToSlab.reserve(n < 1024u ? n : 1024u);
 			for (size_t i = 0; i < n; ++i) {
@@ -6338,6 +7117,13 @@ struct SoaBlock {
 				pos[i] = p;
 				dur[i] = (includeDuration && d > 0.0) ? d : 0.0;
 				const uint64_t key = ((uint64_t)idx << 32) | ((uint64_t)ty << 8) | (uint64_t)la;
+				bool sampled = false;
+				for (uint32_t sk = 0; sk < sampleCount; ++sk)
+					if (sampleKeys[sk] == key) {
+						sampled = true;
+						break;
+					}
+				if (!sampled && sampleCount < 9u) sampleKeys[sampleCount++] = key;
 				auto it = keyToSlab.find(key);
 				uint32_t sid = 0;
 				if (it == keyToSlab.end()) {
@@ -6354,6 +7140,22 @@ struct SoaBlock {
 				}
 				noteSlab[i] = sid;
 				slabs[sid].count++;
+			}
+			if (n >= 64u && sampleCount > 8u) {
+				std::vector<uint32_t> laArr(n), tyArr(n), ixArr(n);
+				for (size_t i = 0; i < n; ++i) {
+					const SlabBuild& sb = slabs[noteSlab[i]];
+					laArr[i] = sb.lane;
+					tyArr[i] = sb.type;
+					ixArr[i] = sb.idx;
+				}
+				std::vector<double> streamData;
+				if (soaBuildStreamBlock(pos, dur, laArr, tyArr, ixArr, n, includeDuration, streamData)) {
+					data.swap(streamData);
+					startNote = start;
+					noteCount = (uint64_t)n;
+					return true;
+				}
 			}
 			bool inlineHasRepeatedRun = false;
 			{
@@ -6435,6 +7237,22 @@ struct SoaBlock {
 					return slabs[a].idx < slabs[b].idx;
 				});
 				mergeOk = verifyOrder(slabOrder);
+			}
+			if (!mergeOk && n >= 64u) {
+				std::vector<uint32_t> laArr(n), tyArr(n), ixArr(n);
+				for (size_t i = 0; i < n; ++i) {
+					const SlabBuild& sb = slabs[noteSlab[i]];
+					laArr[i] = sb.lane;
+					tyArr[i] = sb.type;
+					ixArr[i] = sb.idx;
+				}
+				std::vector<double> streamData;
+				if (soaBuildStreamBlock(pos, dur, laArr, tyArr, ixArr, n, includeDuration, streamData)) {
+					data.swap(streamData);
+					startNote = start;
+					noteCount = (uint64_t)n;
+					return true;
+				}
 			}
 			uint64_t total = 0;
 			auto addCount = [&](uint64_t add) -> bool {
