@@ -5995,6 +5995,8 @@ struct SoaBlock {
 	std::vector<uint8_t> bytes;
 	std::vector<Leaf> leaves;
 	std::vector<std::vector<double>> leafTmp;
+	std::vector<uint64_t> poolKeys;
+	std::vector<std::vector<double>> poolBufs;
 
 	static size_t aligned(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -6056,6 +6058,14 @@ struct SoaBlock {
 		if (n > 0xFFFFFFFFull) return false;
 		leaves.clear();
 		leafTmp.clear();
+		std::vector<uint64_t> prevKeys = std::move(poolKeys);
+		std::vector<std::vector<double>> prevBufs = std::move(poolBufs);
+		poolKeys.clear();
+		poolBufs.clear();
+		if (prevKeys.size() > 64u) {
+			prevKeys.clear();
+			prevBufs.clear();
+		}
 		uint64_t totalCmdElems = 0;
 		uint64_t passKey[64] = {};
 		uint32_t passLeaf[64];
@@ -6082,7 +6092,15 @@ struct SoaBlock {
 						L.kindWord = kindWord(idx, ty, la);
 						L.idx = idx; L.type = ty; L.lane = la;
 						leaves.insert(leaves.begin() + (ptrdiff_t)at, L);
-						leafTmp.insert(leafTmp.begin() + (ptrdiff_t)at, std::vector<double>());
+						std::vector<double> buf;
+						for (size_t pj = 0; pj < prevKeys.size(); ++pj) {
+							if (prevKeys[pj] == key) {
+								buf = std::move(prevBufs[pj]);
+								buf.clear();
+								break;
+							}
+						}
+						leafTmp.insert(leafTmp.begin() + (ptrdiff_t)at, std::move(buf));
 						for (uint32_t& v : passLeaf) {
 							if (v != 0xFFFFFFFFu && v >= at) ++v;
 						}
@@ -6213,6 +6231,9 @@ struct SoaBlock {
 						(size_t)leaves[j].cmdElems * sizeof(double));
 			}
 		}
+		poolKeys.reserve(leaves.size());
+		for (size_t j = 0; j < leaves.size(); ++j) poolKeys.push_back(leaves[j].sortKey);
+		poolBufs = std::move(leafTmp);
 		if (orderBits != 0) {
 			uint8_t* orderPtr = bytes.data() + orderStart;
 			uint64_t passKey[64] = {};

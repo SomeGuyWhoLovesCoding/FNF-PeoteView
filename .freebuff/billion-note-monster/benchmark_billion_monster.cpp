@@ -432,8 +432,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		double dur;
 		uint32_t rel;
 		uint32_t idx;
-		uint32_t type;
-		uint32_t lane;
+		int64_t kind;
 		uint64_t orderBase;
 		uint64_t done;
 		uint64_t remain;
@@ -470,8 +469,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		lc.done = 0;
 		lc.orderBase = orderBase;
 		lc.idx = (uint32_t)(kw >> 32);
-		lc.type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
-		lc.lane = (uint32_t)(kw & 0xFFu);
+		lc.kind = packSoaKind((int64_t)lc.idx, (int64_t)((kw >> 8) & 0xFFFFFFu), (int64_t)(kw & 0xFFu));
 		lc.nextStart = (j + 1u < idxCount) ? dir[(j + 1u) * 2] : totalElems;
 		if (lc.nextStart < se + 1u + len || lc.nextStart > totalElems) { c.ok = false; return false; }
 		lc.limit = bd + lc.nextStart;
@@ -523,13 +521,16 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	while ((uint64_t)P < idxCount) P <<= 1;
 	std::vector<int> tree((size_t)(2 * P), -1);
 	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
+	const bool hasOrder = h->orderBits != 0;
+	const uint32_t orderBits = h->orderBits;
 	auto better = [&](int a, int b) -> int {
 		if (a < 0) return b;
 		if (b < 0) return a;
 		const LeafCur& A = cur[(size_t)a];
 		const LeafCur& B = cur[(size_t)b];
-		if (A.pos != B.pos) return A.pos < B.pos ? a : b;
-		if (h->orderBits && A.rel != B.rel) return A.rel < B.rel ? a : b;
+		if (A.pos < B.pos) return a;
+		if (B.pos < A.pos) return b;
+		if (hasOrder) return A.rel < B.rel ? a : b;
 		return a;
 	};
 	for (int node = P - 1; node >= 1; --node)
@@ -541,17 +542,10 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	uint32_t midIdx = 0;
 	if (tree[1] < 0) { c.ok = false; return false; }
 	double firstPos = cur[(size_t)tree[1]].pos, lastPos = 0.0;
-	const bool hasOrder = h->orderBits != 0;
-	const uint32_t orderBits = h->orderBits;
 	int ri = c.ri;
-	int predIdx = c.predIdx, predType = c.predType, predLane = c.predLane;
 	int64_t predKind = c.predKind;
-	int rIdx[4], rType[4], rLane[4];
 	int64_t rKind[4];
-	for (int r = 0; r < 4; ++r) {
-		rIdx[r] = c.ringIdx[r]; rType[r] = c.ringType[r];
-		rLane[r] = c.ringLane[r]; rKind[r] = c.ringKind[r];
-	}
+	for (int r = 0; r < 4; ++r) rKind[r] = c.ringKind[r];
 	bool seeded = c.seeded;
 	uint64_t loopHash = c.loopHash, hits = c.hits, misses = c.misses;
 	for (uint64_t k = 0; k < n; ++k) {
@@ -560,38 +554,20 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		LeafCur& lc = cur[(size_t)best];
 		const double pos = lc.pos;
 		const double dur = lc.dur;
-		const uint32_t ai = lc.idx;
-		const uint32_t at = lc.type;
-		const uint32_t al = lc.lane;
-		int64_t kind;
-		if ((int)ai == predIdx && (int)at == predType && (int)al == predLane) {
-			kind = predKind;
-			++hits;
-		} else {
-			kind = packSoaKind(ai, at, al);
-			++misses;
-		}
+		const int64_t kind = lc.kind;
+		if (kind == predKind) ++hits;
+		else ++misses;
 		loopHash = (loopHash ^ fvc6::bitsOf(pos) ^ fvc6::bitsOf(dur) ^ (uint64_t)kind) * 1099511628211ull;
 		lastPos = pos;
 		if (!seeded) {
-			const int si = (int)ai, st = (int)at, sl = (int)al;
-			const int64_t sk = packSoaKind(si, st, sl);
-			predIdx = si; predType = st; predLane = sl; predKind = sk;
-			for (int r = 0; r < 4; ++r) {
-				rIdx[r] = si; rType[r] = st; rLane[r] = sl; rKind[r] = sk;
-			}
+			predKind = kind;
+			for (int r = 0; r < 4; ++r) rKind[r] = kind;
 			seeded = true;
 		}
-		rIdx[ri] = (int)ai;
-		rType[ri] = (int)at;
-		rLane[ri] = (int)al;
 		rKind[ri] = kind;
 		ri = (ri + 1) & 3;
-		predIdx = rIdx[ri];
-		predType = rType[ri];
-		predLane = rLane[ri];
 		predKind = rKind[ri];
-		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = ai;
+		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = lc.idx;
 		lc.remain--;
 		if (lc.remain > 0) {
 			lc.done++;
@@ -605,11 +581,8 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 			tree[(size_t)node] = better(tree[(size_t)(node * 2)], tree[(size_t)(node * 2 + 1)]);
 	}
 	c.ri = ri;
-	c.predIdx = predIdx; c.predType = predType; c.predLane = predLane; c.predKind = predKind;
-	for (int r = 0; r < 4; ++r) {
-		c.ringIdx[r] = rIdx[r]; c.ringType[r] = rType[r];
-		c.ringLane[r] = rLane[r]; c.ringKind[r] = rKind[r];
-	}
+	c.predKind = predKind;
+	for (int r = 0; r < 4; ++r) c.ringKind[r] = rKind[r];
 	c.seeded = seeded;
 	c.loopHash = loopHash; c.hits = hits; c.misses = misses;
 	for (uint64_t j = 0; j < idxCount; ++j) {
