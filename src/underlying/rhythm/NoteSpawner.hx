@@ -149,13 +149,14 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
-		// Flat command-stream note loop: each native load builds one block.
-		// The header starts with a 512-bit magic and lists packed field
-		// maxima, every array start/count, and bit widths. Positions and
-		// optional durations share one float64 command stream: a position
-		// with its sign bit set is followed by its duration float64, whose
-		// sign carries the original position sign. Index, type, and lane
-		// arrays are bit-packed with widths from the block's highest value.
+		// Flat structure-grouped note loop: each native load builds one block.
+		// The header has a 64-byte magic, packed (indexCount, typeCount,
+		// laneCount), and startElem/noteCount pairs for leaf index structures,
+		// then type and lane parent structures. Each leaf starts with its
+		// packed (index, type, lane) kind word followed by float64 commands:
+		// a positive position is a tap, a negative first element marks a
+		// following duration whose sign carries the original position sign.
+		// Tied positions use an optional bit-packed original-order array.
 		// Seed prediction from the first (index, type, lane), then forecast
 		// the next spawn triple from the 4-note pattern ring and only pack
 		// kind on a miss.

@@ -369,22 +369,10 @@ struct SoaStreamCtx {
 	uint64_t misses = 0;
 	uint64_t loopHash = 0;
 	bool seeded = false;
-	int predIdx = 0;
-	int predType = 0;
-	int predLane = 0;
 	int64_t predKind = 0;
-	int pIdx0 = 0, pIdx1 = 0, pIdx2 = 0, pIdx3 = 0;
-	int pType0 = 0, pType1 = 0, pType2 = 0, pType3 = 0;
-	int pLane0 = 0, pLane1 = 0, pLane2 = 0, pLane3 = 0;
-	int64_t pKind0 = 0, pKind1 = 0, pKind2 = 0, pKind3 = 0;
 	int ri = 0;
-	int ringIdx[4] = { 0, 0, 0, 0 };
-	int ringType[4] = { 0, 0, 0, 0 };
-	int ringLane[4] = { 0, 0, 0, 0 };
 	int64_t ringKind[4] = { 0, 0, 0, 0 };
 	bool ok = true;
-	double validateSec = 0.0;
-	uint64_t validateCalls = 0;
 };
 
 static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
@@ -393,8 +381,6 @@ static int64_t packSoaKind(int64_t idx, int64_t type, int64_t lane) {
 
 static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* user) {
 	SoaStreamCtx& c = *(SoaStreamCtx*)user;
-	const double tv0 = secondsNow();
-	++c.validateCalls;
 	if (!c.pf || !h || !block || h->noteCount == 0 || c.nextShard >= c.pf->dirOwned.size()) {
 		c.ok = false;
 		return false;
@@ -522,7 +508,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	while ((uint64_t)P < idxCount) P <<= 1;
 	std::vector<int> tree((size_t)(2 * P), -1);
 	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
-	const size_t B = (size_t)std::max(4, std::min(2048, 16384 / (int)std::max<uint64_t>(1, idxCount)));
+	const size_t B = (size_t)std::max(4, std::min(256, 4096 / (int)std::max<uint64_t>(1, idxCount)));
 	struct BufItem { double pos, dur; uint32_t rel; };
 	std::vector<BufItem> bufs((size_t)idxCount * B);
 	std::vector<size_t> bHead((size_t)idxCount, 0), bCount((size_t)idxCount, 0);
@@ -641,7 +627,6 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	if (h->blockBytes > c.maxBlockBytes) c.maxBlockBytes = h->blockBytes;
 	++c.chunks;
 	if (n > c.maxChunkNotes) c.maxChunkNotes = n;
-	c.validateSec += secondsNow() - tv0;
 	return c.ok;
 }
 
@@ -685,7 +670,6 @@ static int runSoaChunk(const uint8_t* data, size_t size, size_t chunkNotes) {
 		(unsigned long long)ctx.loopHash, (unsigned long long)ctx.check,
 		(unsigned long long)ctx.totalBlockBytes, (unsigned long long)ctx.maxBlockBytes,
 		notes > 0 ? (double)ctx.totalBlockBytes / (double)notes : 0.0);
-	std::printf("phase: validate=%.3f s buildPlusDecode=%.3f s calls=%llu\n", ctx.validateSec, wallSec - ctx.validateSec, (unsigned long long)ctx.validateCalls);
 	std::printf("memory: baselineWorking=%.1f MiB peakWorking=%.1f MiB baselineCommit=%.1f MiB "
 		"peakCommit=%.1f MiB endWorking=%.1f MiB\n",
 		mb(base.working), mb(std::max(end.peakWorking, base.working)),
