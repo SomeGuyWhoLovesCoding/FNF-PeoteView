@@ -342,33 +342,74 @@ struct NoteSoaRansDecoder {
 	}
 };
 
-static inline bool noteSoaDecodeLzSymbols(const uint8_t* src, size_t srcLen,
-		uint32_t count, uint8_t* out) {
-	const uint8_t* p = src;
-	const uint8_t* end = src + srcLen;
-	uint32_t produced = 0;
-	while (produced < count) {
-		if (p >= end) return false;
-		const uint8_t ctrl = *p++;
-		if (ctrl < 0x80u) {
-			const uint32_t len = (uint32_t)ctrl + 1u;
-			if (len > count - produced || (size_t)(end - p) < len) return false;
-			std::memcpy(out + produced, p, len);
-			p += len;
-			produced += len;
-		} else {
-			const uint32_t len = (uint32_t)(ctrl - 0x80u) + 4u;
-			uint64_t off = 0;
-			if (!noteSoaReadVarU64(p, end, off) || off == 0u || off > produced) return false;
-			if (len > count - produced) return false;
-			const size_t distance = (size_t)off;
-			for (uint32_t i = 0; i < len; ++i) {
-				out[produced] = out[produced - distance];
-				++produced;
-			}
+static inline bool noteSoaDecodeAdaptiveSymbols(const uint8_t* data, size_t len,
+		uint32_t count, uint32_t K, uint8_t* out) {
+	if (!data || !out || len == 0u || count == 0u || K < 2u || K > 256u) return false;
+	static thread_local std::vector<uint16_t> probs;
+	probs.assign((size_t)(K + 1u) * 256u, 2048u);
+	uint32_t low = 0u, high = 0xFFFFFFFFu, code = 0u;
+	size_t bitPos = 0u;
+	const size_t totalBits = len * 8u;
+	for (int i = 0; i < 32; ++i) {
+		code <<= 1u;
+		if (bitPos < totalBits) {
+			const uint8_t byte = data[bitPos >> 3u];
+			code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
 		}
+		++bitPos;
 	}
-	return p == end;
+	uint32_t prev1 = K;
+	for (uint32_t k = 0; k < count; ++k) {
+		const uint32_t ctx = prev1 == K ? 0u : prev1 + 1u;
+		uint32_t node = 1u;
+		uint32_t sym = 0u;
+		for (int b = 7; b >= 0; --b) {
+			uint16_t& p0 = probs[(size_t)ctx * 256u + node];
+			const uint64_t range = (uint64_t)high - (uint64_t)low + 1u;
+			uint64_t split = (uint64_t)low + ((range * (uint64_t)p0) >> 12u) - 1u;
+			if (split >= high) split = (uint64_t)high - 1u;
+			const uint32_t bit = code > split ? 1u : 0u;
+			if (bit == 0u) high = (uint32_t)split;
+			else low = (uint32_t)(split + 1u);
+			for (;;) {
+				if (high < 0x80000000u) {
+				} else if (low >= 0x80000000u) {
+					low -= 0x80000000u;
+					high -= 0x80000000u;
+					code -= 0x80000000u;
+				} else if (low >= 0x40000000u && high < 0xC0000000u) {
+					low -= 0x40000000u;
+					high -= 0x40000000u;
+					code -= 0x40000000u;
+				} else {
+					break;
+				}
+				low <<= 1u;
+				high = (high << 1u) | 1u;
+				code <<= 1u;
+				if (bitPos < totalBits) {
+					const uint8_t byte = data[bitPos >> 3u];
+					code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
+				}
+				++bitPos;
+			}
+			if (bit == 0u) {
+				uint32_t np = (uint32_t)p0 + ((4096u - (uint32_t)p0) >> 4u);
+				if (np > 4095u) np = 4095u;
+				p0 = (uint16_t)np;
+			} else {
+				uint32_t np = (uint32_t)p0 - ((uint32_t)p0 >> 4u);
+				if (np < 1u) np = 1u;
+				p0 = (uint16_t)np;
+			}
+			sym = (sym << 1u) | bit;
+			node = (node << 1u) | bit;
+		}
+		if (sym >= K) return false;
+		out[k] = (uint8_t)sym;
+		prev1 = sym;
+	}
+	return true;
 }
 
 static inline bool noteSoaDecodeU32Channel(const uint8_t*& p, const uint8_t* end,
@@ -421,6 +462,37 @@ static inline bool noteSoaDecodeU32Channel(const uint8_t*& p, const uint8_t* end
 			uint64_t v = 0;
 			if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
 			out[k] = (uint32_t)v;
+		}
+		return true;
+	}
+	if (mode == 3u) {
+		uint64_t kv = 0;
+		if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette
+				|| kv > count) return false;
+		const uint32_t K = (uint32_t)kv;
+		uint32_t pal[256];
+		uint64_t prev = 0;
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(p, end, v)) return false;
+			if (s > 0u) {
+				if (v == 0u || v > UINT64_MAX - prev) return false;
+				prev += v;
+			} else {
+				prev = v;
+			}
+			if (prev > 0xFFFFFFFFull) return false;
+			pal[s] = (uint32_t)prev;
+		}
+		uint64_t lv = 0;
+		if (!noteSoaReadVarU64(p, end, lv) || lv == 0u || lv > (uint64_t)(end - p)) return false;
+		static thread_local std::vector<uint8_t> ids;
+		ids.resize(count);
+		if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lv, count, K, ids.data())) return false;
+		p += (size_t)lv;
+		for (uint32_t k = 0; k < count; ++k) {
+			if (ids[k] >= K) return false;
+			out[k] = pal[ids[k]];
 		}
 		return true;
 	}
@@ -480,10 +552,10 @@ static inline bool noteSoaDecodeU64Channel(const uint8_t*& p, const uint8_t* end
 			return dec.done();
 		}
 		uint64_t lv = 0;
-		if (!noteSoaReadVarU64(p, end, lv) || lv > (uint64_t)(end - p)) return false;
+		if (!noteSoaReadVarU64(p, end, lv) || lv == 0u || lv > (uint64_t)(end - p)) return false;
 		static thread_local std::vector<uint8_t> ids;
 		ids.resize(count);
-		if (!noteSoaDecodeLzSymbols(p, (size_t)lv, count, ids.data())) return false;
+		if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lv, count, K, ids.data())) return false;
 		p += (size_t)lv;
 		for (uint32_t k = 0; k < count; ++k) {
 			if (ids[k] >= K) return false;
@@ -844,9 +916,9 @@ struct NoteSoaReader {
 				if (K > 1u) {
 					if (posLz) {
 						uint64_t lvLz = 0;
-						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz > (uint64_t)(end - p)) return false;
+						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz == 0u || lvLz > (uint64_t)(end - p)) return false;
 						lzSyms_.resize(count - 1u);
-						if (!noteSoaDecodeLzSymbols(p, (size_t)lvLz, count - 1u, lzSyms_.data())) return false;
+						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvLz, count - 1u, K, lzSyms_.data())) return false;
 						p += (size_t)lvLz;
 					} else {
 						uint32_t counts[256];
@@ -947,9 +1019,9 @@ struct NoteSoaReader {
 				if (K > 1u) {
 					if (posLz) {
 						uint64_t lvLz = 0;
-						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz > (uint64_t)(end - p)) return false;
+						if (!noteSoaReadVarU64(p, end, lvLz) || lvLz == 0u || lvLz > (uint64_t)(end - p)) return false;
 						lzSyms_.resize(count - 1u);
-						if (!noteSoaDecodeLzSymbols(p, (size_t)lvLz, count - 1u, lzSyms_.data())) return false;
+						if (!noteSoaDecodeAdaptiveSymbols(p, (size_t)lvLz, count - 1u, K, lzSyms_.data())) return false;
 						p += (size_t)lvLz;
 					} else {
 						uint32_t counts[256];

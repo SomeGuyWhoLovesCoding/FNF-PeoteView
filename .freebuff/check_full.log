@@ -1,0 +1,139 @@
+chart_file.cpp
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(110): warning C4996: 'std::iterator<std::random_access_iterator_tag,internal::MaybeAddConst<Const,rapidjson::GenericMember<Encoding,Allocator>>::Type,ptrdiff_t,internal::MaybeAddConst<Const,rapidjson::GenericMember<Encoding,Allocator>>::Type*,internal::MaybeAddConst<Const,rapidjson::GenericMember<Encoding,Allocator>>::Type&>': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(7526): note: see declaration of 'std::iterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(110): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(101): note: while compiling class template 'rapidjson::GenericMemberIterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(9237): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(9238): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(9239): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(9240): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(9616): warning C4305: 'initializing': truncation from 'int' to 'bool'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10839): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10840): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10841): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10842): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(12957): warning C4100: 'P': unreferenced parameter
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(102): warning C4996: 'std::iterator<std::random_access_iterator_tag,rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,rapidjson::GenericMember<Encoding,Allocator> *,rapidjson::GenericMember<Encoding,Allocator> &>': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(7526): note: see declaration of 'std::iterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(102): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(13363): note: see reference to class template instantiation 'rapidjson::GenericDocument<rapidjson::UTF8<char>,rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>,rapidjson::CrtAllocator>' being compiled
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(2025): note: see reference to class template instantiation 'rapidjson::GenericValue<rapidjson::UTF8<char>,rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>>' being compiled
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(549): note: see reference to class template instantiation 'rapidjson::GenericMemberIterator<false,Encoding,Allocator>' being compiled
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(110): warning C4996: 'std::iterator<std::random_access_iterator_tag,rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,rapidjson::GenericMember<Encoding,Allocator> *,rapidjson::GenericMember<Encoding,Allocator> &>': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(7526): note: see declaration of 'std::iterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(121): warning C4996: 'std::iterator<std::random_access_iterator_tag,rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,rapidjson::GenericMember<Encoding,Allocator> *,rapidjson::GenericMember<Encoding,Allocator> &>::pointer': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(123): warning C4996: 'std::iterator<std::random_access_iterator_tag,rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,rapidjson::GenericMember<Encoding,Allocator> *,rapidjson::GenericMember<Encoding,Allocator> &>::reference': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(125): warning C4996: 'std::iterator<std::random_access_iterator_tag,rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,rapidjson::GenericMember<Encoding,Allocator> *,rapidjson::GenericMember<Encoding,Allocator> &>::difference_type': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(102): warning C4996: 'std::iterator<std::random_access_iterator_tag,const rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,const rapidjson::GenericMember<Encoding,Allocator> *,const rapidjson::GenericMember<Encoding,Allocator> &>': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(7526): note: see declaration of 'std::iterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(102): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(550): note: see reference to class template instantiation 'rapidjson::GenericMemberIterator<true,Encoding,Allocator>' being compiled
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(110): warning C4996: 'std::iterator<std::random_access_iterator_tag,const rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,const rapidjson::GenericMember<Encoding,Allocator> *,const rapidjson::GenericMember<Encoding,Allocator> &>': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(7526): note: see declaration of 'std::iterator'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(121): warning C4996: 'std::iterator<std::random_access_iterator_tag,const rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,const rapidjson::GenericMember<Encoding,Allocator> *,const rapidjson::GenericMember<Encoding,Allocator> &>::pointer': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(123): warning C4996: 'std::iterator<std::random_access_iterator_tag,const rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,const rapidjson::GenericMember<Encoding,Allocator> *,const rapidjson::GenericMember<Encoding,Allocator> &>::reference': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\./include/rapidjson/document.h(125): warning C4996: 'std::iterator<std::random_access_iterator_tag,const rapidjson::GenericMember<Encoding,Allocator>,ptrdiff_t,const rapidjson::GenericMember<Encoding,Allocator> *,const rapidjson::GenericMember<Encoding,Allocator> &>::difference_type': warning STL4015: The std::iterator class template (used as a base class to provide typedefs) is deprecated in C++17. (The <iterator> header is NOT deprecated.) The C++ Standard has never required user-defined iterators to derive from std::iterator. To fix this warning, stop deriving from std::iterator and start providing publicly accessible typedefs named iterator_category, value_type, difference_type, pointer, and reference. Note that value_type is required to be non-const, even for constant iterators. You can define _SILENCE_CXX17_ITERATOR_BASE_CLASS_DEPRECATION_WARNING or _SILENCE_ALL_CXX17_DEPRECATION_WARNINGS to suppress this warning.
+        with
+        [
+            Encoding=rapidjson::UTF8<char>,
+            Allocator=rapidjson::MemoryPoolAllocator<rapidjson::CrtAllocator>
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(13483): warning C4189: 'eventCount': local variable is initialized but not referenced
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(2917): warning C4456: declaration of 'p' hides previous local declaration
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(2819): note: see declaration of 'p'
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(2917): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(2935): note: see reference to function template instantiation 'bool fvc6::decodePosIntoTarget<fvc6::FlatNoteTarget>(const uint8_t *,size_t,size_t,int,uint16_t,double,Target &)' being compiled
+        with
+        [
+            Target=fvc6::FlatNoteTarget
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): warning C4244: '=': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(8205): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): warning C4244: 'initializing': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(8205): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5299): note: see reference to function template instantiation 'void std::_Fill_memset<unsigned char*,_Ty>(_CtgIt,const _Ty,const size_t)' being compiled
+        with
+        [
+            _Ty=int,
+            _CtgIt=unsigned char *
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(6279): warning C4505: 'fvc6::soaStreamLzEncode': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(8296): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10015): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(10040): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\src\underlying\data\chart\chart_file_core.cpp(13216): warning C4505: 'ends_with_fvc': unreferenced function with internal linkage has been removed

@@ -241,4 +241,6 @@ bool chartSoaViewNext(void);
 double chartSoaViewPos(void);
 double chartSoaViewDur(void);
 int64_t chartSoaViewKind(void);
+double* chartSoaViewPack(void);
+int64_t chartSoaViewPackedCount(void);
 #endif /* CHART_FILE_H */

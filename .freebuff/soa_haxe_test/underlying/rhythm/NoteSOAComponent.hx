@@ -579,17 +579,20 @@ class NoteSOAComponent {
 	inline function begin(got:Int64):Bool {
 		if (got <= 0)
 			return false;
-		basePtr = ChartSoaExtern.flatArr();
+		if (!ChartSoaExtern.viewBegin())
+			return false;
+		basePtr = ChartSoaExtern.viewPack();
 		if (basePtr == null)
 			return false;
-		elemLimit = Int64.toInt(ChartSoaExtern.elemCount());
-		if (elemLimit <= 0)
+		elemLimit = Int64.toInt(ChartSoaExtern.packedCount());
+		if (elemLimit <= 0 || elemLimit != Int64.toInt(got))
 			return false;
-		return ChartSoaExtern.viewBegin();
+		elem = 0;
+		return true;
 	}
 
 	inline function next():Void {
-		if (!ChartSoaExtern.viewNext()) {
+		if (basePtr == null || elem >= elemLimit) {
 			position = 0.0;
 			duration = 0.0;
 			index = 0;
@@ -597,13 +600,15 @@ class NoteSOAComponent {
 			lane = 0;
 			return;
 		}
-		position = ChartSoaExtern.viewPos();
-		duration = ChartSoaExtern.viewDur();
-		var kind:Int64 = ChartSoaExtern.viewKind();
+		var o = elem * 3;
+		position = basePtr[o];
+		duration = basePtr[o + 1];
+		var kind:Int64 = FPHelper.doubleToI64(basePtr[o + 2]);
 		var low:Int = kind.low;
 		index = kind.high;
 		type = (low >>> 8) & 0xFFFFFF;
 		lane = low & 0xFF;
+		++elem;
 	}
 #end
 }
@@ -618,5 +623,7 @@ extern class ChartSoaExtern {
 	@:native("chartSoaViewPos") static function viewPos():Float;
 	@:native("chartSoaViewDur") static function viewDur():Float;
 	@:native("chartSoaViewKind") static function viewKind():Int64;
+	@:native("chartSoaViewPack") static function viewPack():cpp.Pointer<Float>;
+	@:native("chartSoaViewPackedCount") static function packedCount():Int64;
 }
 #end

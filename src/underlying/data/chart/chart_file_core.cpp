@@ -6200,58 +6200,79 @@ static bool soaStreamRansEncode(SoaStreamScratch& S, uint32_t count, uint32_t K,
 	return true;
 }
 
-static bool soaStreamLzEncode(const uint8_t* syms, uint32_t count, std::vector<uint8_t>& out) {
+static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_t K, std::vector<uint8_t>& out) {
 	out.clear();
-	if (!syms || count == 0u) return false;
-	out.reserve((size_t)count + (size_t)(count / 64u) + 16u);
-	static thread_local int32_t table[4096];
-	std::memset(table, 0xFF, sizeof(table));
-	uint32_t pos = 0u;
-	uint32_t litStart = 0u;
-	while (pos + 4u <= count) {
-		const uint32_t v = (uint32_t)syms[pos] | ((uint32_t)syms[pos + 1u] << 8u)
-			| ((uint32_t)syms[pos + 2u] << 16u);
-		const uint32_t h = (v * 2654435761u) >> 20u;
-		const int32_t prev = table[h];
-		table[h] = (int32_t)pos;
-		if (prev >= 0) {
-			const uint32_t pv = (uint32_t)prev;
-			if (pv < pos && syms[pv] == syms[pos] && syms[pv + 1u] == syms[pos + 1u]
-					&& syms[pv + 2u] == syms[pos + 2u] && syms[pv + 3u] == syms[pos + 3u]) {
-				uint32_t maxLen = count - pos;
-				if (maxLen > 131u) maxLen = 131u;
-				uint32_t mlen = 4u;
-				while (mlen < maxLen && syms[pv + mlen] == syms[pos + mlen]) ++mlen;
-				uint32_t lit = pos - litStart;
-				while (lit > 0u) {
-					const uint32_t chunk = lit > 128u ? 128u : lit;
-					out.push_back((uint8_t)(chunk - 1u));
-					out.insert(out.end(), syms + litStart, syms + litStart + chunk);
-					litStart += chunk;
-					lit -= chunk;
-				}
-				out.push_back((uint8_t)(0x80u + (mlen - 4u)));
-				uint32_t dist = pos - pv;
-				while (dist >= 0x80u) {
-					out.push_back((uint8_t)((dist & 0x7Fu) | 0x80u));
-					dist >>= 7u;
-				}
-				out.push_back((uint8_t)dist);
-				pos += mlen;
-				litStart = pos;
-				continue;
-			}
+	if (!syms || count == 0u || K < 2u || K > 256u) return false;
+	static thread_local std::vector<uint16_t> probs;
+	probs.assign((size_t)(K + 1u) * 256u, 2048u);
+	uint32_t low = 0u, high = 0xFFFFFFFFu;
+	uint32_t pending = 0u;
+	uint8_t cur = 0u;
+	uint32_t nbits = 0u;
+	out.reserve((size_t)count + 16u);
+	auto putBit = [&](uint32_t b) {
+		cur = (uint8_t)((cur << 1u) | (uint8_t)b);
+		if (++nbits == 8u) {
+			out.push_back(cur);
+			cur = 0u;
+			nbits = 0u;
 		}
-		++pos;
+	};
+	auto emit = [&](uint32_t b) {
+		putBit(b);
+		while (pending != 0u) {
+			putBit(b ^ 1u);
+			--pending;
+		}
+	};
+	uint32_t prev1 = K;
+	for (uint32_t k = 0; k < count; ++k) {
+		const uint32_t sym = syms[k];
+		if (sym >= K) return false;
+		const uint32_t ctx = prev1 == K ? 0u : prev1 + 1u;
+		uint32_t node = 1u;
+		for (int b = 7; b >= 0; --b) {
+			const uint32_t bit = (sym >> (uint32_t)b) & 1u;
+			uint16_t& p0 = probs[(size_t)ctx * 256u + node];
+			const uint64_t range = (uint64_t)high - (uint64_t)low + 1u;
+			uint64_t split = (uint64_t)low + ((range * (uint64_t)p0) >> 12u) - 1u;
+			if (split >= high) split = (uint64_t)high - 1u;
+			if (bit == 0u) high = (uint32_t)split;
+			else low = (uint32_t)(split + 1u);
+			for (;;) {
+				if (high < 0x80000000u) {
+					emit(0u);
+				} else if (low >= 0x80000000u) {
+					emit(1u);
+					low -= 0x80000000u;
+					high -= 0x80000000u;
+				} else if (low >= 0x40000000u && high < 0xC0000000u) {
+					++pending;
+					low -= 0x40000000u;
+					high -= 0x40000000u;
+				} else {
+					break;
+				}
+				low <<= 1u;
+				high = (high << 1u) | 1u;
+			}
+			if (bit == 0u) {
+				uint32_t np = (uint32_t)p0 + ((4096u - (uint32_t)p0) >> 4u);
+				if (np > 4095u) np = 4095u;
+				p0 = (uint16_t)np;
+			} else {
+				uint32_t np = (uint32_t)p0 - ((uint32_t)p0 >> 4u);
+				if (np < 1u) np = 1u;
+				p0 = (uint16_t)np;
+			}
+			node = (node << 1u) | bit;
+		}
+		prev1 = sym;
 	}
-	uint32_t rem = count - litStart;
-	while (rem > 0u) {
-		const uint32_t chunk = rem > 128u ? 128u : rem;
-		out.push_back((uint8_t)(chunk - 1u));
-		out.insert(out.end(), syms + litStart, syms + litStart + chunk);
-		litStart += chunk;
-		rem -= chunk;
-	}
+	++pending;
+	if (low < 0x40000000u) emit(0u);
+	else emit(1u);
+	while (nbits != 0u) putBit(0u);
 	return true;
 }
 
@@ -6325,10 +6346,20 @@ static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t*
 	for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
 	soaPutVarU64(S.chan, S.stream.size());
 	S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
+	if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
+	S.alt.clear();
+	S.alt.push_back(3u);
+	soaPutVarU64(S.alt, K);
+	soaPutVarU64(S.alt, palSorted[0]);
+	for (uint32_t s = 1u; s < K; ++s)
+		soaPutVarU64(S.alt, palSorted[s] - palSorted[s - 1u]);
+	soaPutVarU64(S.alt, S.lz.size());
+	S.alt.insert(S.alt.end(), S.lz.begin(), S.lz.end());
+	const std::vector<uint8_t>& best = S.alt.size() < S.chan.size() ? S.alt : S.chan;
 	size_t rawSize = 1u;
 	for (uint32_t i = 0; i < count; ++i) rawSize += soaVarSizeU64(vals[i]);
-	if (S.chan.size() < rawSize) {
-		out.insert(out.end(), S.chan.begin(), S.chan.end());
+	if (best.size() < rawSize) {
+		out.insert(out.end(), best.begin(), best.end());
 	} else {
 		out.push_back(2u);
 		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
@@ -6401,17 +6432,15 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 	}
 	size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
 	for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
-	if (!soaStreamLzEncode(S.syms.data(), count, S.lz)) return false;
-	const size_t lzExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
-	const bool useLz = lzExtra < plainExtra;
-	if (std::getenv("FVC_SOA_DEBUG"))
-		std::printf("u64 ch K=%u plain=%zu lz=%zu useLz=%u\n", K, plainExtra, lzExtra, useLz ? 1u : 0u);
+	if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
+	const size_t adaptExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
+	const bool useAdapt = adaptExtra < plainExtra;
 	S.chan.clear();
-	S.chan.push_back(useLz ? 3u : 1u);
+	S.chan.push_back(useAdapt ? 3u : 1u);
 	soaPutVarU64(S.chan, K);
 	soaPutVarU64(S.chan, palSorted[0]);
 	for (uint32_t s = 1u; s < K; ++s) soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
-	if (useLz) {
+	if (useAdapt) {
 		soaPutVarU64(S.chan, S.lz.size());
 		S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
 	} else {
@@ -6502,10 +6531,8 @@ static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t*
 	if (K > 1u) {
 		size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
 		for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
-		if (!soaStreamLzEncode(S.syms.data(), count, S.lz)) return false;
+		if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
 		const size_t lzExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
-		if (std::getenv("FVC_SOA_DEBUG"))
-			std::printf("pos pal K=%u plain=%zu lz=%zu\n", K, plainExtra, lzExtra);
 		if (lzExtra < plainExtra) {
 			soaPutVarU64(S.chan, S.lz.size());
 			S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
@@ -6735,11 +6762,8 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		bool tickLz = false;
 		if (count >= 2u)
 			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickLz);
-		const size_t dbgTick = S.posBuf.size();
 		if (ok && anyResidual)
 			ok = soaStreamAppendU64Channel(S.posBuf, S.resid.data(), count);
-		if (std::getenv("FVC_SOA_DEBUG"))
-			std::printf("tick pos count=%u base=%zu resid=%zu\n", count, dbgTick, S.posBuf.size() - dbgTick);
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
 			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickLz ? 32u : 0u));
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
@@ -6770,25 +6794,9 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		flags |= 4u;
 		for (uint32_t k = 0; k < count; ++k) soaPutLE64(bytes, noteSoaBits(pos[k]));
 	}
-	const size_t dbgPos = bytes.size();
 	S.keys.resize(count);
 	for (uint32_t k = 0; k < count; ++k)
 		S.keys[k] = ((uint64_t)ix[k] << 32u) | ((uint64_t)ty[k] << 8u) | (uint64_t)la[k];
-	if (std::getenv("FVC_SOA_DEBUG") && count == 3919u) {
-		std::printf("keys:");
-		for (uint32_t k = 0; k < 64u && k < count; ++k)
-			std::printf(" %u:%u:%u", la[k], ty[k], ix[k]);
-		std::printf("\n");
-		if (tickPossible) {
-			std::printf("ticks:");
-			for (uint32_t k = 0; k < 64u && k < count; ++k)
-				std::printf(" %lld", (long long)S.ticks[k]);
-			std::printf("\nresid:");
-			for (uint32_t k = 0; k < 64u && k < count; ++k)
-				std::printf(" %llu", (unsigned long long)S.resid[k]);
-			std::printf("\n");
-		}
-	}
 	S.alt.clear();
 	if (!soaStreamAppendU64Channel(S.alt, S.keys.data(), count)) return false;
 	S.alt2.clear();
@@ -6801,8 +6809,6 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 	} else {
 		bytes.insert(bytes.end(), S.alt2.begin(), S.alt2.end());
 	}
-	const size_t dbgFields = bytes.size();
-	size_t dbgSupport = dbgFields;
 	bool hasDur = false;
 	if (includeDuration) {
 		for (uint32_t k = 0; k < count; ++k)
@@ -6825,14 +6831,9 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 			}
 		}
 		if (!soaStreamAppendU32Channel(bytes, S.u32.data(), count)) return false;
-		dbgSupport = bytes.size();
 		if (!soaStreamAppendDurValues(bytes, S.u64.data(), (uint32_t)S.u64.size())) return false;
 	}
 	bytes[0] = flags;
-	if (std::getenv("FVC_SOA_DEBUG"))
-		std::printf("stream count=%u flags=%u pos=%zu fields=%zu support=%zu dur=%zu total=%zu\n",
-			count, (unsigned)flags, dbgPos, dbgFields - dbgPos, dbgSupport - dbgFields,
-			bytes.size() - dbgSupport, bytes.size());
 	const size_t slots = (bytes.size() + 7u) / 8u;
 	if (slots == 0u || slots > 0xFFFFFFFFu) return false;
 	bytes.resize(slots * 8u, 0u);
