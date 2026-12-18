@@ -284,6 +284,11 @@ int64_t chartSoaViewKind(void) {
 
 double* chartSoaViewPack(void) {
     try {
+        if (gSoaViewReader.streamMode_) {
+            std::vector<double>().swap(gSoaViewPacked);
+            if (gSoaViewReader.entries_.empty()) return nullptr;
+            return reinterpret_cast<double*>(gSoaViewReader.entries_.data());
+        }
         gSoaViewPacked.clear();
         const size_t expect = gSoaViewReader.entries_.size();
         if (expect > SIZE_MAX / 3u) return nullptr;
@@ -312,5 +317,6 @@ double* chartSoaViewPack(void) {
 }
 
 int64_t chartSoaViewPackedCount(void) {
+    if (gSoaViewReader.streamMode_) return (int64_t)gSoaViewReader.entries_.size();
     return (int64_t)(gSoaViewPacked.size() / 3u);
 }

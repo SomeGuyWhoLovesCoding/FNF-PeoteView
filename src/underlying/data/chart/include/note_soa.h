@@ -666,9 +666,7 @@ struct NoteSoaReader {
 	struct Entry {
 		double pos = 0.0;
 		double dur = 0.0;
-		uint32_t idx = 0;
-		uint32_t type = 0;
-		uint32_t lane = 0;
+		double kind = 0.0;
 	};
 	struct HeapNode {
 		double pos = 0.0;
@@ -862,7 +860,10 @@ struct NoteSoaReader {
 		const size_t oldSize = entries_.size();
 		entries_.resize(oldSize + count);
 		Entry* const outE = entries_.data() + oldSize;
-		for (uint32_t k = 0; k < count; ++k) outE[k].dur = 0.0;
+		for (uint32_t k = 0; k < count; ++k) {
+			outE[k].dur = 0.0;
+			outE[k].kind = 0.0;
+		}
 		if (posRaw) {
 			if ((uint64_t)count * 8u > (uint64_t)(end - p)) return false;
 			for (uint32_t k = 0; k < count; ++k) {
@@ -1068,28 +1069,28 @@ struct NoteSoaReader {
 		if (fieldsCombined) {
 			u64Scratch_.resize(count);
 			if (!noteSoaDecodeU64Channel(p, end, count, u64Scratch_.data())) return false;
-			for (uint32_t k = 0; k < count; ++k) {
-				const uint64_t v = u64Scratch_[k];
-				outE[k].lane = (uint32_t)(v & 0xFFu);
-				outE[k].type = (uint32_t)((v >> 8u) & 0xFFFFFFu);
-				outE[k].idx = (uint32_t)(v >> 32u);
-			}
+			for (uint32_t k = 0; k < count; ++k)
+				outE[k].kind = noteSoaDouble(u64Scratch_[k]);
 		} else {
 			u32Scratch_.resize(count);
 			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
 			for (uint32_t k = 0; k < count; ++k) {
 				if (u32Scratch_[k] > 0xFFu) return false;
-				outE[k].lane = u32Scratch_[k];
+				outE[k].kind = noteSoaDouble((uint64_t)u32Scratch_[k]);
 			}
 			u32Scratch_.resize(count);
 			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
 			for (uint32_t k = 0; k < count; ++k) {
 				if (u32Scratch_[k] > 0xFFFFFFu) return false;
-				outE[k].type = u32Scratch_[k];
+				const uint64_t kv = noteSoaBits(outE[k].kind) | ((uint64_t)u32Scratch_[k] << 8u);
+				outE[k].kind = noteSoaDouble(kv);
 			}
 			u32Scratch_.resize(count);
 			if (!noteSoaDecodeU32Channel(p, end, count, u32Scratch_.data())) return false;
-			for (uint32_t k = 0; k < count; ++k) outE[k].idx = u32Scratch_[k];
+			for (uint32_t k = 0; k < count; ++k) {
+				const uint64_t kv = noteSoaBits(outE[k].kind) | ((uint64_t)u32Scratch_[k] << 32u);
+				outE[k].kind = noteSoaDouble(kv);
+			}
 		}
 		if (hasDur) {
 			u32Scratch_.resize(count);
@@ -1513,9 +1514,10 @@ struct NoteSoaReader {
 			const Entry& e = entries_[(size_t)inlineEntry_];
 			out.pos = e.pos;
 			out.dur = e.dur;
-			out.idx = e.idx;
-			out.type = e.type;
-			out.lane = e.lane;
+			const uint64_t kv = noteSoaBits(e.kind);
+			out.idx = (uint32_t)(kv >> 32u);
+			out.type = (uint32_t)((kv >> 8u) & 0xFFFFFFu);
+			out.lane = (uint32_t)(kv & 0xFFu);
 			++inlineEntry_;
 			++emitted_;
 			return true;
@@ -1568,5 +1570,8 @@ struct NoteSoaReader {
 		return true;
 	}
 };
+
+static_assert(sizeof(NoteSoaReader::Entry) == 3u * sizeof(double),
+	"packed stream entries must stay three doubles");
 
 #endif

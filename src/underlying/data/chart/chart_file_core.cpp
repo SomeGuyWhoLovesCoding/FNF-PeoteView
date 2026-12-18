@@ -6136,15 +6136,12 @@ struct SoaStreamScratch {
 	std::vector<uint8_t> rev;
 	std::vector<uint8_t> stream;
 	std::vector<uint8_t> posBuf;
-	std::vector<int64_t> ticks;
 	std::vector<uint64_t> codes;
 	std::vector<uint32_t> u32;
 	std::vector<uint64_t> u64;
-	std::vector<uint64_t> resid;
 	std::vector<uint8_t> lz;
 	std::vector<uint8_t> alt;
 	std::vector<uint8_t> alt2;
-	std::vector<uint64_t> keys;
 };
 
 static inline size_t soaVarSizeU64(uint64_t v) {
@@ -6276,7 +6273,7 @@ static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_
 	return true;
 }
 
-static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t* vals, uint32_t count) {
+static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t* vals, uint32_t count, SoaStreamScratch& S) {
 	if (!vals || count == 0u) return false;
 	const uint32_t first = vals[0];
 	bool same = true;
@@ -6290,7 +6287,6 @@ static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t*
 		soaPutVarU64(out, first);
 		return true;
 	}
-	static thread_local SoaStreamScratch S;
 	S.table.reset();
 	S.syms.resize(count);
 	uint32_t pal[256];
@@ -6367,7 +6363,7 @@ static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t*
 	return true;
 }
 
-static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t* vals, uint32_t count) {
+static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t* vals, uint32_t count, SoaStreamScratch& S) {
 	if (!vals || count == 0u) return false;
 	const uint64_t first = vals[0];
 	bool same = true;
@@ -6381,7 +6377,6 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 		soaPutVarU64(out, first);
 		return true;
 	}
-	static thread_local SoaStreamScratch S;
 	S.table.reset();
 	S.syms.resize(count);
 	uint64_t pal[256];
@@ -6460,10 +6455,9 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 }
 
 static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t* codes,
-		uint32_t count, bool sortedNonneg, bool* outAdaptive) {
+		uint32_t count, bool sortedNonneg, bool* outAdaptive, SoaStreamScratch& S) {
 	if (outAdaptive) *outAdaptive = false;
 	if (!codes || count == 0u) return false;
-	static thread_local SoaStreamScratch S;
 	S.table.reset();
 	S.syms.resize(count);
 	uint64_t pal[256];
@@ -6547,7 +6541,7 @@ static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t*
 	return true;
 }
 
-static bool soaStreamAppendDurValues(std::vector<uint8_t>& out, const uint64_t* bitsArr, uint32_t count) {
+static bool soaStreamAppendDurValues(std::vector<uint8_t>& out, const uint64_t* bitsArr, uint32_t count, SoaStreamScratch& S) {
 	if (!bitsArr || count == 0u) return false;
 	const uint64_t first = bitsArr[0];
 	bool same = true;
@@ -6568,7 +6562,6 @@ static bool soaStreamAppendDurValues(std::vector<uint8_t>& out, const uint64_t* 
 		}
 		return true;
 	}
-	static thread_local SoaStreamScratch S;
 	S.table.reset();
 	S.syms.resize(count);
 	uint64_t palBits[256];
@@ -6672,20 +6665,19 @@ static bool soaStreamAppendDurValues(std::vector<uint8_t>& out, const uint64_t* 
 	return true;
 }
 
-static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uint32_t* la,
-		const uint32_t* ty, const uint32_t* ix, uint32_t count, bool includeDuration,
-		std::vector<uint8_t>& bytes) {
-	if (!pos || !dur || !la || !ty || !ix || count == 0u || count > kNoteSoaStreamMaxNotes) return false;
+static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uint64_t* keys,
+		uint32_t count, bool includeDuration, std::vector<uint8_t>& bytes) {
+	if (!pos || !dur || !keys || count == 0u || count > kNoteSoaStreamMaxNotes) return false;
 	bytes.clear();
 	bytes.reserve((size_t)count + 64u);
 	bytes.push_back(0u);
 	soaPutVarU64(bytes, count);
 	uint8_t flags = 0u;
 	static thread_local SoaStreamScratch S;
-	S.ticks.resize(count);
-	S.resid.resize(count);
+	S.codes.resize(count);
 	bool tickPossible = true;
 	bool anyResidual = false;
+	int64_t firstTick = 0;
 	for (uint32_t k = 0; k < count; ++k) {
 		const double p = pos[k];
 		if (!std::isfinite(p)) {
@@ -6703,7 +6695,8 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 			tickPossible = false;
 			break;
 		}
-		S.ticks[k] = t;
+		if (k == 0u) firstTick = t;
+		S.codes[k] = (uint64_t)t;
 		const uint64_t exKey = noteSoaKeyFromBits(noteSoaBits(p));
 		const uint64_t baseKey = noteSoaKeyFromBits(noteSoaBits(base));
 		int64_t dk = 0;
@@ -6723,20 +6716,20 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 			dk = -(int64_t)d;
 		}
 		if (dk != 0) anyResidual = true;
-		S.resid[k] = noteSoaZigZag(dk);
 	}
 	bool nonneg = true;
 	bool overflow = false;
 	if (tickPossible) {
 		for (uint32_t k = 1u; k < count; ++k) {
-			const int64_t a = S.ticks[k - 1u];
-			const int64_t b = S.ticks[k];
+			const int64_t a = (int64_t)S.codes[k - 1u];
+			const int64_t b = (int64_t)S.codes[k];
 			if (b < a) nonneg = false;
 		}
-		if (count >= 2u) S.codes.resize(count - 1u);
+		int64_t prev = (int64_t)S.codes[0];
 		for (uint32_t k = 1u; k < count; ++k) {
-			const int64_t a = S.ticks[k - 1u];
-			const int64_t b = S.ticks[k];
+			const int64_t a = prev;
+			const int64_t b = (int64_t)S.codes[k];
+			prev = b;
 			if (b >= a) {
 				const uint64_t d = (uint64_t)b - (uint64_t)a;
 				if (d > (uint64_t)INT64_MAX) {
@@ -6757,13 +6750,25 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 	bool posDone = false;
 	if (tickPossible && !overflow) {
 		S.posBuf.clear();
-		soaPutVarU64(S.posBuf, noteSoaZigZag(S.ticks[0]));
+		soaPutVarU64(S.posBuf, noteSoaZigZag(firstTick));
 		bool ok = true;
 		bool tickAdaptive = false;
 		if (count >= 2u)
-			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickAdaptive);
-		if (ok && anyResidual)
-			ok = soaStreamAppendU64Channel(S.posBuf, S.resid.data(), count);
+			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickAdaptive, S);
+		if (ok && anyResidual) {
+			S.u64.resize(count);
+			for (uint32_t k = 0; k < count; ++k) {
+				const double p = pos[k];
+				const int64_t t = (int64_t)std::llround(p * 1e13);
+				const uint64_t exKey = noteSoaKeyFromBits(noteSoaBits(p));
+				const uint64_t baseKey = noteSoaKeyFromBits(noteSoaBits(noteSoaPosOfTick(t)));
+				const int64_t dk = exKey >= baseKey
+					? (int64_t)(exKey - baseKey)
+					: -(int64_t)(baseKey - exKey);
+				S.u64[k] = noteSoaZigZag(dk);
+			}
+			ok = soaStreamAppendU64Channel(S.posBuf, S.u64.data(), count, S);
+		}
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
 			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickAdaptive ? 32u : 0u));
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
@@ -6783,7 +6788,7 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		soaPutLE64(S.posBuf, firstKey);
 		bool ok = true;
 		bool keyAdaptive = false;
-		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyAdaptive);
+		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyAdaptive, S);
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
 			flags |= (uint8_t)(keyAdaptive ? 32u : 0u);
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
@@ -6794,15 +6799,16 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		flags |= 4u;
 		for (uint32_t k = 0; k < count; ++k) soaPutLE64(bytes, noteSoaBits(pos[k]));
 	}
-	S.keys.resize(count);
-	for (uint32_t k = 0; k < count; ++k)
-		S.keys[k] = ((uint64_t)ix[k] << 32u) | ((uint64_t)ty[k] << 8u) | (uint64_t)la[k];
-	S.alt.clear();
-	if (!soaStreamAppendU64Channel(S.alt, S.keys.data(), count)) return false;
 	S.alt2.clear();
-	if (!soaStreamAppendU32Channel(S.alt2, la, count)) return false;
-	if (!soaStreamAppendU32Channel(S.alt2, ty, count)) return false;
-	if (!soaStreamAppendU32Channel(S.alt2, ix, count)) return false;
+	S.u32.resize(count);
+	for (uint32_t k = 0; k < count; ++k) S.u32[k] = (uint32_t)(keys[k] & 0xFFu);
+	if (!soaStreamAppendU32Channel(S.alt2, S.u32.data(), count, S)) return false;
+	for (uint32_t k = 0; k < count; ++k) S.u32[k] = (uint32_t)((keys[k] >> 8u) & 0xFFFFFFu);
+	if (!soaStreamAppendU32Channel(S.alt2, S.u32.data(), count, S)) return false;
+	for (uint32_t k = 0; k < count; ++k) S.u32[k] = (uint32_t)(keys[k] >> 32u);
+	if (!soaStreamAppendU32Channel(S.alt2, S.u32.data(), count, S)) return false;
+	S.alt.clear();
+	if (!soaStreamAppendU64Channel(S.alt, keys, count, S)) return false;
 	if (S.alt.size() <= S.alt2.size()) {
 		flags |= 64u;
 		bytes.insert(bytes.end(), S.alt.begin(), S.alt.end());
@@ -6821,7 +6827,6 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		flags |= 2u;
 		S.u32.resize(count);
 		S.u64.clear();
-		S.u64.reserve(count);
 		for (uint32_t k = 0; k < count; ++k) {
 			if (dur[k] > 0.0) {
 				S.u32[k] = 1u;
@@ -6830,8 +6835,8 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 				S.u32[k] = 0u;
 			}
 		}
-		if (!soaStreamAppendU32Channel(bytes, S.u32.data(), count)) return false;
-		if (!soaStreamAppendDurValues(bytes, S.u64.data(), (uint32_t)S.u64.size())) return false;
+		if (!soaStreamAppendU32Channel(bytes, S.u32.data(), count, S)) return false;
+		if (!soaStreamAppendDurValues(bytes, S.u64.data(), (uint32_t)S.u64.size(), S)) return false;
 	}
 	bytes[0] = flags;
 	const size_t slots = (bytes.size() + 7u) / 8u;
@@ -7056,15 +7061,14 @@ static inline size_t soaRawSlabElems(const std::vector<double>& dur, const std::
 }
 
 static bool soaBuildStreamBlock(const std::vector<double>& pos, const std::vector<double>& dur,
-		const std::vector<uint32_t>& la, const std::vector<uint32_t>& ty,
-		const std::vector<uint32_t>& ix, size_t n, bool includeDuration,
+		const std::vector<uint64_t>& keys, size_t n, bool includeDuration,
 		std::vector<double>& data) {
 	data.clear();
 	static thread_local std::vector<uint8_t> bytes;
 	for (size_t at = 0; at < n;) {
 		const size_t take = std::min<size_t>((size_t)kNoteSoaStreamMaxNotes, n - at);
-		if (!soaEncodeStreamChunk(pos.data() + at, dur.data() + at, la.data() + at,
-				ty.data() + at, ix.data() + at, (uint32_t)take, includeDuration, bytes))
+		if (!soaEncodeStreamChunk(pos.data() + at, dur.data() + at, keys.data() + at,
+				(uint32_t)take, includeDuration, bytes))
 			return false;
 		const size_t slots = bytes.size() / 8u;
 		if (slots == 0u || slots > 0xFFFFFFFFu) return false;
@@ -7102,14 +7106,11 @@ struct SoaBlock {
 				size_t offset = 0;
 				size_t cursor = 0;
 			};
-			std::vector<SlabBuild> slabs;
-			std::vector<uint32_t> noteSlab(n);
 			std::vector<double> pos(n);
 			std::vector<double> dur(n);
+			std::vector<uint64_t> keys(n);
 			uint64_t sampleKeys[9];
 			uint32_t sampleCount = 0;
-			std::unordered_map<uint64_t, uint32_t> keyToSlab;
-			keyToSlab.reserve(n < 1024u ? n : 1024u);
 			for (size_t i = 0; i < n; ++i) {
 				double p = 0.0, d = 0.0;
 				uint32_t idx = 0, ty = 0, la = 0;
@@ -7117,14 +7118,34 @@ struct SoaBlock {
 				if (!std::isfinite(p) || !std::isfinite(d) || la > 0xFFu || ty > 0xFFFFFFu) return false;
 				pos[i] = p;
 				dur[i] = (includeDuration && d > 0.0) ? d : 0.0;
-				const uint64_t key = ((uint64_t)idx << 32) | ((uint64_t)ty << 8) | (uint64_t)la;
-				bool sampled = false;
-				for (uint32_t sk = 0; sk < sampleCount; ++sk)
-					if (sampleKeys[sk] == key) {
-						sampled = true;
-						break;
-					}
-				if (!sampled && sampleCount < 9u) sampleKeys[sampleCount++] = key;
+				const uint64_t key = ((uint64_t)idx << 32u) | ((uint64_t)ty << 8u) | (uint64_t)la;
+				keys[i] = key;
+				if (sampleCount < 9u) {
+					bool sampled = false;
+					for (uint32_t sk = 0; sk < sampleCount; ++sk)
+						if (sampleKeys[sk] == key) {
+							sampled = true;
+							break;
+						}
+					if (!sampled) sampleKeys[sampleCount++] = key;
+				}
+			}
+			if (n >= 64u && sampleCount > 8u) {
+				if (soaBuildStreamBlock(pos, dur, keys, n, includeDuration, data)) {
+					startNote = start;
+					noteCount = (uint64_t)n;
+					return true;
+				}
+			}
+			std::vector<SlabBuild> slabs;
+			std::vector<uint32_t> noteSlab(n);
+			std::unordered_map<uint64_t, uint32_t> keyToSlab;
+			keyToSlab.reserve(n < 1024u ? n : 1024u);
+			for (size_t i = 0; i < n; ++i) {
+				const uint64_t key = keys[i];
+				const uint32_t la = (uint32_t)(key & 0xFFu);
+				const uint32_t ty = (uint32_t)((key >> 8u) & 0xFFFFFFu);
+				const uint32_t idx = (uint32_t)(key >> 32u);
 				auto it = keyToSlab.find(key);
 				uint32_t sid = 0;
 				if (it == keyToSlab.end()) {
@@ -7141,22 +7162,6 @@ struct SoaBlock {
 				}
 				noteSlab[i] = sid;
 				slabs[sid].count++;
-			}
-			if (n >= 64u && sampleCount > 8u) {
-				std::vector<uint32_t> laArr(n), tyArr(n), ixArr(n);
-				for (size_t i = 0; i < n; ++i) {
-					const SlabBuild& sb = slabs[noteSlab[i]];
-					laArr[i] = sb.lane;
-					tyArr[i] = sb.type;
-					ixArr[i] = sb.idx;
-				}
-				std::vector<double> streamData;
-				if (soaBuildStreamBlock(pos, dur, laArr, tyArr, ixArr, n, includeDuration, streamData)) {
-					data.swap(streamData);
-					startNote = start;
-					noteCount = (uint64_t)n;
-					return true;
-				}
 			}
 			bool inlineHasRepeatedRun = false;
 			{
@@ -7240,21 +7245,13 @@ struct SoaBlock {
 				mergeOk = verifyOrder(slabOrder);
 			}
 			if (!mergeOk && n >= 64u) {
-				std::vector<uint32_t> laArr(n), tyArr(n), ixArr(n);
-				for (size_t i = 0; i < n; ++i) {
-					const SlabBuild& sb = slabs[noteSlab[i]];
-					laArr[i] = sb.lane;
-					tyArr[i] = sb.type;
-					ixArr[i] = sb.idx;
-				}
-				std::vector<double> streamData;
-				if (soaBuildStreamBlock(pos, dur, laArr, tyArr, ixArr, n, includeDuration, streamData)) {
-					data.swap(streamData);
+				if (soaBuildStreamBlock(pos, dur, keys, n, includeDuration, data)) {
 					startNote = start;
 					noteCount = (uint64_t)n;
 					return true;
 				}
 			}
+			std::vector<uint64_t>().swap(keys);
 			uint64_t total = 0;
 			auto addCount = [&](uint64_t add) -> bool {
 				if (add > maxElems - total) return false;
@@ -10936,6 +10933,13 @@ private:
 			if (leaves[li].lazyCount && !ensureLeaf(li)) return ChartNote{ 0, 0, 0, 0 };
 			return leafNote(leaves[li], off);
 		}
+		ChartNote noteNoExpand(size_t r) const {
+			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
+			size_t li, off;
+			hlqtLocate(r, li, off);
+			if (leaves[li].lazyCount) return lazyNoteAt(li, off);
+			return leafNote(leaves[li], off);
+		}
 		void setNote(size_t r, const ChartNote& cn) {
 			if (liveCount == 0) return;
 			size_t li, off;
@@ -12589,6 +12593,20 @@ public:
 		return true;
 	}
 
+	bool getNoteFieldsNoExpand(int64_t id, double& pos, double& dur, uint64_t& kind) {
+		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		const size_t slot = (size_t)(id - u.baseId);
+		if (!u.open && !u.warm) {
+			if (!ensureWarm(ui)) { pos = 0.0; dur = 0.0; kind = 0; return false; }
+		}
+		const ChartNote n = u.noteNoExpand(slot);
+		pos = n.pos;
+		dur = n.dur;
+		kind = chart_kindOf(n);
+		return true;
+	}
+
 
 
 
@@ -14058,7 +14076,7 @@ public:
 		auto get = [this, start](size_t i, double& p, double& d,
 				uint32_t& idx, uint32_t& ty, uint32_t& la) -> bool {
 			uint64_t kind = 0;
-			if (!store.getNoteFields(start + (int64_t)i, p, d, kind)) return false;
+			if (!store.getNoteFieldsNoExpand(start + (int64_t)i, p, d, kind)) return false;
 			idx = (uint32_t)(kind >> 32);
 			ty = (uint32_t)((kind >> 8) & 0xFFFFFFu);
 			la = (uint32_t)(kind & 0xFFu);
