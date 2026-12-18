@@ -438,6 +438,9 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		uint64_t remain;
 		uint64_t nextStart;
 	};
+	const bool hasOrder = h->orderBits != 0;
+	const uint32_t orderBits = h->orderBits;
+	const bool includeDuration = c.includeDuration;
 	std::vector<LeafCur> cur((size_t)idxCount);
 	auto readNote = [&](LeafCur& lc) -> bool {
 		if (lc.p >= lc.limit) return false;
@@ -451,7 +454,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 			if ((fvc6::bitsOf(rd) >> 63) != 0) { pos = -pos; dur = -rd; }
 			else dur = rd;
 		}
-		if (!c.includeDuration && dur != 0.0) return false;
+		if (!includeDuration && dur != 0.0) return false;
 		lc.pos = pos;
 		lc.dur = dur;
 		return true;
@@ -473,8 +476,6 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		lc.nextStart = (j + 1u < idxCount) ? dir[(j + 1u) * 2] : totalElems;
 		if (lc.nextStart < se + 1u + len || lc.nextStart > totalElems) { c.ok = false; return false; }
 		lc.limit = bd + lc.nextStart;
-		if (!readNote(lc)) { c.ok = false; return false; }
-		lc.rel = h->orderBits ? noteSoaReadBits(ob, orderBase, h->orderBits) : 0;
 		elemCursor = lc.nextStart;
 		orderBase += len;
 	}
@@ -521,16 +522,44 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	while ((uint64_t)P < idxCount) P <<= 1;
 	std::vector<int> tree((size_t)(2 * P), -1);
 	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
-	const bool hasOrder = h->orderBits != 0;
-	const uint32_t orderBits = h->orderBits;
+	const size_t B = (size_t)std::max(4, std::min(256, 4096 / (int)std::max<uint64_t>(1, idxCount)));
+	struct BufItem { double pos, dur; uint32_t rel; };
+	std::vector<BufItem> bufs((size_t)idxCount * B);
+	std::vector<size_t> bHead((size_t)idxCount, 0), bCount((size_t)idxCount, 0);
+	std::vector<double> curPos((size_t)idxCount, 0.0), curDur((size_t)idxCount, 0.0);
+	std::vector<uint32_t> curRel((size_t)idxCount, 0);
+	auto refill = [&](uint64_t j) -> bool {
+		LeafCur& lc = cur[(size_t)j];
+		size_t cnt = 0;
+		BufItem* dst = bufs.data() + (size_t)j * B;
+		while (cnt < B && lc.remain > 0) {
+			if (!readNote(lc)) return false;
+			const uint32_t rel = hasOrder ? noteSoaReadBits(ob, lc.orderBase + lc.done, orderBits) : 0u;
+			dst[cnt].pos = lc.pos;
+			dst[cnt].dur = lc.dur;
+			dst[cnt].rel = rel;
+			++cnt;
+			++lc.done;
+			--lc.remain;
+		}
+		bHead[(size_t)j] = 0;
+		bCount[(size_t)j] = cnt;
+		if (cnt == 0) return true;
+		curPos[(size_t)j] = dst[0].pos;
+		curDur[(size_t)j] = dst[0].dur;
+		curRel[(size_t)j] = dst[0].rel;
+		return true;
+	};
+	for (uint64_t j = 0; j < idxCount; ++j) {
+		if (!refill(j) || bCount[(size_t)j] == 0) { c.ok = false; return false; }
+	}
 	auto better = [&](int a, int b) -> int {
 		if (a < 0) return b;
 		if (b < 0) return a;
-		const LeafCur& A = cur[(size_t)a];
-		const LeafCur& B = cur[(size_t)b];
-		if (A.pos < B.pos) return a;
-		if (B.pos < A.pos) return b;
-		if (hasOrder) return A.rel < B.rel ? a : b;
+		const double pa = curPos[(size_t)a], pb = curPos[(size_t)b];
+		if (pa < pb) return a;
+		if (pb < pa) return b;
+		if (hasOrder) return curRel[(size_t)a] < curRel[(size_t)b] ? a : b;
 		return a;
 	};
 	for (int node = P - 1; node >= 1; --node)
@@ -541,7 +570,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		? (int64_t)(mid - shardSeenStart) : -1;
 	uint32_t midIdx = 0;
 	if (tree[1] < 0) { c.ok = false; return false; }
-	double firstPos = cur[(size_t)tree[1]].pos, lastPos = 0.0;
+	double firstPos = curPos[(size_t)tree[1]], lastPos = 0.0;
 	int ri = c.ri;
 	int64_t predKind = c.predKind;
 	int64_t rKind[4];
@@ -552,8 +581,8 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		const int best = tree[1];
 		if (best < 0) { c.ok = false; return false; }
 		LeafCur& lc = cur[(size_t)best];
-		const double pos = lc.pos;
-		const double dur = lc.dur;
+		const double pos = curPos[(size_t)best];
+		const double dur = curDur[(size_t)best];
 		const int64_t kind = lc.kind;
 		if (kind == predKind) ++hits;
 		else ++misses;
@@ -568,12 +597,16 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 		ri = (ri + 1) & 3;
 		predKind = rKind[ri];
 		if (midLocal >= 0 && k == (uint64_t)midLocal) midIdx = lc.idx;
-		lc.remain--;
-		if (lc.remain > 0) {
-			lc.done++;
-			if (!readNote(lc)) { c.ok = false; return false; }
-			if (hasOrder) lc.rel = noteSoaReadBits(ob, lc.orderBase + lc.done, orderBits);
+		size_t hi = ++bHead[(size_t)best];
+		if (hi < bCount[(size_t)best]) {
+			const BufItem& it = bufs[(size_t)best * B + hi];
+			curPos[(size_t)best] = it.pos;
+			curDur[(size_t)best] = it.dur;
+			curRel[(size_t)best] = it.rel;
 			tree[(size_t)(P + best)] = best;
+		} else if (lc.remain > 0) {
+			if (!refill((uint64_t)best)) { c.ok = false; return false; }
+			tree[(size_t)(P + best)] = bCount[(size_t)best] > 0 ? best : -1;
 		} else {
 			tree[(size_t)(P + best)] = -1;
 		}
@@ -586,7 +619,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	c.seeded = seeded;
 	c.loopHash = loopHash; c.hits = hits; c.misses = misses;
 	for (uint64_t j = 0; j < idxCount; ++j) {
-		if (cur[(size_t)j].p != bd + cur[(size_t)j].nextStart) { c.ok = false; return false; }
+		if (cur[(size_t)j].remain != 0 || cur[(size_t)j].p != cur[(size_t)j].limit) { c.ok = false; return false; }
 	}
 	if (shardSeenStart == 0) c.firstPosBits = fvc6::bitsOf(firstPos);
 	if (midLocal >= 0) {

@@ -6163,7 +6163,8 @@ struct SoaBlock {
 		if (dataElems > (SIZE_MAX - dataStart) / 8u) return false;
 		const size_t totalBytes = dataStart + (size_t)dataElems * 8u;
 		try {
-			bytes.assign(totalBytes, 0);
+			if (bytes.size() != totalBytes) bytes.resize(totalBytes);
+			if (orderBits != 0) std::memset(bytes.data() + orderStart, 0, dataStart - orderStart);
 		} catch (...) {
 			return false;
 		}
