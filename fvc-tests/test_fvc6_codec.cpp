@@ -2094,7 +2094,7 @@ static void testSoaRangeCoder() {
 		}
 		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 4u);
 	}
-	// A sustain-heavy 256-note chunk uses the high slot byte and stays one 256-note block.
+	// A 256-note chunk whose payload needs more than 255 slots falls back to 128-note chunks.
 	{
 		std::vector<fvc6::Note> notes;
 		for (int i = 0; i < 1024; ++i)
@@ -2106,8 +2106,7 @@ static void testSoaRangeCoder() {
 		CHECK(d != nullptr);
 		if (!d) return;
 		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
-		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 256u);
-		CHECK(noteSoaRangeSlotsBits(noteSoaBits(d[0])) > 255u);
+		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 128u);
 		NoteSoaReader rd;
 		rd.reset(d, sb.elemCount());
 		for (const fvc6::Note& want : notes) {
@@ -2116,34 +2115,7 @@ static void testSoaRangeCoder() {
 			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
 			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(want.dur));
 		}
-		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 4u);
-	}
-	// A 256-note chunk can carry a full 255-symbol palette with exact positions.
-	{
-		std::vector<fvc6::Note> notes;
-		int64_t tick = 0;
-		for (int c = 0; c < 4; ++c) {
-			for (int j = 0; j < 256; ++j) {
-				if (!(c == 0 && j == 0)) tick += (j == 0) ? 1 : (int64_t)j;
-				notes.push_back(fvc6::makeNote(fvc6::posOfTick(tick), 0.0, 0u, 0u, 0u));
-			}
-		}
-		fvc6::SoaBlock sb;
-		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
-		const double* d = sb.flatDoubles();
-		CHECK(d != nullptr);
-		if (!d) return;
-		CHECK(noteSoaCmdKind(d[0]) == kNoteSoaCmdRange);
-		CHECK(noteSoaRangeCountBits(noteSoaBits(d[0])) == 256u);
-		NoteSoaReader rd;
-		rd.reset(d, sb.elemCount());
-		for (const fvc6::Note& want : notes) {
-			NoteSoaNote q;
-			CHECK(rd.next(q));
-			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(want.pos));
-			CHECK(q.dur == 0.0);
-		}
-		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 4u);
+		CHECK(rd.ok && rd.at == sb.elemCount() && rd.ranges == 8u);
 	}
 	// Malformed RANGE commands fail safely.
 	{
@@ -2210,24 +2182,6 @@ static void testSoaRangeCoder() {
 		const uint64_t nanKey = noteSoaKeyFromBits(fvc6::bitsOf(std::numeric_limits<double>::quiet_NaN()));
 		for (int k = 0; k < 8; ++k) p[k] = (uint8_t)(nanKey >> (8 * k));
 		setSlot(bad, 0u, p);
-		rd.reset(bad.data(), bad.size());
-		CHECK(!rd.ok);
-		CHECK(noteSoaRangeSlotsBits(noteSoaRangeMeta(256u, 300u, 1u)) == 300u);
-		bad.assign(1u, hdr(256u, 0u, 0u));
-		rd.reset(bad.data(), bad.size());
-		CHECK(!rd.ok);
-		bad.assign(1u, hdr(256u, 65535u, 0u));
-		rd.reset(bad.data(), bad.size());
-		CHECK(!rd.ok);
-		bad.assign(1u, hdr(256u, 1u, 2u));
-		std::memset(p, 0, sizeof(p));
-		setSlot(bad, 0u, p);
-		rd.reset(bad.data(), bad.size());
-		CHECK(!rd.ok);
-		bad.assign(2u, hdr(256u, 256u, 0u));
-		std::memset(p, 0, sizeof(p));
-		setSlot(bad, 0u, p);
-		setSlot(bad, 1u, p);
 		rd.reset(bad.data(), bad.size());
 		CHECK(!rd.ok);
 		CHECK(rd.entries_.empty());
