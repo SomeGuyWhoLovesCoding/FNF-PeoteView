@@ -522,7 +522,7 @@ static bool soaChunkVisit(const NoteSoaHeader* h, const uint8_t* block, void* us
 	while ((uint64_t)P < idxCount) P <<= 1;
 	std::vector<int> tree((size_t)(2 * P), -1);
 	for (uint64_t j = 0; j < idxCount; ++j) tree[(size_t)(P + (int)j)] = (int)j;
-	const size_t B = (size_t)std::max(4, std::min(256, 4096 / (int)std::max<uint64_t>(1, idxCount)));
+	const size_t B = (size_t)std::max(4, std::min(2048, 16384 / (int)std::max<uint64_t>(1, idxCount)));
 	struct BufItem { double pos, dur; uint32_t rel; };
 	std::vector<BufItem> bufs((size_t)idxCount * B);
 	std::vector<size_t> bHead((size_t)idxCount, 0), bCount((size_t)idxCount, 0);
