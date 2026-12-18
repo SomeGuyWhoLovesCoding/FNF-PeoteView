@@ -3,46 +3,38 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 
-// Flat hybrid SoA note block. Every region lives in one contiguous byte array:
-//   byte 0:    NoteSoaHeader (176 bytes, starts with the 512-bit magic)
-//   idxStart:  bit-packed index array, idxCount elements of idxBits bits
-//   typeStart: bit-packed type array, typeCount elements of typeBits bits
-//   laneStart: bit-packed lane array, laneCount elements of laneBits bits
-//   cmdStart:  position/duration command stream, at the end of the block
-// The zero pad bytes between the last field array and cmdStart align
-// cmdStart to 8 bytes. The command stream is the last region and holds
-// only float64 position and duration values. There is no separate sign
-// plane: the command values carry their own sign bits.
+// Structure SoA note block in one flat array.
 //
-// packedTotals layout (highest value in the block):
-//   bits  0..31: highest index value
-//   bits 32..55: highest type value
-//   bits 56..63: highest lane value
+// Header (128 bytes):
+//   0:   NoteSoaHeader (magic at 0, packedCounts at 64, then metadata)
+//   128: directory pairs: index structures, type structures, lane structures
+//        each pair is { startElem, lenNotes }; startElem is a uint64 element
+//        index from the block base; lenNotes is the number of notes in the
+//        structure range.
+//   order: bit-packed original relative note index for each note in
+//          leaf-structure order; width = orderBits (0..18 bits).
+//   data:  leaf structures in ascending (lane, type, index) order. Each leaf
+//          starts with one packed kind word (index<<32 | type<<8 | lane), then
+//          its float64 command stream: position magnitude, followed by a
+//          float64 duration when the position sign bit is 1. The duration
+//          sign carries the original position sign; a negative tap stores a
+//          following -0.0 carrier.
 //
-// Index, type, and lane arrays are bit-packed little-endian. Element k
-// starts at bit k * width. Each width is the number of bits needed by the
-// highest value in the block:
-// index 0..32 bits, type 0..24 bits, lane 0..8 bits. Width 0 means every
-// value is zero and the array has zero bytes.
+// packedCounts packs the structure counts like a kind word:
+//   bits 32..63: index structure count (leaf count)
+//   bits  8..31: type structure count ((lane,type) node count)
+//   bits  0..7:  lane structure count
 //
-// The command stream at cmdStart is a sequence of float64 values. Every
-// note starts with its position magnitude. If that stored float64 has its
-// sign bit set, a float64 duration follows immediately. A clear sign bit
-// means a tap with duration 0.0. The sign of the following duration float
-// carries the original position sign: positive duration = positive
-// position, negative duration = negative position. A negative tap stores
-// a following negative-zero duration (-0.0) as the sign carrier. This
-// keeps negative positions exact without a separate element.
-//
-// All *Start values are byte offsets from the block base. idxCount,
-// typeCount, and laneCount are the element counts of the index, type, and
-// lane arrays. cmdLength and blockBytes are byte lengths.
+// Index/type/lane values use their full 32/24/8 bit fields inside kind words.
+// The original relative note index array keeps exact note order for the
+// NoteSpawner and bound-note lookup after grouping notes into structures.
 
 static constexpr size_t kNoteSoaMagicBytes = 64;
 
 static constexpr uint8_t kNoteSoaMagic[64] = {
-	'F', 'V', 'C', '6', 'S', 'O', 'A', 'C', 'M', 'D', 'v', '1', 0, 0, 0, 0,
+	'F', 'V', 'C', '6', 'S', 'O', 'A', 'C', 'M', 'D', 'v', '2', 0, 0, 0, 0,
 	0x9E, 0x37, 0x79, 0xB9, 0x7F, 0x4A, 0x7C, 0x15, 0xF3, 0x9C, 0xC0, 0xB8, 0x1F, 0x2A, 0xA7, 0x5C,
 	0x8D, 0x1B, 0xE4, 0x5F, 0x6A, 0xC2, 0x90, 0x3D, 0x4E, 0x77, 0xA8, 0x02, 0xB6, 0x5D, 0x13, 0xF9,
 	0x21, 0x6C, 0xD4, 0x88, 0x0B, 0xE3, 0x51, 0xA0, 0x7E, 0xC9, 0x34, 0xDF, 0x96, 0x42, 0x6B, 0x08
@@ -50,33 +42,68 @@ static constexpr uint8_t kNoteSoaMagic[64] = {
 
 struct NoteSoaHeader {
 	uint8_t magic[kNoteSoaMagicBytes];
+	uint64_t packedCounts;
 	uint64_t startNote;
 	uint64_t noteCount;
-	uint64_t packedTotals;
-	uint64_t idxStart;
-	uint64_t idxCount;
-	uint64_t typeStart;
-	uint64_t typeCount;
-	uint64_t laneStart;
-	uint64_t laneCount;
-	uint64_t cmdStart;
-	uint64_t cmdLength;
-	uint64_t blockBytes;
-	uint32_t idxBits;
-	uint32_t typeBits;
-	uint32_t laneBits;
+	uint64_t dirStart;
+	uint64_t orderStart;
+	uint32_t orderBits;
 	uint32_t reserved;
+	uint64_t dataStart;
+	uint64_t blockBytes;
 };
 
-static_assert(sizeof(NoteSoaHeader) == 176, "NoteSoaHeader must be 176 bytes");
-static_assert(offsetof(NoteSoaHeader, startNote) == 64, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, packedTotals) == 80, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, idxStart) == 88, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, typeStart) == 104, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, laneStart) == 120, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, cmdStart) == 136, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, blockBytes) == 152, "NoteSoaHeader layout");
-static_assert(offsetof(NoteSoaHeader, idxBits) == 160, "NoteSoaHeader layout");
+static_assert(sizeof(NoteSoaHeader) == 128, "NoteSoaHeader must be 128 bytes");
+static_assert(offsetof(NoteSoaHeader, packedCounts) == 64, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, startNote) == 72, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, noteCount) == 80, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, dirStart) == 88, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, orderStart) == 96, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, orderBits) == 104, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, dataStart) == 112, "NoteSoaHeader layout");
+static_assert(offsetof(NoteSoaHeader, blockBytes) == 120, "NoteSoaHeader layout");
+
+static inline uint64_t noteSoaPackCounts(uint64_t indexCount, uint64_t typeCount, uint64_t laneCount) {
+	return ((indexCount & 0xFFFFFFFFull) << 32)
+		| ((typeCount & 0xFFFFFFull) << 8)
+		| (laneCount & 0xFFull);
+}
+
+static inline uint64_t noteSoaElemU64(const void* base, uint64_t elem) {
+	uint64_t v = 0;
+	std::memcpy(&v, reinterpret_cast<const uint8_t*>(base) + elem * 8u, 8);
+	return v;
+}
+
+static inline double noteSoaElemDouble(const void* base, uint64_t elem) {
+	double v = 0.0;
+	std::memcpy(&v, reinterpret_cast<const uint8_t*>(base) + elem * 8u, 8);
+	return v;
+}
+
+static inline uint32_t noteSoaKindIdx(const void* base, uint64_t elem) {
+	return (uint32_t)(noteSoaElemU64(base, elem) >> 32);
+}
+
+static inline uint32_t noteSoaKindType(const void* base, uint64_t elem) {
+	return (uint32_t)((noteSoaElemU64(base, elem) >> 8) & 0xFFFFFFu);
+}
+
+static inline uint32_t noteSoaKindLane(const void* base, uint64_t elem) {
+	return (uint32_t)(noteSoaElemU64(base, elem) & 0xFFu);
+}
+
+static inline uint64_t noteSoaDirStartElem(const void* base, uint64_t pair) {
+	uint64_t v = 0;
+	std::memcpy(&v, reinterpret_cast<const uint8_t*>(base) + sizeof(NoteSoaHeader) + pair * 16u, 8);
+	return v;
+}
+
+static inline uint64_t noteSoaDirLen(const void* base, uint64_t pair) {
+	uint64_t v = 0;
+	std::memcpy(&v, reinterpret_cast<const uint8_t*>(base) + sizeof(NoteSoaHeader) + pair * 16u + 8u, 8);
+	return v;
+}
 
 static inline uint32_t noteSoaReadBits(const uint8_t* base, uint64_t element, uint32_t bits) {
 	if (bits == 0 || !base) return 0;

@@ -170,10 +170,23 @@ class NoteSpawner {
 		var ri = 0;
 		var seeded = false;
 		var chunkSize = 65536;
+#if cpp
+		var lStartElem:Array<Int> = [];
+		var lElem:Array<Int> = [];
+		var lRemain:Array<Int> = [];
+		var lDone:Array<Int> = [];
+		var lOrderBase:Array<Int> = [];
+		var lIdx:Array<Int> = [];
+		var lType:Array<Int> = [];
+		var lLane:Array<Int> = [];
+		var lPos:Array<Float> = [];
+		var lDur:Array<Float> = [];
+		var lRel:Array<Int> = [];
+#end
 
 		while (i < top) {
 			if (lanes == 0)
-				break; // no receptors available; nothing can be drawn
+				break;
 			var remaining = top - i;
 			var req:Int64 = remaining > chunkSize ? Int64.ofInt(chunkSize) : remaining;
 			var got:Int64 = 0;
@@ -183,77 +196,115 @@ class NoteSpawner {
 			var useSoa = got > 0;
 			var cnt = Int64.toInt(req);
 #if cpp
-			var cmdPtr:cpp.Pointer<Float> = null;
-			var idxPtr:cpp.Pointer<cpp.UInt8> = null;
-			var typePtr:cpp.Pointer<cpp.UInt8> = null;
-			var lanePtr:cpp.Pointer<cpp.UInt8> = null;
-			var idxBits = 0, typeBits = 0, laneBits = 0;
+			var basePtr:cpp.Pointer<Float> = null;
+			var orderPtr:cpp.Pointer<cpp.UInt8> = null;
+			var orderBits = 0;
+			var leafCount = 0;
 			if (useSoa) {
-				cmdPtr = ChartSoaExtern.cmdArr();
-				idxPtr = ChartSoaExtern.idxBytes();
-				typePtr = ChartSoaExtern.typeBytes();
-				lanePtr = ChartSoaExtern.laneBytes();
-				idxBits = ChartSoaExtern.idxBits();
-				typeBits = ChartSoaExtern.typeBits();
-				laneBits = ChartSoaExtern.laneBits();
+				basePtr = ChartSoaExtern.flatArr();
+				leafCount = ChartSoaExtern.indexCount();
+				orderBits = ChartSoaExtern.orderBits();
+				if (orderBits > 0)
+					orderPtr = ChartSoaExtern.orderBytes();
 				cnt = Int64.toInt(got);
-			}
-#end
-			if (!seeded && cnt > 0) {
-				var si = 0, st = 0, sl = 0;
-				var sk:Int64 = 0;
-#if cpp
-				if (useSoa) {
-					si = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', idxPtr, idxBits);
-					st = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', typePtr, typeBits);
-					sl = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)0, {1})', lanePtr, laneBits);
-					sk = (Int64.ofInt(si) << MetaNote.IDX_SHIFT)
-						| (Int64.ofInt(st & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
-						| Int64.ofInt(sl & 0xFF);
-				} else
-#end
-				{
-					var b0 = parent.notePool.peekNote(i);
-					if (b0 != null) {
-						si = b0.index; st = b0.type; sl = b0.lane; sk = b0.kindWord;
-					} else {
-						File.readCmd(i, cmd);
-						si = cmd.index; st = cmd.type; sl = cmd.lane; sk = cmd.kind;
-					}
+				lStartElem.resize(leafCount);
+				lElem.resize(leafCount);
+				lRemain.resize(leafCount);
+				lDone.resize(leafCount);
+				lOrderBase.resize(leafCount);
+				lIdx.resize(leafCount);
+				lType.resize(leafCount);
+				lLane.resize(leafCount);
+				lPos.resize(leafCount);
+				lDur.resize(leafCount);
+				lRel.resize(leafCount);
+				var ob = 0;
+				for (j in 0...leafCount) {
+					var se:Int = untyped __cpp__('(int)noteSoaDirStartElem({0}, (uint64_t)({1}))', basePtr, j);
+					var ln:Int = untyped __cpp__('(int)noteSoaDirLen({0}, (uint64_t)({1}))', basePtr, j);
+					lStartElem[j] = se;
+					lElem[j] = se + 1;
+					lRemain[j] = ln;
+					lDone[j] = 0;
+					lOrderBase[j] = ob;
+					ob += ln;
+					lIdx[j] = untyped __cpp__('(int)noteSoaKindIdx({0}, (uint64_t)({1}))', basePtr, se);
+					lType[j] = untyped __cpp__('(int)noteSoaKindType({0}, (uint64_t)({1}))', basePtr, se);
+					lLane[j] = untyped __cpp__('(int)noteSoaKindLane({0}, (uint64_t)({1}))', basePtr, se);
 				}
-				predIdx = si; predType = st; predLane = sl; predKind = sk;
-				pIdx0 = si; pIdx1 = si; pIdx2 = si; pIdx3 = si;
-				pType0 = st; pType1 = st; pType2 = st; pType3 = st;
-				pLane0 = sl; pLane1 = sl; pLane2 = sl; pLane3 = sl;
-				pKind0 = sk; pKind1 = sk; pKind2 = sk; pKind3 = sk;
-				seeded = true;
-			}
-#if cpp
-			var ci = 0;
-#end
-			for (k in 0...cnt) {
-				var gi = i + k;
-				var ai = 0, at = 0, al = 0;
-				var ak:Int64 = 0;
-#if cpp
-				var soaPos = 0.0;
-				var soaDur = 0.0;
-				if (useSoa) {
-					var rawPos = cmdPtr[ci];
+				function decodeLeaf(j:Int):Void {
+					var er = lElem[j];
+					var rawPos:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er);
 					var hasDur = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawPos);
-					soaPos = hasDur ? -rawPos : rawPos;
+					var pp = hasDur ? -rawPos : rawPos;
+					var dd = 0.0;
 					if (hasDur) {
-						var rawDur = cmdPtr[ci + 1];
+						var rawDur:Float = untyped __cpp__('noteSoaElemDouble({0}, (uint64_t)({1}))', basePtr, er + 1);
 						var durNeg = untyped __cpp__('(({0} < 0.0) || (({0} == 0.0) && (1.0 / ({0}) < 0.0)))', rawDur);
 						if (durNeg) {
-							soaPos = -soaPos;
-							soaDur = -rawDur;
-						} else {
-							soaDur = rawDur;
-						}
-						ci += 2;
+							pp = -pp;
+							dd = -rawDur;
+						} else
+							dd = rawDur;
+						lElem[j] = er + 2;
 					} else
-						ci += 1;
+						lElem[j] = er + 1;
+					lPos[j] = pp;
+					lDur[j] = dd;
+				}
+				function leafRelAt(j:Int, dn:Int):Int {
+					if (orderBits <= 0)
+						return 0;
+					return untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', orderPtr, lOrderBase[j] + dn, orderBits, orderBits);
+				}
+				for (j in 0...leafCount) {
+					decodeLeaf(j);
+					lRel[j] = leafRelAt(j, 0);
+				}
+			}
+#end
+			for (k in 0...cnt) {
+				var ai = 0, at = 0, al = 0;
+				var ak:Int64 = 0;
+				var gi = i + k;
+				var soaPos = 0.0;
+				var soaDur = 0.0;
+#if cpp
+				if (useSoa) {
+					var best = -1;
+					var bestPos = 0.0;
+					var bestRel = 0;
+					for (j in 0...leafCount) {
+						if (lRemain[j] > 0) {
+							var p = lPos[j];
+							var r = lRel[j];
+							if (best < 0 || p < bestPos || (p == bestPos && orderBits > 0 && r < bestRel)) {
+								best = j;
+								bestPos = p;
+								bestRel = r;
+							}
+						}
+					}
+					if (best >= 0) {
+						soaPos = lPos[best];
+						soaDur = lDur[best];
+						ai = lIdx[best];
+						at = lType[best];
+						al = lLane[best];
+						ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
+							| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
+							| Int64.ofInt(al & 0xFF);
+						var rel = orderBits > 0 ? lRel[best] : k;
+						gi = i + rel;
+						lRemain[best]--;
+						if (lRemain[best] > 0) {
+							lDone[best]++;
+							decodeLeaf(best);
+							lRel[best] = leafRelAt(best, lDone[best]);
+						} else {
+							lPos[best] = 1e300;
+						}
+					}
 				}
 #end
 				var bound = parent.notePool.peekNote(gi);
@@ -263,15 +314,8 @@ class NoteSpawner {
 				} else {
 #if cpp
 					if (useSoa) {
-						ai = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', idxPtr, k, idxBits, idxBits);
-						at = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', typePtr, k, typeBits, typeBits);
-						al = untyped __cpp__('(int)noteSoaReadBits({0}, (uint64_t)({1}) * {2}, {3})', lanePtr, k, laneBits, laneBits);
 						if (ai == predIdx && at == predType && al == predLane)
 							ak = predKind;
-						else
-							ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
-								| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
-								| Int64.ofInt(al & 0xFF);
 						cmd.position = soaPos;
 						cmd.renderPosition = soaPos;
 						cmd.duration = soaDur;
@@ -285,6 +329,14 @@ class NoteSpawner {
 						File.readCmd(gi, cmd);
 						ai = cmd.index; at = cmd.type; al = cmd.lane; ak = cmd.kind;
 					}
+				}
+				if (!seeded) {
+					predIdx = ai; predType = at; predLane = al; predKind = ak;
+					pIdx0 = ai; pIdx1 = ai; pIdx2 = ai; pIdx3 = ai;
+					pType0 = at; pType1 = at; pType2 = at; pType3 = at;
+					pLane0 = al; pLane1 = al; pLane2 = al; pLane3 = al;
+					pKind0 = ak; pKind1 = ak; pKind2 = ak; pKind3 = ak;
+					seeded = true;
 				}
 				if (ri == 0) {
 					pIdx0 = ai; pType0 = at; pLane0 = al; pKind0 = ak; ri = 1;
@@ -308,9 +360,6 @@ class NoteSpawner {
 				if (cmd.position > hp
 					&& cmd.position - hp <= GHOST_WINDOW_SECONDS
 					&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
-					// Same lane/type/duration and within 0.1 ms of the head:
-					// render on the head's row. Do NOT move the head, or the
-					// rest of the chain drifts off the head row.
 					cmd.renderPosition = hp;
 				} else {
 					ghostHeadPos[lane] = cmd.position;
@@ -569,12 +618,9 @@ class NoteSpawner {
 #if cpp
 extern class ChartSoaExtern {
 	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
-	@:native("chartSoaCmd") static function cmdArr():cpp.Pointer<Float>;
-	@:native("chartSoaIdxBytes") static function idxBytes():cpp.Pointer<cpp.UInt8>;
-	@:native("chartSoaTypeBytes") static function typeBytes():cpp.Pointer<cpp.UInt8>;
-	@:native("chartSoaLaneBytes") static function laneBytes():cpp.Pointer<cpp.UInt8>;
-	@:native("chartSoaIdxBits") static function idxBits():Int;
-	@:native("chartSoaTypeBits") static function typeBits():Int;
-	@:native("chartSoaLaneBits") static function laneBits():Int;
+	@:native("chartSoaFlat") static function flatArr():cpp.Pointer<Float>;
+	@:native("chartSoaIndexCount") static function indexCount():Int;
+	@:native("chartSoaOrderBits") static function orderBits():Int;
+	@:native("chartSoaOrderBytes") static function orderBytes():cpp.Pointer<cpp.UInt8>;
 }
 #end

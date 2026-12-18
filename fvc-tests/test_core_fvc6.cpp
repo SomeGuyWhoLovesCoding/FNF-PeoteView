@@ -748,8 +748,7 @@ static void testLiveStoreSoa() {
 	for (const N& n : notes)
 		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
 	auto verifyRange = [&](int64_t start, int64_t count, bool includeDuration,
-			uint32_t expectIdxBits, uint32_t expectTypeBits, uint32_t expectLaneBits,
-			bool expectNeg) {
+			uint32_t expectOrderBits, bool expectNeg) {
 		const int64_t got = core_soaPrepare(start, count, includeDuration);
 		CHECK(got == count);
 		if (got != count) return;
@@ -759,77 +758,157 @@ static void testLiveStoreSoa() {
 		if (!flat || !h) return;
 		CHECK(std::memcmp(h->magic, kNoteSoaMagic, kNoteSoaMagicBytes) == 0);
 		CHECK(h->reserved == 0 && h->startNote == (uint64_t)start && h->noteCount == (uint64_t)count);
-		CHECK(h->idxStart == sizeof(NoteSoaHeader));
-		CHECK(h->idxBits == expectIdxBits && h->typeBits == expectTypeBits);
-		CHECK(h->laneBits == expectLaneBits);
-		CHECK(h->idxCount == (uint64_t)count && h->typeCount == (uint64_t)count);
-		CHECK(h->laneCount == (uint64_t)count);
-		const uint64_t idxBytes = (h->idxCount * h->idxBits + 7u) / 8u;
-		const uint64_t typeBytes = (h->typeCount * h->typeBits + 7u) / 8u;
-		const uint64_t laneBytes = (h->laneCount * h->laneBits + 7u) / 8u;
-		CHECK(h->typeStart == h->idxStart + idxBytes);
-		CHECK(h->laneStart == h->typeStart + typeBytes);
-		const uint64_t regionsEnd = h->laneStart + laneBytes;
-		CHECK(h->cmdStart == ((regionsEnd + 7u) & ~(uint64_t)7u));
-		CHECK((h->cmdStart & 7u) == 0 && h->cmdStart >= regionsEnd);
-		CHECK(h->blockBytes == h->cmdStart + h->cmdLength);
-		const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
-		for (uint64_t p = regionsEnd; p < h->cmdStart; ++p)
-			CHECK(fb[p] == 0);
-		const double* cmd = core_soaCmd();
-		const uint8_t* idx = core_soaIdxBytes();
-		const uint8_t* type = core_soaTypeBytes();
-		const uint8_t* lane = core_soaLaneBytes();
-		CHECK(cmd == reinterpret_cast<const double*>(fb + h->cmdStart));
-		CHECK(idx == fb + h->idxStart && type == fb + h->typeStart && lane == fb + h->laneStart);
-		CHECK(core_soaIdxBits() == h->idxBits && core_soaTypeBits() == h->typeBits);
-		CHECK(core_soaLaneBits() == h->laneBits);
-		const size_t cmdSlots = (size_t)(h->cmdLength / 8u);
-		size_t ci = 0;
-		uint32_t maxIdx = 0, maxType = 0, maxLane = 0;
+		CHECK(h->dirStart == sizeof(NoteSoaHeader));
+		CHECK((h->orderStart & 7u) == 0 && (h->dataStart & 7u) == 0);
+		CHECK(h->orderBits == expectOrderBits && core_soaOrderBits() == expectOrderBits);
+		const uint64_t idxCount = h->packedCounts >> 32;
+		const uint64_t typeCount = (h->packedCounts >> 8) & 0xFFFFFFu;
+		const uint64_t laneCount = h->packedCounts & 0xFFu;
+		CHECK(idxCount == core_soaIndexCount() && typeCount == core_soaTypeCount());
+		CHECK(laneCount == core_soaLaneCount());
+		CHECK(idxCount > 0 && idxCount <= (uint64_t)count);
+		CHECK(typeCount > 0 && laneCount > 0);
+		CHECK(h->blockBytes == core_soaBlockBytes());
+		const uint64_t pairCount = (idxCount + typeCount + laneCount) * 16u;
+		CHECK(h->orderStart >= h->dirStart + pairCount);
+		const uint64_t orderBytes = h->orderBits ? ((uint64_t)count * h->orderBits + 7u) / 8u : 0u;
+		CHECK(h->dataStart >= h->orderStart + orderBytes);
+		const uint64_t* elems = core_soaElems();
+		const uint64_t* dir = core_soaDir();
+		CHECK(elems != nullptr && dir != nullptr);
+		std::vector<N> decoded;
+		decoded.reserve((size_t)count);
+		uint64_t notesSeen = 0;
+		uint64_t prevEndElem = h->dataStart / 8u;
+		const double* cmdBase = flat;
+		for (uint64_t j = 0; j < idxCount; ++j) {
+			const uint64_t se = dir[j * 2];
+			const uint64_t len = dir[j * 2 + 1];
+			CHECK(se == prevEndElem);
+			CHECK(len > 0);
+			const uint64_t kw = noteSoaElemU64(flat, se);
+			const uint32_t idx = (uint32_t)(kw >> 32);
+			const uint32_t type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
+			const uint32_t lane = (uint32_t)(kw & 0xFFu);
+			uint64_t elem = se + 1;
+			for (uint64_t k = 0; k < len; ++k) {
+				const double raw = noteSoaElemDouble(flat, elem++);
+				const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+				double pp = hasDur ? -raw : raw;
+				double dd = 0.0;
+				if (hasDur) {
+					const double rawDur = noteSoaElemDouble(flat, elem++);
+					if ((fvc6::bitsOf(rawDur) >> 63) != 0) {
+						pp = -pp;
+						dd = -rawDur;
+					} else {
+						dd = rawDur;
+					}
+				}
+				if (!includeDuration) CHECK(dd == 0.0);
+				CHECK(!std::isnan(pp));
+				decoded.push_back({ pp, dd, idx, type, lane });
+			}
+			CHECK(elem == prevEndElem + 1u + (elem - (se + 1u)));
+			prevEndElem = elem;
+			notesSeen += len;
+		}
+		CHECK(notesSeen == (uint64_t)count);
+		CHECK(prevEndElem * 8u == h->blockBytes);
+		uint64_t leaf = 0;
+		for (uint64_t t = 0; t < typeCount; ++t) {
+			const uint64_t se = dir[(idxCount + t) * 2];
+			const uint64_t len = dir[(idxCount + t) * 2 + 1];
+			CHECK(leaf < idxCount);
+			if (leaf >= idxCount) break;
+			const uint64_t kw = noteSoaElemU64(flat, dir[leaf * 2]);
+			const uint32_t ty = (uint32_t)((kw >> 8) & 0xFFFFFFu);
+			const uint32_t la = (uint32_t)(kw & 0xFFu);
+			CHECK(se == dir[leaf * 2]);
+			uint64_t sum = 0;
+			while (leaf < idxCount) {
+				const uint64_t kw2 = noteSoaElemU64(flat, dir[leaf * 2]);
+				if ((uint32_t)((kw2 >> 8) & 0xFFFFFFu) != ty || (uint32_t)(kw2 & 0xFFu) != la) break;
+				sum += dir[leaf * 2 + 1];
+				++leaf;
+			}
+			CHECK(sum == len);
+		}
+		CHECK(leaf == idxCount);
+		leaf = 0;
+		for (uint64_t l = 0; l < laneCount; ++l) {
+			const uint64_t se = dir[(idxCount + typeCount + l) * 2];
+			const uint64_t len = dir[(idxCount + typeCount + l) * 2 + 1];
+			CHECK(leaf < idxCount);
+			if (leaf >= idxCount) break;
+			const uint64_t kw = noteSoaElemU64(flat, dir[leaf * 2]);
+			const uint32_t la = (uint32_t)(kw & 0xFFu);
+			CHECK(se == dir[leaf * 2]);
+			uint64_t sum = 0;
+			while (leaf < idxCount) {
+				const uint64_t kw2 = noteSoaElemU64(flat, dir[leaf * 2]);
+				if ((uint32_t)(kw2 & 0xFFu) != la) break;
+				sum += dir[leaf * 2 + 1];
+				++leaf;
+			}
+			CHECK(sum == len);
+		}
+		CHECK(leaf == idxCount);
+		std::vector<N> ordered((size_t)count);
+		if (h->orderBits != 0) {
+			const uint8_t* ob = core_soaOrderBytes();
+			CHECK(ob != nullptr);
+			uint64_t oi = 0;
+			uint64_t prevEnd = h->dataStart / 8u;
+			for (uint64_t j = 0; j < idxCount; ++j) {
+				const uint64_t se = dir[j * 2];
+				const uint64_t len = dir[j * 2 + 1];
+				const uint64_t kw = noteSoaElemU64(flat, se);
+				const uint32_t idx = (uint32_t)(kw >> 32);
+				const uint32_t type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
+				const uint32_t lane = (uint32_t)(kw & 0xFFu);
+				uint64_t elem = se + 1;
+				for (uint64_t k = 0; k < len; ++k) {
+					const double raw = cmdBase[elem++];
+					const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+					double pp = hasDur ? -raw : raw;
+					double dd = 0.0;
+					if (hasDur) {
+						const double rawDur = cmdBase[elem++];
+						if ((fvc6::bitsOf(rawDur) >> 63) != 0) { pp = -pp; dd = -rawDur; }
+						else dd = rawDur;
+					}
+					const uint64_t rel = noteSoaReadBits(ob, oi++, h->orderBits);
+					CHECK(rel < (uint64_t)count);
+					ordered[(size_t)rel] = { pp, dd, idx, type, lane };
+				}
+				prevEnd = elem;
+			}
+			CHECK(oi == (uint64_t)count && prevEnd * 8u == h->blockBytes);
+		} else {
+			std::sort(decoded.begin(), decoded.end(), [](const N& a, const N& b) {
+				return fvc6::bitsOf(a.pos) < fvc6::bitsOf(b.pos);
+			});
+			ordered = decoded;
+		}
 		bool anyNeg = false;
 		for (int64_t k = 0; k < count; ++k) {
-			CHECK(ci < cmdSlots);
-			if (ci >= cmdSlots) return;
-			const double raw = cmd[ci++];
-			const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
-			double pp = hasDur ? -raw : raw;
-			double dd = 0.0;
-			if (hasDur) {
-				CHECK(ci < cmdSlots);
-				if (ci >= cmdSlots) return;
-				const double rawDur = cmd[ci++];
-				if ((fvc6::bitsOf(rawDur) >> 63) != 0) {
-					pp = -pp;
-					dd = -rawDur;
-				} else {
-					dd = rawDur;
-				}
-			}
-			if (!includeDuration) CHECK(dd == 0.0);
-			if ((fvc6::bitsOf(pp) >> 63) != 0) anyNeg = true;
-			const uint32_t ii = noteSoaReadBits(idx, (uint64_t)k, h->idxBits);
-			const uint32_t tt = noteSoaReadBits(type, (uint64_t)k, h->typeBits);
-			const uint32_t ll = noteSoaReadBits(lane, (uint64_t)k, h->laneBits);
-			maxIdx = std::max(maxIdx, ii);
-			maxType = std::max(maxType, tt);
-			maxLane = std::max(maxLane, ll);
 			double rp = 0.0, rd = 0.0;
 			uint64_t rk = 0;
 			CHECK(core_getNoteFields(start + k, rp, rd, rk));
-			CHECK(fvc6::bitsOf(pp) == fvc6::bitsOf(rp));
-			CHECK(fvc6::bitsOf(dd) == fvc6::bitsOf(includeDuration ? rd : 0.0));
-			CHECK(rk == kindOf(ii, tt, ll));
+			const N& q = ordered[(size_t)k];
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(rp));
+			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(includeDuration ? rd : 0.0));
+			CHECK(rk == ((uint64_t)q.idx << 32) | ((uint64_t)q.type << 8) | q.lane);
+			if ((fvc6::bitsOf(q.pos) >> 63) != 0) anyNeg = true;
 		}
-		CHECK(ci == cmdSlots);
 		CHECK(anyNeg == expectNeg);
-		CHECK(h->packedTotals == ((uint64_t)maxIdx | ((uint64_t)maxType << 32) | ((uint64_t)maxLane << 56)));
 	};
-	verifyRange(0, 9, true, 32u, 24u, 8u, true);
-	verifyRange(1, 4, true, 0u, 0u, 0u, true);
-	verifyRange(5, 4, true, 32u, 24u, 8u, false);
-	verifyRange(0, 9, false, 32u, 24u, 8u, true);
-	verifyRange(1, 4, false, 0u, 0u, 0u, true);
+	verifyRange(0, 9, true, 0u, true);
+	verifyRange(1, 4, true, 0u, true);
+	verifyRange(5, 4, true, 0u, false);
+	verifyRange(0, 9, false, 0u, true);
+	verifyRange(1, 4, false, 0u, true);
 	CHECK(core_soaPrepare(7, 100, true) == 2);
 	CHECK(core_soaPrepare(9, 1, true) == 0);
 	CHECK(core_soaPrepare(-1, 1, true) == 0);
@@ -843,29 +922,82 @@ static void testLiveStoreSoa() {
 		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
 		CHECK(flat != nullptr && h != nullptr);
 		if (flat && h) {
-			const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
-			CHECK(h->noteCount == 1u && h->idxCount == 1u && h->typeCount == 1u && h->laneCount == 1u);
-			CHECK(h->idxBits == 3u && h->typeBits == 2u && h->laneBits == 1u);
-			CHECK(h->idxStart == sizeof(NoteSoaHeader));
-			const uint64_t idxBytes = (h->idxCount * h->idxBits + 7u) / 8u;
-			const uint64_t typeBytes = (h->typeCount * h->typeBits + 7u) / 8u;
-			const uint64_t laneBytes = (h->laneCount * h->laneBits + 7u) / 8u;
-			CHECK(h->typeStart == h->idxStart + idxBytes);
-			CHECK(h->laneStart == h->typeStart + typeBytes);
-			const uint64_t regionsEnd = h->laneStart + laneBytes;
-			CHECK(h->cmdStart == ((regionsEnd + 7u) & ~(uint64_t)7u));
-			CHECK(h->blockBytes == h->cmdStart + h->cmdLength);
-			const double* cmd = core_soaCmd();
-			const double raw = cmd[0];
+			CHECK(h->noteCount == 1u && h->packedCounts == ((1ull << 32) | (1ull << 8) | 1ull));
+			CHECK(h->orderBits == 0u);
+			const uint64_t* dir = core_soaDir();
+			CHECK(dir != nullptr);
+			const uint64_t se = dir[0];
+			CHECK(se == h->dataStart / 8u && dir[1] == 1u);
+			CHECK(noteSoaKindIdx(flat, se) == 7u && noteSoaKindType(flat, se) == 2u && noteSoaKindLane(flat, se) == 1u);
+			const double raw = noteSoaElemDouble(flat, se + 1);
 			CHECK((fvc6::bitsOf(raw) >> 63) != 0);
-			CHECK((fvc6::bitsOf(cmd[1]) >> 63) != 0);
+			const double rawDur = noteSoaElemDouble(flat, se + 2);
+			CHECK((fvc6::bitsOf(rawDur) >> 63) != 0);
 			double pp = -raw;
 			pp = -pp;
 			CHECK(fvc6::bitsOf(pp) == fvc6::bitsOf(-0.0));
-			CHECK(fvc6::bitsOf(-cmd[1]) == fvc6::bitsOf(0.5));
-			CHECK(noteSoaReadBits(fb + h->idxStart, 0, h->idxBits) == 7u);
-			CHECK(noteSoaReadBits(fb + h->typeStart, 0, h->typeBits) == 2u);
-			CHECK(noteSoaReadBits(fb + h->laneStart, 0, h->laneBits) == 1u);
+			CHECK(fvc6::bitsOf(-rawDur) == fvc6::bitsOf(0.5));
+			CHECK(h->blockBytes == (h->dataStart / 8u + 3u) * 8u);
+		}
+	}
+	core_destroyChart();
+	core_createChart(path.c_str());
+	{
+		const int tieSizes[] = { 2, 3, 5, 9 };
+		for (int ts = 0; ts < 4; ++ts) {
+			core_destroyChart();
+			core_createChart(path.c_str());
+			const int n = tieSizes[ts];
+			for (int i = 0; i < n; ++i) {
+				const double pos = (i & 1) ? 0.0 : -0.0;
+				CHECK(core_addNote(pos, (i % 3 == 0) ? 0.25 : 0.0,
+					(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 3)) >= 0);
+			}
+			CHECK(core_soaPrepare(0, n, true) == n);
+			const double* flat = core_soaFlat();
+			const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
+			CHECK(flat != nullptr && h != nullptr);
+			if (!flat || !h) continue;
+			uint32_t expectBits = 0;
+			for (int v = n - 1; v != 0; v >>= 1) ++expectBits;
+			CHECK(h->orderBits == expectBits);
+			const uint64_t idxCount = h->packedCounts >> 32;
+			const uint64_t* dir = core_soaDir();
+			const uint8_t* ob = core_soaOrderBytes();
+			CHECK(dir != nullptr && ob != nullptr);
+			std::vector<int> seen(n, 0);
+			uint64_t oi = 0;
+			for (uint64_t j = 0; j < idxCount; ++j) {
+				const uint64_t se = dir[j * 2];
+				const uint64_t len = dir[j * 2 + 1];
+				const uint64_t kw = noteSoaElemU64(flat, se);
+				const uint32_t idx = (uint32_t)(kw >> 32);
+				const uint32_t type = (uint32_t)((kw >> 8) & 0xFFFFFFu);
+				const uint32_t lane = (uint32_t)(kw & 0xFFu);
+				uint64_t elem = se + 1;
+				for (uint64_t k = 0; k < len; ++k) {
+					const double raw = noteSoaElemDouble(flat, elem++);
+					const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+					double pp = hasDur ? -raw : raw;
+					double dd = 0.0;
+					if (hasDur) {
+						const double rawDur = noteSoaElemDouble(flat, elem++);
+						if ((fvc6::bitsOf(rawDur) >> 63) != 0) { pp = -pp; dd = -rawDur; }
+						else dd = rawDur;
+					}
+					const uint64_t rel = noteSoaReadBits(ob, oi++, h->orderBits);
+					CHECK(rel < (uint64_t)n && seen[(size_t)rel] == 0);
+					seen[(size_t)rel] = 1;
+					double rp = 0.0, rd = 0.0;
+					uint64_t rk = 0;
+					CHECK(core_getNoteFields((int64_t)rel, rp, rd, rk));
+					CHECK(fvc6::bitsOf(pp) == fvc6::bitsOf(rp));
+					CHECK(fvc6::bitsOf(dd) == fvc6::bitsOf(rd));
+					CHECK(rk == ((uint64_t)idx << 32) | ((uint64_t)type << 8) | lane);
+				}
+			}
+			CHECK(oi == (uint64_t)n);
+			for (int i = 0; i < n; ++i) CHECK(seen[i] == 1);
 		}
 	}
 	core_destroyChart();
