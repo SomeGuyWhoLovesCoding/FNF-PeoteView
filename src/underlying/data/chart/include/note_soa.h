@@ -347,6 +347,595 @@ struct NoteSoaRansDecoder {
 	}
 };
 
+struct NoteSoaStreamAdaptive {
+	std::vector<uint16_t> probs;
+	const uint8_t* data = nullptr;
+	size_t totalBits = 0;
+	size_t bitPos = 0;
+	uint32_t low = 0;
+	uint32_t high = 0xFFFFFFFFu;
+	uint32_t code = 0;
+	uint32_t K = 0;
+	uint32_t prev1 = 0;
+	uint32_t nodes = 0;
+	uint32_t nodeStart[8] = {};
+	uint16_t nodeCount[8] = {};
+	bool active = false;
+	bool bad = false;
+
+	void clear() {
+		data = nullptr;
+		totalBits = 0;
+		bitPos = 0;
+		low = 0;
+		high = 0xFFFFFFFFu;
+		code = 0;
+		K = 0;
+		prev1 = 0;
+		nodes = 0;
+		active = false;
+		bad = false;
+	}
+
+	bool begin(const uint8_t* d, size_t len, uint32_t k) {
+		if (!d || len == 0u || k < 2u || k > 256u) return false;
+		uint32_t total = 0;
+		for (uint32_t depth = 0; depth < 8u; ++depth) {
+			const uint32_t count = ((k - 1u) >> (8u - depth)) + 1u;
+			nodeStart[depth] = total;
+			nodeCount[depth] = (uint16_t)count;
+			total += count;
+		}
+		if (total == 0u || total > 256u) return false;
+		try {
+			probs.assign((size_t)(k + 1u) * (size_t)total, 2048u);
+		} catch (...) {
+			active = false;
+			bad = true;
+			return false;
+		}
+		nodes = total;
+		data = d;
+		totalBits = len * 8u;
+		bitPos = 0;
+		low = 0;
+		high = 0xFFFFFFFFu;
+		code = 0;
+		K = k;
+		prev1 = k;
+		active = true;
+		bad = false;
+		for (int i = 0; i < 32; ++i) {
+			code <<= 1u;
+			if (bitPos < totalBits) {
+				const uint8_t byte = data[bitPos >> 3u];
+				code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
+			}
+			++bitPos;
+		}
+		return true;
+	}
+
+	inline bool next(uint32_t& symOut) {
+		if (!active || bad || nodes == 0u) {
+			bad = true;
+			return false;
+		}
+		const uint32_t ctx = prev1 == K ? 0u : prev1 + 1u;
+		uint32_t sym = 0u;
+		uint32_t node = 1u;
+		for (int b = 7; b >= 0; --b) {
+			const uint32_t depth = (uint32_t)(7 - b);
+			const uint32_t off = node - (1u << depth);
+			if (off >= (uint32_t)nodeCount[depth]) {
+				bad = true;
+				return false;
+			}
+			uint16_t& p0 = probs[(size_t)ctx * (size_t)nodes + (size_t)nodeStart[depth] + (size_t)off];
+			const uint64_t range = (uint64_t)high - (uint64_t)low + 1u;
+			uint64_t split = (uint64_t)low + ((range * (uint64_t)p0) >> 12u) - 1u;
+			if (split >= high) split = (uint64_t)high - 1u;
+			const uint32_t bit = code > split ? 1u : 0u;
+			if (bit == 0u) high = (uint32_t)split;
+			else low = (uint32_t)(split + 1u);
+			for (;;) {
+				if (high < 0x80000000u) {
+				} else if (low >= 0x80000000u) {
+					low -= 0x80000000u;
+					high -= 0x80000000u;
+					code -= 0x80000000u;
+				} else if (low >= 0x40000000u && high < 0xC0000000u) {
+					low -= 0x40000000u;
+					high -= 0x40000000u;
+					code -= 0x40000000u;
+				} else {
+					break;
+				}
+				low <<= 1u;
+				high = (high << 1u) | 1u;
+				code <<= 1u;
+				if (bitPos < totalBits) {
+					const uint8_t byte = data[bitPos >> 3u];
+					code |= (uint32_t)((byte >> (7u - (bitPos & 7u))) & 1u);
+				}
+				++bitPos;
+			}
+			if (bit == 0u) {
+				uint32_t np = (uint32_t)p0 + ((4096u - (uint32_t)p0) >> 4u);
+				if (np > 4095u) np = 4095u;
+				p0 = (uint16_t)np;
+			} else {
+				uint32_t np = (uint32_t)p0 - ((uint32_t)p0 >> 4u);
+				if (np < 1u) np = 1u;
+				p0 = (uint16_t)np;
+			}
+			sym = (sym << 1u) | bit;
+			node = (node << 1u) | bit;
+		}
+		if (sym >= K) {
+			bad = true;
+			return false;
+		}
+		prev1 = sym;
+		symOut = sym;
+		return true;
+	}
+};
+
+static inline bool noteSoaStreamInitRans(NoteSoaRansDecoder& dec, const uint8_t*& p,
+		const uint8_t* end, uint32_t K, uint32_t count) {
+	if (K < 2u || K > kNoteSoaStreamMaxPalette || K > count) return false;
+	uint32_t counts[256];
+	uint32_t sum = 0;
+	for (uint32_t s = 0; s < K; ++s) {
+		uint64_t c = 0;
+		if (!noteSoaReadVarU64(p, end, c) || c == 0u || c > count) return false;
+		if ((uint32_t)c > count - sum) return false;
+		counts[s] = (uint32_t)c;
+		sum += (uint32_t)c;
+	}
+	if (sum != count) return false;
+	uint16_t freq[256];
+	uint16_t cum[256];
+	if (!noteSoaBuildFreqsCounts(counts, K, count, noteSoaFreqScaleBits(K), freq, cum)) return false;
+	return dec.begin(p, end, K, freq, cum);
+}
+
+struct NoteSoaStreamU32Decoder {
+	uint8_t mode = 0;
+	uint32_t constant = 0;
+	uint32_t K = 0;
+	uint32_t remaining = 0;
+	std::vector<uint32_t> pal;
+	NoteSoaRansDecoder rans;
+	NoteSoaStreamAdaptive adaptive;
+	const uint8_t* rawPtr = nullptr;
+	const uint8_t* rawEnd = nullptr;
+	bool bad = false;
+
+	bool init(const uint8_t*& p, const uint8_t* end, uint32_t count) {
+		if (!p || p >= end || count == 0u) return false;
+		bad = false;
+		mode = *p++;
+		constant = 0;
+		K = 0;
+		remaining = count;
+		pal.clear();
+		rans = NoteSoaRansDecoder();
+		adaptive.clear();
+		rawPtr = nullptr;
+		rawEnd = nullptr;
+		if (mode == 0u) {
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+			constant = (uint32_t)v;
+			return true;
+		}
+		if (mode == 1u) {
+			uint64_t kv = 0;
+			if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette || kv > count)
+				return false;
+			K = (uint32_t)kv;
+			pal.resize(K);
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t v = 0;
+				if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+				pal[s] = (uint32_t)v;
+				if (s > 0u && pal[s] <= pal[s - 1u]) return false;
+			}
+			return noteSoaStreamInitRans(rans, p, end, K, count);
+		}
+		if (mode == 2u) {
+			rawPtr = p;
+			for (uint32_t k = 0; k < count; ++k) {
+				uint64_t v = 0;
+				if (!noteSoaReadVarU64(p, end, v) || v > 0xFFFFFFFFull) return false;
+			}
+			rawEnd = p;
+			return true;
+		}
+		if (mode == 3u) {
+			uint64_t kv = 0;
+			if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette || kv > count)
+				return false;
+			K = (uint32_t)kv;
+			pal.resize(K);
+			uint64_t prev = 0;
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t v = 0;
+				if (!noteSoaReadVarU64(p, end, v)) return false;
+				if (s > 0u) {
+					if (v == 0u || v > UINT64_MAX - prev) return false;
+					prev += v;
+				} else {
+					prev = v;
+				}
+				if (prev > 0xFFFFFFFFull) return false;
+				pal[s] = (uint32_t)prev;
+			}
+			uint64_t lv = 0;
+			if (!noteSoaReadVarU64(p, end, lv) || lv == 0u || lv > (uint64_t)(end - p)) return false;
+			if (!adaptive.begin(p, (size_t)lv, K)) return false;
+			p += (size_t)lv;
+			return true;
+		}
+		return false;
+	}
+
+	inline bool next(uint32_t& out) {
+		if (bad || remaining == 0u) {
+			bad = true;
+			return false;
+		}
+		if (mode == 0u) {
+			--remaining;
+			out = constant;
+			return true;
+		}
+		if (mode == 1u) {
+			if (rans.bad) {
+				bad = true;
+				return false;
+			}
+			const uint32_t sym = rans.next();
+			if (rans.bad || sym >= K) {
+				bad = true;
+				return false;
+			}
+			--remaining;
+			if (remaining == 0u && !rans.done()) {
+				bad = true;
+				return false;
+			}
+			out = pal[sym];
+			return true;
+		}
+		if (mode == 2u) {
+			const uint8_t* q = rawPtr;
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(q, rawEnd, v) || v > 0xFFFFFFFFull) {
+				bad = true;
+				return false;
+			}
+			rawPtr = q;
+			--remaining;
+			if (remaining == 0u && rawPtr != rawEnd) {
+				bad = true;
+				return false;
+			}
+			out = (uint32_t)v;
+			return true;
+		}
+		if (mode == 3u) {
+			uint32_t sym = 0;
+			if (!adaptive.next(sym) || sym >= K) {
+				bad = true;
+				return false;
+			}
+			--remaining;
+			out = pal[sym];
+			return true;
+		}
+		bad = true;
+		return false;
+	}
+};
+
+struct NoteSoaStreamU64Decoder {
+	uint8_t mode = 0;
+	uint64_t constant = 0;
+	uint32_t K = 0;
+	uint32_t remaining = 0;
+	std::vector<uint64_t> pal;
+	NoteSoaRansDecoder rans;
+	NoteSoaStreamAdaptive adaptive;
+	const uint8_t* rawPtr = nullptr;
+	const uint8_t* rawEnd = nullptr;
+	bool bad = false;
+
+	bool init(const uint8_t*& p, const uint8_t* end, uint32_t count) {
+		if (!p || p >= end || count == 0u) return false;
+		bad = false;
+		mode = *p++;
+		constant = 0;
+		K = 0;
+		remaining = count;
+		pal.clear();
+		rans = NoteSoaRansDecoder();
+		adaptive.clear();
+		rawPtr = nullptr;
+		rawEnd = nullptr;
+		if (mode == 0u) {
+			if (!noteSoaReadVarU64(p, end, constant)) return false;
+			return true;
+		}
+		if (mode == 1u || mode == 3u) {
+			uint64_t kv = 0;
+			if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette || kv > count)
+				return false;
+			K = (uint32_t)kv;
+			pal.resize(K);
+			uint64_t prev = 0;
+			for (uint32_t s = 0; s < K; ++s) {
+				uint64_t v = 0;
+				if (!noteSoaReadVarU64(p, end, v)) return false;
+				if (s > 0u) {
+					if (v == 0u || v > UINT64_MAX - prev) return false;
+					prev += v;
+				} else {
+					prev = v;
+				}
+				pal[s] = prev;
+			}
+			if (mode == 1u) return noteSoaStreamInitRans(rans, p, end, K, count);
+			uint64_t lv = 0;
+			if (!noteSoaReadVarU64(p, end, lv) || lv == 0u || lv > (uint64_t)(end - p)) return false;
+			if (!adaptive.begin(p, (size_t)lv, K)) return false;
+			p += (size_t)lv;
+			return true;
+		}
+		if (mode == 2u) {
+			rawPtr = p;
+			for (uint32_t k = 0; k < count; ++k) {
+				uint64_t v = 0;
+				if (!noteSoaReadVarU64(p, end, v)) return false;
+			}
+			rawEnd = p;
+			return true;
+		}
+		return false;
+	}
+
+	inline bool next(uint64_t& out) {
+		if (bad || remaining == 0u) {
+			bad = true;
+			return false;
+		}
+		if (mode == 0u) {
+			--remaining;
+			out = constant;
+			return true;
+		}
+		if (mode == 1u) {
+			if (rans.bad) {
+				bad = true;
+				return false;
+			}
+			const uint32_t sym = rans.next();
+			if (rans.bad || sym >= K) {
+				bad = true;
+				return false;
+			}
+			--remaining;
+			if (remaining == 0u && !rans.done()) {
+				bad = true;
+				return false;
+			}
+			out = pal[sym];
+			return true;
+		}
+		if (mode == 2u) {
+			const uint8_t* q = rawPtr;
+			uint64_t v = 0;
+			if (!noteSoaReadVarU64(q, rawEnd, v)) {
+				bad = true;
+				return false;
+			}
+			rawPtr = q;
+			--remaining;
+			if (remaining == 0u && rawPtr != rawEnd) {
+				bad = true;
+				return false;
+			}
+			out = v;
+			return true;
+		}
+		if (mode == 3u) {
+			uint32_t sym = 0;
+			if (!adaptive.next(sym) || sym >= K) {
+				bad = true;
+				return false;
+			}
+			--remaining;
+			out = pal[sym];
+			return true;
+		}
+		bad = true;
+		return false;
+	}
+};
+
+struct NoteSoaStreamDurDecoder {
+	uint8_t mode = 0;
+	uint64_t constant = 0;
+	uint32_t K = 0;
+	uint32_t remaining = 0;
+	std::vector<uint64_t> pal;
+	NoteSoaRansDecoder rans;
+	const uint8_t* rawPtr = nullptr;
+	const uint8_t* rawEnd = nullptr;
+	bool bad = false;
+
+	bool init(const uint8_t*& p, const uint8_t* end, uint32_t count) {
+		if (!p || p >= end || count == 0u) return false;
+		bad = false;
+		mode = *p++;
+		constant = 0;
+		K = 0;
+		remaining = count;
+		pal.clear();
+		rans = NoteSoaRansDecoder();
+		rawPtr = nullptr;
+		rawEnd = nullptr;
+		if (mode == 0u) {
+			if ((size_t)(end - p) < 8u) return false;
+			constant = noteSoaReadLE64(p);
+			p += 8;
+			return true;
+		}
+		if (mode == 1u) {
+			uint64_t tv = 0;
+			if (!noteSoaReadVarU64(p, end, tv) || tv == 0u || tv > (uint64_t)INT64_MAX) return false;
+			const double d = noteSoaPosOfTick((int64_t)tv);
+			if (!std::isfinite(d) || !(d > 0.0)) return false;
+			constant = noteSoaBits(d);
+			return true;
+		}
+		if (mode == 2u || mode == 3u) {
+			uint64_t kv = 0;
+			if (!noteSoaReadVarU64(p, end, kv) || kv < 2u || kv > kNoteSoaStreamMaxPalette || kv > count)
+				return false;
+			K = (uint32_t)kv;
+			pal.resize(K);
+			if (mode == 2u) {
+				for (uint32_t s = 0; s < K; ++s) {
+					if ((size_t)(end - p) < 8u) return false;
+					pal[s] = noteSoaReadLE64(p);
+					p += 8;
+					if (s > 0u && pal[s] <= pal[s - 1u]) return false;
+				}
+			} else {
+				uint64_t unit = 0;
+				if (!noteSoaReadVarU64(p, end, unit) || unit == 0u) return false;
+				uint64_t prevTick = 0;
+				uint64_t prevScaled = 0;
+				for (uint32_t s = 0; s < K; ++s) {
+					uint64_t v = 0;
+					if (!noteSoaReadVarU64(p, end, v)) return false;
+					if (s > 0u) {
+						if (v == 0u || v > UINT64_MAX - prevScaled) return false;
+						prevScaled += v;
+					} else {
+						prevScaled = v;
+					}
+					if (prevScaled == 0u || prevScaled > (uint64_t)INT64_MAX / unit) return false;
+					const uint64_t tick = prevScaled * unit;
+					if (s > 0u && tick <= prevTick) return false;
+					prevTick = tick;
+					const double d = noteSoaPosOfTick((int64_t)tick);
+					if (!std::isfinite(d) || !(d > 0.0)) return false;
+					pal[s] = noteSoaBits(d);
+				}
+			}
+			return noteSoaStreamInitRans(rans, p, end, K, count);
+		}
+		if (mode == 4u) {
+			if ((uint64_t)count * 8u > (uint64_t)(end - p)) return false;
+			rawPtr = p;
+			const uint8_t* q = p;
+			for (uint32_t k = 0; k < count; ++k) {
+				const double d = noteSoaDouble(noteSoaReadLE64(q));
+				if (!std::isfinite(d) || !(d > 0.0)) return false;
+				q += 8;
+			}
+			rawEnd = q;
+			p = q;
+			return true;
+		}
+		if (mode == 5u) {
+			rawPtr = p;
+			const uint8_t* q = p;
+			for (uint32_t k = 0; k < count; ++k) {
+				uint64_t tv = 0;
+				if (!noteSoaReadVarU64(q, end, tv) || tv == 0u || tv > (uint64_t)INT64_MAX) return false;
+				const double d = noteSoaPosOfTick((int64_t)tv);
+				if (!std::isfinite(d) || !(d > 0.0)) return false;
+			}
+			rawEnd = q;
+			p = q;
+			return true;
+		}
+		return false;
+	}
+
+	inline bool next(uint64_t& out) {
+		if (bad || remaining == 0u) {
+			bad = true;
+			return false;
+		}
+		if (mode == 0u || mode == 1u) {
+			--remaining;
+			out = constant;
+			return true;
+		}
+		if (mode == 2u || mode == 3u) {
+			if (rans.bad) {
+				bad = true;
+				return false;
+			}
+			const uint32_t sym = rans.next();
+			if (rans.bad || sym >= K) {
+				bad = true;
+				return false;
+			}
+			--remaining;
+			if (remaining == 0u && !rans.done()) {
+				bad = true;
+				return false;
+			}
+			out = pal[sym];
+			return true;
+		}
+		if (mode == 4u) {
+			if ((size_t)(rawEnd - rawPtr) < 8u) {
+				bad = true;
+				return false;
+			}
+			out = noteSoaReadLE64(rawPtr);
+			rawPtr += 8;
+			--remaining;
+			if (remaining == 0u && rawPtr != rawEnd) {
+				bad = true;
+				return false;
+			}
+			return true;
+		}
+		if (mode == 5u) {
+			const uint8_t* q = rawPtr;
+			uint64_t tv = 0;
+			if (!noteSoaReadVarU64(q, rawEnd, tv) || tv == 0u || tv > (uint64_t)INT64_MAX) {
+				bad = true;
+				return false;
+			}
+			const double d = noteSoaPosOfTick((int64_t)tv);
+			if (!std::isfinite(d) || !(d > 0.0)) {
+				bad = true;
+				return false;
+			}
+			rawPtr = q;
+			--remaining;
+			if (remaining == 0u && rawPtr != rawEnd) {
+				bad = true;
+				return false;
+			}
+			out = noteSoaBits(d);
+			return true;
+		}
+		bad = true;
+		return false;
+	}
+};
+
 static inline bool noteSoaDecodeAdaptiveSymbols(const uint8_t* data, size_t len,
 		uint32_t count, uint32_t K, uint8_t* out) {
 	if (!data || !out || len == 0u || count == 0u || K < 2u || K > 256u) return false;
@@ -673,6 +1262,60 @@ struct NoteSoaReader {
 		uint32_t slab = 0;
 		uint32_t entry = 0;
 	};
+	struct StreamState {
+		bool active = false;
+		uint32_t count = 0;
+		uint32_t emitted = 0;
+		uint64_t after = 0;
+		bool tickMode = false;
+		bool hasDur = false;
+		bool posRaw = false;
+		bool tickSorted = false;
+		bool tickResidual = false;
+		bool posAdaptive = false;
+		bool fieldsCombined = false;
+		const uint8_t* posRawPtr = nullptr;
+		uint32_t posK = 0;
+		std::vector<uint64_t> posPal;
+		uint32_t posSymbolsLeft = 0;
+		NoteSoaRansDecoder posRans;
+		NoteSoaStreamAdaptive posAdapt;
+		int64_t posFirstTick = 0;
+		int64_t posCurTick = 0;
+		uint64_t posFirstKey = 0;
+		uint64_t posCurKey = 0;
+		NoteSoaStreamU64Decoder posResidual;
+		NoteSoaStreamU64Decoder fieldCombined;
+		NoteSoaStreamU32Decoder fieldLane;
+		NoteSoaStreamU32Decoder fieldType;
+		NoteSoaStreamU32Decoder fieldIdx;
+		NoteSoaStreamU32Decoder durSupport;
+		NoteSoaStreamDurDecoder durValues;
+
+		void reset() {
+			active = false;
+			count = 0;
+			emitted = 0;
+			after = 0;
+			tickMode = false;
+			hasDur = false;
+			posRaw = false;
+			tickSorted = false;
+			tickResidual = false;
+			posAdaptive = false;
+			fieldsCombined = false;
+			posRawPtr = nullptr;
+			posK = 0;
+			posPal.clear();
+			posSymbolsLeft = 0;
+			posRans = NoteSoaRansDecoder();
+			posAdapt.clear();
+			posFirstTick = 0;
+			posCurTick = 0;
+			posFirstKey = 0;
+			posCurKey = 0;
+		}
+	};
 
 	const double* elems = nullptr;
 	uint64_t elemCount = 0;
@@ -689,6 +1332,8 @@ struct NoteSoaReader {
 	bool parsed_ = false;
 	bool inlineMode_ = false;
 	bool streamMode_ = false;
+	bool lazyStream_ = false;
+	uint64_t streamNotes_ = 0;
 	uint64_t emitted_ = 0;
 	uint64_t inlineEntry_ = 0;
 	uint32_t inlineSlab_ = 0;
@@ -696,6 +1341,7 @@ struct NoteSoaReader {
 	std::vector<uint64_t> u64Scratch_;
 	std::vector<uint32_t> durIdx_;
 	std::vector<uint8_t> posAdaptiveSyms_;
+	std::vector<StreamState> streamState_;
 
 	static bool heapLess(const HeapNode& a, const HeapNode& b) {
 		if (a.pos < b.pos) return true;
@@ -726,9 +1372,297 @@ struct NoteSoaReader {
 		parsed_ = false;
 		inlineMode_ = false;
 		streamMode_ = false;
+		lazyStream_ = false;
+		streamNotes_ = 0;
 		emitted_ = 0;
 		inlineEntry_ = 0;
 		inlineSlab_ = 0;
+		streamState_.clear();
+	}
+
+	bool parseStreamChunk(uint64_t tagAt) {
+		if (!elems || tagAt >= elemCount) return false;
+		const uint64_t bits = noteSoaElemU64(elems, tagAt);
+		if (noteSoaCmdKindBits(bits) != kNoteSoaCmdStream) return false;
+		if (((bits >> 32u) & 0xFFFFull) != 0u) return false;
+		const uint32_t slots = (uint32_t)(bits & 0xFFFFFFFFull);
+		if (slots == 0u || (uint64_t)slots > elemCount - tagAt - 1u) return false;
+		const uint8_t* p = reinterpret_cast<const uint8_t*>(elems + tagAt + 1u);
+		const uint8_t* end = p + (size_t)slots * 8u;
+		if (p >= end) return false;
+		if (streamState_.empty()) streamState_.resize(1u);
+		StreamState& st = streamState_[0];
+		st.reset();
+		const uint8_t flags = *p++;
+		if ((flags & ~0x7Fu) != 0u) return false;
+		st.tickMode = (flags & 1u) != 0u;
+		st.hasDur = (flags & 2u) != 0u;
+		st.posRaw = (flags & 4u) != 0u;
+		st.tickSorted = (flags & 8u) != 0u;
+		st.tickResidual = (flags & 16u) != 0u;
+		st.posAdaptive = (flags & 32u) != 0u;
+		st.fieldsCombined = (flags & 64u) != 0u;
+		if (st.posRaw && st.tickMode) return false;
+		if (st.tickSorted && (!st.tickMode || st.posRaw)) return false;
+		if (st.tickResidual && (!st.tickMode || st.posRaw)) return false;
+		if (st.posAdaptive && st.posRaw) return false;
+		uint64_t lv = 0;
+		if (!noteSoaReadVarU64(p, end, lv) || lv == 0u || lv > (uint64_t)kNoteSoaStreamMaxNotes) return false;
+		const uint32_t count = (uint32_t)lv;
+		if (st.posAdaptive && count < 3u) return false;
+		st.count = count;
+		if (st.posRaw) {
+			if ((uint64_t)count * 8u > (uint64_t)(end - p)) return false;
+			const uint8_t* rawStart = p;
+			for (uint32_t k = 0; k < count; ++k) {
+				const double pos = noteSoaDouble(noteSoaReadLE64(p));
+				if (!std::isfinite(pos)) return false;
+				p += 8;
+			}
+			st.posRawPtr = rawStart;
+		} else if (st.tickMode) {
+			uint64_t zz = 0;
+			if (!noteSoaReadVarU64(p, end, zz)) return false;
+			st.posFirstTick = noteSoaUnZigZag(zz);
+			st.posCurTick = st.posFirstTick;
+			if (count >= 2u) {
+				uint64_t kv = 0;
+				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
+						|| kv > (uint64_t)(count - 1u)) return false;
+				const uint32_t K = (uint32_t)kv;
+				if (st.posAdaptive && K == 1u) return false;
+				st.posK = K;
+				st.posPal.resize(K);
+				if (st.tickSorted) {
+					if (K == 1u) {
+						if (!noteSoaReadVarU64(p, end, st.posPal[0])) return false;
+					} else {
+						uint64_t unit = 0;
+						if (!noteSoaReadVarU64(p, end, unit) || unit == 0u) return false;
+						uint64_t prevScaled = 0;
+						for (uint32_t s = 0; s < K; ++s) {
+							uint64_t v = 0;
+							if (!noteSoaReadVarU64(p, end, v)) return false;
+							if (s > 0u) {
+								if (v == 0u || v > UINT64_MAX - prevScaled) return false;
+								prevScaled += v;
+							} else {
+								prevScaled = v;
+							}
+							if (prevScaled > UINT64_MAX / unit) return false;
+							st.posPal[s] = prevScaled * unit;
+							if (s > 0u && st.posPal[s] <= st.posPal[s - 1u]) return false;
+						}
+					}
+				} else {
+					uint64_t prev = 0;
+					for (uint32_t s = 0; s < K; ++s) {
+						uint64_t v = 0;
+						if (!noteSoaReadVarU64(p, end, v)) return false;
+						if (s > 0u) {
+							if (v == 0u || v > UINT64_MAX - prev) return false;
+							prev += v;
+						} else {
+							prev = v;
+						}
+						st.posPal[s] = prev;
+					}
+				}
+				if (K > 1u) {
+					st.posSymbolsLeft = count - 1u;
+					if (st.posAdaptive) {
+						uint64_t lvAdapt = 0;
+						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u
+								|| lvAdapt > (uint64_t)(end - p)) return false;
+						if (!st.posAdapt.begin(p, (size_t)lvAdapt, K)) return false;
+						p += (size_t)lvAdapt;
+					} else {
+						if (!noteSoaStreamInitRans(st.posRans, p, end, K, count - 1u)) return false;
+					}
+				}
+			}
+			if (st.tickResidual) {
+				if (!st.posResidual.init(p, end, count)) return false;
+			}
+		} else {
+			if ((size_t)(end - p) < 8u) return false;
+			st.posFirstKey = noteSoaReadLE64(p);
+			p += 8;
+			st.posCurKey = st.posFirstKey;
+			if (count >= 2u) {
+				uint64_t kv = 0;
+				if (!noteSoaReadVarU64(p, end, kv) || kv == 0u || kv > kNoteSoaStreamMaxPalette
+						|| kv > (uint64_t)(count - 1u)) return false;
+				const uint32_t K = (uint32_t)kv;
+				if (st.posAdaptive && K == 1u) return false;
+				st.posK = K;
+				st.posPal.resize(K);
+				uint64_t prev = 0;
+				for (uint32_t s = 0; s < K; ++s) {
+					uint64_t v = 0;
+					if (!noteSoaReadVarU64(p, end, v)) return false;
+					if (s > 0u) {
+						if (v == 0u || v > UINT64_MAX - prev) return false;
+						prev += v;
+					} else {
+						prev = v;
+					}
+					st.posPal[s] = prev;
+				}
+				if (K > 1u) {
+					st.posSymbolsLeft = count - 1u;
+					if (st.posAdaptive) {
+						uint64_t lvAdapt = 0;
+						if (!noteSoaReadVarU64(p, end, lvAdapt) || lvAdapt == 0u
+								|| lvAdapt > (uint64_t)(end - p)) return false;
+						if (!st.posAdapt.begin(p, (size_t)lvAdapt, K)) return false;
+						p += (size_t)lvAdapt;
+					} else {
+						if (!noteSoaStreamInitRans(st.posRans, p, end, K, count - 1u)) return false;
+					}
+				}
+			}
+		}
+		if (st.fieldsCombined) {
+			if (!st.fieldCombined.init(p, end, count)) return false;
+		} else {
+			if (!st.fieldLane.init(p, end, count)) return false;
+			if (!st.fieldType.init(p, end, count)) return false;
+			if (!st.fieldIdx.init(p, end, count)) return false;
+		}
+		if (st.hasDur) {
+			const uint8_t* supportStart = p;
+			if (!st.durSupport.init(p, end, count)) return false;
+			const uint8_t* afterSupport = p;
+			uint32_t ones = 0;
+			for (uint32_t k = 0; k < count; ++k) {
+				uint32_t v = 0;
+				if (!st.durSupport.next(v)) return false;
+				if (v > 1u) return false;
+				if (v == 1u) ++ones;
+			}
+			if (ones == 0u) return false;
+			const uint8_t* q = supportStart;
+			if (!st.durSupport.init(q, end, count)) return false;
+			if (q != afterSupport) return false;
+			p = afterSupport;
+			if (!st.durValues.init(p, end, ones)) return false;
+		}
+		for (const uint8_t* q = p; q < end; ++q)
+			if (*q != 0u) return false;
+		st.active = true;
+		st.after = tagAt + 1u + (uint64_t)slots;
+		return true;
+	}
+
+	bool decodeLazyNote(NoteSoaNote& out) {
+		StreamState& st = streamState_[0];
+		const uint32_t k = st.emitted;
+		double pos = 0.0;
+		if (st.posRaw) {
+			pos = noteSoaDouble(noteSoaReadLE64(st.posRawPtr + (size_t)k * 8u));
+			if (!std::isfinite(pos)) return false;
+		} else if (st.tickMode) {
+			if (k == 0u) {
+				st.posCurTick = st.posFirstTick;
+				pos = noteSoaPosOfTick(st.posCurTick);
+			} else {
+				uint64_t code = 0;
+				if (st.posK == 1u) {
+					code = st.posPal[0];
+				} else {
+					uint32_t sym = 0;
+					if (st.posAdaptive) {
+						if (!st.posAdapt.next(sym)) return false;
+					} else {
+						if (st.posRans.bad) return false;
+						sym = st.posRans.next();
+						if (st.posRans.bad) return false;
+					}
+					if (sym >= st.posK) return false;
+					code = st.posPal[sym];
+					if (st.posSymbolsLeft > 0u) --st.posSymbolsLeft;
+					if (st.posSymbolsLeft == 0u && !st.posAdaptive && !st.posRans.done()) return false;
+				}
+				if (st.tickSorted) {
+					const uint64_t room = (uint64_t)INT64_MAX - (uint64_t)st.posCurTick;
+					if (code > room) return false;
+					st.posCurTick = (int64_t)((uint64_t)st.posCurTick + code);
+				} else {
+					const int64_t d = noteSoaUnZigZag(code);
+					if ((d > 0 && st.posCurTick > INT64_MAX - d)
+							|| (d < 0 && st.posCurTick < INT64_MIN - d)) return false;
+					st.posCurTick += d;
+				}
+				pos = noteSoaPosOfTick(st.posCurTick);
+			}
+			if (!std::isfinite(pos)) return false;
+			if (st.tickResidual) {
+				uint64_t rv = 0;
+				if (!st.posResidual.next(rv)) return false;
+				uint64_t key = noteSoaKeyFromBits(noteSoaBits(pos));
+				const int64_t d = noteSoaUnZigZag(rv);
+				key += (uint64_t)d;
+				const double ex = noteSoaDouble(noteSoaBitsFromKey(key));
+				if (!std::isfinite(ex)) return false;
+				pos = ex;
+			}
+		} else {
+			if (k == 0u) {
+				st.posCurKey = st.posFirstKey;
+			} else {
+				uint64_t code = 0;
+				if (st.posK == 1u) {
+					code = st.posPal[0];
+				} else {
+					uint32_t sym = 0;
+					if (st.posAdaptive) {
+						if (!st.posAdapt.next(sym)) return false;
+					} else {
+						if (st.posRans.bad) return false;
+						sym = st.posRans.next();
+						if (st.posRans.bad) return false;
+					}
+					if (sym >= st.posK) return false;
+					code = st.posPal[sym];
+					if (st.posSymbolsLeft > 0u) --st.posSymbolsLeft;
+					if (st.posSymbolsLeft == 0u && !st.posAdaptive && !st.posRans.done()) return false;
+				}
+				st.posCurKey += code;
+			}
+			pos = noteSoaDouble(noteSoaBitsFromKey(st.posCurKey));
+			if (!std::isfinite(pos)) return false;
+		}
+		uint64_t kind = 0;
+		if (st.fieldsCombined) {
+			if (!st.fieldCombined.next(kind)) return false;
+		} else {
+			uint32_t lane = 0, type = 0, idx = 0;
+			if (!st.fieldLane.next(lane) || lane > 0xFFu) return false;
+			if (!st.fieldType.next(type) || type > 0xFFFFFFu) return false;
+			if (!st.fieldIdx.next(idx)) return false;
+			kind = ((uint64_t)idx << 32u) | ((uint64_t)type << 8u) | (uint64_t)lane;
+		}
+		double dur = 0.0;
+		if (st.hasDur) {
+			uint32_t sv = 0;
+			if (!st.durSupport.next(sv) || sv > 1u) return false;
+			if (sv == 1u) {
+				uint64_t bits = 0;
+				if (!st.durValues.next(bits)) return false;
+				const double d = noteSoaDouble(bits);
+				if (!std::isfinite(d) || !(d > 0.0)) return false;
+				dur = d;
+			}
+		}
+		out.pos = pos;
+		out.dur = dur;
+		out.idx = (uint32_t)(kind >> 32u);
+		out.type = (uint32_t)((kind >> 8u) & 0xFFFFFFu);
+		out.lane = (uint32_t)(kind & 0xFFu);
+		++st.emitted;
+		++emitted_;
+		return true;
 	}
 
 	bool decodeDurChannel(const uint8_t*& p, const uint8_t* end, uint32_t count, uint64_t* out) {
@@ -1308,6 +2242,38 @@ struct NoteSoaReader {
 			return;
 		}
 		try {
+			if (noteSoaCmdKindBits(noteSoaElemU64(elems, 0)) == kNoteSoaCmdStream) {
+				uint64_t scan = 0;
+				uint64_t streamCount = 0;
+				uint64_t noteTotal = 0;
+				while (scan < elemCount) {
+					const uint64_t sb = noteSoaElemU64(elems, scan);
+					if (noteSoaCmdKindBits(sb) != kNoteSoaCmdStream) { ok = false; return; }
+					if (((sb >> 32u) & 0xFFFFull) != 0u) { ok = false; return; }
+					const uint32_t slots = (uint32_t)(sb & 0xFFFFFFFFull);
+					if (slots == 0u || (uint64_t)slots > elemCount - scan - 1u) { ok = false; return; }
+					const uint8_t* sp = reinterpret_cast<const uint8_t*>(elems + scan + 1u);
+					const uint8_t* se = sp + (size_t)slots * 8u;
+					if (sp >= se) { ok = false; return; }
+					++sp;
+					uint64_t cnt = 0;
+					if (!noteSoaReadVarU64(sp, se, cnt) || cnt == 0u
+							|| cnt > (uint64_t)kNoteSoaStreamMaxNotes) { ok = false; return; }
+					if (noteTotal > UINT64_MAX - cnt) { ok = false; return; }
+					noteTotal += cnt;
+					++streamCount;
+					scan += 1u + (uint64_t)slots;
+				}
+				if (scan != elemCount || streamCount == 0u) { ok = false; return; }
+				lazyStream_ = true;
+				streamMode_ = true;
+				streams = streamCount;
+				streamNotes_ = noteTotal;
+				at = elemCount;
+				if (!parseStreamChunk(0)) { ok = false; return; }
+				parsed_ = true;
+				return;
+			}
 			uint32_t curLane = 0, curType = 0, curIdx = 0;
 			uint32_t durMask = 0, durLeft = 0;
 			uint64_t i = 0;
@@ -1505,6 +2471,35 @@ struct NoteSoaReader {
 		if (!ok || !parsed_ || !elems) {
 			ok = false;
 			return false;
+		}
+		if (lazyStream_) {
+			if (streamState_.empty()) {
+				ok = false;
+				return false;
+			}
+			StreamState& st = streamState_[0];
+			if (st.emitted >= st.count) {
+				if (!st.active || st.after >= elemCount) {
+					ok = false;
+					return false;
+				}
+				try {
+					if (!parseStreamChunk(st.after)) {
+						ok = false;
+						return false;
+					}
+				} catch (...) {
+					ok = false;
+					return false;
+				}
+			}
+			if (!decodeLazyNote(out)) {
+				ok = false;
+				return false;
+			}
+			if (streamState_[0].after >= elemCount && streamState_[0].emitted >= streamState_[0].count)
+				streamState_.clear();
+			return true;
 		}
 		if (streamMode_) {
 			if (inlineEntry_ >= entries_.size()) {

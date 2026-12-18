@@ -7129,7 +7129,7 @@ struct SoaBlock {
 					if (!sampled) sampleKeys[sampleCount++] = key;
 				}
 			}
-			if (n >= 64u && sampleCount > 8u) {
+			if ((n >= 64u && sampleCount > 8u) || n > 512u) {
 				if (soaBuildStreamBlock(pos, dur, keys, n, includeDuration, data)) {
 					startNote = start;
 					noteCount = (uint64_t)n;

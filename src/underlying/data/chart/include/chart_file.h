@@ -238,6 +238,7 @@ uint64_t chartSoaBlockBytes(void);
 // component. chartSoaViewBegin parses the block and prepares ordered output.
 bool chartSoaViewBegin(void);
 bool chartSoaViewNext(void);
+double* chartSoaViewNext3(void);
 double chartSoaViewPos(void);
 double chartSoaViewDur(void);
 int64_t chartSoaViewKind(void);
