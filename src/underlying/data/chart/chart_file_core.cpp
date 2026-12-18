@@ -6016,7 +6016,7 @@ struct SoaBlock {
 		}
 	}
 
-	bool prepareLayout(size_t n, uint64_t startNote, bool includeDuration,
+	bool prepareLayout(size_t n, uint64_t startNote,
 			uint32_t maxIdx, uint32_t maxType, uint32_t maxLane,
 			size_t commandDoubles, bool negBitsNeeded) {
 		if (n > (size_t)(SIZE_MAX / 2u)) return false;
@@ -6075,11 +6075,11 @@ struct SoaBlock {
 		h.cmdStart = (uint64_t)cmdStart;
 		h.cmdLength = (uint64_t)cmdLength;
 		h.idxStart = (uint64_t)idxStart;
-		h.idxLength = (uint64_t)idxLength;
+		h.idxCount = (uint64_t)n;
 		h.typeStart = (uint64_t)typeStart;
-		h.typeLength = (uint64_t)typeLength;
+		h.typeCount = (uint64_t)n;
 		h.laneStart = (uint64_t)laneStart;
-		h.laneLength = (uint64_t)laneLength;
+		h.laneCount = (uint64_t)n;
 		h.negStart = (uint64_t)negStart;
 		h.negLength = (uint64_t)negLength;
 		h.blockBytes = (uint64_t)off;
@@ -6142,7 +6142,7 @@ struct SoaBlock {
 			commandDoubles += addDoubles;
 			if ((bitsOf(q.pos) >> 63) != 0) negBitsNeeded = true;
 		}
-		if (!prepareLayout(n, startNote, includeDuration, maxIdx, maxType, maxLane,
+		if (!prepareLayout(n, startNote, maxIdx, maxType, maxLane,
 				commandDoubles, negBitsNeeded)) return false;
 		size_t cmdCursor = 0;
 		for (size_t i = 0; i < n; ++i) {
@@ -12752,7 +12752,7 @@ public:
 			commandDoubles += addDoubles;
 			if (std::signbit(p)) negBitsNeeded = true;
 		}
-		if (!soaBlock.prepareLayout((size_t)count, (uint64_t)start, includeDuration,
+		if (!soaBlock.prepareLayout((size_t)count, (uint64_t)start,
 				maxIdx, maxType, maxLane, commandDoubles, negBitsNeeded)) return -1;
 		size_t cmdCursor = 0;
 		for (int64_t i = 0; i < count; ++i) {

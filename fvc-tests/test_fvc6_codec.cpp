@@ -1123,19 +1123,21 @@ static bool soaChunkCollectVisit(const NoteSoaHeader* h, const uint8_t* block, v
 			|| h->idxStart > h->blockBytes || (h->cmdLength & 7u) != 0
 			|| h->idxWidth > 4u || h->typeWidth > 3u || h->laneWidth > 1u)
 		return false;
-	if (h->idxLength != (uint64_t)n * h->idxWidth
-			|| h->typeLength != (uint64_t)n * h->typeWidth
-			|| h->laneLength != (uint64_t)n * h->laneWidth) return false;
-	if (h->typeStart != h->idxStart + h->idxLength
-			|| h->laneStart != h->typeStart + h->typeLength) return false;
+	if (h->idxCount != (uint64_t)n || h->typeCount != (uint64_t)n
+			|| h->laneCount != (uint64_t)n) return false;
+	const uint64_t idxBytes = h->idxCount * h->idxWidth;
+	const uint64_t typeBytes = h->typeCount * h->typeWidth;
+	const uint64_t laneBytes = h->laneCount * h->laneWidth;
+	if (h->typeStart != h->idxStart + idxBytes
+			|| h->laneStart != h->typeStart + typeBytes) return false;
 	if (h->negLength == 0) {
 		if (h->negStart != 0) return false;
 	} else {
 		if (h->negLength != ((uint64_t)n + 7u) / 8u
-				|| h->negStart != h->laneStart + h->laneLength) return false;
+				|| h->negStart != h->laneStart + laneBytes) return false;
 	}
 	const uint64_t regionsEnd = h->negLength == 0
-		? h->laneStart + h->laneLength : h->negStart + h->negLength;
+		? h->laneStart + laneBytes : h->negStart + h->negLength;
 	const uint64_t expectCmdStart = (regionsEnd + 7u) & ~(uint64_t)7u;
 	if (h->cmdStart != expectCmdStart || (h->cmdStart & 7u) != 0
 			|| h->blockBytes != h->cmdStart + h->cmdLength) return false;
@@ -1562,6 +1564,40 @@ static void testStreamingDecode() {
 		CHECK(sc.lastIdxWidth == 0 && sc.lastTypeWidth == 0 && sc.lastLaneWidth == 0);
 		CHECK(sc.lastBlockBytes == sizeof(NoteSoaHeader) + sc.lastNoteCount * 8u);
 		CHECK(sc.lastCmdLength == sc.lastNoteCount * 8u);
+	}
+	// Negative zero keeps its original sign through the optional sign plane.
+	{
+		std::vector<fvc6::Note> notes;
+		notes.push_back(fvc6::makeNote(-0.0, 0.0, 3u, 2u, 1u));
+		notes.push_back(fvc6::makeNote(-0.0, 0.5, 7u, 0u, 0u));
+		fvc6::SoaBlock sb;
+		CHECK(sb.buildFromNotes(notes.data(), notes.size(), 0, true));
+		const NoteSoaHeader* h = sb.header();
+		CHECK(h && h->noteCount == 2u && h->idxCount == 2u
+			&& h->typeCount == 2u && h->laneCount == 2u);
+		CHECK(h->idxStart == sizeof(NoteSoaHeader) && h->negLength == 1u);
+		const uint64_t idxBytes = h->idxCount * h->idxWidth;
+		const uint64_t typeBytes = h->typeCount * h->typeWidth;
+		const uint64_t laneBytes = h->laneCount * h->laneWidth;
+		CHECK(h->typeStart == h->idxStart + idxBytes);
+		CHECK(h->laneStart == h->typeStart + typeBytes);
+		CHECK(h->negStart == h->laneStart + laneBytes);
+		CHECK(h->cmdStart == ((h->negStart + h->negLength + 7u) & ~(uint64_t)7u));
+		CHECK(h->blockBytes == h->cmdStart + h->cmdLength);
+		CHECK(sb.negBytes() != nullptr && (sb.negBytes()[0] & 0x03u) == 0x03u);
+		const double* cmd = sb.cmdPtr();
+		size_t ci = 0;
+		for (size_t k = 0; k < notes.size(); ++k) {
+			const double raw = cmd[ci++];
+			const bool hasDur = (fvc6::bitsOf(raw) >> 63) != 0;
+			CHECK(hasDur == (k == 1));
+			double pp = hasDur ? -raw : raw;
+			const double dd = hasDur ? cmd[ci++] : 0.0;
+			if ((sb.negBytes()[k >> 3] >> (k & 7u)) & 1u) pp = -pp;
+			CHECK(fvc6::bitsOf(pp) == fvc6::bitsOf(notes[k].pos));
+			CHECK(fvc6::bitsOf(dd) == fvc6::bitsOf(notes[k].dur));
+		}
+		CHECK(ci * 8u == h->cmdLength);
 	}
 }
 

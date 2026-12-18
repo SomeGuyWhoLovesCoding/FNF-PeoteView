@@ -767,12 +767,14 @@ static void testLiveStoreSoa() {
 		CHECK(h->idxStart == sizeof(NoteSoaHeader));
 		CHECK(h->idxWidth == expectIdxWidth && h->typeWidth == expectTypeWidth);
 		CHECK(h->laneWidth == expectLaneWidth);
-		CHECK(h->idxLength == (uint64_t)count * h->idxWidth);
-		CHECK(h->typeStart == h->idxStart + h->idxLength);
-		CHECK(h->typeLength == (uint64_t)count * h->typeWidth);
-		CHECK(h->laneStart == h->typeStart + h->typeLength);
-		CHECK(h->laneLength == (uint64_t)count * h->laneWidth);
-		const uint64_t laneEnd = h->laneStart + h->laneLength;
+		CHECK(h->idxCount == (uint64_t)count && h->typeCount == (uint64_t)count);
+		CHECK(h->laneCount == (uint64_t)count);
+		const uint64_t idxBytes = h->idxCount * h->idxWidth;
+		const uint64_t typeBytes = h->typeCount * h->typeWidth;
+		const uint64_t laneBytes = h->laneCount * h->laneWidth;
+		CHECK(h->typeStart == h->idxStart + idxBytes);
+		CHECK(h->laneStart == h->typeStart + typeBytes);
+		const uint64_t laneEnd = h->laneStart + laneBytes;
 		if (expectNeg) {
 			CHECK(h->negLength == ((uint64_t)count + 7u) / 8u);
 			CHECK(h->negStart == laneEnd);
@@ -834,6 +836,28 @@ static void testLiveStoreSoa() {
 	CHECK(core_soaPrepare(9, 1, true) == 0);
 	CHECK(core_soaPrepare(-1, 1, true) == 0);
 	CHECK(core_soaPrepare(0, 0, true) == 0);
+	core_destroyChart();
+	core_createChart(path.c_str());
+	CHECK(core_addNote(-0.0, 0.5, 7, 2, 1) >= 0);
+	CHECK(core_soaPrepare(0, 1, true) == 1);
+	{
+		const double* flat = core_soaFlat();
+		const NoteSoaHeader* h = reinterpret_cast<const NoteSoaHeader*>(flat);
+		CHECK(flat != nullptr && h != nullptr);
+		if (flat && h) {
+			const uint8_t* fb = reinterpret_cast<const uint8_t*>(flat);
+			CHECK(h->noteCount == 1u && h->idxCount == 1u && h->typeCount == 1u && h->laneCount == 1u);
+			CHECK(h->negLength == 1u && core_soaHasNeg()
+				&& (core_soaNegBits()[0] & 1u) != 0);
+			const double* cmd = core_soaCmd();
+			const double raw = cmd[0];
+			CHECK((fvc6::bitsOf(raw) >> 63) != 0);
+			double pp = -raw;
+			if ((fb[h->negStart] & 1u) != 0) pp = -pp;
+			CHECK(fvc6::bitsOf(pp) == fvc6::bitsOf(-0.0));
+			CHECK(fvc6::bitsOf(cmd[1]) == fvc6::bitsOf(0.5));
+		}
+	}
 	core_destroyChart();
 	std::remove(path.c_str());
 }

@@ -6,10 +6,10 @@
 
 // Flat note block. Every region lives in one contiguous byte array:
 //   byte 0:    NoteSoaHeader (192 bytes, starts with the 512-bit magic)
-//   idxStart:  compact index array (noteCount elements, idxWidth bytes each)
-//   typeStart: compact type array (noteCount elements, typeWidth bytes each)
-//   laneStart: compact lane array (noteCount elements, laneWidth bytes each)
-//   negStart:  optional 1-bit negative-position plane (negLength bytes)
+//   idxStart:  compact index array, idxCount elements of idxWidth bytes
+//   typeStart: compact type array, typeCount elements of typeWidth bytes
+//   laneStart: compact lane array, laneCount elements of laneWidth bytes
+//   negStart:  optional 1-bit negative-position plane, negLength bytes
 //   cmdStart:  position/duration command stream, at the end of the block
 // The zero pad bytes between the last field region and cmdStart align
 // cmdStart to 8 bytes. The command stream is the last region and holds
@@ -32,8 +32,10 @@
 // optional 1-bit-per-note negBits plane when the block contains negative
 // positions (or -0.0).
 //
-// All *Start values are byte offsets from the block base. All *Length
-// values are byte lengths. negStart is 0 when negLength is 0.
+// All *Start values are byte offsets from the block base. idxCount,
+// typeCount, and laneCount are the element counts of the index, type, and
+// lane arrays. All *Length values are byte lengths. negStart is 0 when
+// negLength is 0.
 
 static constexpr size_t kNoteSoaMagicBytes = 64;
 
@@ -50,11 +52,11 @@ struct NoteSoaHeader {
 	uint64_t noteCount;
 	uint64_t packedTotals;
 	uint64_t idxStart;
-	uint64_t idxLength;
+	uint64_t idxCount;
 	uint64_t typeStart;
-	uint64_t typeLength;
+	uint64_t typeCount;
 	uint64_t laneStart;
-	uint64_t laneLength;
+	uint64_t laneCount;
 	uint64_t negStart;
 	uint64_t negLength;
 	uint64_t cmdStart;
