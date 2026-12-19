@@ -16,9 +16,9 @@
 // v11 hybrid output:
 //   - The file is encoded in place: header, seek table, global duration
 //     block and every hybrid shard record are written straight to the output
-//     file at their final offsets. Only one 0.125 s cell of split notes and
+//     file at their final offsets. Only one 0.5 s cell of split notes and
 //     one shard record buffer exist in memory.
-//   - Shards are 0.125 s always. Each shard has part 1 (sustained notes and
+//   - Shards are 0.5 s always. Each shard has part 1 (sustained notes and
 //     notes with a gap over 32 ms, flat SOA command slots) and part 2 (dense
 //     tap notes, plane record). Any duration sends the whole equal-position
 //     chord to part 1.
@@ -314,7 +314,7 @@ int main(int argc, char** argv) {
 	std::printf("groups: %zu unique source positions, %zu notes\n", groups.size(), source.size());
 	std::printf("amplify: %llu x %zu = %llu notes (local granular repeat)\n",
 		(unsigned long long)multiplier, source.size(), (unsigned long long)totalNotes);
-	std::printf("shards: 0.125 s hybrid cells, seconds %lld..%lld\n",
+	std::printf("shards: 0.5 s hybrid cells, seconds %lld..%lld\n",
 		(long long)baseSecond, (long long)lastSecond);
 	std::printf("time range: %.17g .. %.17g s\n",
 		fvc6::posOfTick(firstTick), fvc6::posOfTick(finalTick));

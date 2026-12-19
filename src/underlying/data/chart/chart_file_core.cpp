@@ -101,15 +101,16 @@ static constexpr uint32_t kShardUnitsLongMax = 32;
 static constexpr uint16_t kFileVersion = 11;
 static constexpr uint16_t kPlaneFileVersion = 10;
 static constexpr uint16_t kLegacyFileVersion = 9;
-// v11 hybrid chart: per-shard two parts on a 0.125 s grid.
+// v11 hybrid chart: per-shard two parts on a 0.5 s grid.
 // Part 1 holds sustained notes and notes with a gap over 32 ms, encoded as
 // flat SOA command slots. Part 2 holds dense tap notes, encoded with the
 // plane compressor. A chord (equal-position run) stays in one part: any
 // duration sends the whole chord to part 1.
 static constexpr double  kHybridGapSeconds = 0.032;
-static constexpr uint8_t kHybridShardUnits = 1;
+static constexpr uint8_t kHybridShardUnits = 4; // 4 * 0.125 s = 0.5 s
 static constexpr uint8_t kHybridRecordMagic = 0x48u; // 'H'
-static constexpr uint8_t kHybridRecordVersion = 1;
+static constexpr uint8_t kHybridRecordVersion = 2;
+static constexpr uint8_t kHybridRecordVersionLegacy = 1; // 0.125 s shards, decode only
 static constexpr double   kMaxSeekSecond = 9007199254740992.0;
 static constexpr uint32_t kShardNotes = 32768;
 static constexpr uint32_t kShardMinNotes = 8192;
@@ -981,8 +982,8 @@ static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, Parsed
 
 // v11 hybrid shard record:
 //   [0]     kHybridRecordMagic ('H')
-//   [1]     kHybridRecordVersion
-//   [2]     spanUnits (must be kHybridShardUnits = 1, 0.125 s)
+//   [1]     kHybridRecordVersion (2 = 0.5 s), or 1 = legacy 0.125 s
+//   [2]     spanUnits (4 for version 2, 1 for version 1)
 //   [3]     reserved (0)
 //   [4..11] basePos bits (LE)
 //   varint  normalCount, denseCount, normalSlots, denseBytes
@@ -992,12 +993,22 @@ static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, Parsed
 static inline bool parseHybridShardRecord(const uint8_t* rec, size_t avail, ParsedFileShardRecord& out) {
 	out = ParsedFileShardRecord();
 	if (!rec || avail < 15) return false;
-	if (rec[0] != kHybridRecordMagic || rec[1] != kHybridRecordVersion) return false;
-	if (rec[2] != kHybridShardUnits || rec[3] != 0) return false;
+	if (rec[0] != kHybridRecordMagic) return false;
+	uint8_t spanUnits = 0;
+	if (rec[1] == kHybridRecordVersion) {
+		if (rec[2] != kHybridShardUnits) return false;
+		spanUnits = kHybridShardUnits;
+	} else if (rec[1] == kHybridRecordVersionLegacy) {
+		if (rec[2] != 1) return false;
+		spanUnits = 1;
+	} else {
+		return false;
+	}
+	if (rec[3] != 0) return false;
 	const uint64_t baseBits = readLE64(rec + 4);
 	const double basePos = doubleOf(baseBits);
 	if (!std::isfinite(basePos)) return false;
-	const double endPos = basePos + (double)kHybridShardUnits * kShardUnitSeconds;
+	const double endPos = basePos + (double)spanUnits * kShardUnitSeconds;
 	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
 	const uint8_t* p = rec + 12;
 	const uint8_t* const end = rec + avail;
@@ -1023,7 +1034,7 @@ static inline bool parseHybridShardRecord(const uint8_t* rec, size_t avail, Pars
 	if (headerLen > kMaxNoteCount || bodyBytes > avail || headerLen > avail - bodyBytes) return false;
 	out.meta.basePos = basePos;
 	out.meta.endPos = endPos;
-	out.meta.spanUnits = kHybridShardUnits;
+	out.meta.spanUnits = spanUnits;
 	out.meta.payloadHash = stored;
 	out.meta.recordBytes = headerLen + bodyBytes;
 	out.noteCount = noteCount;
@@ -1050,7 +1061,7 @@ static inline bool parseHybridShardRecord(const uint8_t* rec, size_t avail, Pars
 		if (!parseFileShardRecord(out.denseBody, (size_t)denseBytes, denseRec)) return false;
 		if (denseRec.hybrid || denseRec.noteCount != denseCount) return false;
 		if (denseRec.meta.basePos != basePos || denseRec.meta.endPos != endPos
-			|| denseRec.meta.spanUnits != kHybridShardUnits) return false;
+			|| denseRec.meta.spanUnits != spanUnits) return false;
 		out.meta.constMask = denseRec.meta.constMask;
 		out.meta.flags = denseRec.meta.flags;
 		out.meta.scaleExp = denseRec.meta.scaleExp;
@@ -1917,34 +1928,82 @@ static size_t findBestLag(const std::vector<Sym>& syms, uint32_t K, size_t maxLa
 	const size_t lim = std::min(maxLag, len / 2);
 	if (lim == 0) return 0;
 	const double logK = std::log2((double)K);
-	double bestEst = 1e300;
-	size_t bestLag = 0;
-	size_t bestMis = 0;
 	const Sym* p = syms.data();
 	constexpr size_t kBlock = 4096;
-	for (size_t lag = 1; lag <= lim; ++lag) {
+	auto exactScan = [&](size_t lag, bool haveBest, double bestEst,
+			size_t& misOut, double& estOut) -> bool {
 		const size_t tot = len - lag;
 		const double lagCost = (double)lag * logK * 0.4;
 		size_t same = 0;
 		size_t done = 0;
-		bool worse = false;
 		while (done < tot) {
 			const size_t chunk = std::min(kBlock, tot - done);
 			same += countEqualRange(p + lag + done, p + done, chunk);
 			done += chunk;
-			if (bestLag != 0 && done < tot) {
+			if (haveBest && done < tot) {
 				const size_t mis = done - same;
 				const size_t maxMis = mis + (tot - done);
 				const double lo = lagEstimate(mis, tot, lagCost);
 				const double hi = lagEstimate(maxMis, tot, lagCost);
 				const double eps = 1e-9 * (1.0 + std::fabs(bestEst));
-				if (std::min(lo, hi) > bestEst + eps) { worse = true; break; }
+				if (std::min(lo, hi) > bestEst + eps) return false;
 			}
 		}
-		if (worse) continue;
-		const size_t mis = tot - same;
-		const double est = lagEstimate(mis, tot, lagCost);
-		if (est < bestEst) { bestEst = est; bestLag = lag; bestMis = mis; }
+		misOut = tot - same;
+		estOut = lagEstimate(misOut, tot, lagCost);
+		return true;
+	};
+	size_t bestLag = 0;
+	size_t bestMis = 0;
+	double bestEst = 1e300;
+	// Small inputs scan every lag exactly, as before.
+	if (lim <= 8 || len <= 2048) {
+		for (size_t lag = 1; lag <= lim; ++lag) {
+			size_t mis = 0;
+			double est = 0.0;
+			if (exactScan(lag, bestLag != 0, bestEst, mis, est) && est < bestEst) {
+				bestEst = est; bestLag = lag; bestMis = mis;
+			}
+		}
+		if (outMis) *outMis = bestMis;
+		return bestLag;
+	}
+	// Large inputs score every lag on an evenly spaced sample first, then run
+	// the exact block scan only on the best few candidates. This cuts the
+	// worst case from O(lags * len) to about O(lags * samples + len).
+	constexpr size_t kSampleTarget = 512;
+	constexpr size_t kCandidates = 6;
+	const size_t stride = std::max<size_t>(1, len / kSampleTarget);
+	struct LagCand { double est; size_t lag; };
+	std::vector<LagCand> cands;
+	cands.reserve(lim);
+	for (size_t lag = 1; lag <= lim; ++lag) {
+		const size_t tot = len - lag;
+		size_t same = 0;
+		size_t n = 0;
+		for (size_t i = 0; i < tot; i += stride) {
+			same += (p[i] == p[i + lag]) ? 1u : 0u;
+			++n;
+		}
+		const double pr = n ? (double)(n - same) / (double)n : 0.0;
+		const double H = (pr <= 0.0 || pr >= 1.0) ? 0.0
+			: (-pr * std::log2(pr) - (1.0 - pr) * std::log2(1.0 - pr));
+		const double est = (double)tot * (H + pr * 2.0) + (double)lag * logK * 0.4;
+		cands.push_back(LagCand{ est, lag });
+	}
+	const size_t top = std::min(kCandidates, cands.size());
+	std::partial_sort(cands.begin(), cands.begin() + (ptrdiff_t)top, cands.end(),
+		[](const LagCand& a, const LagCand& b) {
+			if (a.est != b.est) return a.est < b.est;
+			return a.lag < b.lag;
+		});
+	for (size_t i = 0; i < top; ++i) {
+		const size_t lag = cands[i].lag;
+		size_t mis = 0;
+		double est = 0.0;
+		if (exactScan(lag, bestLag != 0, bestEst, mis, est) && est < bestEst) {
+			bestEst = est; bestLag = lag; bestMis = mis;
+		}
 	}
 	if (outMis) *outMis = bestMis;
 	return bestLag;
@@ -3575,6 +3634,86 @@ static inline int bitsFor(uint32_t v) {
 
 
 static constexpr uint8_t kPlaneLzpMode = 0x10u;
+static constexpr uint8_t kPlaneMatchMode = 0x18u;
+
+// Hash-based match coder for paletted planes: copies from an earlier offset
+// (window 4095 ids, length 3..258) instead of using one fixed lag. Format:
+//   [0] 0x18, [1] (palMode << 6) | (K - 1), optional delta palette,
+//   varint tokenCount, then bit-packed tokens: flag 0 + id, or flag 1 +
+//   12-bit offset + 8-bit (len - 3).
+static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
+		const std::vector<uint32_t>& distinct, std::vector<uint8_t>& out) {
+	const size_t n = ids.size();
+	if (n < 32 || n > 0xFFFFFFF0u || distinct.size() < 2 || distinct.size() > 64) return false;
+	const uint32_t K = (uint32_t)distinct.size();
+	const int pbits = ceilLog2(K);
+	constexpr size_t kWindow = 4095u;
+	constexpr int kOffsetBits = 12;
+	constexpr size_t kMaxLen = 258u;
+	constexpr size_t kHashSize = 1u << 14;
+	std::vector<uint32_t> head(kHashSize, 0);
+	auto hashAt = [&](size_t i) -> uint32_t {
+		const uint32_t ctx = ((uint32_t)ids[i] << 6u) | (uint32_t)ids[i + 1u];
+		return (ctx * 2654435761u) & (uint32_t)(kHashSize - 1u);
+	};
+	const size_t matchBits = 1u + (size_t)kOffsetBits + 8u;
+	const size_t litBits = 1u + (size_t)pbits;
+	BitWriter w;
+	size_t tokens = 0;
+	size_t i = 0;
+	while (i < n) {
+		size_t bestLen = 0;
+		size_t bestOff = 0;
+		if (i + 1u < n) {
+			const uint32_t h = hashAt(i);
+			const uint32_t candPlus = head[h];
+			head[h] = (uint32_t)(i + 1u);
+			if (candPlus != 0u) {
+				const size_t cand = (size_t)(candPlus - 1u);
+				if (cand < i && i - cand <= kWindow) {
+					const size_t limit = std::min(kMaxLen, n - i);
+					size_t len = 0;
+					while (len < limit && ids[cand + len] == ids[i + len]) ++len;
+					if (len >= 3u && len * litBits > matchBits) {
+						bestLen = len;
+						bestOff = i - cand;
+					}
+				}
+			}
+		}
+		if (bestLen > 0) {
+			w.put(1u, 1);
+			w.put((uint32_t)bestOff, kOffsetBits);
+			w.put((uint32_t)(bestLen - 3u), 8);
+			++tokens;
+			for (size_t k = 1; k < bestLen; ++k) {
+				if (i + k + 1u < n) head[hashAt(i + k)] = (uint32_t)(i + k + 1u);
+			}
+			i += bestLen;
+		} else {
+			w.put(0u, 1);
+			w.put(ids[i], pbits);
+			++tokens;
+			++i;
+		}
+	}
+	w.flush();
+	out.clear();
+	bool implicit = true;
+	for (size_t s = 0; s < distinct.size(); ++s)
+		if (distinct[s] != (uint32_t)s) { implicit = false; break; }
+	const uint8_t palMode = implicit ? 0u : 1u;
+	out.push_back(kPlaneMatchMode);
+	out.push_back((uint8_t)((palMode << 6) | (K - 1u)));
+	if (!implicit) {
+		putVar(out, distinct[0]);
+		for (size_t s = 1; s < distinct.size(); ++s)
+			putVar(out, distinct[s] - distinct[s - 1]);
+	}
+	putVar(out, (uint64_t)tokens);
+	out.insert(out.end(), w.out.begin(), w.out.end());
+	return true;
+}
 
 static inline size_t order1RangeMinBytes(size_t n, uint32_t alphabet) {
 	if (n == 0 || alphabet < 2) return 0;
@@ -3664,6 +3803,17 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 			}
 			w.flush();
 			lzpOut.insert(lzpOut.end(), w.out.begin(), w.out.end());
+			haveLzp = true;
+		}
+	}
+
+	// The hash-based match coder competes with the fixed-lag predictor.
+	// Both share the palette header; the payload keeps the smaller result.
+	if (paletted && n >= 32) {
+		std::vector<uint8_t> matchOut;
+		if (encodePlaneMatches(ids, distinct, matchOut)
+				&& (!haveLzp || matchOut.size() < lzpOut.size())) {
+			lzpOut = std::move(matchOut);
 			haveLzp = true;
 		}
 	}
@@ -3796,6 +3946,53 @@ static bool decodePlaneSink(const uint8_t* data, size_t bytes, size_t n, Setter&
 		}
 		if (!r.ok) return false;
 		return (r.bit + 7u) / 8u == (uint64_t)(end - p);
+	}
+	if (data && bytes >= 2 && data[0] == kPlaneMatchMode) {
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		if (p >= end) return false;
+		const uint8_t meta = *p++;
+		const uint32_t palMode = (uint32_t)(meta >> 6);
+		const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+		if (count < 2 || count > 64 || palMode > 1) return false;
+		if (palMode == 0) {
+			for (uint32_t i = 0; i < count; ++i) pal[i] = i;
+		} else {
+			uint64_t v = 0;
+			if (!getVar(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[0] = (uint32_t)v;
+			for (uint32_t i = 1; i < count; ++i) {
+				uint64_t d = 0;
+				if (!getVar(p, end, d) || d == 0 || (uint64_t)pal[i - 1] + d > 0xFFFFFFFFull) return false;
+				pal[i] = (uint32_t)((uint64_t)pal[i - 1] + d);
+			}
+		}
+		uint64_t tokenCount = 0;
+		if (!getVar(p, end, tokenCount) || tokenCount == 0 || tokenCount > (uint64_t)n) return false;
+		const int pbits = ceilLog2(count);
+		BitReader r(p, (size_t)(end - p));
+		std::vector<uint8_t> outIds;
+		outIds.reserve(n);
+		for (uint64_t t = 0; t < tokenCount; ++t) {
+			if (outIds.size() >= n) return false;
+			if (r.get(1)) {
+				const uint32_t off = r.get(12);
+				const uint32_t len = r.get(8) + 3u;
+				if (!r.ok || off == 0 || off > outIds.size()
+						|| len > (uint32_t)(n - outIds.size())) return false;
+				for (uint32_t k = 0; k < len; ++k)
+					outIds.push_back(outIds[outIds.size() - off]);
+			} else {
+				const uint32_t id = r.get(pbits);
+				if (!r.ok || id >= count) return false;
+				outIds.push_back((uint8_t)id);
+			}
+		}
+		if (!r.ok || outIds.size() != n) return false;
+		if ((r.bit + 7u) / 8u != (uint64_t)(end - p)) return false;
+		for (size_t i = 0; i < n; ++i)
+			if (!set(i, pal[outIds[i]])) return false;
+		return true;
 	}
 	if (data && bytes >= 2 && data[0] == 0x60u) {
 		const uint8_t* p = data + 1;
@@ -4414,8 +4611,43 @@ static inline bool decodeLzpImplicitIds(const uint8_t* data, size_t bytes, size_
 	return r.ok && (r.bit + 7u) / 8u == (uint64_t)(end - p);
 }
 
-static inline bool isImplicitLzpPlane(const uint8_t* data, size_t bytes) {
-	if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+static inline bool decodeMatchImplicitIds(const uint8_t* data, size_t bytes, size_t n,
+										 uint8_t* ids) {
+	if (!data || bytes < 2 || data[0] != kPlaneMatchMode) return false;
+	const uint8_t* p = data + 1;
+	const uint8_t* const end = data + bytes;
+	const uint8_t meta = *p++;
+	const uint32_t palMode = (uint32_t)(meta >> 6);
+	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
+	if (palMode != 0 || count < 2 || count > 64) return false;
+	uint64_t tokenCount = 0;
+	if (!getVar(p, end, tokenCount) || tokenCount == 0 || tokenCount > (uint64_t)n) return false;
+	const int pbits = ceilLog2(count);
+	BitReader r(p, (size_t)(end - p));
+	size_t pos = 0;
+	for (uint64_t t = 0; t < tokenCount; ++t) {
+		if (pos >= n) return false;
+		if (r.get(1)) {
+			const uint32_t off = r.get(12);
+			const uint32_t len = r.get(8) + 3u;
+			if (!r.ok || off == 0 || off > pos || len > n - pos) return false;
+			for (uint32_t k = 0; k < len; ++k) {
+				ids[pos] = ids[pos - off];
+				++pos;
+			}
+		} else {
+			const uint32_t id = r.get(pbits);
+			if (!r.ok || id >= count) return false;
+			ids[pos++] = (uint8_t)id;
+		}
+	}
+	if (!r.ok || pos != n) return false;
+	return (r.bit + 7u) / 8u == (uint64_t)(end - p);
+}
+
+static inline bool isImplicitIdPlane(const uint8_t* data, size_t bytes) {
+	if (!data || bytes < 2) return false;
+	if (data[0] != kPlaneLzpMode && data[0] != kPlaneMatchMode) return false;
 	const uint8_t meta = data[1];
 	const uint32_t palMode = (uint32_t)(meta >> 6);
 	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
@@ -4677,27 +4909,30 @@ struct FusedShardDecoder {
 
 	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
 			size_t laneBytes, size_t count, DecodeScratch* sc, int maxThreads = 0) {
-
-
+		auto decodeOne = [&](const uint8_t* d, size_t b, uint8_t* out) -> bool {
+			if (d && b >= 1 && d[0] == kPlaneMatchMode)
+				return decodeMatchImplicitIds(d, b, count, out);
+			return decodeLzpImplicitIds(d, b, count, out);
+		};
 		const bool parallel = decodeThreadsForNotes(count, maxThreads) > 1;
 		if (!parallel) {
-			return decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get())
-				&& decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+			return decodeOne(is, idxBytes, sc->idxIds.get())
+				&& decodeOne(ls, laneBytes, sc->laneIds.get());
 		}
 		bool laneOk = false;
 		std::thread worker;
 		bool spawned = false;
 		try {
 			worker = std::thread([&]() {
-				laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+				laneOk = decodeOne(ls, laneBytes, sc->laneIds.get());
 			});
 			spawned = true;
 		} catch (...) {
 			spawned = false;
 		}
-		const bool idxOk = decodeLzpImplicitIds(is, idxBytes, count, sc->idxIds.get());
+		const bool idxOk = decodeOne(is, idxBytes, sc->idxIds.get());
 		if (spawned) worker.join();
-		else laneOk = decodeLzpImplicitIds(ls, laneBytes, count, sc->laneIds.get());
+		else laneOk = decodeOne(ls, laneBytes, sc->laneIds.get());
 		return idxOk && laneOk;
 	}
 
@@ -4730,7 +4965,7 @@ struct FusedShardDecoder {
 		durp += (size_t)dcount * 8u;
 		uint64_t rcount = 0;
 		if (!getVar(durp, durend, rcount) || rcount == 0 || rcount > (uint64_t)count) return 0;
-		if (!isImplicitLzpPlane(is, idxBytes) || !isImplicitLzpPlane(ls, laneBytes)) return 0;
+		if (!isImplicitIdPlane(is, idxBytes) || !isImplicitIdPlane(ls, laneBytes)) return 0;
 		DecodeScratch* sc = nullptr;
 		if (inlineIdsMode) {
 			if (!idxInline.init(is, idxBytes, count) || !laneInline.init(ls, laneBytes, count))
@@ -5843,7 +6078,7 @@ static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
 static inline bool splitHybridShardNotes(const Note* notes, size_t n, size_t begin, size_t count,
 		std::vector<Note>& normal, std::vector<Note>& dense);
 
-// v11 shards always sit on the 0.125 s grid: one cell per shard.
+// v11 shards always sit on the 0.5 s grid: one cell per shard.
 static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 	std::vector<ShardSpan> spans;
 	if (!notes || n == 0) return spans;
@@ -7472,7 +7707,7 @@ static inline bool splitHybridShardNotes(const Note* notes, size_t n, size_t beg
 	return true;
 }
 
-// Encodes one 0.125 s hybrid shard record. Part 1 is stored as flat SOA command
+// Encodes one 0.5 s hybrid shard record. Part 1 is stored as flat SOA command
 // slots (part 2 is a v10 plane record). The record is written directly into
 // out. When normalCount is zero, normal may be null; the same holds for dense.
 static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
@@ -7594,7 +7829,7 @@ struct ChartStreamSink {
 };
 
 // Streaming in-place v11 chart writer. The header and seek table sit before the
-// data, so the writer lays out the fixed regions first, emits one 0.125 s
+// data, so the writer lays out the fixed regions first, emits one 0.5 s
 // hybrid shard record at a time straight to the sink, then patches the seek
 // table and header. Memory holds one pending chord, one cell of normal/dense
 // notes and one shard record buffer, so the caller can encode huge charts.
@@ -8003,7 +8238,7 @@ struct HybridShardCursor {
 			if (!parseFileShardRecord(r.denseBody, (size_t)r.denseBytes, drec)) return false;
 			if (drec.hybrid || drec.noteCount != r.denseCount) return false;
 			if (drec.meta.basePos != basePos || drec.meta.endPos != endPos
-				|| drec.meta.spanUnits != kHybridShardUnits) return false;
+				|| drec.meta.spanUnits != r.meta.spanUnits) return false;
 			if (r.denseCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 			try {
 				denseNotes.resize((size_t)r.denseCount);
@@ -10956,7 +11191,7 @@ public:
 	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
 	static constexpr int64_t STREAM_SNAPSHOT_MIN_NOTES = 8ll * 1024ll * 1024ll;
 	static constexpr int64_t STREAM_SNAPSHOT_FALLBACK_MAX_NOTES = 32ll * 1024ll * 1024ll;
-	static constexpr uint8_t STREAM_SAVE_SPAN_UNITS = 1; // 0.125 s hybrid shards
+	static constexpr uint8_t STREAM_SAVE_SPAN_UNITS = fvc6::kHybridShardUnits; // 0.5 s hybrid shards
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -13940,6 +14175,7 @@ private:
 		if ((uint64_t)globalBlock.size() > fvc6::kMaxNoteCount - dataOffset) return false;
 		const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
 		const double unit = fvc6::kShardUnitSeconds;
+		const double shardUnit = (double)STREAM_SAVE_SPAN_UNITS * unit;
 		std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
 		try {
 			out.resize((size_t)(dataOffset + globalBlock.size()), 0);
@@ -13990,7 +14226,7 @@ private:
 			if (shardCount == 0xFFFFFFFFu) return false;
 			const uint64_t off = cursor;
 			if (off > fvc6::kMaxNoteCount - (uint64_t)shardBlob.size()) return false;
-			const double endPos = curBase + (double)STREAM_SAVE_SPAN_UNITS * unit;
+			const double endPos = curBase + shardUnit;
 			int64_t sec = 0;
 			if (!fvc6::secondOfPos(curBase, sec)) return false;
 			int guard = 0;
@@ -14026,11 +14262,11 @@ private:
 						if (!flushShard(true, pos)) { emitOk = false; return false; }
 					}
 					if (bucket.empty()) {
-						double base = std::floor(pos / unit) * unit;
+						double base = std::floor(pos / shardUnit) * shardUnit;
 						if (haveShard && base < prevEnd) base = prevEnd;
 						if (base > pos) base = pos;
 						curBase = base;
-						curEnd = base + (double)STREAM_SAVE_SPAN_UNITS * unit;
+						curEnd = base + shardUnit;
 					}
 					if (unitFirst) {
 						startUpdates.push_back({ ui, chart_keyOfPos(pos) });

@@ -327,8 +327,8 @@ static void testDenseProfileStreaming() {
 	CHECK(readFile(path, bytes));
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	// v11 hybrid: 0.125 s cells over the 0.4 s note span (4 cells).
-	CHECK(pf.hdr.shardCount == 4);
+	// v11 hybrid: one 0.5 s cell holds the whole 0.4 s note span.
+	CHECK(pf.hdr.shardCount == 1);
 	CHECK(pf.hdr.noteCount == (uint64_t)count);
 	CHECK(pf.dirOwned.size() == pf.hdr.shardCount);
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
@@ -336,12 +336,10 @@ static void testDenseProfileStreaming() {
 		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
 		CHECK(e.denseCount + e.normalCount == e.noteCount);
 	}
-	// The first cell holds only dense taps; sustained notes start in cell 1
-	// (0.175 s) and fill cells 1 and 2; cell 3 holds dense taps again.
-	CHECK(pf.dir[0].normalCount == 0 && pf.dir[0].denseCount == 10000);
-	CHECK(pf.dir[1].normalCount > 0);
-	CHECK(pf.dir[2].normalCount > 0);
-	CHECK(pf.dir[3].normalCount == 0 && pf.dir[3].denseCount == pf.dir[3].noteCount);
+	// The single cell holds dense taps at both ends and the sustained middle
+	// section (notes 15000..29999) in part 1.
+	CHECK(pf.dir[0].normalCount == 15000);
+	CHECK(pf.dir[0].denseCount == 25000);
 	core_destroyChart();
 
 	// Load prewarms the fused-profile file through decodeFileStream.
@@ -1065,10 +1063,12 @@ static void testStreamingSnapshotSave() {
 	core_createChart(path.c_str());
 	struct N { double pos, dur; uint32_t idx, type, lane; };
 	std::vector<N> notes;
-	const int count = 1600;
+	const int count = 1200;
 	for (int i = 0; i < count; ++i) {
 		N n;
-		n.pos = 1.0 + (double)i * 0.00390625;
+		// Start off the 0.5 s grid, then leave a gap over one cell.
+		n.pos = (i < 1000) ? (1.13 + (double)i * 0.00390625)
+			: (6.13 + (double)(i - 1000) * 0.00390625);
 		n.dur = (i % 13 == 0) ? 0.0 : 0.01 * (double)((i % 100) + 1);
 		n.idx = (uint32_t)(i % 4);
 		n.lane = (uint32_t)((i / 4) % 3);
@@ -1082,7 +1082,18 @@ static void testStreamingSnapshotSave() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.noteCount == (uint64_t)count);
-	CHECK(pf.hdr.shardCount >= 10);
+	CHECK(pf.hdr.shardCount == 11);
+	bool haveGapBase = false;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const fvc6::DirEntry& e = pf.dir[i];
+		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+		const double grid = e.basePos() * 2.0;
+		CHECK(grid == std::floor(grid));
+		if (i == 0) CHECK(e.basePos() == 1.0);
+		if (i) CHECK(pf.dir[i - 1].endPos() <= e.basePos());
+		if (e.basePos() == 6.0) haveGapBase = true;
+	}
+	CHECK(haveGapBase);
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == (int64_t)notes.size());
 	for (size_t i = 0; i < notes.size(); ++i) {
