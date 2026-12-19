@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haxe Benchmarks</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --card: #ffffff;
+    --ink: #1f2430;
+    --muted: #6b7280;
+    --line: #e5e7eb;
+    --grid: #eef0f3;
+    --accent: #f29400;
+    --good: #15803d;
+    --bad: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #11151c;
+      --card: #182029;
+      --ink: #e6eaf0;
+      --muted: #93a0b0;
+      --line: #2a3440;
+      --grid: #222b36;
+      --accent: #f29400;
+      --good: #4ade80;
+      --bad: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.45;
+    font-size: 15px;
+  }
+  header {
+    background: var(--card);
+    border-bottom: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    padding: 12px 24px;
+    position: sticky;
+    top: 0;
+    z-index: 5;
+  }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  .brand .logo { color: var(--accent); font-weight: 800; font-size: 20px; letter-spacing: -0.2px; }
+  .brand strong { font-size: 17px; font-weight: 650; }
+  header .spacer { flex: 1; }
+  .btn {
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 13px;
+    cursor: pointer;
+    font-family: inherit;
+  }
+  .btn:hover { border-color: var(--muted); }
+  main { max-width: 1080px; margin: 0 auto; padding: 20px 20px 48px; }
+  .message {
+    background: #fff7e6;
+    border: 1px solid #f5c56b;
+    color: #6b4a00;
+    border-radius: 10px;
+    padding: 12px 16px;
+    margin-bottom: 16px;
+    font-size: 14px;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  @media (prefers-color-scheme: dark) {
+    .message { background: #33290f; border-color: #7a5c17; color: #f6d68a; }
+  }
+  .group-label {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 600;
+    margin: 18px 0 6px;
+  }
+  .group-label:first-child { margin-top: 0; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab {
+    border: 1px solid var(--line);
+    background: var(--card);
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 13px;
+    cursor: pointer;
+    font-family: inherit;
+    white-space: nowrap;
+  }
+  .tab:hover { border-color: var(--muted); }
+  .tab.active {
+    background: var(--ink);
+    color: var(--card);
+    border-color: var(--ink);
+    font-weight: 600;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 18px 20px;
+    margin-top: 18px;
+  }
+  .chart-head { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+  .chart-head h1 { font-size: 19px; margin: 0 0 2px; font-weight: 650; }
+  .muted { color: var(--muted); font-size: 13px; margin: 0; }
+  .controls { display: flex; gap: 14px; align-items: center; font-size: 13px; color: var(--muted); }
+  .controls label { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  .legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0 4px; }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: 1px solid var(--line);
+    background: transparent;
+    color: var(--ink);
+    border-radius: 999px;
+    padding: 4px 11px 4px 9px;
+    font-size: 13px;
+    cursor: pointer;
+    font-family: inherit;
+    opacity: 1;
+    transition: opacity 0.12s;
+  }
+  .legend-item .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .legend-item.off { opacity: 0.38; }
+  .legend-item.off .swatch { background: transparent !important; border: 2px solid var(--muted); }
+  .chart-wrap { position: relative; margin-top: 8px; width: 100%; }
+  #chart { display: block; width: 100%; height: auto; overflow: visible; }
+  .tooltip {
+    position: absolute;
+    pointer-events: none;
+    background: var(--ink);
+    color: var(--card);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-size: 12px;
+    line-height: 1.5;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+    white-space: nowrap;
+    z-index: 3;
+  }
+  .tooltip .tt-title { font-weight: 650; margin-bottom: 2px; opacity: 0.85; }
+  .tooltip .tt-row { display: flex; align-items: center; gap: 6px; }
+  .tooltip .tt-row .swatch { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .tooltip .tt-row .val { margin-left: auto; padding-left: 14px; font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  th { font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: none; }
+  .target-name { display: inline-flex; align-items: center; gap: 8px; }
+  .target-name .swatch { width: 10px; height: 10px; border-radius: 50%; flex: none; }
+  .delta.good { color: var(--good); }
+  .delta.bad { color: var(--bad); }
+  .delta.flat { color: var(--muted); }
+  h2 { font-size: 15px; margin: 0 0 10px; font-weight: 650; }
+  footer { margin-top: 14px; }
+  .empty { color: var(--muted); padding: 30px 0; text-align: center; font-size: 14px; }
+  @media (max-width: 640px) {
+    header { padding: 10px 14px; }
+    main { padding: 14px 12px 40px; }
+    .card { padding: 14px 12px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo">Haxe</span><strong id="page-title">Benchmarks</strong></div>
+  <div class="spacer"></div>
+  <button class="btn" id="load-btn" type="button">Load data…</button>
+  <input type="file" id="file-input" accept=".json,application/json" hidden>
+</header>
+<main>
+  <div id="message" class="message" hidden></div>
+  <div id="tabs"></div>
+
+  <section class="card" id="chart-card" hidden>
+    <div class="chart-head">
+      <div>
+        <h1 id="bench-title"></h1>
+        <p class="muted" id="bench-sub"></p>
+      </div>
+      <div class="controls">
+        <label><input type="checkbox" id="log-toggle"> Log scale</label>
+        <label><input type="checkbox" id="table-toggle" checked> Table</label>
+      </div>
+    </div>
+    <div id="legend" class="legend"></div>
+    <div id="chart-wrap" class="chart-wrap">
+      <svg id="chart" role="img" aria-label="Benchmark chart"></svg>
+      <div id="tooltip" class="tooltip" hidden></div>
+    </div>
+  </section>
+
+  <section class="card" id="table-card" hidden>
+    <h2>Latest values</h2>
+    <table id="summary"></table>
+  </section>
+
+  <footer class="muted" id="runs-info"></footer>
+</main>
+
+<script>
+(function () {
+  "use strict";
+
+  var PALETTE = ["#e4572e", "#3b82f6", "#16a34a", "#a855f7", "#eab308", "#0891b2", "#ec4899", "#64748b"];
+  var state = {
+    data: null,
+    benchId: null,
+    hidden: {},
+    log: false,
+    showTable: true,
+    hoverIndex: null,
+    runPoints: []
+  };
+
+  var $ = function (id) { return document.getElementById(id); };
+
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
+  function fmt(v) {
+    if (typeof v !== "number" || !isFinite(v)) return "-";
+    if (Math.abs(v) >= 100) return String(Math.round(v));
+    if (Math.abs(v) >= 10) return String(Math.round(v * 10) / 10);
+    return String(Math.round(v * 100) / 100);
+  }
+
+  function targetColor(id) {
+    var t = state.data && state.data.targets && state.data.targets[id];
+    if (t && t.color) return t.color;
+    var idx = Object.keys((state.data && state.data.targets) || {}).indexOf(id);
+    return PALETTE[(idx >= 0 ? idx : 0) % PALETTE.length];
+  }
+
+  function targetLabel(id) {
+    var t = state.data && state.data.targets && state.data.targets[id];
+    return (t && t.label) || id;
+  }
+
+  // Runs that have data for the current benchmark, in file order.
+  function runsFor(benchId) {
+    return (state.data.runs || []).filter(function (r) {
+      return r && r.results && r.results[benchId];
+    });
+  }
+
+  function targetsFor(benchId) {
+    var seen = [];
+    runsFor(benchId).forEach(function (r) {
+      Object.keys(r.results[benchId]).forEach(function (t) {
+        if (seen.indexOf(t) < 0) seen.push(t);
+      });
+    });
+    // Keep the order given in data.targets, then any extra targets.
+    var order = Object.keys(state.data.targets || {});
+    seen.sort(function (a, b) {
+      var ia = order.indexOf(a), ib = order.indexOf(b);
+      if (ia < 0) ia = 999; if (ib < 0) ib = 999;
+      return ia - ib;
+    });
+    return seen;
+  }
+
+  function niceTicks(min, max, count) {
+    if (min === max) { min -= 1; max += 1; }
+    var span = max - min;
+    var raw = span / Math.max(1, count - 1);
+    var mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var norm = raw / mag;
+    var step;
+    if (norm < 1.5) step = 1;
+    else if (norm < 3) step = 2;
+    else if (norm < 7) step = 5;
+    else step = 10;
+    step *= mag;
+    var start = Math.floor(min / step) * step;
+    var end = Math.ceil(max / step) * step;
+    var ticks = [];
+    for (var v = start; v <= end + step * 0.5; v += step) {
+      ticks.push(Math.round(v * 1e9) / 1e9);
+    }
+    return { ticks: ticks, min: start, max: end };
+  }
+
+  function renderTabs() {
+    var d = state.data;
+    var groups = d.groups || [{ id: "all", label: "" }];
+    var html = "";
+    groups.forEach(function (g) {
+      var items = Object.keys(d.benchmarks).filter(function (id) {
+        return (d.benchmarks[id].group || "all") === g.id;
+      });
+      if (!items.length) return;
+      if (g.label) html += '<div class="group-label">' + esc(g.label) + "</div>";
+      html += '<div class="tabs">';
+      items.forEach(function (id) {
+        html += '<button type="button" class="tab' + (id === state.benchId ? " active" : "") +
+          '" data-bench="' + esc(id) + '">' + esc(d.benchmarks[id].label || id) + "</button>";
+      });
+      html += "</div>";
+    });
+    $("tabs").innerHTML = html;
+    Array.prototype.forEach.call($("tabs").querySelectorAll(".tab"), function (btn) {
+      btn.addEventListener("click", function () {
+        state.benchId = btn.getAttribute("data-bench");
+        state.hoverIndex = null;
+        renderTabs();
+        renderBench();
+      });
+    });
+  }
+
+  function renderLegend(benchId) {
+    var targets = targetsFor(benchId);
+    $("legend").innerHTML = targets.map(function (t) {
+      var off = !!state.hidden[t];
+      return '<button type="button" class="legend-item' + (off ? " off" : "") + '" data-target="' + esc(t) +
+        '" title="Click to show or hide"><span class="swatch" style="background:' + targetColor(t) + '"></span>' +
+        esc(targetLabel(t)) + "</button>";
+    }).join("");
+    Array.prototype.forEach.call($("legend").querySelectorAll(".legend-item"), function (btn) {
+      btn.addEventListener("click", function () {
+        var t = btn.getAttribute("data-target");
+        state.hidden[t] = !state.hidden[t];
+        renderBench();
+      });
+    });
+  }
+
+  function renderBench() {
+    var d = state.data;
+    if (!d) return;
+    if (!state.benchId || !d.benchmarks[state.benchId]) {
+      state.benchId = Object.keys(d.benchmarks)[0];
+    }
+    var bench = d.benchmarks[state.benchId];
+    $("chart-card").hidden = false;
+    $("bench-title").textContent = bench.label || state.benchId;
+    $("bench-sub").textContent = (bench.lowerIsBetter ? "Lower is better" : "Higher is better") +
+      (bench.unit ? " - unit: " + bench.unit : "");
+    renderLegend(state.benchId);
+    drawChart();
+    renderSummary();
+    renderRunsInfo();
+  }
+
+  function drawChart() {
+    var benchId = state.benchId;
+    var bench = state.data.benchmarks[benchId];
+    var svg = $("chart");
+    var wrap = $("chart-wrap");
+    var tooltip = $("tooltip");
+    var runs = runsFor(benchId);
+    var targets = targetsFor(benchId);
+    var visible = targets.filter(function (t) { return !state.hidden[t]; });
+    state.runPoints = runs;
+
+    if (!runs.length || !visible.length) {
+      svg.innerHTML = '<text x="50%" y="50%" text-anchor="middle" fill="var(--muted)" font-size="14">' +
+        (runs.length ? "No target is visible. Click a legend item to show it." : "No runs for this benchmark.") + "</text>";
+      svg.setAttribute("viewBox", "0 0 600 200");
+      svg.style.height = "200px";
+      tooltip.hidden = true;
+      return;
+    }
+
+    var width = Math.max(320, Math.floor(wrap.clientWidth || 640));
+    var height = width < 560 ? 320 : 380;
+    var m = { top: 16, right: 22, bottom: 54, left: 68 };
+    var iw = width - m.left - m.right;
+    var ih = height - m.top - m.bottom;
+
+    // Collect values for the visible targets.
+    var allValues = [];
+    runs.forEach(function (r) {
+      visible.forEach(function (t) {
+        var v = r.results[benchId][t];
+        if (typeof v === "number" && isFinite(v)) allValues.push(v);
+      });
+    });
+    if (!allValues.length) return;
+
+    var useLog = state.log;
+    if (useLog) {
+      // Log scale needs positive values.
+      if (allValues.some(function (v) { return v <= 0; })) useLog = false;
+    }
+    var lo = Math.min.apply(null, allValues);
+    var hi = Math.max.apply(null, allValues);
+    var yMin, yMax, yTicks;
+    if (useLog) {
+      var llo = Math.log(lo) / Math.LN10;
+      var lhi = Math.log(hi) / Math.LN10;
+      if (lhi - llo < 0.01) { llo -= 0.15; lhi += 0.15; }
+      else { var padL = (lhi - llo) * 0.06; llo -= padL; lhi += padL; }
+      yMin = Math.pow(10, llo);
+      yMax = Math.pow(10, lhi);
+      yTicks = [];
+      for (var e = Math.floor(llo) - 1; e <= Math.ceil(lhi) + 1; e++) {
+        [1, 2, 5].forEach(function (mult) {
+          var tv = mult * Math.pow(10, e);
+          if (tv >= yMin * 0.999 && tv <= yMax * 1.001) yTicks.push(tv);
+        });
+      }
+      yTicks.sort(function (a, b) { return a - b; });
+      yTicks = yTicks.filter(function (v, i, a) { return i === 0 || Math.abs(v - a[i - 1]) > 1e-9; });
+      if (yTicks.length < 2) yTicks = [yMin, (yMin + yMax) / 2, yMax];
+      if (yTicks.length > 8) yTicks = [yTicks[0], yTicks[Math.floor(yTicks.length / 2)], yTicks[yTicks.length - 1]];
+    } else {
+      if (hi - lo < 1e-9) {
+        var pad0 = Math.abs(hi) > 0 ? Math.abs(hi) * 0.1 : 1;
+        lo -= pad0; hi += pad0;
+      }
+      var nt = niceTicks(lo, hi, 6);
+      yMin = nt.min; yMax = nt.max; yTicks = nt.ticks;
+    }
+
+    function yPos(v) {
+      var ratio;
+      if (useLog) {
+        ratio = (Math.log(v) / Math.LN10 - Math.log(yMin) / Math.LN10) /
+                ((Math.log(yMax) - Math.log(yMin)) / Math.LN10);
+      } else {
+        ratio = (v - yMin) / (yMax - yMin);
+      }
+      return m.top + ih - ratio * ih;
+    }
+    function xPos(i) {
+      if (runs.length === 1) return m.left + iw / 2;
+      return m.left + (iw * i) / (runs.length - 1);
+    }
+
+    var parts = [];
+    parts.push('<g font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="12">');
+
+    // Horizontal grid and Y labels.
+    yTicks.forEach(function (v) {
+      var y = yPos(v);
+      if (y < m.top - 1 || y > m.top + ih + 1) return;
+      parts.push('<line x1="' + m.left + '" x2="' + (m.left + iw) + '" y1="' + y.toFixed(1) + '" y2="' + y.toFixed(1) +
+        '" stroke="var(--grid)" stroke-width="1"/>');
+      parts.push('<text x="' + (m.left - 9) + '" y="' + (y + 4).toFixed(1) +
+        '" text-anchor="end" fill="var(--muted)">' + esc(fmt(v)) + "</text>");
+    });
+
+    // Baseline.
+    parts.push('<line x1="' + m.left + '" x2="' + (m.left + iw) + '" y1="' + (m.top + ih) +
+      '" y2="' + (m.top + ih) + '" stroke="var(--line)" stroke-width="1"/>');
+
+    // Y axis label.
+    if (bench.unit) {
+      parts.push('<text x="' + (m.left - 9) + '" y="' + (m.top - 4) + '" text-anchor="end" fill="var(--muted)" font-size="11">' +
+        esc(bench.unit) + "</text>");
+    }
+
+    // X labels (dates). Show at most ~7 labels.
+    var maxLabels = Math.max(2, Math.floor(iw / 88));
+    var stepX = Math.max(1, Math.ceil(runs.length / maxLabels));
+    var rotate = runs.length > 3;
+    runs.forEach(function (r, i) {
+      if (i % stepX !== 0 && i !== runs.length - 1) return;
+      // Avoid overlapping the last label with a regular tick.
+      if (i === runs.length - 1 && i % stepX !== 0 && (runs.length - 1) % stepX < stepX / 2 && runs.length > 2 &&
+          (xPos(i) - xPos(i - ((runs.length - 1) % stepX))) < 60) return;
+      var x = xPos(i);
+      var y = m.top + ih + 18;
+      var label = r.date ? String(r.date) : ("run " + (i + 1));
+      if (rotate) {
+        parts.push('<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="end" fill="var(--muted)" font-size="11" ' +
+          'transform="rotate(-32 ' + x.toFixed(1) + " " + y + ')">' + esc(label) + "</text>");
+      } else {
+        parts.push('<text x="' + x.toFixed(1) + '" y="' + y + '" text-anchor="middle" fill="var(--muted)" font-size="11">' +
+          esc(label) + "</text>");
+      }
+    });
+
+    // Hover guide line.
+    if (state.hoverIndex != null && runs[state.hoverIndex]) {
+      var hx = xPos(state.hoverIndex);
+      parts.push('<line x1="' + hx.toFixed(1) + '" x2="' + hx.toFixed(1) + '" y1="' + m.top + '" y2="' + (m.top + ih) +
+        '" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3" opacity="0.55"/>');
+    }
+
+    // Series lines and points.
+    visible.forEach(function (t) {
+      var color = targetColor(t);
+      var pts = [];
+      runs.forEach(function (r, i) {
+        var v = r.results[benchId][t];
+        if (typeof v === "number" && isFinite(v)) {
+          pts.push({ x: xPos(i), y: yPos(v), v: v, i: i });
+        }
+      });
+      if (pts.length > 1) {
+        var path = pts.map(function (p, k) {
+          return (k === 0 ? "M" : "L") + p.x.toFixed(1) + " " + p.y.toFixed(1);
+        }).join(" ");
+        parts.push('<path d="' + path + '" fill="none" stroke="' + color + '" stroke-width="2.2" ' +
+          'stroke-linejoin="round" stroke-linecap="round"/>');
+      }
+      pts.forEach(function (p) {
+        var hovered = state.hoverIndex === p.i;
+        parts.push('<circle cx="' + p.x.toFixed(1) + '" cy="' + p.y.toFixed(1) + '" r="' + (hovered ? 5.5 : 4) +
+          '" fill="' + color + '" stroke="var(--card)" stroke-width="1.5"/>');
+      });
+    });
+
+    // Invisible hover capture area.
+    parts.push('<rect x="' + m.left + '" y="' + m.top + '" width="' + iw + '" height="' + ih +
+      '" fill="transparent" id="hover-rect"/>');
+    parts.push("</g>");
+
+    svg.setAttribute("viewBox", "0 0 " + width + " " + height);
+    svg.style.height = height + "px";
+    svg.innerHTML = parts.join("");
+
+    // Tooltip positioning.
+    if (state.hoverIndex != null && runs[state.hoverIndex]) {
+      var idx = state.hoverIndex;
+      var run = runs[idx];
+      var rows = visible.map(function (t) {
+        var v = run.results[benchId][t];
+        if (typeof v !== "number" || !isFinite(v)) return "";
+        return '<div class="tt-row"><span class="swatch" style="background:' + targetColor(t) + '"></span>' +
+          "<span>" + esc(targetLabel(t)) + '</span><span class="val">' + esc(fmt(v)) +
+          (bench.unit ? " " + esc(bench.unit.replace("x vs", "x vs")) : "") + "</span></div>";
+      }).join("");
+      tooltip.innerHTML = '<div class="tt-title">' + esc(run.date || run.id || "run " + (idx + 1)) + "</div>" + rows;
+      tooltip.hidden = false;
+      var hx2 = xPos(idx) / width * wrap.clientWidth;
+      var tw = tooltip.offsetWidth;
+      var left = hx2 + 14;
+      if (left + tw > wrap.clientWidth - 4) left = hx2 - tw - 14;
+      if (left < 4) left = 4;
+      tooltip.style.left = left + "px";
+      tooltip.style.top = (m.top + 4) + "px";
+    } else {
+      tooltip.hidden = true;
+    }
+
+    // Hover events.
+    var rect = document.getElementById("hover-rect");
+    if (rect) {
+      rect.addEventListener("mousemove", function (ev) {
+        var box = svg.getBoundingClientRect();
+        if (!box.width) return;
+        var sx = (ev.clientX - box.left) / box.width * width;
+        var i;
+        if (runs.length === 1) i = 0;
+        else {
+          var ratio = (sx - m.left) / iw;
+          i = Math.round(ratio * (runs.length - 1));
+          i = Math.max(0, Math.min(runs.length - 1, i));
+        }
+        if (state.hoverIndex !== i) {
+          state.hoverIndex = i;
+          drawChart();
+        }
+      });
+      rect.addEventListener("mouseleave", function () {
+        if (state.hoverIndex != null) {
+          state.hoverIndex = null;
+          drawChart();
+        }
+      });
+    }
+  }
+
+  function renderSummary() {
+    var benchId = state.benchId;
+    var bench = state.data.benchmarks[benchId];
+    var runs = runsFor(benchId);
+    var targets = targetsFor(benchId);
+    var table = $("summary");
+    var card = $("table-card");
+    card.hidden = !state.showTable || !targets.length;
+    if (card.hidden) return;
+
+    var html = "<thead><tr><th>Target</th><th class=\"num\">Latest</th><th class=\"num\">Previous</th>" +
+      "<th class=\"num\">Change</th><th>Latest run</th></tr></thead><tbody>";
+    targets.forEach(function (t) {
+      var pts = [];
+      runs.forEach(function (r) {
+        var v = r.results[benchId][t];
+        if (typeof v === "number" && isFinite(v)) pts.push({ v: v, run: r });
+      });
+      if (!pts.length) return;
+      var last = pts[pts.length - 1];
+      var prev = pts.length > 1 ? pts[pts.length - 2] : null;
+      var deltaHtml = '<span class="delta flat">-</span>';
+      if (prev) {
+        var diff = last.v - prev.v;
+        var pct = prev.v !== 0 ? (diff / prev.v) * 100 : null;
+        var good = bench.lowerIsBetter ? diff < 0 : diff > 0;
+        var cls = Math.abs(diff) < 1e-9 ? "flat" : (good ? "good" : "bad");
+        var sign = diff > 0 ? "+" : "";
+        deltaHtml = '<span class="delta ' + cls + '">' + sign + esc(fmt(diff)) +
+          (pct != null ? " (" + sign + esc(fmt(pct)) + "%)" : "") + "</span>";
+      }
+      html += "<tr><td><span class=\"target-name\"><span class=\"swatch\" style=\"background:" + targetColor(t) +
+        "\"></span>" + esc(targetLabel(t)) + "</span></td>" +
+        '<td class="num">' + esc(fmt(last.v)) + (bench.unit ? " " + esc(bench.unit) : "") + "</td>" +
+        '<td class="num">' + (prev ? esc(fmt(prev.v)) : "-") + "</td>" +
+        '<td class="num">' + deltaHtml + "</td>" +
+        "<td>" + esc(last.run.date || last.run.label || last.run.id || "") + "</td></tr>";
+    });
+    html += "</tbody>";
+    table.innerHTML = html;
+  }
+
+  function renderRunsInfo() {
+    var runs = state.data.runs || [];
+    if (!runs.length) { $("runs-info").textContent = ""; return; }
+    var last = runs[runs.length - 1];
+    var text = runs.length + (runs.length === 1 ? " run" : " runs") +
+      " - latest: " + (last.date || last.id || "unknown date");
+    if (last.machine) text += " - " + last.machine;
+    $("runs-info").textContent = text;
+  }
+
+  function showMessage(html) {
+    var el = $("message");
+    if (!html) { el.hidden = true; el.innerHTML = ""; return; }
+    el.hidden = false;
+    el.innerHTML = html + '<button class="btn" type="button" id="msg-pick">Pick data.json</button>';
+    var btn = $("msg-pick");
+    if (btn) btn.addEventListener("click", function () { $("file-input").click(); });
+  }
+
+  function validate(data) {
+    if (!data || typeof data !== "object") throw new Error("Data is not a JSON object.");
+    if (!data.benchmarks || typeof data.benchmarks !== "object" || !Object.keys(data.benchmarks).length) {
+      throw new Error("Data has no benchmarks.");
+    }
+    if (!Array.isArray(data.runs)) throw new Error("Data has no runs array.");
+    return data;
+  }
+
+  function setData(data, sourceName) {
+    try {
+      validate(data);
+    } catch (err) {
+      showMessage("Could not use " + esc(sourceName || "the data") + ": " + esc(err.message));
+      return;
+    }
+    state.data = data;
+    state.hidden = {};
+    state.hoverIndex = null;
+    if (data.title) {
+      $("page-title").textContent = data.title.replace(/^Haxe\s+/i, "");
+      document.title = data.title;
+    }
+    state.benchId = Object.keys(data.benchmarks)[0];
+    showMessage(null);
+    $("chart-card").hidden = false;
+    renderTabs();
+    renderBench();
+  }
+
+  function loadFromUrl() {
+    showMessage("Loading data.json…");
+    fetch("data.json", { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        return res.json();
+      })
+      .then(function (data) {
+        showMessage(null);
+        setData(data, "data.json");
+      })
+      .catch(function (err) {
+        showMessage("Cannot read <code>data.json</code> automatically (" + esc(err.message) +
+          "). Pick the file below, or serve this folder with a local web server.");
+      });
+  }
+
+  function readFile(file) {
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var data;
+      try {
+        data = JSON.parse(String(reader.result));
+      } catch (err) {
+        showMessage("The file " + esc(file.name) + " is not valid JSON: " + esc(err.message));
+        return;
+      }
+      setData(data, file.name);
+    };
+    reader.onerror = function () {
+      showMessage("Could not read " + esc(file.name) + ".");
+    };
+    reader.readAsText(file);
+  }
+
+  // Controls.
+  $("load-btn").addEventListener("click", function () { $("file-input").click(); });
+  $("file-input").addEventListener("change", function (ev) {
+    readFile(ev.target.files && ev.target.files[0]);
+    ev.target.value = "";
+  });
+  $("log-toggle").addEventListener("change", function (ev) {
+    state.log = !!ev.target.checked;
+    drawChart();
+  });
+  $("table-toggle").addEventListener("change", function (ev) {
+    state.showTable = !!ev.target.checked;
+    renderSummary();
+  });
+
+  // Drag and drop a data file onto the page.
+  window.addEventListener("dragover", function (ev) { ev.preventDefault(); });
+  window.addEventListener("drop", function (ev) {
+    ev.preventDefault();
+    var file = ev.dataTransfer && ev.dataTransfer.files && ev.dataTransfer.files[0];
+    if (file) readFile(file);
+  });
+
+  // Redraw on resize.
+  var resizeTimer = null;
+  window.addEventListener("resize", function () {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(function () {
+      if (state.data) drawChart();
+    }, 100);
+  });
+
+  loadFromUrl();
+})();
+</script>
+</body>
+</html>

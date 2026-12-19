@@ -1,0 +1,78 @@
+{
+  "title": "Haxe C++ targets - benchmark comparison",
+  "targets": {
+    "cpp": { "label": "cpp (hxcpp 4.3.6)", "color": "#e4572e" },
+    "hlc": { "label": "hl/c (HashLink 4.3.6)", "color": "#3b82f6" },
+    "hxcpp": { "label": "hxcpp 4.3.53", "color": "#94a3b8" },
+    "libhxcpp": { "label": "libhxcpp 6.0.0", "color": "#16a34a" }
+  },
+  "groups": [
+    { "id": "runtime", "label": "cpp vs hl/c (public Haxe benchmarks, Haxe 4.3.6)" },
+    { "id": "libhxcpp", "label": "libhxcpp 6.0.0 vs hxcpp 4.3.53 (Windows, Ryzen 9 9950X, Haxe 4.3.7)" }
+  ],
+  "benchmarks": {
+    "binarytrees_15_time": { "group": "runtime", "label": "BinaryTrees, input 15 - time", "unit": "ms", "lowerIsBetter": true },
+    "binarytrees_18_time": { "group": "runtime", "label": "BinaryTrees, input 18 - time", "unit": "ms", "lowerIsBetter": true },
+    "fasta_time": { "group": "runtime", "label": "Fasta, 2.5M - time", "unit": "ms", "lowerIsBetter": true },
+    "spectral_norm_time": { "group": "runtime", "label": "Spectral norm - time", "unit": "ms", "lowerIsBetter": true },
+    "lru_time": { "group": "runtime", "label": "LRU cache - time", "unit": "ms", "lowerIsBetter": true },
+    "hello_time": { "group": "runtime", "label": "Hello world - startup", "unit": "ms", "lowerIsBetter": true },
+    "binarytrees_15_mem": { "group": "runtime", "label": "BinaryTrees, input 15 - peak memory", "unit": "MB", "lowerIsBetter": true },
+    "fasta_mem": { "group": "runtime", "label": "Fasta, 2.5M - peak memory", "unit": "MB", "lowerIsBetter": true },
+    "spectral_norm_mem": { "group": "runtime", "label": "Spectral norm - peak memory", "unit": "MB", "lowerIsBetter": true },
+    "lru_mem": { "group": "runtime", "label": "LRU cache - peak memory", "unit": "MB", "lowerIsBetter": true },
+    "hello_mem": { "group": "runtime", "label": "Hello world - peak memory", "unit": "MB", "lowerIsBetter": true },
+
+    "alloc_small": { "group": "libhxcpp", "label": "Allocation: small objects", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "alloc_strings": { "group": "libhxcpp", "label": "Allocation: strings", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "gc_pauses": { "group": "libhxcpp", "label": "GC: slowest 0.1% pauses", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "map_int": { "group": "libhxcpp", "label": "Maps: int keys", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "map_string": { "group": "libhxcpp", "label": "Maps: string keys", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "map_object": { "group": "libhxcpp", "label": "Maps: object keys", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "string_build": { "group": "libhxcpp", "label": "Strings: StringBuf build", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "sort_object": { "group": "libhxcpp", "label": "Sorting: objects with comparator", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "cppia_virtual_call": { "group": "libhxcpp", "label": "CPPIA JIT: virtual call", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "cppia_alloc_objects": { "group": "libhxcpp", "label": "CPPIA JIT: object allocation", "unit": "x vs hxcpp", "lowerIsBetter": false },
+    "startup": { "group": "libhxcpp", "label": "Start and exit (noop)", "unit": "x vs hxcpp", "lowerIsBetter": false }
+  },
+  "runs": [
+    {
+      "id": "public-haxe-4.3.6",
+      "date": "2025-08-01",
+      "label": "Public Haxe benchmark dataset",
+      "machine": "haxe/cpp 4.3.6 vs haxe/hl/c 4.3.6 (Programming-Language-Benchmarks, via programming-language-benchmarks.vercel.app)",
+      "results": {
+        "binarytrees_15_time": { "cpp": 88, "hlc": 640 },
+        "binarytrees_18_time": { "cpp": 1290 },
+        "fasta_time": { "cpp": 251, "hlc": 667 },
+        "spectral_norm_time": { "cpp": 602, "hlc": 250 },
+        "lru_time": { "cpp": 378, "hlc": 398 },
+        "hello_time": { "cpp": 2.3, "hlc": 1.9 },
+        "binarytrees_15_mem": { "cpp": 25.6, "hlc": 8.7 },
+        "fasta_mem": { "cpp": 25.6, "hlc": 3.5 },
+        "spectral_norm_mem": { "cpp": 5.4, "hlc": 3.0 },
+        "lru_mem": { "cpp": 25.5, "hlc": 3.1 },
+        "hello_mem": { "cpp": 4.4, "hlc": 2.9 }
+      }
+    },
+    {
+      "id": "libhxcpp-6.0.0",
+      "date": "2026-10-26",
+      "label": "libhxcpp 6.0.0 benchmark suite",
+      "machine": "Windows, AMD Ryzen 9 9950X 16-Core, MSVC 194435213 64-bit, Haxe 4.3.7, libhxcpp 6.0.0 at 72eedd0b (openfl/libhxcpp README)",
+      "results": {
+        "alloc_small": { "hxcpp": 1, "libhxcpp": 0.97 },
+        "alloc_strings": { "hxcpp": 1, "libhxcpp": 2.08 },
+        "gc_pauses": { "hxcpp": 1, "libhxcpp": 2.56 },
+        "map_int": { "hxcpp": 1, "libhxcpp": 0.97 },
+        "map_string": { "hxcpp": 1, "libhxcpp": 1.31 },
+        "map_object": { "hxcpp": 1, "libhxcpp": 7.18 },
+        "string_build": { "hxcpp": 1, "libhxcpp": 1.56 },
+        "sort_object": { "hxcpp": 1, "libhxcpp": 0.95 },
+        "cppia_virtual_call": { "hxcpp": 1, "libhxcpp": 1.0 },
+        "cppia_alloc_objects": { "hxcpp": 1, "libhxcpp": 0.93 },
+        "startup": { "hxcpp": 1, "libhxcpp": 1.08 }
+      }
+    }
+  ]
+}
