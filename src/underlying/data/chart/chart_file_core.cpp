@@ -2753,12 +2753,112 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 
 
 
+static bool soaOrder1RansEncode(const uint8_t* syms, uint32_t count, uint32_t K,
+		std::vector<uint8_t>& out);
+
+// New row-position form (countMode 3): counts and gaps use static order-1
+// rANS streams instead of adaptive arithmetic. Legacy row forms stay
+// decodable in decodePosRowRansIntoTarget/decodePosIntoTarget.
+static bool encodePosRowRans(const Note* notes, size_t n, double basePos, int E, const PosPlan& plan,
+		size_t r, uint64_t q0, uint64_t G, uint64_t R,
+		const std::vector<size_t>& rowStart, const std::vector<uint64_t>& rowCnt,
+		const std::vector<uint64_t>& gaps, bool anyEscape, std::vector<uint8_t>& out) {
+	out.clear();
+	if (!notes || r == 0u || r > n || r > 0xFFFFFFFFull) return false;
+	std::vector<uint64_t> gapPal;
+	if (r > 1u) {
+		if (gaps.size() != r - 1u) return false;
+		gapPal = gaps;
+		std::sort(gapPal.begin(), gapPal.end());
+		gapPal.erase(std::unique(gapPal.begin(), gapPal.end()), gapPal.end());
+		if (gapPal.empty() || gapPal.size() > 64u) return false;
+		if (gapPal.back() > (uint64_t)INT64_MAX) return false;
+	}
+	bool constCount = true;
+	for (size_t k = 1u; k < r; ++k)
+		if (rowCnt[k] != rowCnt[0]) { constCount = false; break; }
+	std::vector<uint64_t> cntPal;
+	bool cntRans = false;
+	if (!constCount) {
+		cntPal.assign(rowCnt.begin(), rowCnt.begin() + (ptrdiff_t)r);
+		std::sort(cntPal.begin(), cntPal.end());
+		cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
+		cntRans = cntPal.size() >= 2u && cntPal.size() <= 64u;
+	}
+	std::vector<uint8_t> escFlags;
+	if (anyEscape) {
+		escFlags.resize(r, 0u);
+		for (size_t k = 0; k < r; ++k)
+			escFlags[k] = (basePos + posOfK(plan.k[rowStart[k]], E) != notes[rowStart[k]].pos) ? 1u : 0u;
+	}
+	putVar(out, q0);
+	putVar(out, G);
+	putVar(out, R);
+	putVar(out, (uint64_t)r);
+	out.push_back(3u);
+	if (constCount) {
+		out.push_back(0u);
+		putVar(out, rowCnt[0]);
+	} else if (cntRans) {
+		const uint32_t Kc = (uint32_t)cntPal.size();
+		out.push_back(1u);
+		putVar(out, (uint64_t)Kc);
+		putVar(out, cntPal[0]);
+		for (size_t i = 1u; i < cntPal.size(); ++i) putVar(out, cntPal[i] - cntPal[i - 1u]);
+		std::vector<uint8_t> ids(r);
+		for (size_t k = 0; k < r; ++k)
+			ids[k] = (uint8_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[k]) - cntPal.begin());
+		std::vector<uint8_t> payload;
+		if (!soaOrder1RansEncode(ids.data(), (uint32_t)r, Kc, payload)) return false;
+		out.insert(out.end(), payload.begin(), payload.end());
+	} else {
+		out.push_back(2u);
+		for (size_t k = 0; k < r; ++k) putVar(out, rowCnt[k]);
+	}
+	if (r > 1u) {
+		putVar(out, (uint64_t)gapPal.size());
+		for (uint64_t g : gapPal) putVar(out, g);
+		if (gapPal.size() > 1u) {
+			std::vector<uint8_t> ids(r - 1u);
+			for (size_t i = 0; i + 1u < r; ++i)
+				ids[i] = (uint8_t)(std::lower_bound(gapPal.begin(), gapPal.end(), gaps[i]) - gapPal.begin());
+			std::vector<uint8_t> payload;
+			if (!soaOrder1RansEncode(ids.data(), (uint32_t)(r - 1u), (uint32_t)gapPal.size(), payload))
+				return false;
+			out.insert(out.end(), payload.begin(), payload.end());
+		}
+	}
+	if (anyEscape) {
+		if (r >= 2u) {
+			std::vector<uint8_t> payload;
+			if (!soaOrder1RansEncode(escFlags.data(), (uint32_t)r, 2u, payload)) return false;
+			out.insert(out.end(), payload.begin(), payload.end());
+		}
+		for (size_t k = 0; k < r; ++k) {
+			if (!escFlags[k]) continue;
+			const uint64_t bits = bitsOf(notes[rowStart[k]].pos);
+			for (int b = 0; b < 8; ++b) out.push_back((uint8_t)((bits >> (8 * b)) & 0xFFu));
+		}
+	}
+	return true;
+}
+
 static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPlan& plan,
 							  std::vector<uint8_t>& out, bool& anyEscape) {
 	out.clear();
 	E = 0;
 	plan = PosPlan();
-		anyEscape = false;
+	anyEscape = false;
+	if (n == 0) return true;
+	auto rawFallback = [&]() -> bool {
+		plan.rowForm = false;
+		plan.tickForm = false;
+		BitWriter rw;
+		for (size_t i = 0; i < n; ++i) rw.put64(bitsOf(notes[i].pos));
+		rw.flush();
+		out = std::move(rw.out);
+		return false;
+	};
 	if (n >= 256) {
 		bool uniformTick = false;
 		int64_t tickFirst = 0, tickSecond = 0;
@@ -2835,6 +2935,22 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 			return true;
 		}
 	}
+	// Choose the position form from one capability check, then build only that
+	// form. Tick rows use the tick coder; other rows use the rANS row coder.
+	{
+		std::vector<int64_t> tickRows;
+		std::vector<uint64_t> tickCounts;
+		if (collectTickRows(notes, n, tickRows, tickCounts)) {
+			std::vector<uint8_t> tick;
+			if (encodePosTick(notes, n, tick) && tick.size() <= n * 8u) {
+				out = std::move(tick);
+				plan.rowForm = true;
+				plan.tickForm = true;
+				anyEscape = false;
+				return true;
+			}
+		}
+	}
 	chooseScale(notes, n, basePos, E, anyEscape, plan);
 	out.clear();
 	if (n == 0) return true;
@@ -2866,115 +2982,153 @@ static bool encodePos(const Note* notes, size_t n, double basePos, int& E, PosPl
 		const uint64_t g = rowQ[k] >= rowQ[k - 1] ? rowQ[k] - rowQ[k - 1] : 0;
 		gaps.push_back(g);
 	}
-	std::unordered_map<uint64_t, uint32_t> gfreq;
-	for (uint64_t g : gaps) ++gfreq[g];
-	std::vector<std::pair<uint64_t, uint32_t>> gv;
-	gv.reserve(gfreq.size());
-	for (const auto& kv : gfreq) gv.emplace_back(kv.first, kv.second);
-	std::sort(gv.begin(), gv.end(), [](const auto& a, const auto& b) {
-		if (a.second != b.second) return a.second > b.second;
-		return a.first < b.first;
-	});
-	const size_t K = std::min<size_t>(gv.size(), 64);
-	std::vector<uint64_t> gapPal;
-	gapPal.reserve(K);
-	std::unordered_map<uint64_t, uint32_t> gapId;
-	gapId.reserve(K * 2 + 1);
-	for (size_t i = 0; i < K; ++i) {
-		gapPal.push_back(gv[i].first);
-		gapId.emplace(gv[i].first, (uint32_t)i);
-	}
-
-	std::vector<uint64_t> cntPal(rowCnt.begin(), rowCnt.end());
-	std::sort(cntPal.begin(), cntPal.end());
-	cntPal.erase(std::unique(cntPal.begin(), cntPal.end()), cntPal.end());
-	const bool countPal = cntPal.size() <= 64;
-
-	putVar(out, rowQ[0]);
-	putVar(out, plan.gridG);
-	putVar(out, plan.gridR);
-	putVar(out, (uint64_t)r);
-	bool all32 = true;
-	if (!countPal) for (uint64_t c : cntPal) if (c > 0xFFFFFFFFull) { all32 = false; break; }
-	out.push_back(countPal ? 0u : (all32 ? 1u : 2u));
-	if (countPal) {
-		putVar(out, cntPal.size());
-		for (uint64_t c : cntPal) putVar(out, c);
-	}
-	putVar(out, gapPal.size());
-	for (uint64_t g : gapPal) putVar(out, g);
-
-	std::vector<uint8_t> stream;
-	ArithCoder ac;
-	ac.encInit(stream);
-	if (countPal) {
-		Order1Tree tree;
-		tree.init((uint32_t)cntPal.size());
-		uint32_t prev = 0;
-		for (size_t k = 0; k < r; ++k) {
-			const uint32_t id = (uint32_t)(std::lower_bound(cntPal.begin(), cntPal.end(), rowCnt[k]) - cntPal.begin());
-			if (tree.bits) tree.put(ac, prev, id);
-			else prev = id;
-		}
-	} else {
-		for (size_t k = 0; k < r; ++k) arithRawPut(ac, rowCnt[k], all32 ? 32 : 63);
-	}
-
-	if (r > 1) {
-		const uint32_t alphabet = (uint32_t)gapPal.size() + 1u;
-		const bool order2 = alphabet <= 16u;
-		const uint32_t ctxCount = order2 ? alphabet * alphabet : alphabet;
-		ContextTree gapTree;
-		gapTree.init(ctxCount, alphabet);
-		uint32_t prev1 = 0, prev2 = 0;
-		for (uint64_t g : gaps) {
-			const auto it = gapId.find(g);
-			const uint32_t sym = (it != gapId.end()) ? it->second : (uint32_t)gapPal.size();
-			const uint32_t context = order2 ? (prev2 * alphabet + prev1) : prev1;
-			gapTree.put(ac, context, sym);
-			if (sym == gapPal.size()) arithRawPut(ac, g, 64);
-			prev2 = prev1;
-			prev1 = sym;
-		}
-	}
-
-	if (anyEscape) {
-		uint16_t escP = 1024;
-		for (size_t k = 0; k < r; ++k) {
-			const bool esc = basePos + posOfK(plan.k[rowStart[k]], E) != notes[rowStart[k]].pos;
-			ac.bit(escP, esc ? 1u : 0u);
-			if (esc) arithRawPut(ac, bitsOf(notes[rowStart[k]].pos), 64);
-		}
-	}
-	ac.encFlush();
-	out.insert(out.end(), stream.begin(), stream.end());
-
-	std::vector<uint8_t> compact;
-	encodePosCompact(notes, n, E, plan, anyEscape, compact);
-	plan.rowForm = true;
-	plan.tickForm = false;
-	if (compact.size() < out.size()) {
-		out = std::move(compact);
-		plan.rowForm = false;
-	}
-	std::vector<uint8_t> tick;
-	const bool tickOk = encodePosTick(notes, n, tick);
-	const size_t rawBytes = n * 8u;
-	if (tickOk && tick.size() < out.size() && tick.size() <= rawBytes) {
-		out = std::move(tick);
+	std::vector<uint8_t> rowRans;
+	if (encodePosRowRans(notes, n, basePos, E, plan, r, rowQ[0], plan.gridG, plan.gridR,
+			rowStart, rowCnt, gaps, anyEscape, rowRans) && rowRans.size() <= n * 8u) {
+		out = std::move(rowRans);
 		plan.rowForm = true;
-		plan.tickForm = true;
-		anyEscape = false;
+		plan.tickForm = false;
 		return true;
 	}
-	if (out.size() <= rawBytes) return true;
-	plan.rowForm = false;
-	plan.tickForm = false;
-	BitWriter rw;
-	for (size_t i = 0; i < n; ++i) rw.put64(bitsOf(notes[i].pos));
-	rw.flush();
-	out = std::move(rw.out);
-	return false;
+	std::vector<uint8_t> compact;
+	encodePosCompact(notes, n, E, plan, anyEscape, compact);
+	if (compact.size() <= n * 8u) {
+		out = std::move(compact);
+		plan.rowForm = false;
+		plan.tickForm = false;
+		return true;
+	}
+	return rawFallback();
+}
+
+template <class Target>
+static bool decodePosRowRansIntoTarget(const uint8_t* p, const uint8_t* end, size_t n, int E,
+		uint16_t flags, double basePos, uint64_t q0, uint64_t G, uint64_t R,
+		size_t r, Target& out) {
+	if (E < 0 || E > 62 || r == 0u || r > n || G == 0) return false;
+	if (p >= end) return false;
+	const uint8_t countTag = *p++;
+	std::vector<uint64_t> counts(r, 0u);
+	if (countTag == 0u) {
+		uint64_t c = 0;
+		if (!getVar(p, end, c) || c == 0u || c > n) return false;
+		for (size_t k = 0; k < r; ++k) counts[k] = c;
+	} else if (countTag == 1u) {
+		uint64_t kc = 0;
+		if (!getVar(p, end, kc) || kc < 2u || kc > 64u || r < 2u) return false;
+		const uint32_t Kc = (uint32_t)kc;
+		std::vector<uint64_t> cpal(Kc);
+		uint64_t prev = 0;
+		for (uint32_t s = 0; s < Kc; ++s) {
+			uint64_t v = 0;
+			if (!getVar(p, end, v)) return false;
+			if (s == 0u) {
+				if (v == 0u) return false;
+				prev = v;
+			} else {
+				if (v == 0u || v > UINT64_MAX - prev) return false;
+				prev += v;
+			}
+			if (prev > n) return false;
+			cpal[s] = prev;
+		}
+		NoteSoaOrder1RansDecoder dec;
+		if (!dec.begin(p, end, Kc, (uint32_t)r)) return false;
+		for (size_t k = 0; k < r; ++k) {
+			uint32_t sym = 0;
+			if (!dec.next(sym) || sym >= Kc) return false;
+			counts[k] = cpal[sym];
+		}
+		if (!dec.done()) return false;
+	} else if (countTag == 2u) {
+		for (size_t k = 0; k < r; ++k) {
+			uint64_t c = 0;
+			if (!getVar(p, end, c) || c == 0u || c > n) return false;
+			counts[k] = c;
+		}
+	} else {
+		return false;
+	}
+	std::vector<uint64_t> gapPal;
+	std::vector<uint8_t> gapSyms;
+	if (r > 1u) {
+		uint64_t kv = 0;
+		if (!getVar(p, end, kv) || kv == 0u || kv > 64u) return false;
+		const uint32_t K = (uint32_t)kv;
+		gapPal.resize(K);
+		uint64_t prev = 0;
+		for (uint32_t s = 0; s < K; ++s) {
+			uint64_t g = 0;
+			if (!getVar(p, end, g)) return false;
+			if (s > 0u && g <= prev) return false;
+			if (g > (uint64_t)INT64_MAX) return false;
+			prev = g;
+			gapPal[s] = g;
+		}
+		if (K > 1u) {
+			if (r < 3u) return false;
+			NoteSoaOrder1RansDecoder gdec;
+			if (!gdec.begin(p, end, K, (uint32_t)(r - 1u))) return false;
+			gapSyms.resize(r - 1u);
+			for (size_t i = 0; i + 1u < r; ++i) {
+				uint32_t sym = 0;
+				if (!gdec.next(sym) || sym >= K) return false;
+				gapSyms[i] = (uint8_t)sym;
+			}
+			if (!gdec.done()) return false;
+		}
+	}
+	uint64_t total = 0;
+	for (uint64_t c : counts) {
+		if (c == 0u || c > (uint64_t)n || total > (uint64_t)n - c) return false;
+		total += c;
+	}
+	if (total != (uint64_t)n) return false;
+	std::vector<uint8_t> escFlags;
+	if (flags & kFlagPosEscapes) {
+		escFlags.assign(r, 0u);
+		if (r == 1u) {
+			escFlags[0] = 1u;
+		} else {
+			NoteSoaOrder1RansDecoder edec;
+			if (!edec.begin(p, end, 2u, (uint32_t)r)) return false;
+			for (size_t k = 0; k < r; ++k) {
+				uint32_t sym = 0;
+				if (!edec.next(sym) || sym > 1u) return false;
+				escFlags[k] = (uint8_t)sym;
+			}
+			if (!edec.done()) return false;
+		}
+	}
+	std::vector<uint64_t> rowBits(r, 0u);
+	uint64_t q = q0;
+	for (size_t k = 0; k < r; ++k) {
+		if (k > 0u) {
+			const uint64_t g = gapPal.size() == 1u ? gapPal[0] : gapPal[gapSyms[k - 1u]];
+			if (q > UINT64_MAX - g) return false;
+			q += g;
+		}
+		if (q > (UINT64_MAX - R) / G) return false;
+		const uint64_t uk = q * G + R;
+		if (uk > (uint64_t)INT64_MAX) return false;
+		rowBits[k] = bitsOf(basePos + posOfK((int64_t)uk, E));
+	}
+	if (flags & kFlagPosEscapes) {
+		for (size_t k = 0; k < r; ++k) {
+			if (!escFlags[k]) continue;
+			if ((size_t)(end - p) < 8u) return false;
+			rowBits[k] = readLE64(p);
+			p += 8;
+		}
+	}
+	if (p != end) return false;
+	size_t ni = 0;
+	for (size_t k = 0; k < r; ++k) {
+		if (counts[k] > (uint64_t)(n - ni)) return false;
+		const double dpos = doubleOf(rowBits[k]);
+		for (uint64_t t = 0; t < counts[k]; ++t) out.setPos(ni++, dpos);
+	}
+	return ni == n;
 }
 
 template <class Target>
@@ -3003,6 +3157,15 @@ static bool decodePosIntoTarget(const uint8_t* data, size_t bytes, size_t n, int
 		const size_t r = (size_t)rv;
 		if (p >= end) return false;
 		const uint8_t countMode = *p++;
+		if (countMode == 3u) {
+			if (!decodePosRowRansIntoTarget(p, end, n, E, flags, basePos, q0, G, R, r, out))
+				return false;
+			for (size_t i = 0; i < n; ++i)
+				if (!std::isfinite(out.getPos(i))) return false;
+			for (size_t i = 1; i < n; ++i)
+				if (out.getPos(i) < out.getPos(i - 1)) return false;
+			return true;
+		}
 		if (countMode > 2) return false;
 		std::vector<uint64_t> cntPal;
 		if (countMode == 0) {
@@ -3886,7 +4049,8 @@ static bool encodePlaneMatchesWithTokens(const std::vector<uint8_t>& ids,
 	return true;
 }
 
-static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
+#if defined(CHART_FILE_TEST)
+[[maybe_unused]] static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
 		const std::vector<uint32_t>& distinct, std::vector<uint8_t>& out) {
 	const size_t n = ids.size();
 	if (n < 32u || n > 0xFFFFFFF0u || distinct.size() < 2u || distinct.size() > 64u) return false;
@@ -3894,6 +4058,7 @@ static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
 	planeMatchTokens(ids, (uint32_t)distinct.size(), tokens);
 	return encodePlaneMatchesWithTokens(ids, distinct, tokens, out);
 }
+#endif
 
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
 	uint32_t maxV = 0;
@@ -4059,9 +4224,13 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 			bestEst = bitpackBytes;
 		}
 
-		// Probe 3: hash match tokens (exact size without writing bits).
+		// Probe 3: hash match tokens (exact size without writing bits). When
+		// rANS is already under 75% of bitpack, skip the match probe and build
+		// the rANS stream directly.
 		std::vector<uint32_t> matchTokens;
-		if (n >= 32u && n <= 0xFFFFFFF0u) {
+		const bool skipMatchProbe = (plan == kPlanRans
+			&& bestEst <= bitpackBytes - bitpackBytes / 4u);
+		if (!skipMatchProbe && n >= 32u && n <= 0xFFFFFFF0u) {
 			planeMatchTokens(ids, K, matchTokens);
 			size_t mbits = 0u;
 			for (uint32_t tok : matchTokens)
@@ -6635,7 +6804,7 @@ static bool soaStreamRansEncode(SoaStreamScratch& S, uint32_t count, uint32_t K,
 #if defined(CHART_FILE_TEST)
 // Legacy adaptive order-1 arithmetic writer. New files use soaOrder1RansEncode;
 // this writer stays available only so tests can build old-format streams.
-static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_t K, std::vector<uint8_t>& out) {
+[[maybe_unused]] static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_t K, std::vector<uint8_t>& out) {
 	out.clear();
 	if (!syms || count == 0u || K < 2u || K > 256u) return false;
 	uint32_t nodeStart[8] = {};
@@ -6902,8 +7071,7 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 }
 
 static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t* codes,
-		uint32_t count, bool sortedNonneg, bool* outAdaptive, SoaStreamScratch& S) {
-	if (outAdaptive) *outAdaptive = false;
+		uint32_t count, bool sortedNonneg, SoaStreamScratch& S) {
 	if (!codes || count == 0u) return false;
 	S.table.reset();
 	S.syms.resize(count);
@@ -7207,9 +7375,8 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		S.posBuf.clear();
 		soaPutVarU64(S.posBuf, noteSoaZigZag(firstTick));
 		bool ok = true;
-		bool tickAdaptive = false;
 		if (count >= 2u)
-			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, &tickAdaptive, S);
+			ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, nonneg, S);
 		if (ok && anyResidual) {
 			S.codes.resize(count);
 			for (uint32_t k = 0; k < count; ++k) {
@@ -7225,7 +7392,7 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 			ok = soaStreamAppendU64Channel(S.posBuf, S.codes.data(), count, S);
 		}
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
-			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u) | (tickAdaptive ? 32u : 0u));
+			flags |= (uint8_t)(1u | (nonneg ? 8u : 0u) | (anyResidual ? 16u : 0u));
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
 			posDone = true;
 		}
@@ -7242,10 +7409,8 @@ static bool soaEncodeStreamChunk(const double* pos, const double* dur, const uin
 		}
 		soaPutLE64(S.posBuf, firstKey);
 		bool ok = true;
-		bool keyAdaptive = false;
-		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, &keyAdaptive, S);
+		if (count >= 2u) ok = soaStreamAppendPosPalette(S.posBuf, S.codes.data(), count - 1u, false, S);
 		if (ok && S.posBuf.size() < (size_t)count * 8u) {
-			flags |= (uint8_t)(keyAdaptive ? 32u : 0u);
 			bytes.insert(bytes.end(), S.posBuf.begin(), S.posBuf.end());
 			posDone = true;
 		}

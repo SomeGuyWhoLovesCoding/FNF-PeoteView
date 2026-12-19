@@ -2369,9 +2369,20 @@ static void testOrder1RansAndStreamCompat() {
 		CHECK(fvc6::getVar(p, end, cntv) && cntv == n);
 		int64_t firstTick = 0;
 		CHECK(fvc6::getSVar(p, end, firstTick));
+		const uint8_t* kvAt = p;
 		uint64_t kv = 0;
 		CHECK(fvc6::getVar(p, end, kv));
 		CHECK(kv == 256u + 4u);
+		const size_t markerOff = (size_t)(kvAt - chunk.data());
+		if ((chunk[0] & 8u) != 0u) {
+			uint64_t unit = 0;
+			CHECK(fvc6::getVar(p, end, unit) && unit > 0u);
+		}
+		for (uint32_t s = 0; s < 4u; ++s) {
+			uint64_t palv = 0;
+			CHECK(fvc6::getVar(p, end, palv));
+		}
+		const size_t payloadOff = (size_t)(p - chunk.data());
 		const std::vector<double> elems = streamElemsFromChunk(chunk);
 		CHECK(elems.size() > 1u);
 		NoteSoaReader rd;
@@ -2383,6 +2394,53 @@ static void testOrder1RansAndStreamCompat() {
 			CHECK(q.dur == 0.0 && q.idx == 0u && q.type == 0u && q.lane == 0u);
 		}
 		CHECK(rd.ok && rd.at == elems.size());
+
+		// Eager decodeStream order-1 marker path (leading ORDER slot skips the
+		// lazy stream fast path).
+		{
+			const uint64_t slots = (uint64_t)(chunk.size() / 8u);
+			std::vector<uint64_t> raw(2u + (size_t)slots, 0u);
+			raw[0] = kNoteSoaTagOrder;
+			raw[1] = kNoteSoaTagStream | slots;
+			std::memcpy(raw.data() + 2u, chunk.data(), chunk.size());
+			std::vector<double> eager(raw.size());
+			for (size_t i = 0; i < raw.size(); ++i) eager[i] = noteSoaDouble(raw[i]);
+			NoteSoaReader erd;
+			erd.reset(eager.data(), eager.size());
+			CHECK(erd.ok);
+			for (uint32_t i = 0; i < n; ++i) {
+				NoteSoaNote q{};
+				CHECK(erd.next(q));
+				CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(pos[i]));
+			}
+			CHECK(erd.ok && erd.at == eager.size());
+		}
+
+		// Malformed K + 256 marker and malformed order-1 payload must fail.
+		{
+			std::vector<uint8_t> badChunk = chunk;
+			badChunk[markerOff] = 0x81u;
+			badChunk[markerOff + 1u] = 0x02u;
+			std::vector<double> be = streamElemsFromChunk(badChunk);
+			NoteSoaReader brd;
+			brd.reset(be.data(), be.size());
+			bool ok = brd.ok;
+			for (uint32_t i = 0; ok && i < n; ++i) {
+				NoteSoaNote q{};
+				if (!brd.next(q)) ok = false;
+			}
+			CHECK(!ok);
+			badChunk = chunk;
+			badChunk[payloadOff] = 4u;
+			be = streamElemsFromChunk(badChunk);
+			brd.reset(be.data(), be.size());
+			ok = brd.ok;
+			for (uint32_t i = 0; ok && i < n; ++i) {
+				NoteSoaNote q{};
+				if (!brd.next(q)) ok = false;
+			}
+			CHECK(!ok);
+		}
 	}
 
 	// Legacy adaptive order-1 arithmetic channel (mode 3) still decodes.
@@ -2413,6 +2471,22 @@ static void testOrder1RansAndStreamCompat() {
 			CHECK(v == expect[i]);
 		}
 		CHECK(!lazy.bad);
+		// The same legacy mode 3 layout also decodes as a U64 channel.
+		std::vector<uint64_t> expect64(patN), got64(patN, 0ull);
+		for (uint32_t i = 0; i < patN; ++i) expect64[i] = 10ull * (uint64_t)(pat[i] + 1u);
+		p = oldChan.data();
+		const uint8_t* const end64 = p + oldChan.size();
+		CHECK(noteSoaDecodeU64Channel(p, end64, patN, got64.data()));
+		CHECK(p == end64 && got64 == expect64);
+		NoteSoaStreamU64Decoder lazy64;
+		p = oldChan.data();
+		CHECK(lazy64.init(p, end64, patN));
+		for (uint32_t i = 0; i < patN; ++i) {
+			uint64_t v = 0ull;
+			CHECK(lazy64.next(v));
+			CHECK(v == expect64[i]);
+		}
+		CHECK(!lazy64.bad);
 	}
 
 	// Legacy adaptive position stream (flag bit 5) still decodes.
@@ -2506,6 +2580,71 @@ static void testOrder1RansAndStreamCompat() {
 		std::vector<uint32_t> got;
 		CHECK(decodeIndexPlane(oldPlane, pn, got));
 		CHECK(got == expect);
+	}
+
+	// New non-tick row position form (countMode 3) uses static rANS and
+	// round-trips through both direct decode and full shard decode.
+	{
+		std::vector<fvc6::Note> rowNotes;
+		for (int i = 0; i < 250; ++i)
+			rowNotes.push_back(fvc6::makeNote((double)i * 0.002, 0.0, 0u, 0u, 0u));
+		std::vector<uint8_t> blob;
+		fvc6::FileShardMeta meta;
+		CHECK(fvc6::encodeFileShard(rowNotes.data(), rowNotes.size(), 0.0, nullptr, 0,
+			blob, meta, 0.5, fvc6::kHybridShardUnits, 1));
+		CHECK((meta.flags & fvc6::kFlagPosRow) != 0);
+		CHECK((meta.flags & fvc6::kFlagPosTick) == 0);
+		fvc6::ParsedFileShardRecord rec;
+		CHECK(fvc6::parseFileShardRecord(blob.data(), blob.size(), rec));
+		const uint8_t* posAt = rec.body + fvc6::constMetaBytes(rec.meta.constMask);
+		const uint8_t* p = posAt;
+		const uint8_t* const pe = posAt + rec.meta.posBytes;
+		uint64_t v = 0;
+		CHECK(fvc6::getVar(p, pe, v));
+		CHECK(fvc6::getVar(p, pe, v));
+		CHECK(fvc6::getVar(p, pe, v));
+		CHECK(fvc6::getVar(p, pe, v));
+		CHECK(p < pe && *p == 3u);
+		std::vector<fvc6::Note> out(rowNotes.size());
+		CHECK(fvc6::decodeFileShardBodyTo(rec, 0.0, nullptr, 0, out.data()));
+		CHECK(sameNotes(rowNotes, out));
+		std::vector<uint8_t> cut(posAt, pe - 1);
+		out.assign(rowNotes.size(), fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		CHECK(!fvc6::decodePosInto(cut.data(), cut.size(), rowNotes.size(), rec.meta.scaleExp,
+			rec.meta.flags, 0.0, out.data()));
+		std::vector<uint8_t> badMode(posAt, pe);
+		badMode[(size_t)(p - posAt)] = 4u;
+		CHECK(!fvc6::decodePosInto(badMode.data(), badMode.size(), rowNotes.size(), rec.meta.scaleExp,
+			rec.meta.flags, 0.0, out.data()));
+	}
+
+	// Full hybrid file with a Markov idx plane: the plane selects 0x68, the
+	// fused fast path declines it, and generic whole-file decode succeeds.
+	{
+		const std::vector<uint8_t> msyms = markovSyms(2400);
+		std::vector<fvc6::Note> notes;
+		notes.reserve(msyms.size());
+		for (size_t i = 0; i < msyms.size(); ++i) {
+			const double pos = fvc6::posOfTick(500000000000LL + (int64_t)i * 100000000LL);
+			notes.push_back(fvc6::makeNote(pos, 0.0, (uint32_t)msyms[i], 0u, 0u));
+		}
+		std::vector<uint8_t> file;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), file));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(file.data(), file.size(), pf));
+		CHECK(pf.hdr.shardCount == 1);
+		CHECK(pf.dir[0].denseCount == notes.size());
+		fvc6::ParsedFileShardRecord rec, drec;
+		CHECK(fvc6::parseHybridShardRecord(file.data() + (size_t)pf.offsets[0],
+			(size_t)pf.dir[0].compressedBytes, rec));
+		CHECK(rec.hybrid && rec.denseCount == notes.size());
+		CHECK(fvc6::parseFileShardRecord(rec.denseBody, (size_t)rec.denseBytes, drec));
+		const size_t metaBytes = fvc6::constMetaBytes(drec.meta.constMask);
+		const uint8_t* is = drec.body + metaBytes + drec.meta.posBytes + drec.meta.durBytes;
+		CHECK(drec.meta.idxBytes > 0 && is[0] == fvc6::kPlaneRansMode);
+		std::vector<fvc6::Note> got;
+		CHECK(fvc6::decodeFile(file.data(), file.size(), got));
+		CHECK(sameNotes(notes, got));
 	}
 }
 
