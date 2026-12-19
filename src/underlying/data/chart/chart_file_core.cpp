@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <iterator>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <condition_variable>
 
@@ -8029,25 +8030,6 @@ private:
 
 
 
-template <class MainFn, class WorkerFn>
-static void chart_dual_run(MainFn&& mainFn, WorkerFn&& workerFn) {
-	std::exception_ptr workerErr;
-	std::thread worker;
-	try {
-		worker = std::thread([&workerFn, &workerErr]() {
-			try { workerFn(); } catch (...) { workerErr = std::current_exception(); }
-		});
-	} catch (...) {
-		workerFn();
-		mainFn();
-		return;
-	}
-	try { mainFn(); }
-	catch (...) { worker.join(); throw; }
-	worker.join();
-	if (workerErr) std::rethrow_exception(workerErr);
-}
-
 class BitArray {
 	std::vector<uint8_t> data;
 	size_t count = 0;
@@ -10162,6 +10144,9 @@ public:
 
 
 	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
+	static constexpr int64_t STREAM_SNAPSHOT_MIN_NOTES = 8ll * 1024ll * 1024ll;
+	static constexpr int64_t STREAM_SNAPSHOT_FALLBACK_MAX_NOTES = 32ll * 1024ll * 1024ll;
+	static constexpr uint8_t STREAM_SAVE_SPAN_UNITS = 2; // 0.25 s buckets
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -12693,6 +12678,7 @@ public:
 
 
 	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m) {
+		ensureOpen(ui);
 		fileSeekValid = false;
 		Unit& u = units[ui];
 
@@ -12710,7 +12696,8 @@ public:
 
 	void rebuildAccounting(const std::vector<size_t>& touchedShards) {
 		rebuildTotals();
-		for (size_t ui : touchedShards) touch(ui);
+		for (size_t ui : touchedShards)
+			if (units[ui].open) touch(ui);
 	}
 
 
@@ -12994,7 +12981,250 @@ public:
 
 
 
+	int64_t streamSnapshotMinNotes() const {
+#ifdef CHART_FILE_TEST
+		if (const char* s = std::getenv("FVC6_STREAM_SNAPSHOT_MIN")) {
+			char* end = nullptr;
+			const long long v = std::strtoll(s, &end, 10);
+			if (end && end != s && *end == '\0' && v > 0) return (int64_t)v;
+		}
+#endif
+		return STREAM_SNAPSHOT_MIN_NOTES;
+	}
+
+private:
+	template <class Emit>
+	bool visitUnitNotes(size_t ui, Emit&& emit) {
+		Unit& u = units[ui];
+		if (!u.open && !u.warm) {
+			if (!ensureWarm(ui)) return false;
+		}
+		size_t emitted = 0;
+		if (u.lazyFused) {
+			const uint64_t n = u.lazyN;
+			size_t ri = 0;
+			uint64_t runEnd = u.lazyRuns.empty() ? 0u
+				: u.lazyRuns[0].start + u.lazyRuns[0].len;
+			for (uint64_t at = 0; at < n; ++at) {
+				while (ri < u.lazyRuns.size() && at >= runEnd) {
+					++ri;
+					if (ri < u.lazyRuns.size())
+						runEnd = u.lazyRuns[ri].start + u.lazyRuns[ri].len;
+				}
+				const double dur = ri < u.lazyRuns.size() ? u.lazyRuns[ri].dur : 0.0;
+				const int64_t tick = u.lazyTick0
+					+ (int64_t)((uint64_t)at * (uint64_t)u.lazyGap);
+				const double pos = fvc6::posOfTick(tick);
+				const uint32_t idx = u.idxConst() ? u.constIdx : (uint32_t)u.lazyIdx[at];
+				const uint32_t la = u.laneConst() ? u.constLane : (uint32_t)u.lazyLane[at];
+				if (!emit(pos, dur, idx, u.lazyTypeKind | (la & 0xFFu))) return false;
+				++emitted;
+			}
+		}
+		else {
+			for (size_t li = 0; li < u.leaves.size(); ++li) {
+				const Unit::Leaf& lf = u.leaves[li];
+				if (lf.lazyCount != 0) return false;
+				const size_t n = lf.pos.size();
+				for (size_t i = 0; i < n; ++i) {
+					const double dur = u.durConst() ? u.constDur : lf.dur[i];
+					const uint32_t idx = u.idxConst() ? u.constIdx : lf.idx[i];
+					const uint32_t ty = u.typeConst() ? u.constType : lf.type[i];
+					const uint32_t la = u.laneConst() ? u.constLane : (uint32_t)lf.lane[i];
+					if (!emit(lf.pos[i], dur, idx, ((ty & 0xFFFFFFu) << 8) | (la & 0xFFu)))
+						return false;
+					++emitted;
+				}
+			}
+		}
+		return emitted == u.size();
+	}
+
+	bool snapshotStreamingTo(std::vector<uint8_t>& out) {
+		out.clear();
+		std::vector<uint64_t> globalDur;
+		if (haveFile6) globalDur = fileParsed6.globalDurBits;
+		std::sort(globalDur.begin(), globalDur.end());
+		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
+		std::unordered_set<uint64_t> durSet;
+		bool durSetMode = false;
+		const size_t kMaxLinearDur = 64;
+		if (globalDur.size() > kMaxLinearDur) {
+			durSet.insert(globalDur.begin(), globalDur.end());
+			durSetMode = true;
+		}
+		auto addDur = [&](uint64_t db) {
+			if (!durSetMode) {
+				auto it = std::lower_bound(globalDur.begin(), globalDur.end(), db);
+				if (it == globalDur.end() || *it != db) {
+					globalDur.insert(it, db);
+					if (globalDur.size() > kMaxLinearDur) {
+						durSet.insert(globalDur.begin(), globalDur.end());
+						durSetMode = true;
+					}
+				}
+			}
+			else {
+				durSet.insert(db);
+			}
+		};
+		bool valid = true, havePrev = false, first = true;
+		double prevPos = 0.0;
+		uint64_t count = 0;
+		int64_t baseSecond = 0, lastSecond = 0;
+		for (size_t ui = 0; ui < units.size() && valid; ++ui) {
+			const bool ok = visitUnitNotes(ui,
+				[&](double pos, double dur, uint32_t, uint32_t) -> bool {
+					if (!std::isfinite(pos) || !std::isfinite(dur) || !(dur >= 0.0)) {
+						valid = false;
+						return false;
+					}
+					if (havePrev && pos < prevPos) {
+						valid = false;
+						return false;
+					}
+					if (first) {
+						if (!fvc6::secondOfPos(pos, baseSecond)) { valid = false; return false; }
+						first = false;
+					}
+					prevPos = pos;
+					havePrev = true;
+					++count;
+					if (dur > 0.0) addDur(fvc6::bitsOf(dur));
+					return true;
+				});
+			if (!ok) return false;
+		}
+		if (!valid || count == 0 || count != (uint64_t)totalNotes) return false;
+		if (durSetMode) {
+			globalDur.assign(durSet.begin(), durSet.end());
+			std::sort(globalDur.begin(), globalDur.end());
+		}
+		if (!fvc6::secondOfPos(prevPos, lastSecond) || lastSecond < baseSecond) return false;
+		const uint64_t seekCount = (uint64_t)(lastSecond - baseSecond) + 1;
+		if (seekCount > (fvc6::kMaxNoteCount - sizeof(fvc6::FileHeader)) / 8ull) return false;
+		if (seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
+		const uint64_t seekTableBytes = seekCount * 8ull;
+		const uint64_t dataOffset = (uint64_t)sizeof(fvc6::FileHeader) + seekTableBytes;
+		if (dataOffset > fvc6::kMaxNoteCount) return false;
+		if (globalDur.size() > fvc6::kMaxNoteCount) return false;
+		std::vector<uint8_t> globalBlock;
+		globalBlock.insert(globalBlock.end(), { 'F', 'G', 'D', '1' });
+		fvc6::putVar(globalBlock, globalDur.size());
+		for (uint64_t b : globalDur) fvc6::appendLE64(globalBlock, b);
+		fvc6::appendLE16(globalBlock, fvc6::crc16ccitt(globalBlock.data(), globalBlock.size()));
+		if ((uint64_t)globalBlock.size() > fvc6::kMaxNoteCount - dataOffset) return false;
+		const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
+		const double unit = fvc6::kShardUnitSeconds;
+		std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
+		std::vector<uint8_t> shardsData;
+		shardsData.reserve(fileBytes.size());
+		std::vector<ChartNote> bucket;
+		uint64_t cursor = dataOffset + globalBlock.size();
+		double curBase = 0.0, curEnd = 0.0, prevEnd = 0.0;
+		bool haveShard = false;
+		uint32_t shardCount = 0;
+		auto flush = [&]() -> bool {
+			if (bucket.empty()) return true;
+			const double endPos = curBase + (double)STREAM_SAVE_SPAN_UNITS * unit;
+			std::vector<uint8_t> blob;
+			fvc6::FileShardMeta meta;
+			if (!fvc6::encodeFileShard(bucket.data(), bucket.size(), curBase, gdur, globalDur.size(),
+					blob, meta, endPos, STREAM_SAVE_SPAN_UNITS, fvc6::encodeThreads())) return false;
+			if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount) return false;
+			if (haveShard && curBase < prevEnd) return false;
+			if (cursor > fvc6::kMaxNoteCount - (uint64_t)blob.size()) return false;
+			if (shardCount == 0xFFFFFFFFu) return false;
+			const uint64_t off = cursor;
+			int64_t sec = 0;
+			if (!fvc6::secondOfPos(curBase, sec)) return false;
+			int guard = 0;
+			for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
+				if (sec < baseSecond) continue;
+				if (sec > lastSecond) break;
+				const uint64_t b = (uint64_t)(sec - baseSecond);
+				if (b >= seekCount) return false;
+				if (seekOffsets[(size_t)b] == 0) seekOffsets[(size_t)b] = off;
+			}
+			shardsData.insert(shardsData.end(), blob.begin(), blob.end());
+			cursor += (uint64_t)blob.size();
+			prevEnd = endPos;
+			haveShard = true;
+			++shardCount;
+			bucket.clear();
+			return true;
+		};
+		bool emitOk = true;
+		uint64_t emitted = 0;
+		std::vector<std::pair<size_t, uint64_t>> startUpdates;
+		for (size_t ui = 0; ui < units.size() && emitOk; ++ui) {
+			bool unitFirst = true;
+			const bool ok = visitUnitNotes(ui,
+				[&](double pos, double dur, uint32_t idx, uint32_t kindLo) -> bool {
+					if (!bucket.empty() && pos >= curEnd) {
+						if (!flush()) { emitOk = false; return false; }
+					}
+					if (bucket.empty()) {
+						double base = std::floor(pos / unit) * unit;
+						if (haveShard && base < prevEnd) base = prevEnd;
+						if (base > pos) base = pos;
+						curBase = base;
+						curEnd = base + (double)STREAM_SAVE_SPAN_UNITS * unit;
+					}
+					if (unitFirst) {
+						startUpdates.push_back({ ui, chart_keyOfPos(pos) });
+						unitFirst = false;
+					}
+					ChartNote cn;
+					cn.pos = pos; cn.dur = dur; cn.idx = idx; cn.kindLo = kindLo;
+					bucket.push_back(cn);
+					++emitted;
+					return true;
+				});
+			if (!ok) return false;
+		}
+		if (!emitOk || !flush()) return false;
+		if (emitted != count || shardCount == 0) return false;
+		if (cursor > (uint64_t)SIZE_MAX) return false;
+		if (shardsData.size() != (size_t)(cursor - (dataOffset + globalBlock.size()))) return false;
+		fvc6::FileHeader fh{};
+		std::memcpy(fh.magic, "FVC6", 4);
+		fh.ver = fvc6::kFileVersion;
+		fh.headerBytes = sizeof(fvc6::FileHeader);
+		fh.shardCount = shardCount;
+		fh.flags = 0;
+		fh.noteCount = count;
+		fh.dirOffset = sizeof(fvc6::FileHeader);
+		fh.dataOffset = dataOffset;
+		fh.fileBytes = cursor;
+		fh.bodyHash = 0;
+		std::memcpy(&fh.reserved, &baseSecond, 8);
+		out.resize((size_t)cursor);
+		for (size_t b = 0; b < (size_t)seekCount; ++b) {
+			uint8_t* q = out.data() + sizeof(fvc6::FileHeader) + b * 8u;
+			const uint64_t v = seekOffsets[b];
+			for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
+		}
+		if (!globalBlock.empty())
+			std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
+		std::memcpy(out.data() + (size_t)(dataOffset + globalBlock.size()),
+			shardsData.data(), shardsData.size());
+		fh.bodyHash = fvc6::fnv1a(out.data() + sizeof(fvc6::FileHeader),
+			(size_t)(cursor - sizeof(fvc6::FileHeader)));
+		std::memcpy(out.data(), &fh, sizeof(fh));
+		for (const auto& su : startUpdates) units[su.first].startKey = su.second;
+		chart_router_reset();
+		lastUnit = 0;
+		return true;
+	}
+
+public:
 	bool snapshotTo(std::vector<uint8_t>& out) {
+		if ((int64_t)totalNotes > streamSnapshotMinNotes()) {
+			if (snapshotStreamingTo(out)) return true;
+			if ((int64_t)totalNotes > STREAM_SNAPSHOT_FALLBACK_MAX_NOTES) return false;
+			out.clear();
+		}
 
 
 
@@ -14437,44 +14667,16 @@ public:
 
 
 
-		bool shardShared = false;
-		{
-			std::vector<size_t> evenShards, oddShards;
-			for (const Plan& p : plan)
-				(p.groupIndex % 2 ? oddShards : evenShards).push_back(p.shard);
-			std::sort(evenShards.begin(), evenShards.end());
-			std::sort(oddShards.begin(), oddShards.end());
-			size_t a = 0, b = 0;
-			while (a < evenShards.size() && b < oddShards.size()) {
-				if (evenShards[a] == oddShards[b]) { shardShared = true; break; }
-				if (evenShards[a] < oddShards[b]) ++a; else ++b;
+		for (size_t pi = 0; pi < plan.size(); ++pi) {
+			const Plan& p = plan[pi];
+			const Group& g = groups[p.groupIndex];
+			std::vector<ChartNote> cns;
+			cns.reserve(g.count);
+			for (size_t k = g.begin; k < g.begin + g.count; ++k) {
+				const StagedNote& sn = stagedNotes[k];
+				cns.push_back(packNote(sn.position, sn.duration, sn.index, sn.type, sn.lane));
 			}
-		}
-		auto commitHalf = [&](const std::vector<size_t>& idxs) {
-			for (size_t which : idxs) {
-				const Plan& p = plan[which];
-				const Group& g = groups[p.groupIndex];
-
-
-				std::vector<ChartNote> cns;
-				cns.reserve(g.count);
-				for (size_t k = g.begin; k < g.begin + g.count; ++k) {
-					const StagedNote& sn = stagedNotes[k];
-					cns.push_back(packNote(sn.position, sn.duration, sn.index, sn.type, sn.lane));
-				}
-				store.insertPlanned(p.shard, p.slot, cns.data(), g.count);
-			}
-		};
-		if (!shardShared && plan.size() >= 2) {
-			std::vector<size_t> evenIdx, oddIdx;
-			for (size_t pi = 0; pi < plan.size(); ++pi)
-				(plan[pi].groupIndex % 2 ? oddIdx : evenIdx).push_back(pi);
-			chart_dual_run([&] { commitHalf(evenIdx); }, [&] { commitHalf(oddIdx); });
-		}
-		else {
-			std::vector<size_t> allIdx(plan.size());
-			for (size_t pi = 0; pi < plan.size(); ++pi) allIdx[pi] = pi;
-			commitHalf(allIdx);
+			store.insertPlanned(p.shard, p.slot, cns.data(), g.count);
 		}
 
 
@@ -14958,15 +15160,15 @@ public:
 static ChartFileReader* gReader = nullptr;
 
 void core_loadChart(const char* path) {
-	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
+	ChartSaver::drain();
 	gReader = new ChartFileReader();
 	gReader->open(path);
 }
 
 void core_createChart(const char* path) {
-	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
+	ChartSaver::drain();
 	gReader = new ChartFileReader();
 	gReader->createNew(path);
 }

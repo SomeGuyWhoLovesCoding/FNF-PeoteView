@@ -1045,9 +1045,67 @@ static void testEmptyChart() {
 	std::remove(path.c_str());
 }
 
+static void testStreamingSnapshotSave() {
+	EnvGuard env("FVC6_STREAM_SNAPSHOT_MIN", "1");
+	const std::string path = "core_fvc6_stream_snapshot.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> notes;
+	const int count = 1600;
+	for (int i = 0; i < count; ++i) {
+		N n;
+		n.pos = 1.0 + (double)i * 0.00390625;
+		n.dur = (i % 13 == 0) ? 0.0 : 0.01 * (double)((i % 100) + 1);
+		n.idx = (uint32_t)(i % 4);
+		n.lane = (uint32_t)((i / 4) % 3);
+		n.type = (uint32_t)((i / 7) % 5);
+		notes.push_back(n);
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) == (int64_t)i);
+	}
+	CHECK(core_saveChart());
+	std::vector<uint8_t> bytes;
+	CHECK(readFile(path, bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.noteCount == (uint64_t)count);
+	CHECK(pf.hdr.shardCount >= 10);
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)notes.size());
+	for (size_t i = 0; i < notes.size(); ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		CHECK(core_getNoteFields((int64_t)i, p, d, k));
+		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[i].pos));
+		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf(notes[i].dur));
+		CHECK(k == kindOf(notes[i].idx, notes[i].type, notes[i].lane));
+	}
+
+	// A dirty reader must auto-save before the same path is loaded again.
+	CHECK(core_addNote(20.0, 0.0, 2, 3, 1) == (int64_t)count);
+	const int64_t dirtyLen = core_getLength();
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == dirtyLen);
+	double p = 0.0, d = 0.0;
+	uint64_t k = 0;
+	CHECK(core_getNoteFields(dirtyLen - 1, p, d, k));
+	CHECK(p == 20.0 && d == 0.0 && k == kindOf(2, 3, 1));
+
+	// An out-of-order insert falls back to the full sort path for small charts.
+	CHECK(core_insertNoteAtId(0, 99.0, 0.0, 0, 0, 0) == 0);
+	CHECK(core_saveChart());
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == dirtyLen + 1);
+	CHECK(core_getNoteFields(dirtyLen, p, d, k));
+	CHECK(p == 99.0 && d == 0.0 && k == kindOf(0, 0, 0));
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
 int main() {
 	testCreateSaveLoad();
 	testEditsAndPersistence();
+	testStreamingSnapshotSave();
 	testLegacyFvc5Load();
 	testDenseProfileStreaming();
 	testLargeDenseTargetStreaming();
