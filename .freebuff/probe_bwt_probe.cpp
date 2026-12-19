@@ -21,6 +21,17 @@ int main() {
 	if (sz > 0) in.read((char*)data.data(), sz);
 	fvc6::ParsedFile pf;
 	if (!fvc6::parseFile(data.data(), data.size(), pf)) { std::printf("parse failed\n"); return 1; }
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		fvc6::ParsedFileShardRecord rec;
+		if (!fvc6::fileShardRecordFromDir(pf, data.data(), i, rec)) { std::printf("shard %u parse fail\n", i); continue; }
+		if (i < 12 || rec.normalCount > 0 || (i >= 163 && i <= 167)) {
+			std::printf("S%u n=%llu norm=%llu dense=%llu hyb=%d flags=%u cm=%u sb=%zu db=%llu\n", i,
+				(unsigned long long)rec.noteCount, (unsigned long long)rec.normalCount,
+				(unsigned long long)rec.denseCount, rec.hybrid ? 1 : 0,
+				(unsigned)rec.meta.flags, (unsigned)rec.meta.constMask,
+				(size_t)rec.denseBody ? 1u : 0u, (unsigned long long)rec.denseBytes);
+		}
+	}
 	const auto t0 = std::chrono::steady_clock::now();
 	uint64_t notes = 0;
 	uint32_t shards = 0;
@@ -35,6 +46,7 @@ int main() {
 		fvc6::gProbeHybridTotal, fvc6::gProbeInitFused - fvc6::gProbeParseRow,
 		fvc6::gProbeHybridTotal - fvc6::gProbeInitFused,
 		fvc6::gProbeChunkDecode, fvc6::gProbeChunkEmit, (unsigned long long)fvc6::gProbeChunks);
+	std::printf("pre=%.6f team=%.6f post=%.6f\n", fvc6::gProbePre, fvc6::gProbeTeam, fvc6::gProbePost);
 	std::printf("runs=%llu steps=%llu single=%llu batch=%llu batchBytes=%llu fallback=%llu\n",
 		(unsigned long long)fvc6::gProbeBwtRuns, (unsigned long long)fvc6::gProbeBwtSteps,
 		(unsigned long long)fvc6::gProbeBwtSingle, (unsigned long long)fvc6::gProbeBwtBatch,
