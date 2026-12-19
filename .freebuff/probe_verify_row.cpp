@@ -90,7 +90,12 @@ static bool checkDenseDecode(const ParsedFileShardRecord& rec, const ParsedFileS
 		got.assign(n, Note{});
 		if (!dec.decodeAll(got.data())) { std::printf("  decodeAll failed\n"); return false; }
 		for (size_t i = 0; i < n; ++i) if (!sameNote(ref[(size_t)i], got[i])) {
-			std::printf("  buffered mismatch at %zu\n", i); return false;
+			std::printf("  buffered mismatch at %zu ref(pos=%llx dur=%llx idx=%u kind=%llx) got(pos=%llx dur=%llx idx=%u kind=%llx)\n",
+				i, (unsigned long long)bitsOf(ref[(size_t)i].pos), (unsigned long long)bitsOf(ref[(size_t)i].dur),
+				ref[(size_t)i].idx, (unsigned long long)ref[(size_t)i].kindLo,
+				(unsigned long long)bitsOf(got[i].pos), (unsigned long long)bitsOf(got[i].dur),
+				got[i].idx, (unsigned long long)got[i].kindLo);
+			return false;
 		}
 	}
 	// Buffered parallel split.
@@ -194,7 +199,7 @@ int main() {
 	if (!parseFile(data, size, pf)) return 2;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	const size_t gcount = pf.globalDurBits.size();
-	const uint32_t shards[] = { 0, 1, 2, 3, 4, 31, 90, 180 };
+	const uint32_t shards[] = { 0, 1, 2, 3, 4, 20, 27, 31, 90, 110, 117, 180 };
 	for (uint32_t si : shards) {
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, si, rec)) { std::printf("shard %u rec fail\n", si); return 3; }

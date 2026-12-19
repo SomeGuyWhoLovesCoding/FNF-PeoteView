@@ -1,0 +1,2 @@
+streamFull: ok=yes api=decodeFileStream shards=181 notes=1812046848 outNotes=1812046848 maxShardNotes=13683920 wall=9.265163 s cpu=16.468750 s notes/s=195576368 outGB/s=4.69 check=0x0000980965DB7522
+memory: baselineWorking=2.8 MiB peakWorking=376.0 MiB baselineCommit=0.5 MiB peakCommit=375.7 MiB endWorking=10.6 MiB

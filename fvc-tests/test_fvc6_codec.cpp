@@ -3702,6 +3702,170 @@ static void testHybridPartsAndInPlace() {
 	}
 }
 
+static void testBwtChordRowsFusedAndStreaming() {
+	// Constant-count chord rows with BWT gap positions: dense-only hybrid
+	// shard. Exercises mode 0x83 row parsing, fused buffered/inline decode,
+	// parallel chunk emit, split cursors, and the rolling chunk stream.
+	const size_t chord = 4;
+	const size_t rows = 50000;
+	const size_t n = rows * chord;
+	const int64_t gaps[3] = { 1000000LL, 3000000LL, 5000000LL };
+	std::vector<fvc6::Note> notes;
+	notes.reserve(n);
+	int64_t tick = 100000000000LL;
+	uint32_t seed = 0x12345678u;
+	for (size_t r = 0; r < rows; ++r) {
+		tick += gaps[r % 3];
+		const double pos = fvc6::posOfTick(tick);
+		for (size_t k = 0; k < chord; ++k) {
+			seed = seed * 1664525u + 1013904223u;
+			const uint32_t idx = (seed >> 24) % 3u;
+			notes.push_back(fvc6::makeNote(pos, 0.0, idx, 0u, 1u));
+		}
+	}
+	std::vector<uint8_t> bytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 1 && pf.hdr.noteCount == n);
+	CHECK(pf.dir[0].normalCount == 0 && pf.dir[0].denseCount == n);
+	fvc6::ParsedFileShardRecord rec, drec;
+	CHECK(fvc6::parseHybridShardRecord(bytes.data() + (size_t)pf.offsets[0],
+		(size_t)pf.dir[0].compressedBytes, rec));
+	CHECK(rec.hybrid && rec.denseCount == n && rec.denseBody != nullptr);
+	CHECK(fvc6::parseFileShardRecord(rec.denseBody, (size_t)rec.denseBodyBytes, drec));
+	CHECK(drec.meta.flags == (uint8_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick));
+	CHECK(drec.meta.idxBytes > 0 && drec.meta.laneBytes == 0
+		&& drec.meta.durBytes == 0 && drec.meta.typeBytes == 0);
+	const size_t metaBytes = fvc6::constMetaBytes(drec.meta.constMask);
+	const uint8_t* ps = drec.body + metaBytes;
+	const uint8_t* pend = ps + (size_t)drec.meta.posBytes;
+	{
+		const uint8_t* p = ps;
+		int64_t pfd = 0;
+		uint64_t pr = 0;
+		uint8_t mode = 0;
+		CHECK(fvc6::getSVar(p, pend, pfd) && fvc6::getVar(p, pend, pr));
+		CHECK(pr == rows && p < pend);
+		if (p < pend) mode = *p;
+		CHECK(mode == 0x83u);
+	}
+	int64_t baseTick = 0;
+	CHECK(fvc6::tickOfPos(drec.meta.basePos, baseTick));
+	fvc6::FusedRowTicks ri;
+	CHECK(fvc6::parseBwtRowTicks(ps, (size_t)drec.meta.posBytes, n, baseTick, ri));
+	CHECK(ri.constCount && ri.rowCount == chord && ri.ticks.size() == rows
+		&& ri.starts.empty());
+
+	std::vector<fvc6::Note> out(n);
+	fvc6::FusedShardDecoder fused;
+	CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, fused, nullptr, 0, false) == 1);
+	CHECK(fused.decodeAll(out.data()));
+	CHECK(sameNotes(notes, out));
+	fvc6::FusedShardDecoder fusedInline;
+	CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, fusedInline, nullptr, 0, true) == 1);
+	out.assign(n, fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+	CHECK(fusedInline.decodeAll(out.data()));
+	CHECK(sameNotes(notes, out));
+	fvc6::FusedShardDecoder par;
+	CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, par, nullptr, 0, false) == 1);
+	out.assign(n, fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+	CHECK(par.decodeAllParallel(out.data(), 2));
+	CHECK(sameNotes(notes, out));
+	out.assign(n, fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+	CHECK(fvc6::decodeFileShardBodyTo(drec, drec.meta.basePos, nullptr, 0, out.data()));
+	CHECK(sameNotes(notes, out));
+	std::vector<fvc6::Note> full;
+	CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), full));
+	CHECK(sameNotes(notes, full));
+
+	// Inline split cursor with bounds inside a row of four notes.
+	{
+		fvc6::FusedShardDecoder split;
+		CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, split, nullptr, 0, true) == 1);
+		fvc6::FusedShardDecoder::DecodeCursor c = split.initialCursor();
+		CHECK(split.advanceCursorTo(c, 10001) && c.at == 10001);
+		std::vector<fvc6::Note> slice(n - 10001);
+		CHECK(split.decodeChunkRange(slice.data(), 10001, 150001, c));
+		CHECK(c.at == 150001);
+		CHECK(split.decodeChunkRange(slice.data(), 10001, n, c));
+		CHECK(split.finishCursor(c) && c.at == n);
+		bool same = true;
+		for (size_t i = 10001; i < n && same; ++i) {
+			const fvc6::Note& a = slice[i - 10001];
+			const fvc6::Note& b = notes[i];
+			same = fvc6::bitsOf(a.pos) == fvc6::bitsOf(b.pos)
+				&& fvc6::bitsOf(a.dur) == fvc6::bitsOf(b.dur)
+				&& a.idx == b.idx && a.kindLo == b.kindLo;
+		}
+		CHECK(same);
+	}
+
+	// Chunk stream with small chunks (rolling dense cursor) and one chunk
+	// large enough to use the parallel dense-only emit path.
+	{
+		std::vector<fvc6::Note> got;
+		ChunkCollect cc;
+		cc.pf = &pf;
+		cc.out = &got;
+		uint64_t cn = 0;
+		uint32_t cs = 0;
+		CHECK(fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &cc,
+			65536, &cn, &cs));
+		CHECK(sameNotes(notes, got));
+		CHECK(cn == n && cs == 1 && cc.chunks == 4 && cc.maxChunk == 65536);
+		got.clear();
+		ChunkCollect pc;
+		pc.pf = &pf;
+		pc.out = &got;
+		CHECK(fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &pc,
+			(1u << 20), &cn, &cs));
+		CHECK(sameNotes(notes, got));
+		CHECK(pc.chunks == 1 && pc.maxChunk == n);
+	}
+
+	// All-constant fields on a BWT chord row shard: checks constant index and
+	// lane values are kept (they are stored only once in the shard header).
+	{
+		const size_t smallRows = 512;
+		const size_t smallN = smallRows * chord;
+		std::vector<fvc6::Note> cnotes;
+		cnotes.reserve(smallN);
+		int64_t ctick = 200000000000LL;
+		for (size_t r = 0; r < smallRows; ++r) {
+			ctick += (r & 1u) ? 2000000LL : 1000000LL;
+			const double pos = fvc6::posOfTick(ctick);
+			for (size_t k = 0; k < chord; ++k)
+				cnotes.push_back(fvc6::makeNote(pos, 0.0, 2u, 5u, 3u));
+		}
+		std::vector<uint8_t> cbytes;
+		CHECK(fvc6::encodeFile(cnotes.data(), cnotes.size(), cbytes));
+		fvc6::ParsedFile cpf;
+		CHECK(fvc6::parseFile(cbytes.data(), cbytes.size(), cpf));
+		CHECK(cpf.hdr.shardCount == 1 && cpf.dir[0].denseCount == smallN);
+		fvc6::ParsedFileShardRecord crec, cdrec;
+		CHECK(fvc6::parseHybridShardRecord(cbytes.data() + (size_t)cpf.offsets[0],
+			(size_t)cpf.dir[0].compressedBytes, crec));
+		CHECK(fvc6::parseFileShardRecord(crec.denseBody, (size_t)crec.denseBodyBytes, cdrec));
+		CHECK(cdrec.meta.constMask == 0x0Fu);
+		CHECK(cdrec.meta.idxBytes == 0 && cdrec.meta.laneBytes == 0
+			&& cdrec.meta.durBytes == 0 && cdrec.meta.typeBytes == 0);
+		fvc6::FusedShardDecoder cf;
+		CHECK(fvc6::initFusedFileShard(cdrec, cdrec.meta.basePos, cf, nullptr, 0, false) == 1);
+		std::vector<fvc6::Note> cout(smallN);
+		CHECK(cf.decodeAll(cout.data()));
+		CHECK(sameNotes(cnotes, cout));
+		fvc6::FusedShardDecoder cfi;
+		CHECK(fvc6::initFusedFileShard(cdrec, cdrec.meta.basePos, cfi, nullptr, 0, true) == 1);
+		cout.assign(smallN, fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		CHECK(cfi.decodeAll(cout.data()));
+		CHECK(sameNotes(cnotes, cout));
+		std::vector<fvc6::Note> cgot;
+		CHECK(fvc6::decodeFile(cbytes.data(), cbytes.size(), cgot));
+		CHECK(sameNotes(cnotes, cgot));
+	}
+}
+
 int main() {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	testRoundTrip();
@@ -3727,6 +3891,7 @@ int main() {
 	testStore();
 	testStreamingDecode();
 	testHybridPartsAndInPlace();
+	testBwtChordRowsFusedAndStreaming();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
 		return 1;

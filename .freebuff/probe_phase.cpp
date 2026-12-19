@@ -16,69 +16,70 @@ int main() {
 	const size_t size = map.size();
 	ParsedFile pf;
 	if (!parseFile(data, size, pf)) return 2;
-	double inlineTime = 0, bufferedTime = 0, bwtTime = 0;
-	int inlineOk = 0, bufferedOk = 0, fails = 0;
+	double bwtTime = 0, idTime = 0, ensureTime = 0, totalInit = 0;
+	DecodeScratch scratch;
+	static FusedRowTicks rowInfo;
+	FusedShardDecoder dec;
 	for (uint32_t si = 0; si < pf.hdr.shardCount; ++si) {
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, si, rec)) return 3;
 		if (rec.denseCount == 0) continue;
 		ParsedFileShardRecord drec;
 		if (!parseFileShardRecord(rec.denseBody, (size_t)rec.denseBytes, drec)) return 4;
-		const size_t metaBytes = constMetaBytes(drec.meta.constMask);
-		const uint8_t* ps = drec.body + metaBytes;
+		const FileShardMeta& m = drec.meta;
+		const size_t metaBytes = constMetaBytes(m.constMask);
+		const uint8_t* body = drec.body;
+		uint32_t cIdx = 0, cType = 0, cLane = 0;
 		{
-			FusedRowTicks ri;
-			int64_t bt = 0;
-			tickOfPos(rec.meta.basePos, bt);
-			int64_t fdl = 0;
-			uint64_t gv = 0;
-			const auto t = clk::now();
-			const bool ok = parseConstTickSingleRows(ps, (size_t)drec.meta.posBytes,
-					(size_t)drec.noteCount, fdl, gv)
-				|| parseBwtRowTicks(ps, (size_t)drec.meta.posBytes, (size_t)drec.noteCount, bt, ri);
-			bwtTime += secs(t);
-			if (!ok) ++fails;
-		}
-		{
-			FusedShardDecoder dec;
-			const auto t = clk::now();
-			const int fs = initFusedFileShard(drec, rec.meta.basePos, dec, nullptr, 0, true);
-			inlineTime += secs(t);
-			if (fs == 1) ++inlineOk;
-		}
-		{
-			FusedShardDecoder dec;
-			DecodeScratch sc;
-			const auto t = clk::now();
-			const int fs = initFusedFileShard(drec, rec.meta.basePos, dec, &sc, 0, false);
-			bufferedTime += secs(t);
-			if (fs == 1) ++bufferedOk;
-			else if (fails++ < 8) {
-				const uint8_t* is = drec.body + constMetaBytes(drec.meta.constMask) + drec.meta.posBytes + drec.meta.durBytes;
-				std::printf("fail shard=%u cm=%02x idxBytes=%llu idx=", si, drec.meta.constMask, (unsigned long long)drec.meta.idxBytes);
-				for (size_t q = 0; q < drec.meta.idxBytes && q < 20; ++q) std::printf("%02x", is[q]);
-				if (drec.meta.idxBytes >= 2 && is[0] == kPlaneLzpMode) {
-					const uint8_t meta = is[1];
-					const uint32_t pc = (meta >> 6), cnt = (meta & 0x3Fu) + 1u;
-					std::printf(" lzpPalMode=%u cnt=%u", pc, cnt);
-					if (pc == 1) {
-						const uint8_t* p = is + 2; const uint8_t* e2 = is + drec.meta.idxBytes;
-						uint64_t v = 0;
-						std::printf(" pal=");
-						if (getVar(p, e2, v)) {
-							std::printf("%llu", (unsigned long long)v);
-							for (uint32_t k = 1; k < cnt; ++k) {
-								uint64_t d = 0; getVar(p, e2, d); v += d;
-								std::printf(",%llu", (unsigned long long)v);
-							}
-						}
-					}
-				}
-				std::printf("\n");
+			size_t mo = 0;
+			if (m.constMask & 1u) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
+			if (m.constMask & 2u) {
+				cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8) | ((uint32_t)body[mo + 2] << 16);
+				mo += 3;
 			}
+			if (m.constMask & 4u) { cLane = body[mo]; mo += 1; }
+		}
+		const uint8_t* ps = body + metaBytes;
+		const uint8_t* ds = ps + m.posBytes;
+		const uint8_t* is = ds + m.durBytes;
+		const uint8_t* ls = is + m.idxBytes;
+		const size_t n = (size_t)drec.noteCount;
+		const bool idxConst = (m.constMask & 1u) != 0;
+		const bool laneConst = (m.constMask & 4u) != 0;
+		{
+			int64_t firstDelta = 0; uint64_t gapValue = 0;
+			int64_t baseTick = 0;
+			tickOfPos(rec.meta.basePos, baseTick);
+			const auto t0 = clk::now();
+			const bool single = parseConstTickSingleRows(ps, (size_t)m.posBytes, n, firstDelta, gapValue);
+			if (!single) {
+				rowInfo.ticks.clear(); rowInfo.starts.clear();
+				// mimic cache reuse but without dec swap
+				const bool ok = parseBwtRowTicks(ps, (size_t)m.posBytes, n, baseTick, rowInfo);
+				if (!ok) { std::printf("parse fail %u\n", si); return 5; }
+			}
+			bwtTime += secs(t0);
+		}
+		{
+			const auto t0 = clk::now();
+			if (!scratch.ensure(n)) return 6;
+			ensureTime += secs(t0);
+			const auto t1 = clk::now();
+			if (!FusedShardDecoder::decodeIdPlanes(is, (size_t)m.idxBytes, ls, (size_t)m.laneBytes,
+					n, &scratch, 0, idxConst, (uint8_t)cIdx, laneConst, (uint8_t)cLane)) {
+				std::printf("decodeId fail %u\n", si); return 7;
+			}
+			idTime += secs(t1);
+		}
+		{
+			const auto t0 = clk::now();
+			if (initFusedFileShard(drec, rec.meta.basePos, dec, &scratch, 0, false) != 1) {
+				std::printf("init fail %u\n", si); return 8;
+			}
+			totalInit += secs(t0);
 		}
 	}
-	std::printf("bwt=%.3f s inline=%.3f s(%d) buffered=%.3f s(%d) fails=%d\n",
-		bwtTime, inlineTime, inlineOk, bufferedTime, bufferedOk, fails);
+	std::printf("bwtParse=%.3f ensure=%.3f idDecode=%.3f totalInit=%.3f scratchCap=%zu\n",
+		bwtTime, ensureTime, idTime, totalInit, scratch.capacity);
 	return 0;
 }
