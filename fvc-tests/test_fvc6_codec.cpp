@@ -2198,6 +2198,317 @@ static void testStreamingDecode() {
 	}
 }
 
+static std::vector<uint8_t> markovSyms(size_t n) {
+	std::vector<uint8_t> s;
+	s.reserve(n);
+	uint32_t seed = 0x1234567u;
+	uint8_t x = 0;
+	for (size_t i = 0; i < n; ++i) {
+		s.push_back(x);
+		seed = seed * 1664525u + 1013904223u;
+		const uint32_t r = (seed >> 24) % 10u;
+		switch (x) {
+		case 0: x = (r < 8u) ? 1u : 2u; break;
+		case 1: x = (r < 7u) ? 3u : 0u; break;
+		case 2: x = (r < 6u) ? 0u : 3u; break;
+		default: x = (r < 5u) ? 2u : 1u; break;
+		}
+	}
+	return s;
+}
+
+static std::vector<double> streamElemsFromChunk(const std::vector<uint8_t>& chunk) {
+	std::vector<double> elems;
+	if (chunk.empty() || (chunk.size() % 8u) != 0u) return elems;
+	const uint64_t slots = chunk.size() / 8u;
+	std::vector<uint64_t> raw(1u + (size_t)slots, 0u);
+	raw[0] = kNoteSoaTagStream | slots;
+	std::memcpy(raw.data() + 1u, chunk.data(), chunk.size());
+	elems.resize(raw.size());
+	for (size_t i = 0; i < raw.size(); ++i) elems[i] = noteSoaDouble(raw[i]);
+	return elems;
+}
+
+static void testOrder1RansAndStreamCompat() {
+	const std::vector<uint8_t> syms = markovSyms(2400);
+	const uint32_t n = (uint32_t)syms.size();
+
+	// Direct static order-1 payload round trip.
+	std::vector<uint8_t> payload;
+	CHECK(fvc6::soaOrder1RansEncode(syms.data(), n, 4u, payload));
+	CHECK(!payload.empty());
+	{
+		NoteSoaOrder1RansDecoder dec;
+		const uint8_t* p = payload.data();
+		const uint8_t* const end = p + payload.size();
+		CHECK(dec.begin(p, end, 4u, n));
+		CHECK(p == end);
+		for (uint32_t i = 0; i < n; ++i) {
+			uint32_t sym = 0;
+			CHECK(dec.next(sym));
+			CHECK(sym == syms[i]);
+		}
+		CHECK(dec.done());
+	}
+	// Malformed headers: out-of-range first symbol, bad frequency sum, zero
+	// delta, short stream and bad initial state.
+	{
+		NoteSoaOrder1RansDecoder dec;
+		const uint8_t badFirst[] = { 4u };
+		const uint8_t* p = badFirst;
+		CHECK(!dec.begin(p, badFirst + 1, 4u, 2u));
+		const uint8_t badSum[] = { 0u, 1u, 1u, 63u };
+		p = badSum;
+		CHECK(!dec.begin(p, badSum + sizeof(badSum), 4u, 2u));
+		const uint8_t badDelta[] = { 0u, 2u, 1u, 32u, 0u, 32u };
+		p = badDelta;
+		CHECK(!dec.begin(p, badDelta + sizeof(badDelta), 4u, 2u));
+		const uint8_t badLen[] = { 0u, 1u, 1u, 64u, 0u, 0u, 0u, 3u, 0u, 0u, 0u };
+		p = badLen;
+		CHECK(!dec.begin(p, badLen + sizeof(badLen), 4u, 2u));
+		const uint8_t badState[] = { 0u, 1u, 1u, 64u, 0u, 0u, 0u, 4u, 0u, 0u, 0u, 0u };
+		p = badState;
+		CHECK(!dec.begin(p, badState + sizeof(badState), 4u, 2u));
+		std::vector<uint8_t> extra = payload;
+		extra.push_back(0u);
+		const uint8_t* q = extra.data();
+		const uint8_t* const qe = q + extra.size();
+		CHECK(dec.begin(q, qe, 4u, n));
+		for (uint32_t i = 0; i < n; ++i) {
+			uint32_t sym = 0;
+			CHECK(dec.next(sym));
+		}
+		CHECK(q + 1 == qe);
+		std::vector<uint8_t> trunc = payload;
+		trunc.pop_back();
+		const uint8_t* t = trunc.data();
+		const uint8_t* const te = t + trunc.size();
+		bool ok = dec.begin(t, te, 4u, n);
+		if (ok) {
+			for (uint32_t i = 0; i < n; ++i) {
+				uint32_t sym = 0;
+				if (!dec.next(sym)) { ok = false; break; }
+			}
+		}
+		CHECK(!ok);
+	}
+
+	// U32 channel picks order-1 mode 4 and both decoders restore the values.
+	{
+		std::vector<uint32_t> vals(n);
+		for (uint32_t i = 0; i < n; ++i) vals[i] = 100u * (uint32_t)(syms[i] + 1u);
+		fvc6::SoaStreamScratch S;
+		std::vector<uint8_t> chan;
+		CHECK(fvc6::soaStreamAppendU32Channel(chan, vals.data(), n, S));
+		CHECK(chan.size() > 2u && chan[0] == 4u);
+		std::vector<uint32_t> got(n, 0u);
+		const uint8_t* p = chan.data();
+		const uint8_t* const end = p + chan.size();
+		CHECK(noteSoaDecodeU32Channel(p, end, n, got.data()));
+		CHECK(got == vals);
+		NoteSoaStreamU32Decoder lazy;
+		p = chan.data();
+		CHECK(lazy.init(p, end, n));
+		for (uint32_t i = 0; i < n; ++i) {
+			uint32_t v = 0u;
+			CHECK(lazy.next(v));
+			CHECK(v == vals[i]);
+		}
+		CHECK(!lazy.bad);
+		std::vector<uint8_t> bad = chan;
+		bad.pop_back();
+		p = bad.data();
+		CHECK(!noteSoaDecodeU32Channel(p, bad.data() + bad.size(), n, got.data()));
+	}
+
+	// U64 channel also uses mode 4.
+	{
+		std::vector<uint64_t> vals(n);
+		for (uint32_t i = 0; i < n; ++i)
+			vals[i] = ((uint64_t)(syms[i] + 1u) * 0x100000001ull);
+		fvc6::SoaStreamScratch S;
+		std::vector<uint8_t> chan;
+		CHECK(fvc6::soaStreamAppendU64Channel(chan, vals.data(), n, S));
+		CHECK(chan.size() > 2u && chan[0] == 4u);
+		std::vector<uint64_t> got(n, 0u);
+		const uint8_t* p = chan.data();
+		const uint8_t* const end = p + chan.size();
+		CHECK(noteSoaDecodeU64Channel(p, end, n, got.data()));
+		CHECK(got == vals);
+		NoteSoaStreamU64Decoder lazy;
+		p = chan.data();
+		CHECK(lazy.init(p, end, n));
+		for (uint32_t i = 0; i < n; ++i) {
+			uint64_t v = 0u;
+			CHECK(lazy.next(v));
+			CHECK(v == vals[i]);
+		}
+		CHECK(!lazy.bad);
+	}
+
+	// Position stream uses the K + 256 order-1 marker, flags bit 5 stays clear,
+	// and the lazy stream reader restores every note.
+	{
+		const double durZero = 0.0;
+		std::vector<double> pos(n, 0.0), dur(n, durZero);
+		std::vector<uint64_t> keys(n, 0ull);
+		int64_t tick = 1000000;
+		pos[0] = noteSoaPosOfTick(tick);
+		for (uint32_t i = 1; i < n; ++i) {
+			tick += (int64_t)syms[i - 1u] + 1;
+			pos[i] = noteSoaPosOfTick(tick);
+		}
+		std::vector<uint8_t> chunk;
+		CHECK(fvc6::soaEncodeStreamChunk(pos.data(), dur.data(), keys.data(), n, false, chunk));
+		CHECK(!chunk.empty() && (chunk.size() % 8u) == 0u);
+		CHECK((chunk[0] & 1u) != 0u);
+		CHECK((chunk[0] & 32u) == 0u);
+		const uint8_t* p = chunk.data() + 1u;
+		const uint8_t* const end = chunk.data() + chunk.size();
+		uint64_t cntv = 0;
+		CHECK(fvc6::getVar(p, end, cntv) && cntv == n);
+		int64_t firstTick = 0;
+		CHECK(fvc6::getSVar(p, end, firstTick));
+		uint64_t kv = 0;
+		CHECK(fvc6::getVar(p, end, kv));
+		CHECK(kv == 256u + 4u);
+		const std::vector<double> elems = streamElemsFromChunk(chunk);
+		CHECK(elems.size() > 1u);
+		NoteSoaReader rd;
+		rd.reset(elems.data(), elems.size());
+		for (uint32_t i = 0; i < n; ++i) {
+			NoteSoaNote q{};
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(pos[i]));
+			CHECK(q.dur == 0.0 && q.idx == 0u && q.type == 0u && q.lane == 0u);
+		}
+		CHECK(rd.ok && rd.at == elems.size());
+	}
+
+	// Legacy adaptive order-1 arithmetic channel (mode 3) still decodes.
+	{
+		const uint32_t patN = 1200u;
+		const std::vector<uint8_t> pat = markovSyms(patN);
+		std::vector<uint8_t> lz;
+		CHECK(fvc6::soaStreamAdaptiveEncode(pat.data(), patN, 4u, lz));
+		std::vector<uint8_t> oldChan;
+		oldChan.push_back(3u);
+		fvc6::putVar(oldChan, 4u);
+		fvc6::putVar(oldChan, 10u);
+		for (int i = 0; i < 3; ++i) fvc6::putVar(oldChan, 10u);
+		fvc6::putVar(oldChan, (uint64_t)lz.size());
+		oldChan.insert(oldChan.end(), lz.begin(), lz.end());
+		std::vector<uint32_t> expect(patN), got(patN, 0u);
+		for (uint32_t i = 0; i < patN; ++i) expect[i] = 10u * (uint32_t)(pat[i] + 1u);
+		const uint8_t* p = oldChan.data();
+		const uint8_t* const end = p + oldChan.size();
+		CHECK(noteSoaDecodeU32Channel(p, end, patN, got.data()));
+		CHECK(p == end && got == expect);
+		NoteSoaStreamU32Decoder lazy;
+		p = oldChan.data();
+		CHECK(lazy.init(p, end, patN));
+		for (uint32_t i = 0; i < patN; ++i) {
+			uint32_t v = 0u;
+			CHECK(lazy.next(v));
+			CHECK(v == expect[i]);
+		}
+		CHECK(!lazy.bad);
+	}
+
+	// Legacy adaptive position stream (flag bit 5) still decodes.
+	{
+		const uint32_t patN = 1200u;
+		const std::vector<uint8_t> pat = markovSyms(patN);
+		std::vector<uint8_t> lz;
+		CHECK(fvc6::soaStreamAdaptiveEncode(pat.data(), patN, 4u, lz));
+		std::vector<uint8_t> chunk;
+		chunk.push_back((uint8_t)(1u | 8u | 32u));
+		fvc6::putVar(chunk, patN);
+		fvc6::putSVar(chunk, 1000000);
+		fvc6::putVar(chunk, 4u);
+		fvc6::putVar(chunk, 1u);
+		fvc6::putVar(chunk, 1u);
+		for (int i = 0; i < 3; ++i) fvc6::putVar(chunk, 1u);
+		fvc6::putVar(chunk, (uint64_t)lz.size());
+		chunk.insert(chunk.end(), lz.begin(), lz.end());
+		for (int i = 0; i < 3; ++i) { chunk.push_back(0u); chunk.push_back(0u); }
+		while ((chunk.size() % 8u) != 0u) chunk.push_back(0u);
+		const std::vector<double> elems = streamElemsFromChunk(chunk);
+		CHECK(elems.size() > 1u);
+		NoteSoaReader rd;
+		rd.reset(elems.data(), elems.size());
+		int64_t tick = 1000000;
+		for (uint32_t i = 0; i < patN; ++i) {
+			if (i > 0u) tick += (int64_t)pat[i - 1u] + 1;
+			NoteSoaNote q{};
+			CHECK(rd.next(q));
+			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(noteSoaPosOfTick(tick)));
+		}
+		CHECK(rd.ok && rd.at == elems.size());
+	}
+
+	// Palette plane picks order-1 rANS (0x68) for Markov data and round-trips.
+	{
+		std::vector<uint32_t> vals(n);
+		for (uint32_t i = 0; i < n; ++i) vals[i] = (uint32_t)syms[i];
+		std::vector<uint8_t> plane;
+		fvc6::encodePlane(vals.data(), vals.size(), 0, plane);
+		CHECK(plane.size() > 2u && plane[0] == fvc6::kPlaneRansMode);
+		std::vector<uint32_t> out;
+		CHECK(decodeIndexPlane(plane, vals.size(), out));
+		CHECK(out == vals);
+		std::vector<uint8_t> bad = plane;
+		bad.push_back(0u);
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad.pop_back();
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		bad = plane;
+		bad[1] = 65u;
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+		const uint8_t* q = plane.data() + 1u;
+		const uint8_t* const qe = plane.data() + plane.size();
+		uint64_t kc = 0;
+		CHECK(fvc6::getVar(q, qe, kc));
+		for (uint64_t i = 0; i < kc; ++i) {
+			uint64_t v = 0;
+			CHECK(fvc6::getVar(q, qe, v));
+		}
+		const size_t payloadOff = (size_t)(q - plane.data());
+		bad = plane;
+		bad[payloadOff] = (uint8_t)kc;
+		CHECK(!decodeIndexPlane(bad, vals.size(), out));
+	}
+
+	// Legacy plane range-coded mode 0x60 (adaptive order-1 arithmetic) still decodes.
+	{
+		const uint32_t pal[3] = { 5u, 9u, 100u };
+		const size_t pn = 180u;
+		std::vector<uint8_t> ids(pn);
+		std::vector<uint32_t> expect(pn);
+		for (size_t i = 0; i < pn; ++i) {
+			ids[i] = (uint8_t)((i * 7u + i / 5u) % 3u);
+			expect[i] = pal[ids[i]];
+		}
+		std::vector<uint8_t> oldPlane;
+		oldPlane.push_back(0x60u);
+		fvc6::putVar(oldPlane, 3u);
+		for (uint32_t d : pal) fvc6::putVar(oldPlane, d);
+		std::vector<uint8_t> stream;
+		fvc6::ArithCoder ac;
+		ac.encInit(stream);
+		fvc6::Order1Tree tree;
+		tree.init(3u);
+		uint32_t prev = 0u;
+		for (uint8_t id : ids) tree.put(ac, prev, id);
+		ac.encFlush();
+		oldPlane.insert(oldPlane.end(), stream.begin(), stream.end());
+		std::vector<uint32_t> got;
+		CHECK(decodeIndexPlane(oldPlane, pn, got));
+		CHECK(got == expect);
+	}
+}
+
 static void testSoaRangeCoder() {
 	// Block-size ladder 8, 16, 32, 64, 128: each fits one RANGE block.
 	for (int sz : { 8, 16, 32, 64, 128 }) {
@@ -3055,6 +3366,7 @@ int main() {
 	testSoaRangeCoder();
 	testIndexPlaneLzp();
 	testPlaneMatchesAndLagSearch();
+	testOrder1RansAndStreamCompat();
 	testMatchModeFileRoundTrip();
 	testSeekTables();
 	testLegacyShardHeaders();

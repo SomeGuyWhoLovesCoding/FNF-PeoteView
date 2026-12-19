@@ -3635,17 +3635,175 @@ static inline int bitsFor(uint32_t v) {
 
 static constexpr uint8_t kPlaneLzpMode = 0x10u;
 static constexpr uint8_t kPlaneMatchMode = 0x18u;
+static constexpr uint8_t kPlaneRansMode = 0x68u;
+
+static inline size_t order1VarSize(uint64_t v) {
+	size_t n = 1u;
+	while (v >= 0x80u) {
+		v >>= 7u;
+		++n;
+	}
+	return n;
+}
+
+// Build static order-1 frequency tables and their sparse header. The header
+// stores the first symbol byte, then for each context c: the number of present
+// next symbols, and for each one an ascending symbol delta plus its normalized
+// frequency. Frequencies are normalized to M = 1 << scaleBits with at least 1
+// for each present symbol.
+static bool soaOrder1Prepare(const uint8_t* syms, uint32_t count, uint32_t K,
+		std::vector<uint16_t>& freq, std::vector<uint16_t>& cum, std::vector<uint8_t>& header) {
+	header.clear();
+	freq.clear();
+	cum.clear();
+	if (!syms || count < 2u || K < 2u || K > 255u) return false;
+	const uint32_t first = syms[0];
+	if (first >= K) return false;
+	const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+	const uint32_t M = 1u << scaleBits;
+	std::vector<uint32_t> cnt((size_t)K * (size_t)K, 0u);
+	for (uint32_t i = 1u; i < count; ++i) {
+		const uint32_t a = syms[i - 1u], b = syms[i];
+		if (a >= K || b >= K) return false;
+		++cnt[(size_t)a * K + b];
+	}
+	try {
+		freq.assign((size_t)K * (size_t)K, 0u);
+		cum.assign((size_t)K * (size_t)K, 0u);
+	} catch (...) {
+		return false;
+	}
+	header.reserve((size_t)K * 4u + 16u);
+	header.push_back((uint8_t)first);
+	for (uint32_t c = 0; c < K; ++c) {
+		uint32_t d = 0u, total = 0u;
+		for (uint32_t s = 0; s < K; ++s) {
+			const uint32_t v = cnt[(size_t)c * K + s];
+			if (v) {
+				++d;
+				total += v;
+			}
+		}
+		putVar(header, d);
+		if (d == 0u) continue;
+		if (d > M) return false;
+		const uint32_t rem = M - d;
+		uint32_t used = 0u;
+		for (uint32_t s = 0; s < K; ++s) {
+			const uint32_t v = cnt[(size_t)c * K + s];
+			if (!v) continue;
+			const uint32_t add = (uint32_t)(((uint64_t)v * (uint64_t)rem) / (uint64_t)total);
+			freq[(size_t)c * K + s] = (uint16_t)(1u + add);
+			used += add;
+		}
+		uint32_t extra = rem - used;
+		for (uint32_t s = 0; s < K && extra > 0u; ++s) {
+			if (cnt[(size_t)c * K + s]) {
+				++freq[(size_t)c * K + s];
+				--extra;
+			}
+		}
+		if (extra != 0u) return false;
+		uint32_t acc = 0u, prevSym = 0u;
+		bool firstSym = true;
+		for (uint32_t s = 0; s < K; ++s) {
+			if (!cnt[(size_t)c * K + s]) continue;
+			cum[(size_t)c * K + s] = (uint16_t)acc;
+			acc += freq[(size_t)c * K + s];
+			const uint32_t delta = firstSym ? s : (s - prevSym);
+			putVar(header, delta);
+			putVar(header, freq[(size_t)c * K + s]);
+			firstSym = false;
+			prevSym = s;
+		}
+		if (acc != M) return false;
+	}
+	return true;
+}
+
+// Static order-1 byte-rANS encoder. It writes the sparse table header, then a
+// varint stream length, then the 4-byte final state and renormalization bytes.
+static bool soaOrder1RansEncode(const uint8_t* syms, uint32_t count, uint32_t K,
+		std::vector<uint8_t>& out) {
+	out.clear();
+	std::vector<uint16_t> freq, cum;
+	std::vector<uint8_t> header;
+	if (!soaOrder1Prepare(syms, count, K, freq, cum, header)) return false;
+	const uint32_t scaleBits = noteSoaFreqScaleBits(K);
+	std::vector<uint8_t> rev;
+	rev.reserve((size_t)count / 2u + 8u);
+	uint32_t x = kNoteSoaRangeRansL;
+	for (uint32_t i = count; i > 1u;) {
+		--i;
+		const uint32_t ctx = syms[i - 1u];
+		const uint32_t id = syms[i];
+		const size_t idx = (size_t)ctx * K + id;
+		const uint32_t f = freq[idx];
+		const uint32_t c = cum[idx];
+		if (f == 0u) return false;
+		const uint32_t xMax = ((((1u << 23u) >> scaleBits) << 8u) * f);
+		while (x >= xMax) {
+			rev.push_back((uint8_t)(x & 0xFFu));
+			x >>= 8u;
+		}
+		uint32_t q = 0u, r = 0u;
+		if (f == 1u) {
+			q = x;
+		} else {
+			const uint32_t rcp = (uint32_t)(0x100000000ull / (uint64_t)f);
+			q = (uint32_t)(((uint64_t)x * (uint64_t)rcp) >> 32u);
+			r = x - q * f;
+			if (r >= f) {
+				++q;
+				r -= f;
+			}
+		}
+		x = (q << scaleBits) + r + c;
+	}
+	const size_t used = rev.size();
+	out.reserve(header.size() + 4u + used + 8u);
+	out.insert(out.end(), header.begin(), header.end());
+	putVar(out, 4u + (uint64_t)used);
+	const size_t base = out.size();
+	out.resize(base + 4u + used);
+	out[base] = (uint8_t)(x & 0xFFu);
+	out[base + 1u] = (uint8_t)((x >> 8u) & 0xFFu);
+	out[base + 2u] = (uint8_t)((x >> 16u) & 0xFFu);
+	out[base + 3u] = (uint8_t)((x >> 24u) & 0xFFu);
+	for (size_t i = 0; i < used; ++i)
+		out[base + 4u + i] = rev[used - 1u - i];
+	return true;
+}
+
+// Estimate the encoded payload size without producing the bitstream. Used by
+// the plane selector to compare plans from cheap statistics.
+static bool soaOrder1EstimateBytes(const uint8_t* syms, uint32_t count, uint32_t K,
+		size_t& outBytes) {
+	std::vector<uint16_t> freq, cum;
+	std::vector<uint8_t> header;
+	if (!soaOrder1Prepare(syms, count, K, freq, cum, header)) return false;
+	const double logM = (double)noteSoaFreqScaleBits(K);
+	double bits = 0.0;
+	for (uint32_t i = 1u; i < count; ++i) {
+		const uint32_t f = freq[(size_t)syms[i - 1u] * K + syms[i]];
+		if (f == 0u) return false;
+		bits += logM - std::log2((double)f);
+	}
+	const size_t streamBytes = 4u + (size_t)std::ceil(bits / 8.0) + 1u;
+	outBytes = header.size() + order1VarSize(streamBytes) + streamBytes;
+	return true;
+}
 
 // Hash-based match coder for paletted planes: copies from an earlier offset
 // (window 4095 ids, length 3..258) instead of using one fixed lag. Format:
 //   [0] 0x18, [1] (palMode << 6) | (K - 1), optional delta palette,
 //   varint tokenCount, then bit-packed tokens: flag 0 + id, or flag 1 +
 //   12-bit offset + 8-bit (len - 3).
-static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
-		const std::vector<uint32_t>& distinct, std::vector<uint8_t>& out) {
+static void planeMatchTokens(const std::vector<uint8_t>& ids, uint32_t K,
+		std::vector<uint32_t>& tokens) {
+	tokens.clear();
 	const size_t n = ids.size();
-	if (n < 32 || n > 0xFFFFFFF0u || distinct.size() < 2 || distinct.size() > 64) return false;
-	const uint32_t K = (uint32_t)distinct.size();
+	if (n < 32u || K < 2u || K > 64u) return;
 	const int pbits = ceilLog2(K);
 	constexpr size_t kWindow = 4095u;
 	constexpr int kOffsetBits = 12;
@@ -3658,8 +3816,6 @@ static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
 	};
 	const size_t matchBits = 1u + (size_t)kOffsetBits + 8u;
 	const size_t litBits = 1u + (size_t)pbits;
-	BitWriter w;
-	size_t tokens = 0;
 	size_t i = 0;
 	while (i < n) {
 		size_t bestLen = 0;
@@ -3682,19 +3838,34 @@ static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
 			}
 		}
 		if (bestLen > 0) {
-			w.put(1u, 1);
-			w.put((uint32_t)bestOff, kOffsetBits);
-			w.put((uint32_t)(bestLen - 3u), 8);
-			++tokens;
-			for (size_t k = 1; k < bestLen; ++k) {
+			tokens.push_back(0x80000000u | ((uint32_t)(bestLen - 3u) << 12u)
+				| (uint32_t)bestOff);
+			for (size_t k = 1; k < bestLen; ++k)
 				if (i + k + 1u < n) head[hashAt(i + k)] = (uint32_t)(i + k + 1u);
-			}
 			i += bestLen;
 		} else {
-			w.put(0u, 1);
-			w.put(ids[i], pbits);
-			++tokens;
+			tokens.push_back(ids[i]);
 			++i;
+		}
+	}
+}
+
+static bool encodePlaneMatchesWithTokens(const std::vector<uint8_t>& ids,
+		const std::vector<uint32_t>& distinct, const std::vector<uint32_t>& tokens,
+		std::vector<uint8_t>& out) {
+	const size_t n = ids.size();
+	if (n < 32u || n > 0xFFFFFFF0u || distinct.size() < 2u || distinct.size() > 64u) return false;
+	const uint32_t K = (uint32_t)distinct.size();
+	const int pbits = ceilLog2(K);
+	BitWriter w;
+	for (uint32_t tok : tokens) {
+		if (tok & 0x80000000u) {
+			w.put(1u, 1);
+			w.put(tok & 0xFFFu, 12);
+			w.put((tok >> 12u) & 0xFFu, 8);
+		} else {
+			w.put(0u, 1);
+			w.put(tok, pbits);
 		}
 	}
 	w.flush();
@@ -3707,23 +3878,21 @@ static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
 	out.push_back((uint8_t)((palMode << 6) | (K - 1u)));
 	if (!implicit) {
 		putVar(out, distinct[0]);
-		for (size_t s = 1; s < distinct.size(); ++s)
-			putVar(out, distinct[s] - distinct[s - 1]);
+		for (size_t s = 1u; s < distinct.size(); ++s)
+			putVar(out, distinct[s] - distinct[s - 1u]);
 	}
-	putVar(out, (uint64_t)tokens);
+	putVar(out, (uint64_t)tokens.size());
 	out.insert(out.end(), w.out.begin(), w.out.end());
 	return true;
 }
 
-static inline size_t order1RangeMinBytes(size_t n, uint32_t alphabet) {
-	if (n == 0 || alphabet < 2) return 0;
-	constexpr uint64_t kMilliBitsPerDecision = 11ull;
-	constexpr uint64_t kMilliBitsPerByte = 8000ull;
-	constexpr uint64_t kFlushMarginBytes = 64ull;
-	const uint64_t infoMilliBits = (uint64_t)n * (uint64_t)ceilLog2(alphabet)
-		* kMilliBitsPerDecision;
-	const uint64_t floorBytes = infoMilliBits / kMilliBitsPerByte;
-	return floorBytes > kFlushMarginBytes ? (size_t)(floorBytes - kFlushMarginBytes) : 0u;
+static bool encodePlaneMatches(const std::vector<uint8_t>& ids,
+		const std::vector<uint32_t>& distinct, std::vector<uint8_t>& out) {
+	const size_t n = ids.size();
+	if (n < 32u || n > 0xFFFFFFF0u || distinct.size() < 2u || distinct.size() > 64u) return false;
+	std::vector<uint32_t> tokens;
+	planeMatchTokens(ids, (uint32_t)distinct.size(), tokens);
+	return encodePlaneMatchesWithTokens(ids, distinct, tokens, out);
 }
 
 static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint8_t>& out) {
@@ -3768,28 +3937,41 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 
 
 
-	std::vector<uint8_t> lzpOut;
-	bool haveLzp = false;
+	uint8_t mode;
+	size_t bestBytes = rawBytes;
+	if (paletted && paletteBytes <= fixedBytes && paletteBytes <= rawBytes) {
+		mode = 0; bestBytes = paletteBytes;
+	}
+	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
+	else mode = 2;
+	const size_t bitpackBytes = bestBytes;
+
+	// Part 2 plane selector: compare cheap size probes (fixed-lag predictor,
+	// order-1 rANS entropy, hash match tokens) and build only the best plan.
 	if (paletted && n >= 2) {
 		const uint32_t K = (uint32_t)distinct.size();
-		size_t bestMis = 0;
-		const size_t lag = findBestLag(ids, K, 64, 2, &bestMis);
-		if (lag > 0) {
-			bool implicit = true;
-			for (size_t i = 0; i < distinct.size(); ++i)
-				if (distinct[i] != (uint32_t)i) { implicit = false; break; }
-			const uint8_t palMode = implicit ? 0u : 1u;
-			const uint64_t mis = (uint64_t)bestMis;
-			lzpOut.push_back(kPlaneLzpMode);
-			lzpOut.push_back((uint8_t)((palMode << 6) | (K - 1u)));
+		bool implicit = true;
+		for (size_t i = 0; i < distinct.size(); ++i)
+			if (distinct[i] != (uint32_t)i) { implicit = false; break; }
+		const uint8_t palMode = implicit ? 0u : 1u;
+		const int pbits = ceilLog2(K);
+		size_t palVarBytes = 0u;
+		if (!implicit) {
+			palVarBytes += order1VarSize(distinct[0]);
+			for (size_t i = 1u; i < distinct.size(); ++i)
+				palVarBytes += order1VarSize(distinct[i] - distinct[i - 1u]);
+		}
+		auto buildLzp = [&](size_t lag, size_t misCount, std::vector<uint8_t>& o) {
+			o.clear();
+			o.push_back(kPlaneLzpMode);
+			o.push_back((uint8_t)((palMode << 6) | (K - 1u)));
 			if (!implicit) {
-				putVar(lzpOut, distinct[0]);
-				for (size_t i = 1; i < distinct.size(); ++i)
-					putVar(lzpOut, distinct[i] - distinct[i - 1]);
+				putVar(o, distinct[0]);
+				for (size_t i = 1u; i < distinct.size(); ++i)
+					putVar(o, distinct[i] - distinct[i - 1u]);
 			}
-			putVar(lzpOut, (uint64_t)lag);
-			putVar(lzpOut, mis);
-			const int pbits = ceilLog2(K);
+			putVar(o, (uint64_t)lag);
+			putVar(o, (uint64_t)misCount);
 			BitWriter w;
 			for (size_t i = 0; i < lag; ++i) w.put(ids[i], pbits);
 			size_t run = 0;
@@ -3802,68 +3984,124 @@ static void encodePlane(const uint32_t* v, size_t n, int field, std::vector<uint
 				}
 			}
 			w.flush();
-			lzpOut.insert(lzpOut.end(), w.out.begin(), w.out.end());
-			haveLzp = true;
+			o.insert(o.end(), w.out.begin(), w.out.end());
+		};
+
+		enum PlanePlan { kPlanBitpack, kPlanLzp, kPlanMatch, kPlanRans };
+		PlanePlan plan = kPlanBitpack;
+		size_t bestEst = bitpackBytes;
+		size_t bestLag = 0, bestMis = 0;
+
+		// Probe 1: fixed-lag predictor size from the best lag.
+		{
+			bestLag = findBestLag(ids, K, 64, 2, &bestMis);
+			if (bestLag > 0) {
+				uint64_t bits = (uint64_t)bestLag * (uint64_t)pbits;
+				size_t run = 0, actualMis = 0;
+				for (size_t i = bestLag; i < n; ++i) {
+					if (ids[i] == ids[i - bestLag]) ++run;
+					else {
+						bits += (uint64_t)order1VarSize(run) * 8u + (uint64_t)pbits;
+						++actualMis;
+						run = 0;
+					}
+				}
+				bestMis = actualMis;
+				const size_t lzpEst = 2u + palVarBytes + order1VarSize(bestLag)
+					+ order1VarSize(actualMis) + (size_t)((bits + 7u) / 8u);
+				if (lzpEst < bestEst) {
+					plan = kPlanLzp;
+					bestEst = lzpEst;
+				}
+			}
 		}
-	}
-
-	// The hash-based match coder competes with the fixed-lag predictor.
-	// Both share the palette header; the payload keeps the smaller result.
-	if (paletted && n >= 32) {
-		std::vector<uint8_t> matchOut;
-		if (encodePlaneMatches(ids, distinct, matchOut)
-				&& (!haveLzp || matchOut.size() < lzpOut.size())) {
-			lzpOut = std::move(matchOut);
-			haveLzp = true;
+		// A tiny LZP stream cannot lose much to the other plans; skip the
+		// match and entropy probes for periodic planes.
+		if (plan == kPlanLzp && bestEst <= 24u) {
+			std::vector<uint8_t> cand;
+			buildLzp(bestLag, bestMis, cand);
+			if (cand.size() <= bitpackBytes) {
+				out = std::move(cand);
+				return;
+			}
+			plan = kPlanBitpack;
+			bestEst = bitpackBytes;
 		}
-	}
 
-	uint8_t mode;
-	size_t bestBytes = rawBytes;
-	if (paletted && paletteBytes <= fixedBytes && paletteBytes <= rawBytes) {
-		mode = 0; bestBytes = paletteBytes;
-	}
-	else if (fixedBytes <= rawBytes) { mode = 1; bestBytes = fixedBytes; }
-	else mode = 2;
-
-
-
-	const size_t rangeFloor = paletted
-		? order1RangeMinBytes(n, (uint32_t)distinct.size()) : 0u;
-	if (haveLzp && lzpOut.size() <= bestBytes
-			&& (lzpOut.size() <= 512u || lzpOut.size() <= rangeFloor)) {
-		out = std::move(lzpOut);
-		return;
-	}
-
-
-
-	std::vector<uint8_t> rangeOut;
-	if (paletted) {
-		rangeOut.push_back(0x60u);
-		putVar(rangeOut, distinct.size());
-		for (uint32_t d : distinct) putVar(rangeOut, d);
-		std::vector<uint8_t> stream;
-		ArithCoder ac;
-		ac.encInit(stream);
-		Order1Tree tree;
-		tree.init((uint32_t)distinct.size());
-		uint32_t prev = 0;
-		for (size_t i = 0; i < n; ++i) {
-			tree.put(ac, prev, ids[i]);
-			prev = ids[i];
+		// Probe 2: order-1 rANS payload estimate.
+		{
+			size_t payloadEst = 0u;
+			if (n <= 0xFFFFFFFFu
+					&& soaOrder1EstimateBytes(ids.data(), (uint32_t)n, K, payloadEst)) {
+				size_t hdr = 1u + order1VarSize(K);
+				for (uint32_t d : distinct) hdr += order1VarSize(d);
+				const size_t ransEst = hdr + payloadEst;
+				if (ransEst < bestEst) {
+					plan = kPlanRans;
+					bestEst = ransEst;
+				}
+			}
 		}
-		ac.encFlush();
-		rangeOut.insert(rangeOut.end(), stream.begin(), stream.end());
-	}
-	if (haveLzp && lzpOut.size() <= bestBytes
-			&& (rangeOut.empty() || lzpOut.size() <= rangeOut.size())) {
-		out = std::move(lzpOut);
-		return;
-	}
-	if (!rangeOut.empty() && rangeOut.size() <= bestBytes) {
-		out = std::move(rangeOut);
-		return;
+		if (plan == kPlanRans && bestEst <= 24u) {
+			std::vector<uint8_t> payload, cand;
+			if (soaOrder1RansEncode(ids.data(), (uint32_t)n, K, payload)) {
+				cand.reserve(1u + 8u + payload.size());
+				cand.push_back(kPlaneRansMode);
+				putVar(cand, K);
+				for (uint32_t d : distinct) putVar(cand, d);
+				cand.insert(cand.end(), payload.begin(), payload.end());
+				if (cand.size() <= bitpackBytes) {
+					out = std::move(cand);
+					return;
+				}
+			}
+			plan = kPlanBitpack;
+			bestEst = bitpackBytes;
+		}
+
+		// Probe 3: hash match tokens (exact size without writing bits).
+		std::vector<uint32_t> matchTokens;
+		if (n >= 32u && n <= 0xFFFFFFF0u) {
+			planeMatchTokens(ids, K, matchTokens);
+			size_t mbits = 0u;
+			for (uint32_t tok : matchTokens)
+				mbits += (tok & 0x80000000u) ? 21u : (size_t)(1 + pbits);
+			const size_t matchEst = 2u + palVarBytes + order1VarSize(matchTokens.size())
+				+ (size_t)((mbits + 7u) / 8u);
+			if (matchEst < bestEst) {
+				plan = kPlanMatch;
+				bestEst = matchEst;
+			}
+		}
+
+		if (plan == kPlanLzp) {
+			std::vector<uint8_t> cand;
+			buildLzp(bestLag, bestMis, cand);
+			if (cand.size() <= bitpackBytes) {
+				out = std::move(cand);
+				return;
+			}
+		} else if (plan == kPlanMatch) {
+			std::vector<uint8_t> cand;
+			if (encodePlaneMatchesWithTokens(ids, distinct, matchTokens, cand)
+					&& cand.size() <= bitpackBytes) {
+				out = std::move(cand);
+				return;
+			}
+		} else if (plan == kPlanRans) {
+			std::vector<uint8_t> payload, cand;
+			if (soaOrder1RansEncode(ids.data(), (uint32_t)n, K, payload)) {
+				cand.reserve(1u + 8u + payload.size());
+				cand.push_back(kPlaneRansMode);
+				putVar(cand, K);
+				for (uint32_t d : distinct) putVar(cand, d);
+				cand.insert(cand.end(), payload.begin(), payload.end());
+				if (cand.size() <= bitpackBytes) {
+					out = std::move(cand);
+					return;
+				}
+			}
+		}
 	}
 
 	BitWriter w;
@@ -3993,6 +4231,26 @@ static bool decodePlaneSink(const uint8_t* data, size_t bytes, size_t n, Setter&
 		for (size_t i = 0; i < n; ++i)
 			if (!set(i, pal[outIds[i]])) return false;
 		return true;
+	}
+	if (data && bytes >= 2 && data[0] == kPlaneRansMode) {
+		const uint8_t* p = data + 1;
+		const uint8_t* const end = data + bytes;
+		uint64_t count = 0;
+		if (!getVar(p, end, count) || count < 2 || count > 64) return false;
+		for (uint32_t i = 0; i < (uint32_t)count; ++i) {
+			uint64_t v = 0;
+			if (!getVar(p, end, v) || v > 0xFFFFFFFFull) return false;
+			pal[i] = (uint32_t)v;
+		}
+		if (n > 0xFFFFFFFFu) return false;
+		NoteSoaOrder1RansDecoder dec;
+		if (!dec.begin(p, end, (uint32_t)count, (uint32_t)n)) return false;
+		for (size_t i = 0; i < n; ++i) {
+			uint32_t id = 0;
+			if (!dec.next(id) || id >= count) return false;
+			if (!set(i, pal[id])) return false;
+		}
+		return p == end && dec.done();
 	}
 	if (data && bytes >= 2 && data[0] == 0x60u) {
 		const uint8_t* p = data + 1;
@@ -6374,6 +6632,9 @@ static bool soaStreamRansEncode(SoaStreamScratch& S, uint32_t count, uint32_t K,
 	return true;
 }
 
+#if defined(CHART_FILE_TEST)
+// Legacy adaptive order-1 arithmetic writer. New files use soaOrder1RansEncode;
+// this writer stays available only so tests can build old-format streams.
 static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_t K, std::vector<uint8_t>& out) {
 	out.clear();
 	if (!syms || count == 0u || K < 2u || K > 256u) return false;
@@ -6456,6 +6717,7 @@ static bool soaStreamAdaptiveEncode(const uint8_t* syms, uint32_t count, uint32_
 	while (nbits != 0u) putBit(0u);
 	return true;
 }
+#endif
 
 static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t* vals, uint32_t count, SoaStreamScratch& S) {
 	if (!vals || count == 0u) return false;
@@ -6526,16 +6788,17 @@ static bool soaStreamAppendU32Channel(std::vector<uint8_t>& out, const uint32_t*
 	for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
 	soaPutVarU64(S.chan, S.stream.size());
 	S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
-	if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
 	S.alt.clear();
-	S.alt.push_back(3u);
-	soaPutVarU64(S.alt, K);
-	soaPutVarU64(S.alt, palSorted[0]);
-	for (uint32_t s = 1u; s < K; ++s)
-		soaPutVarU64(S.alt, palSorted[s] - palSorted[s - 1u]);
-	soaPutVarU64(S.alt, S.lz.size());
-	S.alt.insert(S.alt.end(), S.lz.begin(), S.lz.end());
-	const std::vector<uint8_t>& best = S.alt.size() < S.chan.size() ? S.alt : S.chan;
+	if (soaOrder1RansEncode(S.syms.data(), count, K, S.lz)) {
+		S.alt.push_back(4u);
+		soaPutVarU64(S.alt, K);
+		soaPutVarU64(S.alt, palSorted[0]);
+		for (uint32_t s = 1u; s < K; ++s)
+			soaPutVarU64(S.alt, palSorted[s] - palSorted[s - 1u]);
+		S.alt.insert(S.alt.end(), S.lz.begin(), S.lz.end());
+	}
+	const bool useAlt = !S.alt.empty() && S.alt.size() < S.chan.size();
+	const std::vector<uint8_t>& best = useAlt ? S.alt : S.chan;
 	size_t rawSize = 1u;
 	for (uint32_t i = 0; i < count; ++i) rawSize += soaVarSizeU64(vals[i]);
 	if (best.size() < rawSize) {
@@ -6609,18 +6872,18 @@ static bool soaStreamAppendU64Channel(std::vector<uint8_t>& out, const uint64_t*
 		for (uint32_t i = 0; i < count; ++i) soaPutVarU64(out, vals[i]);
 		return true;
 	}
-	size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
+		size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
 	for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
-	if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
-	const size_t adaptExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
-	const bool useAdapt = adaptExtra < plainExtra;
+	bool useOrder1 = false;
+	if (soaOrder1RansEncode(S.syms.data(), count, K, S.lz))
+		useOrder1 = S.lz.size() < plainExtra;
 	S.chan.clear();
-	S.chan.push_back(useAdapt ? 3u : 1u);
+	S.chan.push_back(useOrder1 ? 4u : 1u);
 	soaPutVarU64(S.chan, K);
 	soaPutVarU64(S.chan, palSorted[0]);
-	for (uint32_t s = 1u; s < K; ++s) soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
-	if (useAdapt) {
-		soaPutVarU64(S.chan, S.lz.size());
+	for (uint32_t s = 1u; s < K; ++s)
+		soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
+	if (useOrder1) {
 		S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
 	} else {
 		for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
@@ -6679,11 +6942,10 @@ static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t*
 		const uint32_t scaleBits = noteSoaFreqScaleBits(K);
 		if (!soaStreamRansEncode(S, count, K, cntSorted, scaleBits)) return false;
 	}
-	S.chan.clear();
-	soaPutVarU64(S.chan, K);
+	S.alt.clear();
 	if (sortedNonneg) {
 		if (K == 1u) {
-			soaPutVarU64(S.chan, palSorted[0]);
+			soaPutVarU64(S.alt, palSorted[0]);
 		} else {
 			uint64_t unit = 0;
 			for (uint32_t s = 0; s < K; ++s) {
@@ -6696,30 +6958,39 @@ static bool soaStreamAppendPosPalette(std::vector<uint8_t>& out, const uint64_t*
 				unit = a;
 			}
 			if (unit == 0u) unit = 1u;
-			soaPutVarU64(S.chan, unit);
-			soaPutVarU64(S.chan, palSorted[0] / unit);
+			soaPutVarU64(S.alt, unit);
+			soaPutVarU64(S.alt, palSorted[0] / unit);
 			for (uint32_t s = 1u; s < K; ++s)
-				soaPutVarU64(S.chan, (palSorted[s] - palSorted[s - 1u]) / unit);
+				soaPutVarU64(S.alt, (palSorted[s] - palSorted[s - 1u]) / unit);
 		}
 	} else {
-		soaPutVarU64(S.chan, palSorted[0]);
+		soaPutVarU64(S.alt, palSorted[0]);
 		for (uint32_t s = 1u; s < K; ++s)
-			soaPutVarU64(S.chan, palSorted[s] - palSorted[s - 1u]);
+			soaPutVarU64(S.alt, palSorted[s] - palSorted[s - 1u]);
 	}
+	S.chan.clear();
 	if (K > 1u) {
 		size_t plainExtra = soaVarSizeU64(S.stream.size()) + S.stream.size();
 		for (uint32_t s = 0; s < K; ++s) plainExtra += soaVarSizeU64(cntSorted[s]);
-		if (!soaStreamAdaptiveEncode(S.syms.data(), count, K, S.lz)) return false;
-		const size_t adaptExtra = soaVarSizeU64(S.lz.size()) + S.lz.size();
-		if (adaptExtra < plainExtra) {
-			soaPutVarU64(S.chan, S.lz.size());
+		bool useOrder1 = false;
+		if (soaOrder1RansEncode(S.syms.data(), count, K, S.lz)) {
+			const size_t markerCost = soaVarSizeU64(256u + K) - soaVarSizeU64(K);
+			useOrder1 = S.lz.size() + markerCost < plainExtra;
+		}
+		if (useOrder1) {
+			soaPutVarU64(S.chan, 256u + K);
+			S.chan.insert(S.chan.end(), S.alt.begin(), S.alt.end());
 			S.chan.insert(S.chan.end(), S.lz.begin(), S.lz.end());
-			if (outAdaptive) *outAdaptive = true;
 		} else {
+			soaPutVarU64(S.chan, K);
+			S.chan.insert(S.chan.end(), S.alt.begin(), S.alt.end());
 			for (uint32_t s = 0; s < K; ++s) soaPutVarU64(S.chan, cntSorted[s]);
 			soaPutVarU64(S.chan, S.stream.size());
 			S.chan.insert(S.chan.end(), S.stream.begin(), S.stream.end());
 		}
+	} else {
+		soaPutVarU64(S.chan, K);
+		S.chan.insert(S.chan.end(), S.alt.begin(), S.alt.end());
 	}
 	out.insert(out.end(), S.chan.begin(), S.chan.end());
 	return true;
