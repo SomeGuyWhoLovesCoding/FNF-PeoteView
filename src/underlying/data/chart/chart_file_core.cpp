@@ -5072,13 +5072,52 @@ static inline bool decodeMatchImplicitIds(const uint8_t* data, size_t bytes, siz
 	return (r.bit + 7u) / 8u == (uint64_t)(end - p);
 }
 
+static inline bool parseRansImplicitHeader(const uint8_t* data, size_t bytes,
+		const uint8_t*& payload, uint32_t& count) {
+	if (!data || bytes < 2 || data[0] != kPlaneRansMode) return false;
+	const uint8_t* p = data + 1;
+	const uint8_t* const end = data + bytes;
+	uint64_t k = 0;
+	if (!getVar(p, end, k) || k < 2 || k > 64) return false;
+	for (uint64_t i = 0; i < k; ++i) {
+		uint64_t v = 0;
+		if (!getVar(p, end, v) || v != i) return false;
+	}
+	if (p >= end) return false;
+	payload = p;
+	count = (uint32_t)k;
+	return true;
+}
+
 static inline bool isImplicitIdPlane(const uint8_t* data, size_t bytes) {
 	if (!data || bytes < 2) return false;
+	if (data[0] == kPlaneRansMode) {
+		const uint8_t* payload = nullptr;
+		uint32_t count = 0;
+		return parseRansImplicitHeader(data, bytes, payload, count);
+	}
 	if (data[0] != kPlaneLzpMode && data[0] != kPlaneMatchMode) return false;
 	const uint8_t meta = data[1];
 	const uint32_t palMode = (uint32_t)(meta >> 6);
 	const uint32_t count = (uint32_t)(meta & 0x3Fu) + 1u;
 	return palMode == 0 && count >= 2 && count <= 64;
+}
+
+static inline bool decodeRansImplicitIds(const uint8_t* data, size_t bytes, size_t n,
+		uint8_t* ids) {
+	if (!ids || n > 0xFFFFFFFFu) return false;
+	const uint8_t* p = nullptr;
+	uint32_t count = 0;
+	if (!parseRansImplicitHeader(data, bytes, p, count)) return false;
+	const uint8_t* const end = data + bytes;
+	NoteSoaOrder1RansDecoder dec;
+	if (!dec.begin(p, end, count, (uint32_t)n)) return false;
+	for (size_t i = 0; i < n; ++i) {
+		uint32_t id = 0;
+		if (!dec.next(id) || id >= count) return false;
+		ids[i] = (uint8_t)id;
+	}
+	return p == end && dec.done();
 }
 
 
@@ -5116,10 +5155,30 @@ struct InlineLzpCursor {
 	uint64_t runLeft = 0;
 	bool needMismatch = false;
 	bool ready = false;
+	bool ransMode = false;
+	NoteSoaOrder1RansDecoder rans;
 
 	bool init(const uint8_t* data, size_t bytes, size_t total) {
 		ready = false;
-		if (!data || bytes < 2 || data[0] != kPlaneLzpMode) return false;
+		ransMode = false;
+		rans.clear();
+		if (!data || bytes < 2) return false;
+		if (data[0] == kPlaneRansMode) {
+			const uint8_t* payload = nullptr;
+			uint32_t cnt = 0;
+			if (!parseRansImplicitHeader(data, bytes, payload, cnt)) return false;
+			if (total > 0xFFFFFFFFu) return false;
+			const uint8_t* p = payload;
+			const uint8_t* const end = data + bytes;
+			if (!rans.begin(p, end, cnt, (uint32_t)total) || p != end) return false;
+			n = total;
+			count = cnt;
+			pos = 0;
+			ransMode = true;
+			ready = true;
+			return true;
+		}
+		if (data[0] != kPlaneLzpMode) return false;
 		const uint8_t* p = data + 1;
 		const uint8_t* const end = data + bytes;
 		const uint8_t meta = *p++;
@@ -5177,6 +5236,16 @@ struct InlineLzpCursor {
 
 	bool readBlock(uint8_t* out, size_t need) {
 		if (!ready || need > n - pos) return false;
+		if (ransMode) {
+			if (!out && need != 0) return false;
+			for (size_t i = 0; i < need; ++i) {
+				uint32_t id = 0;
+				if (!rans.next(id) || id >= count) return false;
+				out[i] = (uint8_t)id;
+			}
+			pos += need;
+			return true;
+		}
 		while (need > 0) {
 			if (prefixLeft > 0) {
 				const size_t take = std::min(need, prefixLeft);
@@ -5228,6 +5297,15 @@ struct InlineLzpCursor {
 		if (!ready || target < pos || target > n) return false;
 		size_t want = target - pos;
 		if (want == 0) return true;
+		if (ransMode) {
+			while (want > 0) {
+				uint32_t id = 0;
+				if (!rans.next(id) || id >= count) return false;
+				++pos;
+				--want;
+			}
+			return true;
+		}
 		if (prefixLeft > 0) {
 			const size_t take = std::min(want, prefixLeft);
 			prefixLeft -= take;
@@ -5273,6 +5351,7 @@ struct InlineLzpCursor {
 	}
 
 	bool finish() const {
+		if (ransMode) return ready && pos == n && rans.done();
 		if (!ready || pos != n || prefixLeft != 0 || eventsLeft != 0
 				|| runLeft != 0 || needMismatch) return false;
 		return r.ok && (r.bit + 7u) / 8u == (uint64_t)bitBytes;
@@ -5339,6 +5418,8 @@ struct FusedShardDecoder {
 		auto decodeOne = [&](const uint8_t* d, size_t b, uint8_t* out) -> bool {
 			if (d && b >= 1 && d[0] == kPlaneMatchMode)
 				return decodeMatchImplicitIds(d, b, count, out);
+			if (d && b >= 1 && d[0] == kPlaneRansMode)
+				return decodeRansImplicitIds(d, b, count, out);
 			return decodeLzpImplicitIds(d, b, count, out);
 		};
 		const bool parallel = decodeThreadsForNotes(count, maxThreads) > 1;

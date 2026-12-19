@@ -867,6 +867,92 @@ static void testMatchModeFileRoundTrip() {
 	}
 }
 
+static std::vector<uint8_t> markovSyms(size_t n);
+
+static void testRansModeFusedRoundTrip() {
+	// Dense tick-form shard with Markov idx/lane planes: both select 0x68, and
+	// the fused profile decoder keeps its fast path for buffered and inline ids.
+	const size_t n = 2400;
+	const std::vector<uint8_t> idxs = markovSyms(n);
+	std::vector<uint8_t> lanes(n);
+	for (size_t i = 0; i < n; ++i)
+		lanes[i] = (uint8_t)((idxs[(i + 997u) % n] + 1u) & 3u);
+	std::vector<fvc6::Note> notes;
+	notes.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		const double pos = fvc6::posOfTick(500000000000LL + (int64_t)i * 100000000LL);
+		const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
+		notes.push_back(fvc6::makeNote(pos, dur, idxs[i], 7u, lanes[i]));
+	}
+	std::vector<uint8_t> blob;
+	fvc6::FileShardMeta meta;
+	CHECK(fvc6::encodeFileShard(notes.data(), notes.size(), 0.0, nullptr, 0,
+		blob, meta, 0.5, fvc6::kHybridShardUnits, 1));
+	CHECK(meta.flags == (uint8_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick));
+	CHECK(meta.constMask == 0x02u);
+	fvc6::ParsedFileShardRecord rec;
+	CHECK(fvc6::parseFileShardRecord(blob.data(), blob.size(), rec));
+	const size_t metaBytes = fvc6::constMetaBytes(rec.meta.constMask);
+	const uint8_t* is = rec.body + metaBytes + rec.meta.posBytes + rec.meta.durBytes;
+	const uint8_t* ls = is + rec.meta.idxBytes;
+	CHECK(is[0] == fvc6::kPlaneRansMode && ls[0] == fvc6::kPlaneRansMode);
+	CHECK(fvc6::isImplicitIdPlane(is, rec.meta.idxBytes));
+	CHECK(fvc6::isImplicitIdPlane(ls, rec.meta.laneBytes));
+
+	fvc6::FusedShardDecoder fused, fusedInline;
+	CHECK(fvc6::initFusedFileShard(rec, 0.0, fused, nullptr, 0, false) == 1);
+	CHECK(fvc6::initFusedFileShard(rec, 0.0, fusedInline, nullptr, 0, true) == 1);
+	std::vector<fvc6::Note> out(notes.size());
+	CHECK(fused.decodeAll(out.data()));
+	CHECK(sameNotes(notes, out));
+	out.assign(notes.size(), fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+	CHECK(fusedInline.decodeAll(out.data()));
+	CHECK(sameNotes(notes, out));
+	// Inline cursor splitting advances the rANS state without output.
+	{
+		fvc6::FusedShardDecoder splitter;
+		CHECK(fvc6::initFusedFileShard(rec, 0.0, splitter, nullptr, 0, true) == 1);
+		std::vector<fvc6::Note> splitOut(notes.size());
+		fvc6::FusedShardDecoder::DecodeCursor c0 = splitter.initialCursor();
+		fvc6::FusedShardDecoder::DecodeCursor c1 = c0;
+		CHECK(splitter.advanceCursorTo(c1, 701));
+		CHECK(c0.at == 0 && c1.at == 701);
+		CHECK(splitter.decodeChunkRange(splitOut.data(), 0, 701, c0));
+		CHECK(splitter.decodeChunkRange(splitOut.data(), 0, notes.size(), c1));
+		CHECK(splitter.finishCursor(c1));
+		CHECK(sameNotes(notes, splitOut));
+	}
+	out.assign(notes.size(), fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+	CHECK(fvc6::decodeFileShardBodyTo(rec, 0.0, nullptr, 0, out.data()));
+	CHECK(sameNotes(notes, out));
+	// A non-implicit 0x68 palette must fall back to the generic plane decoder.
+	{
+		std::vector<fvc6::Note> mapped;
+		mapped.reserve(n);
+		for (size_t i = 0; i < n; ++i) {
+			const double pos = fvc6::posOfTick(500000000000LL + (int64_t)i * 100000000LL);
+			const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
+			mapped.push_back(fvc6::makeNote(pos, dur, 10u + idxs[i], 7u, 20u + lanes[i]));
+		}
+		std::vector<uint8_t> mappedBlob;
+		fvc6::FileShardMeta mappedMeta;
+		CHECK(fvc6::encodeFileShard(mapped.data(), mapped.size(), 0.0, nullptr, 0,
+			mappedBlob, mappedMeta, 0.5, fvc6::kHybridShardUnits, 1));
+		fvc6::ParsedFileShardRecord mappedRec;
+		CHECK(fvc6::parseFileShardRecord(mappedBlob.data(), mappedBlob.size(), mappedRec));
+		const size_t mmeta = fvc6::constMetaBytes(mappedRec.meta.constMask);
+		const uint8_t* mis = mappedRec.body + mmeta + mappedRec.meta.posBytes
+			+ mappedRec.meta.durBytes;
+		CHECK(mis[0] == fvc6::kPlaneRansMode);
+		CHECK(!fvc6::isImplicitIdPlane(mis, mappedRec.meta.idxBytes));
+		fvc6::FusedShardDecoder decline;
+		CHECK(fvc6::initFusedFileShard(mappedRec, 0.0, decline, nullptr, 0, false) == 0);
+		std::vector<fvc6::Note> mappedOut(mapped.size());
+		CHECK(fvc6::decodeFileShardBodyTo(mappedRec, 0.0, nullptr, 0, mappedOut.data()));
+		CHECK(sameNotes(mapped, mappedOut));
+	}
+}
+
 static void testLegacyShardHeaders() {
 	// New shards use F6S6/6, while old F6S5/5, F6S4/4 and F6S3/3 standalone
 	// shards remain decodable. Non-tick positions avoid the newer tick/LZP paths.
@@ -2531,6 +2617,24 @@ static void testOrder1RansAndStreamCompat() {
 		std::vector<uint32_t> out;
 		CHECK(decodeIndexPlane(plane, vals.size(), out));
 		CHECK(out == vals);
+		CHECK(fvc6::isImplicitIdPlane(plane.data(), plane.size()));
+		std::vector<uint8_t> ids(n, 0xFFu);
+		CHECK(fvc6::decodeRansImplicitIds(plane.data(), plane.size(), n, ids.data()));
+		CHECK(ids == syms);
+		// A non-implicit palette is generic-only: the fused helper rejects it.
+		std::vector<uint8_t> mappedPlane;
+		mappedPlane.push_back(fvc6::kPlaneRansMode);
+		fvc6::putVar(mappedPlane, 4u);
+		for (uint32_t d = 10u; d < 14u; ++d) fvc6::putVar(mappedPlane, d);
+		mappedPlane.insert(mappedPlane.end(), payload.begin(), payload.end());
+		CHECK(!fvc6::isImplicitIdPlane(mappedPlane.data(), mappedPlane.size()));
+		std::vector<uint8_t> mappedIds(n, 0xFFu);
+		CHECK(!fvc6::decodeRansImplicitIds(mappedPlane.data(), mappedPlane.size(), n,
+			mappedIds.data()));
+		std::vector<uint32_t> mappedOut;
+		CHECK(decodeIndexPlane(mappedPlane, vals.size(), mappedOut));
+		CHECK(mappedOut.size() == vals.size());
+		for (size_t i = 0; i < vals.size(); ++i) CHECK(mappedOut[i] == vals[i] + 10u);
 		std::vector<uint8_t> bad = plane;
 		bad.push_back(0u);
 		CHECK(!decodeIndexPlane(bad, vals.size(), out));
@@ -2618,8 +2722,8 @@ static void testOrder1RansAndStreamCompat() {
 			rec.meta.flags, 0.0, out.data()));
 	}
 
-	// Full hybrid file with a Markov idx plane: the plane selects 0x68, the
-	// fused fast path declines it, and generic whole-file decode succeeds.
+	// Full hybrid file with a Markov idx plane: the plane selects 0x68 and
+	// whole-file decode succeeds.
 	{
 		const std::vector<uint8_t> msyms = markovSyms(2400);
 		std::vector<fvc6::Note> notes;
@@ -3507,6 +3611,7 @@ int main() {
 	testPlaneMatchesAndLagSearch();
 	testOrder1RansAndStreamCompat();
 	testMatchModeFileRoundTrip();
+	testRansModeFusedRoundTrip();
 	testSeekTables();
 	testLegacyShardHeaders();
 	testDurationRle();
