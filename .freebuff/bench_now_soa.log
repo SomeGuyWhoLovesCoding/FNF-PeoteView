@@ -1,0 +1,3 @@
+streamSoaChunk: ok=yes api=decodeFileStreamSoaChunked chunkNotes=262144 chunks=7044 shards=181 notes=1812046848 maxChunkNotes=262144 wall=602.484228 s cpu=535.218750 s notes/s=3007625 loopHash=0xC2540561632523EA check=0x0000980965DB7522 elemTotal=24509658 commandsTotal=0 blockBytesTotal=196077264 maxBlockBytes=37232 avgBlockBytesPerNote=0.108
+memory: baselineWorking=2.9 MiB peakWorking=367.3 MiB baselineCommit=0.5 MiB peakCommit=378.0 MiB endWorking=33.7 MiB
+RC=0
