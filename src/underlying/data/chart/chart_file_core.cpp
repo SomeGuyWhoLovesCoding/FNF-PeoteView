@@ -2558,7 +2558,8 @@ static bool decodePosTickBwtIntoTarget(const uint8_t* p, const uint8_t* end, int
 		uint64_t val = 0;
 		if (i == 0) val = dv;
 		else {
-			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			if (dv == 0 || dv > (uint64_t)INT64_MAX
+					|| prevGap > (uint64_t)INT64_MAX - dv) return false;
 			val = prevGap + dv;
 		}
 		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
@@ -2707,7 +2708,8 @@ static bool decodePosTickIntoTarget(const uint8_t* data, size_t bytes, size_t n,
 		uint64_t val = 0;
 		if (i == 0) val = dv;
 		else {
-			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			if (dv == 0 || dv > (uint64_t)INT64_MAX
+					|| prevGap > (uint64_t)INT64_MAX - dv) return false;
 			val = prevGap + dv;
 		}
 		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
@@ -5175,7 +5177,7 @@ static inline bool decodeLzpImplicitIds(const uint8_t* data, size_t bytes, size_
 		pal[0] = (uint8_t)v;
 		for (uint32_t i = 1; i < count; ++i) {
 			uint64_t d = 0;
-			if (!getVar(p, end, d) || d == 0
+			if (!getVar(p, end, d) || d == 0 || d > 255u
 					|| (uint64_t)pal[i - 1] + d > 255u) return false;
 			pal[i] = (uint8_t)((uint64_t)pal[i - 1] + d);
 		}
@@ -5375,7 +5377,8 @@ static inline bool parseBwtRowTicks(const uint8_t* data, size_t bytes, size_t n,
 		uint64_t val = 0;
 		if (i == 0) val = dv;
 		else {
-			if (dv == 0 || prevGap > (uint64_t)INT64_MAX - dv) return false;
+			if (dv == 0 || dv > (uint64_t)INT64_MAX
+					|| prevGap > (uint64_t)INT64_MAX - dv) return false;
 			val = prevGap + dv;
 		}
 		if (val == 0 || val > (uint64_t)INT64_MAX) return false;
@@ -14144,6 +14147,7 @@ private:
 
 	bool initLazyFused(Unit& u, fvc6::FusedShardDecoder& dec) {
 		if (!dec.ok || dec.n < 2 || dec.rowMode) return false;
+		if (dec.idxConst || dec.laneConst) return false;
 		const size_t n = dec.n;
 		if (!dec.ownedScratch.idxIds || !dec.ownedScratch.laneIds
 				|| dec.ownedScratch.capacity < n) return false;
@@ -14210,7 +14214,8 @@ private:
 			return u.liveCount == u.noteCount;
 		}
 		fvc6::FusedShardDecoder fused;
-		const bool lazyCandidate = allowLazy && u.noteCount >= 32768u;
+		const bool lazyCandidate = allowLazy && u.noteCount >= 32768u
+			&& (rec.meta.constMask & 0x05u) == 0;
 		const int fs = fvc6::initFusedFileShard(rec, basePos, fused,
 				lazyCandidate ? nullptr : &decodeScratch);
 		if (fs < 0) { u.freeBlock(); return false; }
@@ -14457,6 +14462,22 @@ public:
 		units[ui].freeWarm();
 		if (!decodeUnitLeaves(ui, false)) return false;
 		units[ui].warm = true;
+		return true;
+	}
+	bool debugStreamShardRecord(const fvc6::ParsedFileShardRecord& rec, double basePos,
+			std::vector<fvc6::Note>& out) {
+		out.clear();
+		Unit u;
+		u.noteCount = rec.noteCount;
+		if (!streamShardIntoUnit(u, rec, basePos, nullptr, 0, true)) return false;
+		if (u.lazyFused && !u.materializeAllLeaves()) return false;
+		std::vector<ChartNote> flat;
+		u.quadExport(flat);
+		if (flat.size() != rec.noteCount) return false;
+		out.reserve(flat.size());
+		for (const ChartNote& cn : flat)
+			out.push_back(fvc6::makeNote(cn.pos, cn.dur, cn.idx,
+				chart_typeOf(cn), chart_laneOf(cn)));
 		return true;
 	}
 #endif

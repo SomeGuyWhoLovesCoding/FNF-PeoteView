@@ -3866,6 +3866,43 @@ static void testBwtChordRowsFusedAndStreaming() {
 	}
 }
 
+static void testMalformedBwtAndPaletteHeaders() {
+	// A wrapped gap-palette delta must not turn into a smaller second gap.
+	{
+		std::vector<uint8_t> pos;
+		fvc6::putSVar(pos, 0);
+		fvc6::putVar(pos, 300u);
+		pos.push_back(0x83u);
+		fvc6::putVar(pos, 1u);
+		fvc6::putVar(pos, 2u);
+		fvc6::putVar(pos, 2u);
+		fvc6::putVar(pos, ~0ull);
+		fvc6::putVar(pos, 0u);
+		std::vector<uint8_t> stream;
+		fvc6::ArithCoder ac;
+		ac.encInit(stream);
+		std::vector<uint8_t> ranks(299, 1u);
+		fvc6::bwtWriteGapRanks(ac, ranks, 2);
+		ac.encFlush();
+		pos.insert(pos.end(), stream.begin(), stream.end());
+		fvc6::FusedRowTicks ri;
+		CHECK(!fvc6::parseBwtRowTicks(pos.data(), pos.size(), 300, 0, ri));
+	}
+	// Explicit LZP palette deltas wider than one byte must be rejected.
+	{
+		std::vector<uint8_t> lzp;
+		lzp.push_back(fvc6::kPlaneLzpMode);
+		lzp.push_back((uint8_t)(0x40u | 1u));
+		fvc6::putVar(lzp, 1u);
+		fvc6::putVar(lzp, ~0ull);
+		fvc6::putVar(lzp, 1u);
+		fvc6::putVar(lzp, 0u);
+		lzp.push_back(0u);
+		std::vector<uint8_t> ids(2, 0xFFu);
+		CHECK(!fvc6::decodeLzpImplicitIds(lzp.data(), lzp.size(), 2, ids.data()));
+	}
+}
+
 int main() {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	testRoundTrip();
@@ -3892,6 +3929,7 @@ int main() {
 	testStreamingDecode();
 	testHybridPartsAndInPlace();
 	testBwtChordRowsFusedAndStreaming();
+	testMalformedBwtAndPaletteHeaders();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
 		return 1;

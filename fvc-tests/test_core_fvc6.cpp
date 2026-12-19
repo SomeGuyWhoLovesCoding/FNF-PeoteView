@@ -491,6 +491,39 @@ static void testLargeLazyStoreStreaming() {
 	std::remove(path.c_str());
 }
 
+static void testLazyFusedConstStore() {
+	// Uniform tick shard with constant index and lane fields: fused decode must
+	// not fail when the lazy fused path declines and the normal path is used.
+	const size_t count = 40000;
+	std::vector<fvc6::Note> notes;
+	notes.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		const double pos = fvc6::posOfTick(1000000000000LL + (int64_t)i * 100000000LL);
+		notes.push_back(fvc6::makeNote(pos, 0.0, 3u, 0u, 1u));
+	}
+	std::vector<uint8_t> blob;
+	fvc6::FileShardMeta meta;
+	CHECK(fvc6::encodeFileShard(notes.data(), notes.size(), 0.0, nullptr, 0,
+		blob, meta, 0.5, fvc6::kHybridShardUnits, 1));
+	CHECK(meta.constMask == 0x0Fu);
+	CHECK(meta.idxBytes == 0 && meta.laneBytes == 0
+		&& meta.durBytes == 0 && meta.typeBytes == 0);
+	fvc6::ParsedFileShardRecord rec;
+	CHECK(fvc6::parseFileShardRecord(blob.data(), blob.size(), rec));
+	CHECK(!rec.hybrid && rec.noteCount == count);
+	ShardedNoteStore store;
+	std::vector<fvc6::Note> got;
+	CHECK(store.debugStreamShardRecord(rec, 0.0, got));
+	CHECK(got.size() == notes.size());
+	bool same = got.size() == notes.size();
+	for (size_t i = 0; same && i < notes.size(); ++i) {
+		same = fvc6::bitsOf(got[i].pos) == fvc6::bitsOf(notes[i].pos)
+			&& fvc6::bitsOf(got[i].dur) == fvc6::bitsOf(notes[i].dur)
+			&& got[i].idx == notes[i].idx && got[i].kindLo == notes[i].kindLo;
+	}
+	CHECK(same);
+}
+
 static void testLargeShardImageStreaming() {
 	const std::string path = "core_fvc6_large_image.fvc";
 	std::remove(path.c_str());
@@ -1134,6 +1167,7 @@ int main() {
 	testDenseProfileStreaming();
 	testLargeDenseTargetStreaming();
 	testLargeLazyStoreStreaming();
+	testLazyFusedConstStore();
 	testLargeShardImageStreaming();
 	testNonFusedOwnedImageStreaming();
 	testShardNoteCountCapRemoved();
