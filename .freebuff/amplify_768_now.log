@@ -1,0 +1,7 @@
+input: chart-spam.fvc (23178 bytes, 2359436 notes, 14.712643678160902 .. 104.827473958334 s)
+groups: 639116 unique source positions, 2359436 notes
+amplify: 768 x 2359436 = 1812046848 notes (local granular repeat)
+shards: 0.5 s hybrid cells, seconds 14..104
+time range: 14.712643678160902 .. 104.82758606073999 s
+wrote bin\windows\bin\assets\songs\a-random-bambi-fantrack\chart-spam-768.fvc: 38001 bytes, 1812046848 notes, 181 shards, peak 646.0 MiB, 184.1s
+AMP_RC=0

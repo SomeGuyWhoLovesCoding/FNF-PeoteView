@@ -1,0 +1,55 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+amplify_fvc_spam.cpp
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10822): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10823): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10824): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10825): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(11201): warning C4305: 'initializing': truncation from 'int' to 'bool'
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(12427): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(12428): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(12429): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(12430): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(14582): warning C4100: 'P': unreferenced parameter
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(3258): warning C4456: declaration of 'p' hides previous local declaration
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(3151): note: see declaration of 'p'
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(3258): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(3276): note: see reference to function template instantiation 'bool fvc6::decodePosIntoTarget<fvc6::FlatNoteTarget>(const uint8_t *,size_t,size_t,int,uint16_t,double,Target &)' being compiled
+        with
+        [
+            Target=fvc6::FlatNoteTarget
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): warning C4244: '=': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9790): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): warning C4244: 'initializing': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9790): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5299): note: see reference to function template instantiation 'void std::_Fill_memset<unsigned char*,_Ty>(_CtgIt,const _Ty,const size_t)' being compiled
+        with
+        [
+            _Ty=int,
+            _CtgIt=unsigned char *
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9881): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(11600): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(11625): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
+Usage: .freebuff\amplify_fvc_spam.exe [input.fvc] [output.fvc] [multiplier] [--verify]

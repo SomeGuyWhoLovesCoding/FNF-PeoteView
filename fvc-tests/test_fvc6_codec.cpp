@@ -951,6 +951,70 @@ static void testRansModeFusedRoundTrip() {
 		CHECK(fvc6::decodeFileShardBodyTo(mappedRec, 0.0, nullptr, 0, mappedOut.data()));
 		CHECK(sameNotes(mapped, mappedOut));
 	}
+	// Constant index with a 0x68 lane plane also stays on the fused path.
+	{
+		std::vector<fvc6::Note> cidx;
+		cidx.reserve(n);
+		for (size_t i = 0; i < n; ++i) {
+			const double pos = fvc6::posOfTick(500000000000LL + (int64_t)i * 100000000LL);
+			const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
+			cidx.push_back(fvc6::makeNote(pos, dur, 3u, 7u, lanes[i]));
+		}
+		std::vector<uint8_t> cidxBlob;
+		fvc6::FileShardMeta cidxMeta;
+		CHECK(fvc6::encodeFileShard(cidx.data(), cidx.size(), 0.0, nullptr, 0,
+			cidxBlob, cidxMeta, 0.5, fvc6::kHybridShardUnits, 1));
+		CHECK((cidxMeta.constMask & 1u) != 0 && cidxMeta.idxBytes == 0);
+		fvc6::ParsedFileShardRecord cidxRec;
+		CHECK(fvc6::parseFileShardRecord(cidxBlob.data(), cidxBlob.size(), cidxRec));
+		const size_t cmeta = fvc6::constMetaBytes(cidxRec.meta.constMask);
+		const uint8_t* cls = cidxRec.body + cmeta + cidxRec.meta.posBytes
+			+ cidxRec.meta.durBytes;
+		CHECK(cidxRec.meta.idxBytes == 0 && cls[0] == fvc6::kPlaneRansMode);
+		fvc6::FusedShardDecoder cfused, cfusedInline;
+		CHECK(fvc6::initFusedFileShard(cidxRec, 0.0, cfused, nullptr, 0, false) == 1);
+		CHECK(fvc6::initFusedFileShard(cidxRec, 0.0, cfusedInline, nullptr, 0, true) == 1);
+		std::vector<fvc6::Note> cout(cidx.size());
+		CHECK(cfused.decodeAll(cout.data()));
+		CHECK(sameNotes(cidx, cout));
+		cout.assign(cidx.size(), fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		CHECK(cfusedInline.decodeAll(cout.data()));
+		CHECK(sameNotes(cidx, cout));
+	}
+	// 200k notes cross the thread threshold: exercise parallel plane decode
+	// and parallel inline cursor splits with 0x68 planes.
+	{
+		const size_t pn = 200000;
+		const std::vector<uint8_t> psyms = markovSyms(pn);
+		std::vector<fvc6::Note> pnotes;
+		pnotes.reserve(pn);
+		for (size_t i = 0; i < pn; ++i) {
+			const double pos = fvc6::posOfTick(500000000000LL + (int64_t)i * 20000000LL);
+			const uint32_t lane = (uint32_t)((psyms[(i + 997u) % pn] + 1u) & 3u);
+			pnotes.push_back(fvc6::makeNote(pos, 0.0, psyms[i], 7u, lane));
+		}
+		std::vector<uint8_t> pblob;
+		fvc6::FileShardMeta pmeta;
+		CHECK(fvc6::encodeFileShard(pnotes.data(), pnotes.size(), 0.0, nullptr, 0,
+			pblob, pmeta, 0.5, fvc6::kHybridShardUnits, 1));
+		CHECK(pmeta.constMask == 0x0Au);
+		fvc6::ParsedFileShardRecord prec;
+		CHECK(fvc6::parseFileShardRecord(pblob.data(), pblob.size(), prec));
+		const size_t pmetaBytes = fvc6::constMetaBytes(prec.meta.constMask);
+		const uint8_t* pis = prec.body + pmetaBytes + prec.meta.posBytes;
+		const uint8_t* pls = pis + prec.meta.idxBytes;
+		CHECK(pis[0] == fvc6::kPlaneRansMode && pls[0] == fvc6::kPlaneRansMode);
+		fvc6::FusedShardDecoder pfused, pfusedInline;
+		fvc6::DecodeScratch pscratch;
+		CHECK(fvc6::initFusedFileShard(prec, 0.0, pfused, &pscratch, 4, false) == 1);
+		CHECK(fvc6::initFusedFileShard(prec, 0.0, pfusedInline, nullptr, 4, true) == 1);
+		std::vector<fvc6::Note> pout(pn);
+		CHECK(pfused.decodeAllParallel(pout.data(), 4));
+		CHECK(sameNotes(pnotes, pout));
+		pout.assign(pn, fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		CHECK(pfusedInline.decodeAllParallel(pout.data(), 4));
+		CHECK(sameNotes(pnotes, pout));
+	}
 }
 
 static void testLegacyShardHeaders() {
@@ -2621,6 +2685,34 @@ static void testOrder1RansAndStreamCompat() {
 		std::vector<uint8_t> ids(n, 0xFFu);
 		CHECK(fvc6::decodeRansImplicitIds(plane.data(), plane.size(), n, ids.data()));
 		CHECK(ids == syms);
+		// Malformed 0x68 planes are rejected by both fused decoders.
+		{
+			std::vector<uint8_t> bad = plane;
+			bad.push_back(0u);
+			std::vector<uint8_t> badIds(n, 0xFFu);
+			CHECK(!fvc6::decodeRansImplicitIds(bad.data(), bad.size(), n, badIds.data()));
+			fvc6::InlineLzpCursor cur;
+			CHECK(!cur.init(bad.data(), bad.size(), n));
+			bad = plane;
+			bad.pop_back();
+			CHECK(!fvc6::decodeRansImplicitIds(bad.data(), bad.size(), n, badIds.data()));
+			CHECK(!cur.init(bad.data(), bad.size(), n));
+			bad = plane;
+			bad[5] = 4u; // identity palette changed at entry 3
+			CHECK(!fvc6::isImplicitIdPlane(bad.data(), bad.size()));
+			CHECK(!fvc6::decodeRansImplicitIds(bad.data(), bad.size(), n, badIds.data()));
+			CHECK(!cur.init(bad.data(), bad.size(), n));
+			bad = plane;
+			bad.back() ^= 0xFFu; // corrupt final rANS stream byte
+			CHECK(!fvc6::decodeRansImplicitIds(bad.data(), bad.size(), n, badIds.data()));
+			fvc6::InlineLzpCursor badCur;
+			bool badFinish = !badCur.init(bad.data(), bad.size(), n);
+			if (!badFinish) {
+				std::vector<uint8_t> badOut(n, 0u);
+				badFinish = !badCur.readBlock(badOut.data(), n) || !badCur.finish();
+			}
+			CHECK(badFinish);
+		}
 		// A non-implicit palette is generic-only: the fused helper rejects it.
 		std::vector<uint8_t> mappedPlane;
 		mappedPlane.push_back(fvc6::kPlaneRansMode);
@@ -2746,6 +2838,16 @@ static void testOrder1RansAndStreamCompat() {
 		const size_t metaBytes = fvc6::constMetaBytes(drec.meta.constMask);
 		const uint8_t* is = drec.body + metaBytes + drec.meta.posBytes + drec.meta.durBytes;
 		CHECK(drec.meta.idxBytes > 0 && is[0] == fvc6::kPlaneRansMode);
+		CHECK((drec.meta.constMask & 0x02u) != 0);
+		fvc6::FusedShardDecoder fused, fusedInline;
+		CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, fused, nullptr, 0, false) == 1);
+		CHECK(fvc6::initFusedFileShard(drec, drec.meta.basePos, fusedInline, nullptr, 0, true) == 1);
+		std::vector<fvc6::Note> fusedOut(notes.size());
+		CHECK(fused.decodeAll(fusedOut.data()));
+		CHECK(sameNotes(notes, fusedOut));
+		fusedOut.assign(notes.size(), fvc6::makeNote(0.0, 0.0, 0u, 0u, 0u));
+		CHECK(fusedInline.decodeAll(fusedOut.data()));
+		CHECK(sameNotes(notes, fusedOut));
 		std::vector<fvc6::Note> got;
 		CHECK(fvc6::decodeFile(file.data(), file.size(), got));
 		CHECK(sameNotes(notes, got));

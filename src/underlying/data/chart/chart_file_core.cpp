@@ -5156,11 +5156,27 @@ struct InlineLzpCursor {
 	bool needMismatch = false;
 	bool ready = false;
 	bool ransMode = false;
+	bool constMode = false;
+	uint8_t constId = 0;
 	NoteSoaOrder1RansDecoder rans;
+
+	bool initConst(uint8_t id, size_t total) {
+		ready = false;
+		ransMode = false;
+		constMode = false;
+		rans.clear();
+		n = total;
+		pos = 0;
+		constId = id;
+		constMode = true;
+		ready = true;
+		return true;
+	}
 
 	bool init(const uint8_t* data, size_t bytes, size_t total) {
 		ready = false;
 		ransMode = false;
+		constMode = false;
 		rans.clear();
 		if (!data || bytes < 2) return false;
 		if (data[0] == kPlaneRansMode) {
@@ -5236,6 +5252,12 @@ struct InlineLzpCursor {
 
 	bool readBlock(uint8_t* out, size_t need) {
 		if (!ready || need > n - pos) return false;
+		if (constMode) {
+			if (!out && need != 0) return false;
+			if (need) std::memset(out, constId, need);
+			pos += need;
+			return true;
+		}
 		if (ransMode) {
 			if (!out && need != 0) return false;
 			for (size_t i = 0; i < need; ++i) {
@@ -5297,6 +5319,10 @@ struct InlineLzpCursor {
 		if (!ready || target < pos || target > n) return false;
 		size_t want = target - pos;
 		if (want == 0) return true;
+		if (constMode) {
+			pos = target;
+			return true;
+		}
 		if (ransMode) {
 			while (want > 0) {
 				uint32_t id = 0;
@@ -5351,6 +5377,7 @@ struct InlineLzpCursor {
 	}
 
 	bool finish() const {
+		if (constMode) return ready && pos == n;
 		if (ransMode) return ready && pos == n && rans.done();
 		if (!ready || pos != n || prefixLeft != 0 || eventsLeft != 0
 				|| runLeft != 0 || needMismatch) return false;
@@ -5384,6 +5411,7 @@ struct FusedShardDecoder {
 	const uint8_t* dp = nullptr;
 	const uint8_t* dend = nullptr;
 	uint64_t dictBits[63] = {};
+	uint8_t syntheticDur[12] = {};
 	uint32_t dc = 0;
 	uint32_t typeKind = 0;
 	size_t n = 0;
@@ -5414,33 +5442,40 @@ struct FusedShardDecoder {
 
 
 	static bool decodeIdPlanes(const uint8_t* is, size_t idxBytes, const uint8_t* ls,
-			size_t laneBytes, size_t count, DecodeScratch* sc, int maxThreads = 0) {
-		auto decodeOne = [&](const uint8_t* d, size_t b, uint8_t* out) -> bool {
+			size_t laneBytes, size_t count, DecodeScratch* sc, int maxThreads = 0,
+			bool idxConst = false, uint8_t idxValue = 0,
+			bool laneConst = false, uint8_t laneValue = 0) {
+		auto decodeOne = [&](const uint8_t* d, size_t b, uint8_t* out,
+				bool isConst, uint8_t constValue) -> bool {
+			if (isConst) {
+				if (count) std::memset(out, (int)constValue, count);
+				return true;
+			}
 			if (d && b >= 1 && d[0] == kPlaneMatchMode)
 				return decodeMatchImplicitIds(d, b, count, out);
 			if (d && b >= 1 && d[0] == kPlaneRansMode)
 				return decodeRansImplicitIds(d, b, count, out);
 			return decodeLzpImplicitIds(d, b, count, out);
 		};
-		const bool parallel = decodeThreadsForNotes(count, maxThreads) > 1;
+		const bool parallel = !idxConst && !laneConst && decodeThreadsForNotes(count, maxThreads) > 1;
 		if (!parallel) {
-			return decodeOne(is, idxBytes, sc->idxIds.get())
-				&& decodeOne(ls, laneBytes, sc->laneIds.get());
+			return decodeOne(is, idxBytes, sc->idxIds.get(), idxConst, idxValue)
+				&& decodeOne(ls, laneBytes, sc->laneIds.get(), laneConst, laneValue);
 		}
 		bool laneOk = false;
 		std::thread worker;
 		bool spawned = false;
 		try {
 			worker = std::thread([&]() {
-				laneOk = decodeOne(ls, laneBytes, sc->laneIds.get());
+				laneOk = decodeOne(ls, laneBytes, sc->laneIds.get(), false, laneValue);
 			});
 			spawned = true;
 		} catch (...) {
 			spawned = false;
 		}
-		const bool idxOk = decodeOne(is, idxBytes, sc->idxIds.get());
+		const bool idxOk = decodeOne(is, idxBytes, sc->idxIds.get(), false, idxValue);
 		if (spawned) worker.join();
-		else laneOk = decodeOne(ls, laneBytes, sc->laneIds.get());
+		else laneOk = decodeOne(ls, laneBytes, sc->laneIds.get(), false, laneValue);
 		return idxOk && laneOk;
 	}
 
@@ -5451,38 +5486,74 @@ struct FusedShardDecoder {
 	int initProfile(const uint8_t* ps, size_t posBytes, const uint8_t* ds, size_t durBytes,
 			const uint8_t* is, size_t idxBytes, const uint8_t* ls, size_t laneBytes,
 			size_t count, uint32_t cType, double base, DecodeScratch* scratch = nullptr,
-			double end = 0.0, int maxThreads = 0, bool inlineIdsMode = false) {
+			double end = 0.0, int maxThreads = 0, bool inlineIdsMode = false,
+			uint8_t constMask = 0x02u, uint32_t constIdx = 0, uint32_t constLane = 0,
+			uint64_t constDurBits = 0) {
 		ok = false;
 		inlineIds = false;
 		if (count < 2) return 0;
+		if ((constMask & 0x02u) == 0 || (constMask & ~0x0Fu) != 0) return 0;
+		const bool idxConst = (constMask & 1u) != 0;
+		const bool laneConst = (constMask & 4u) != 0;
+		const bool durConst = (constMask & 8u) != 0;
+		if (idxConst ? (constIdx > 0xFFu || idxBytes != 0) : idxBytes == 0) return 0;
+		if (laneConst ? (constLane > 0xFFu || laneBytes != 0) : laneBytes == 0) return 0;
+		if (durConst ? durBytes != 0 : durBytes == 0) return 0;
 		int64_t firstDelta = 0;
 		uint64_t gapValue = 0;
 		if (!parseConstTickSingleRows(ps, posBytes, count, firstDelta, gapValue)) return 0;
-		if (!ds || durBytes < 2 || ds[0] != 0x60u) return 0;
-		const uint32_t dcount = ds[1];
-		if (dcount == 0 || dcount > 63) return 0;
-		const uint8_t* durp = ds + 2;
-		const uint8_t* const durend = ds + durBytes;
-		if ((size_t)(durend - durp) < (size_t)dcount * 8u) return 0;
-		for (uint32_t k = 0; k < dcount; ++k) {
-			uint64_t b = 0;
-			for (int q = 0; q < 8; ++q)
-				b |= (uint64_t)durp[(size_t)k * 8u + (size_t)q] << (8 * q);
-			dictBits[k] = b;
-		}
-		durp += (size_t)dcount * 8u;
+		uint32_t dcount = 0;
 		uint64_t rcount = 0;
-		if (!getVar(durp, durend, rcount) || rcount == 0 || rcount > (uint64_t)count) return 0;
-		if (!isImplicitIdPlane(is, idxBytes) || !isImplicitIdPlane(ls, laneBytes)) return 0;
+		const uint8_t* durp = nullptr;
+		const uint8_t* durend = nullptr;
+		if (durConst) {
+			const double d = doubleOf(constDurBits);
+			if (!std::isfinite(d) || d < 0.0) return 0;
+			dictBits[0] = constDurBits;
+			dcount = 1;
+			rcount = 1;
+			size_t vlen = 0;
+			uint64_t v = (uint64_t)count;
+			while (v >= 0x80u) {
+				syntheticDur[vlen++] = (uint8_t)((v & 0x7Fu) | 0x80u);
+				v >>= 7u;
+			}
+			syntheticDur[vlen++] = (uint8_t)v;
+			syntheticDur[vlen++] = 0u;
+			durp = syntheticDur;
+			durend = syntheticDur + vlen;
+		} else {
+			if (!ds || durBytes < 2 || ds[0] != 0x60u) return 0;
+			dcount = ds[1];
+			if (dcount == 0 || dcount > 63) return 0;
+			durp = ds + 2;
+			durend = ds + durBytes;
+			if ((size_t)(durend - durp) < (size_t)dcount * 8u) return 0;
+			for (uint32_t k = 0; k < dcount; ++k) {
+				uint64_t b = 0;
+				for (int q = 0; q < 8; ++q)
+					b |= (uint64_t)durp[(size_t)k * 8u + (size_t)q] << (8 * q);
+				dictBits[k] = b;
+			}
+			durp += (size_t)dcount * 8u;
+			if (!getVar(durp, durend, rcount) || rcount == 0 || rcount > (uint64_t)count) return 0;
+		}
+		if (!idxConst && !isImplicitIdPlane(is, idxBytes)) return 0;
+		if (!laneConst && !isImplicitIdPlane(ls, laneBytes)) return 0;
 		DecodeScratch* sc = nullptr;
 		if (inlineIdsMode) {
-			if (!idxInline.init(is, idxBytes, count) || !laneInline.init(ls, laneBytes, count))
-				return 0;
+			if (idxConst) {
+				if (!idxInline.initConst((uint8_t)constIdx, count)) return 0;
+			} else if (!idxInline.init(is, idxBytes, count)) return 0;
+			if (laneConst) {
+				if (!laneInline.initConst((uint8_t)constLane, count)) return 0;
+			} else if (!laneInline.init(ls, laneBytes, count)) return 0;
 			inlineIds = true;
 		} else {
 			sc = scratch ? scratch : &ownedScratch;
 			if (!sc->ensure(count)) return -1;
-			if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads)) return 0;
+			if (!decodeIdPlanes(is, idxBytes, ls, laneBytes, count, sc, maxThreads,
+					idxConst, (uint8_t)constIdx, laneConst, (uint8_t)constLane)) return 0;
 		}
 
 		int64_t baseTick = 0;
@@ -6112,18 +6183,38 @@ static inline int initFusedFileShard(const ParsedFileShardRecord& r, double base
 	const size_t n = r.noteCount;
 	if (n < 2) return 0;
 	const FileShardMeta& m = r.meta;
-	if (m.flags != (uint8_t)(kFlagPosRow | kFlagPosTick) || m.constMask != 0x02u) return 0;
+	if (m.flags != (uint8_t)(kFlagPosRow | kFlagPosTick)) return 0;
+	if ((m.constMask & 0x02u) == 0 || (m.constMask & ~0x0Fu) != 0) return 0;
 	if (!std::isfinite(basePos) || m.scaleExp < 0 || m.scaleExp > 62) return 0;
 	const uint8_t* const body = r.body;
 	const size_t bytes = r.bodyBytes;
+	if (!body) return 0;
 	const size_t metaBytes = constMetaBytes(m.constMask);
 	if (metaBytes > bytes) return 0;
-	if (m.posBytes == 0 || m.durBytes == 0 || m.idxBytes == 0 || m.laneBytes == 0
-			|| m.typeBytes != 0) return 0;
+	if (m.posBytes == 0 || m.typeBytes != 0) return 0;
+	const bool idxConst = (m.constMask & 1u) != 0;
+	const bool laneConst = (m.constMask & 4u) != 0;
+	const bool durConst = (m.constMask & 8u) != 0;
+	if (idxConst ? m.idxBytes != 0 : m.idxBytes == 0) return 0;
+	if (laneConst ? m.laneBytes != 0 : m.laneBytes == 0) return 0;
+	if (durConst ? m.durBytes != 0 : m.durBytes == 0) return 0;
 	if ((uint64_t)metaBytes + (uint64_t)m.posBytes + m.durBytes + m.idxBytes + m.laneBytes
 			!= (uint64_t)bytes) return 0;
-	const uint32_t cType = (uint32_t)body[0] | ((uint32_t)body[1] << 8)
-		| ((uint32_t)body[2] << 16);
+	uint32_t cIdx = 0, cType = 0, cLane = 0;
+	uint64_t cDur = 0;
+	size_t mo = 0;
+	if (idxConst) { std::memcpy(&cIdx, body + mo, 4); mo += 4; }
+	cType = (uint32_t)body[mo] | ((uint32_t)body[mo + 1] << 8)
+		| ((uint32_t)body[mo + 2] << 16);
+	mo += 3;
+	if (laneConst) { cLane = body[mo]; mo += 1; }
+	if (durConst) { std::memcpy(&cDur, body + mo, 8); mo += 8; }
+	if (mo != metaBytes) return 0;
+	if (idxConst && cIdx > 0xFFu) return 0;
+	if (durConst) {
+		const double d = doubleOf(cDur);
+		if (!std::isfinite(d) || d < 0.0) return 0;
+	}
 	const uint8_t* ps = body + metaBytes;
 	const uint8_t* ds = ps + m.posBytes;
 	const uint8_t* is = ds + m.durBytes;
@@ -6132,7 +6223,8 @@ static inline int initFusedFileShard(const ParsedFileShardRecord& r, double base
 		: basePos + (double)(m.spanUnits >= kShardUnitsMin ? m.spanUnits : kShardUnitsPerSecond)
 			* kShardUnitSeconds;
 	return dec.initProfile(ps, m.posBytes, ds, m.durBytes, is, m.idxBytes,
-		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads, inlineIdsMode);
+		ls, m.laneBytes, n, cType, basePos, scratch, endPos, maxThreads, inlineIdsMode,
+		m.constMask, cIdx, cLane, cDur);
 }
 
 
@@ -6209,10 +6301,11 @@ static inline bool decodeFileShardBodyIntoTarget(const ParsedFileShardRecord& r,
 	const uint8_t* is = ds + m.durBytes;
 	const uint8_t* ls = is + m.idxBytes;
 	const uint8_t* ts = ls + m.laneBytes;
-	if (m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && m.constMask == 0x02u) {
+	if (m.flags == (uint8_t)(kFlagPosRow | kFlagPosTick) && (m.constMask & 0x02u) != 0) {
 		FusedShardDecoder fused;
 		const int fs = fused.initProfile(ps, (size_t)m.posBytes, ds, (size_t)m.durBytes,
-				is, (size_t)m.idxBytes, ls, (size_t)m.laneBytes, n, cType, basePos, scratch, endPos);
+				is, (size_t)m.idxBytes, ls, (size_t)m.laneBytes, n, cType, basePos, scratch, endPos, 0,
+				false, m.constMask, cIdx, cLane, cDur);
 		if (fs < 0) return false;
 		if (fs > 0) {
 			if (Note* flat = out.flatNotePtr()) return fused.decodeAll(flat);
