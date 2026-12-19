@@ -5836,123 +5836,6 @@ static inline double shardGridFloor(double pos, double unit) {
 	return std::floor(pos / unit) * unit;
 }
 
-static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i, double base) {
-
-
-
-
-	const double unit = kShardUnitSeconds;
-	const double end4 = base + (double)(kShardUnitsLongMax + 1) * unit;
-	const size_t lim = lowerBoundPos(notes, n, i, end4);
-	if (lim <= i + 2) return 0;
-	std::vector<int64_t> rows;
-	rows.reserve(lim - i);
-	for (size_t k = i; k < lim;) {
-		int64_t t = 0;
-		if (!tickOfPos(notes[k].pos, t)) return 0;
-		if (rows.empty() || rows.back() != t) rows.push_back(t);
-		const size_t k0 = k++;
-		while (k < lim && bitsOf(notes[k].pos) == bitsOf(notes[k0].pos)) ++k;
-	}
-	if (rows.size() < 3) return 0;
-	std::vector<int64_t> gaps(rows.size() - 1);
-	for (size_t k = 1; k < rows.size(); ++k) gaps[k - 1] = rows[k] - rows[k - 1];
-
-
-	std::vector<int64_t> gapTol(gaps.size());
-	for (size_t k = 0; k < gaps.size(); ++k) {
-		const int64_t t = gaps[k] / 1000;
-		gapTol[k] = t > 2 ? t : 2;
-	}
-	uint8_t bestUnits = 0;
-	uint64_t bestTicks = 0;
-	const size_t maxLag = std::min<size_t>(gaps.size() / 2, 128);
-	for (size_t lag = 1; lag <= maxLag; ++lag) {
-
-
-		size_t k = lag, matches = 0, lastEnd = lag;
-		while (k < gaps.size()) {
-			const int64_t ref = gaps[k - lag];
-			const int64_t cur = gaps[k];
-			if (cur == ref) { ++matches; lastEnd = k + 1; }
-			else {
-				const int64_t diff = cur > ref ? cur - ref : ref - cur;
-				if (diff > gapTol[k - lag]) break;
-			}
-			++k;
-		}
-		if (matches < 3 || lastEnd < lag + 2) continue;
-		const int64_t spanTicks = rows[lastEnd] - rows[0];
-		if (spanTicks <= 0 || (uint64_t)spanTicks <= bestTicks) continue;
-		bestTicks = (uint64_t)spanTicks;
-		const double sec = (double)spanTicks * 1e-13;
-		int units = (int)std::ceil(sec / unit);
-		if (units < (int)kShardUnitsLongMin) units = (int)kShardUnitsLongMin;
-		if (units > (int)kShardUnitsLongMax) units = (int)kShardUnitsLongMax;
-		bestUnits = (uint8_t)units;
-
-
-		if (bestUnits == (uint8_t)kShardUnitsLongMax
-				|| (uint64_t)spanTicks == (uint64_t)(rows.back() - rows[0])) break;
-	}
-	return bestUnits;
-}
-
-[[maybe_unused]] static inline std::vector<ShardSpan> planShardsAdaptiveLegacy(const Note* notes, size_t n) {
-
-
-
-	static constexpr uint64_t kPlanMaxShardNotes = 50000;
-	std::vector<ShardSpan> spans;
-	size_t i = 0;
-	while (i < n) {
-		const double unit = kShardUnitSeconds;
-		const double base = shardGridFloor(notes[i].pos, unit);
-		uint8_t units = repeatedSectionUnits(notes, n, i, base);
-
-
-
-
-
-		if (units == 0) units = (uint8_t)kShardUnitsLongMax;
-
-
-
-
-		if (units < (uint8_t)kShardUnitsLongMax) {
-			const double endCand = base + (double)units * unit;
-			const double endLong = base + (double)kShardUnitsLongMax * unit;
-			if (lowerBoundPos(notes, n, i, endLong) > lowerBoundPos(notes, n, i, endCand))
-				units = (uint8_t)kShardUnitsLongMax;
-		}
-
-
-
-		{
-			uint8_t lo = 1, hi = units, best = 1;
-			while (lo <= hi) {
-				const uint8_t mid = (uint8_t)(lo + (hi - lo) / 2);
-				const double end = base + (double)mid * unit;
-				const uint64_t cnt = (uint64_t)(lowerBoundPos(notes, n, i, end) - i);
-				if (cnt <= kPlanMaxShardNotes) { best = mid; lo = (uint8_t)(mid + 1); }
-				else { if (mid == 0) break; hi = (uint8_t)(mid - 1); }
-			}
-			units = best;
-		}
-		const double end = base + (double)units * unit;
-		size_t endIdx = lowerBoundPos(notes, n, i, end);
-		if (endIdx <= i) endIdx = i + 1;
-		spans.push_back(ShardSpan{ i, endIdx - i, base, units });
-		i = endIdx;
-	}
-	return spans;
-}
-
-
-
-
-
-
 static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
 		const Note* dense, size_t denseCount, double basePos,
 		const uint64_t* globalDur, size_t globalDurCount,
@@ -5976,126 +5859,6 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 	}
 	return spans;
 }
-
-// Encodes a v11 hybrid chart in place into out: the header, seek table, global
-// duration block and every 0.125 s hybrid shard record are written directly at
-// their final offsets. Only one reusable shard record buffer and one shard of
-// split notes exist at a time.
-static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 0) {
-	(void)threads;
-	out.clear();
-	std::vector<uint64_t> globalDur;
-	if (n > 0) {
-		if (!notes || (uint64_t)n > kMaxNoteCount) return false;
-		globalDur.reserve(std::min<size_t>(n, 1024));
-		double prevPos = 0.0;
-		for (size_t i = 0; i < n; ++i) {
-			const uint64_t pb = bitsOf(notes[i].pos);
-			const uint64_t db = bitsOf(notes[i].dur);
-			if ((pb & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
-			if ((db & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
-			if (!(notes[i].dur >= 0.0)) return false;
-			if (i && notes[i].pos < prevPos) return false;
-			prevPos = notes[i].pos;
-			if (notes[i].dur > 0.0) globalDur.push_back(db);
-		}
-		std::sort(globalDur.begin(), globalDur.end());
-		globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
-	}
-	int64_t baseSecond = 0, lastSecond = 0;
-	uint64_t seekCount = 0;
-	if (n > 0) {
-		if (!secondOfPos(notes[0].pos, baseSecond) || !secondOfPos(notes[n - 1].pos, lastSecond)) return false;
-		if (lastSecond < baseSecond) return false;
-		seekCount = (uint64_t)(lastSecond - baseSecond) + 1;
-	}
-	if (seekCount > (kMaxNoteCount - sizeof(FileHeader)) / 8ull) return false;
-	if (seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
-	const uint64_t seekTableBytes = seekCount * 8ull;
-	const uint64_t dataOffset = (uint64_t)sizeof(FileHeader) + seekTableBytes;
-	if (dataOffset > kMaxNoteCount) return false;
-	const std::vector<ShardSpan> spans = planShards(notes, n);
-	if (spans.size() > 0xFFFFFFFFull) return false;
-	if (globalDur.size() > kMaxNoteCount) return false;
-	std::vector<uint8_t> globalBlock;
-	if (n > 0) {
-		globalBlock.insert(globalBlock.end(), { 'F', 'G', 'D', '1' });
-		putVar(globalBlock, globalDur.size());
-		for (uint64_t b : globalDur) appendLE64(globalBlock, b);
-		appendLE16(globalBlock, crc16ccitt(globalBlock.data(), globalBlock.size()));
-	}
-	if ((uint64_t)globalBlock.size() > kMaxNoteCount - dataOffset) return false;
-	try {
-		out.reserve((size_t)(dataOffset + globalBlock.size()) + spans.size() * 48u);
-		out.resize((size_t)(dataOffset + globalBlock.size()), 0);
-	} catch (...) {
-		out.clear();
-		return false;
-	}
-	if (!globalBlock.empty())
-		std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
-	const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
-	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
-	std::vector<Note> normal, dense;
-	std::vector<uint8_t> shardBlob;
-	FileShardMeta shardMeta;
-	double prevEnd = -std::numeric_limits<double>::infinity();
-	for (size_t s = 0; s < spans.size(); ++s) {
-		const ShardSpan& sp = spans[s];
-		if (sp.basePos < prevEnd) { out.clear(); return false; }
-		if (!splitHybridShardNotes(notes, n, sp.begin, sp.count, normal, dense)) { out.clear(); return false; }
-		if (!encodeHybridShard(normal.empty() ? nullptr : normal.data(), normal.size(),
-				dense.empty() ? nullptr : dense.data(), dense.size(), sp.basePos,
-				gdur, globalDur.size(), shardBlob, shardMeta)) { out.clear(); return false; }
-		if (shardBlob.empty() || (uint64_t)shardBlob.size() > kMaxNoteCount) { out.clear(); return false; }
-		const uint64_t off = (uint64_t)out.size();
-		if (off > kMaxNoteCount - (uint64_t)shardBlob.size()) { out.clear(); return false; }
-		int64_t sec = 0;
-		if (!secondOfPos(sp.basePos, sec)) { out.clear(); return false; }
-		const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
-		int guard = 0;
-		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
-			if (sec < baseSecond) continue;
-			if (sec > lastSecond) break;
-			const uint64_t bucket = (uint64_t)(sec - baseSecond);
-			if (bucket >= seekCount) { out.clear(); return false; }
-			if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = off;
-		}
-		try {
-			out.insert(out.end(), shardBlob.begin(), shardBlob.end());
-		} catch (...) {
-			out.clear();
-			return false;
-		}
-		prevEnd = endPos;
-	}
-	if (n > 0 && (seekOffsets.front() == 0 || seekOffsets.back() == 0)) { out.clear(); return false; }
-	const uint64_t cursor = (uint64_t)out.size();
-	FileHeader fh{};
-	std::memcpy(fh.magic, "FVC6", 4);
-	fh.ver = kFileVersion;
-	fh.headerBytes = sizeof(FileHeader);
-	fh.shardCount = (uint32_t)spans.size();
-	fh.flags = 0;
-	fh.noteCount = n;
-	fh.dirOffset = sizeof(FileHeader);
-	fh.dataOffset = dataOffset;
-	fh.fileBytes = cursor;
-	fh.bodyHash = 0;
-	std::memcpy(&fh.reserved, &baseSecond, 8);
-	if (cursor > (uint64_t)SIZE_MAX || out.size() != (size_t)cursor) { out.clear(); return false; }
-	for (size_t b = 0; b < (size_t)seekCount; ++b) {
-		uint8_t* q = out.data() + sizeof(FileHeader) + b * 8u;
-		const uint64_t v = seekOffsets[b];
-		for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
-	}
-	fh.bodyHash = fnv1a(out.data() + sizeof(FileHeader), (size_t)(cursor - sizeof(FileHeader)));
-	std::memcpy(out.data(), &fh, sizeof(fh));
-	return true;
-}
-
-
-
 
 static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* data,
 										  uint32_t index, ParsedFileShardRecord& rec) {
@@ -7818,6 +7581,370 @@ static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
 		meta.idxBytes = denseMeta.idxBytes;
 		meta.laneBytes = denseMeta.laneBytes;
 		meta.typeBytes = denseMeta.typeBytes;
+	}
+	return true;
+}
+
+// Caller-supplied random-access byte sink. writeAt must write exactly bytes at
+// offset; readAt must read exactly bytes. Offsets are absolute file offsets.
+struct ChartStreamSink {
+	void* user = nullptr;
+	bool (*writeAt)(void* user, uint64_t offset, const uint8_t* data, size_t bytes) = nullptr;
+	bool (*readAt)(void* user, uint64_t offset, uint8_t* data, size_t bytes) = nullptr;
+};
+
+// Streaming in-place v11 chart writer. The header and seek table sit before the
+// data, so the writer lays out the fixed regions first, emits one 0.125 s
+// hybrid shard record at a time straight to the sink, then patches the seek
+// table and header. Memory holds one pending chord, one cell of normal/dense
+// notes and one shard record buffer, so the caller can encode huge charts.
+class HybridChartWriter {
+public:
+	bool begin(const ChartStreamSink& sink, const uint64_t* globalDurBits, size_t globalDurCount,
+			double firstPos, double lastPos, uint64_t expectedNotes) {
+		started_ = false;
+		finished_ = false;
+		failed_ = false;
+		acceptedNotes_ = 0;
+		shardCount_ = 0;
+		cursor_ = 0;
+		haveCell_ = false;
+		havePending_ = false;
+		havePrevGroup_ = false;
+		normalPart_.clear();
+		densePart_.clear();
+		pendingNotes_.clear();
+		seekOffsets_.clear();
+		globalDur_.clear();
+		if (!sink.writeAt || !sink.readAt || expectedNotes == 0 || expectedNotes > kMaxNoteCount)
+			return false;
+		if (globalDurCount > 0 && !globalDurBits) return false;
+		if (globalDurCount > kMaxNoteCount) return false;
+		try {
+			globalDur_.assign(globalDurBits, globalDurBits + globalDurCount);
+		} catch (...) {
+			return false;
+		}
+		for (uint64_t b : globalDur_) {
+			const double d = doubleOf(b);
+			if (!std::isfinite(d) || !(d > 0.0)) return false;
+		}
+		std::sort(globalDur_.begin(), globalDur_.end());
+		globalDur_.erase(std::unique(globalDur_.begin(), globalDur_.end()), globalDur_.end());
+		if (!secondOfPos(firstPos, baseSecond_) || !secondOfPos(lastPos, lastSecond_)
+				|| lastSecond_ < baseSecond_) return false;
+			const uint64_t seekCount = (uint64_t)(lastSecond_ - baseSecond_) + 1u;
+		if (seekCount > (kMaxNoteCount - sizeof(FileHeader)) / 8ull
+				|| seekCount > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) return false;
+		seekCount_ = seekCount;
+		dataOffset_ = (uint64_t)sizeof(FileHeader) + seekCount_ * 8ull;
+		if (dataOffset_ > kMaxNoteCount) return false;
+		std::vector<uint8_t> globalBlock;
+		try {
+			globalBlock.reserve(32u + globalDur_.size() * 8u);
+		} catch (...) {
+			return false;
+		}
+		globalBlock.insert(globalBlock.end(), { 'F', 'G', 'D', '1' });
+		putVar(globalBlock, (uint64_t)globalDur_.size());
+		for (uint64_t b : globalDur_) appendLE64(globalBlock, b);
+		appendLE16(globalBlock, crc16ccitt(globalBlock.data(), globalBlock.size()));
+		if ((uint64_t)globalBlock.size() > kMaxNoteCount - dataOffset_) return false;
+		shardStartOffset_ = dataOffset_ + (uint64_t)globalBlock.size();
+		if (!sink.writeAt(sink.user, dataOffset_, globalBlock.data(), globalBlock.size()))
+			return false;
+		try {
+			seekOffsets_.assign((size_t)seekCount_, 0);
+		} catch (...) {
+			return false;
+		}
+		sink_ = sink;
+		shardBlob_.clear();
+		cursor_ = shardStartOffset_;
+		expectedNotes_ = expectedNotes;
+		started_ = true;
+		return true;
+	}
+
+	// Adds notes at one position. Notes at the same position merge into one
+	// pending chord, so a chord can never split across parts. Each note keeps
+	// its fields; its position is set to pos.
+	bool addGroup(double pos, const Note* notes, size_t count, uint64_t copies = 1) {
+		if (!started_ || finished_ || failed_) return false;
+		if (!std::isfinite(pos) || !notes || count == 0 || copies == 0) return fail();
+		if ((uint64_t)count > kMaxNoteCount / copies) return fail();
+		const uint64_t add = (uint64_t)count * copies;
+		if (acceptedNotes_ > expectedNotes_ || add > expectedNotes_ - acceptedNotes_)
+			return fail();
+		for (size_t i = 0; i < count; ++i) {
+			const Note& q = notes[i];
+			if (!std::isfinite(q.dur) || !(q.dur >= 0.0)) return fail();
+		}
+		try {
+			if (havePending_ && pos < pendingPos_) return fail();
+			if (havePending_ && pos > pendingPos_) {
+				if (!finalizePending(true, pos)) return false;
+			}
+			if (!havePending_) {
+				pendingPos_ = pos;
+				havePending_ = true;
+				pendingNotes_.clear();
+			}
+			const size_t old = pendingNotes_.size();
+			pendingNotes_.resize(old + (size_t)add);
+			for (uint64_t c = 0; c < copies; ++c) {
+				for (size_t i = 0; i < count; ++i) {
+					Note q = notes[i];
+					q.pos = pos;
+					pendingNotes_[old + (size_t)(c * (uint64_t)count + i)] = q;
+				}
+			}
+		} catch (...) {
+			return fail();
+		}
+		acceptedNotes_ += add;
+		return true;
+	}
+
+	bool finish() {
+		if (!started_ || finished_ || failed_) return false;
+		finished_ = true;
+		if (havePending_) {
+			if (!finalizePending(false, 0.0)) return false;
+		}
+		if (!flushCell()) return false;
+		if (acceptedNotes_ != expectedNotes_ || shardCount_ == 0 || shardCount_ > 0xFFFFFFFFull)
+			return fail();
+		if (seekOffsets_.empty() || seekOffsets_.front() == 0 || seekOffsets_.back() == 0)
+			return fail();
+		if (cursor_ < (uint64_t)sizeof(FileHeader) || cursor_ > kMaxNoteCount) return fail();
+		std::vector<uint8_t> seekBytes;
+		try {
+			seekBytes.resize((size_t)seekCount_ * 8u);
+		} catch (...) {
+			return fail();
+		}
+		for (size_t b = 0; b < (size_t)seekCount_; ++b) {
+			const uint64_t v = seekOffsets_[b];
+			uint8_t* q = seekBytes.data() + b * 8u;
+			for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
+		}
+		if (!seekBytes.empty() && !sink_.writeAt(sink_.user, sizeof(FileHeader),
+				seekBytes.data(), seekBytes.size())) return fail();
+		uint64_t bodyHash = 0xcbf29ce484222325ull;
+		{
+			uint8_t buf[1u << 16];
+			uint64_t at = sizeof(FileHeader);
+			const uint64_t end = cursor_;
+			while (at < end) {
+				const size_t want = (size_t)std::min<uint64_t>(end - at, sizeof(buf));
+				if (!sink_.readAt(sink_.user, at, buf, want)) return fail();
+				bodyHash = fnv1a(buf, want, bodyHash);
+				at += want;
+			}
+		}
+		FileHeader fh{};
+		std::memcpy(fh.magic, "FVC6", 4);
+		fh.ver = kFileVersion;
+		fh.headerBytes = sizeof(FileHeader);
+		fh.shardCount = (uint32_t)shardCount_;
+		fh.flags = 0;
+		fh.noteCount = expectedNotes_;
+		fh.dirOffset = sizeof(FileHeader);
+		fh.dataOffset = dataOffset_;
+		fh.fileBytes = cursor_;
+		fh.bodyHash = bodyHash;
+		std::memcpy(&fh.reserved, &baseSecond_, 8);
+		uint8_t headerBytes[sizeof(FileHeader)];
+		std::memcpy(headerBytes, &fh, sizeof(fh));
+		if (!sink_.writeAt(sink_.user, 0, headerBytes, sizeof(headerBytes))) return fail();
+		return true;
+	}
+
+	bool ok() const { return started_ && finished_ && !failed_; }
+	uint64_t noteCount() const { return acceptedNotes_; }
+	uint32_t shardCount() const { return (uint32_t)shardCount_; }
+	uint64_t fileBytes() const { return cursor_; }
+
+private:
+	bool fail() { failed_ = true; return false; }
+
+	bool finalizePending(bool hasNext, double nextPos) {
+		const bool normal = hybridGroupIsNormal(pendingNotes_.data(), pendingNotes_.size(),
+			hasNext, nextPos, havePrevGroup_, prevGroupPos_);
+		const double unit = (double)kHybridShardUnits * kShardUnitSeconds;
+		const double base = std::floor(pendingPos_ / unit) * unit;
+		if (!std::isfinite(base)) return fail();
+		if (haveCell_ && base != curBase_) {
+			if (base < curBase_) return fail();
+			if (!flushCell()) return false;
+		}
+		if (!haveCell_) {
+			curBase_ = base;
+			haveCell_ = true;
+		}
+		if (!(pendingPos_ >= curBase_ && pendingPos_ < curBase_ + unit)) return fail();
+		try {
+			std::vector<Note>& dst = normal ? normalPart_ : densePart_;
+			dst.insert(dst.end(), pendingNotes_.begin(), pendingNotes_.end());
+		} catch (...) {
+			return fail();
+		}
+		prevGroupPos_ = pendingPos_;
+		havePrevGroup_ = true;
+		havePending_ = false;
+		pendingNotes_.clear();
+		return true;
+	}
+
+	bool flushCell() {
+		if (!haveCell_) return true;
+		if (normalPart_.empty() && densePart_.empty()) return fail();
+		const uint64_t* gdur = globalDur_.empty() ? nullptr : globalDur_.data();
+		FileShardMeta meta;
+		if (!encodeHybridShard(
+				normalPart_.empty() ? nullptr : normalPart_.data(), normalPart_.size(),
+				densePart_.empty() ? nullptr : densePart_.data(), densePart_.size(),
+				curBase_, gdur, globalDur_.size(), shardBlob_, meta)) return fail();
+		if (shardBlob_.empty() || (uint64_t)shardBlob_.size() > kMaxNoteCount
+				|| cursor_ > kMaxNoteCount
+				|| (uint64_t)shardBlob_.size() > kMaxNoteCount - cursor_) return fail();
+		const double endPos = curBase_ + (double)kHybridShardUnits * kShardUnitSeconds;
+		int64_t sec = 0;
+		if (!secondOfPos(curBase_, sec)) return fail();
+		int guard = 0;
+		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
+			if (sec < baseSecond_) continue;
+			if (sec > lastSecond_) break;
+			const uint64_t bucket = (uint64_t)(sec - baseSecond_);
+			if (bucket >= seekCount_) return fail();
+			if (seekOffsets_[(size_t)bucket] == 0) seekOffsets_[(size_t)bucket] = cursor_;
+		}
+		if (!sink_.writeAt(sink_.user, cursor_, shardBlob_.data(), shardBlob_.size()))
+			return fail();
+		cursor_ += shardBlob_.size();
+		++shardCount_;
+		normalPart_.clear();
+		densePart_.clear();
+		haveCell_ = false;
+		return true;
+	}
+
+	ChartStreamSink sink_{};
+	std::vector<uint64_t> globalDur_;
+	std::vector<uint64_t> seekOffsets_;
+	std::vector<Note> pendingNotes_;
+	std::vector<Note> normalPart_;
+	std::vector<Note> densePart_;
+	std::vector<uint8_t> shardBlob_;
+	int64_t baseSecond_ = 0;
+	int64_t lastSecond_ = 0;
+	uint64_t seekCount_ = 0;
+	uint64_t dataOffset_ = 0;
+	uint64_t shardStartOffset_ = 0;
+	uint64_t expectedNotes_ = 0;
+	uint64_t acceptedNotes_ = 0;
+	uint64_t shardCount_ = 0;
+	uint64_t cursor_ = 0;
+	double pendingPos_ = 0.0;
+	double prevGroupPos_ = 0.0;
+	double curBase_ = 0.0;
+	bool started_ = false;
+	bool finished_ = false;
+	bool failed_ = false;
+	bool haveCell_ = false;
+	bool havePending_ = false;
+	bool havePrevGroup_ = false;
+};
+
+static inline bool chartVectorSinkWriteAt(void* user, uint64_t offset, const uint8_t* data, size_t bytes) {
+	if (!user || (!data && bytes != 0)) return false;
+	std::vector<uint8_t>* out = (std::vector<uint8_t>*)user;
+	if (offset > (uint64_t)SIZE_MAX || (size_t)offset > SIZE_MAX - bytes) return false;
+	const size_t end = (size_t)offset + bytes;
+	try {
+		if (end > out->size()) out->resize(end);
+	} catch (...) {
+		return false;
+	}
+	if (bytes) std::memcpy(out->data() + (size_t)offset, data, bytes);
+	return true;
+}
+
+static inline bool chartVectorSinkReadAt(void* user, uint64_t offset, uint8_t* data, size_t bytes) {
+	if (!user || (!data && bytes != 0)) return false;
+	const std::vector<uint8_t>* out = (const std::vector<uint8_t>*)user;
+	if (offset > (uint64_t)out->size() || bytes > out->size() - (size_t)offset) return false;
+	if (bytes) std::memcpy(data, out->data() + (size_t)offset, bytes);
+	return true;
+}
+
+// Encodes a v11 hybrid chart into out through the streaming writer. The output
+// is built directly at its final offsets; one shard of split notes and one
+// shard record buffer exist at a time.
+static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 0) {
+	(void)threads;
+	out.clear();
+	if (n == 0) {
+		FileHeader fh{};
+		std::memcpy(fh.magic, "FVC6", 4);
+		fh.ver = kFileVersion;
+		fh.headerBytes = sizeof(FileHeader);
+		fh.shardCount = 0;
+		fh.flags = 0;
+		fh.noteCount = 0;
+		fh.dirOffset = sizeof(FileHeader);
+		fh.dataOffset = sizeof(FileHeader);
+		fh.fileBytes = sizeof(FileHeader);
+		fh.bodyHash = 0xcbf29ce484222325ull;
+		int64_t baseSecond = 0;
+		std::memcpy(&fh.reserved, &baseSecond, 8);
+		try {
+			out.resize(sizeof(FileHeader));
+		} catch (...) {
+			out.clear();
+			return false;
+		}
+		std::memcpy(out.data(), &fh, sizeof(fh));
+		return true;
+	}
+	if (!notes || (uint64_t)n > kMaxNoteCount) return false;
+	std::vector<uint64_t> globalDur;
+	try {
+		globalDur.reserve(std::min<size_t>(n, 1024));
+		for (size_t i = 0; i < n; ++i) {
+			const uint64_t pb = bitsOf(notes[i].pos);
+			const uint64_t db = bitsOf(notes[i].dur);
+			if ((pb & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if ((db & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+			if (!(notes[i].dur >= 0.0)) return false;
+			if (notes[i].dur > 0.0) globalDur.push_back(db);
+		}
+	} catch (...) {
+		return false;
+	}
+	ChartStreamSink sink;
+	sink.user = &out;
+	sink.writeAt = &chartVectorSinkWriteAt;
+	sink.readAt = &chartVectorSinkReadAt;
+	HybridChartWriter writer;
+	if (!writer.begin(sink, globalDur.data(), globalDur.size(),
+			notes[0].pos, notes[n - 1].pos, (uint64_t)n)) {
+		out.clear();
+		return false;
+	}
+	for (size_t i = 0; i < n;) {
+		size_t j = i + 1;
+		while (j < n && notes[j].pos == notes[i].pos) ++j;
+		if (!writer.addGroup(notes[i].pos, notes + i, j - i)) {
+			out.clear();
+			return false;
+		}
+		i = j;
+	}
+	if (!writer.finish()) {
+		out.clear();
+		return false;
 	}
 	return true;
 }

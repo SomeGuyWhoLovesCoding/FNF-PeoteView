@@ -112,12 +112,6 @@ static bool readAll(const std::string& path, std::vector<uint8_t>& out) {
 	return !in.bad();
 }
 
-static bool writeAll(std::ofstream& out, const uint8_t* p, size_t n) {
-	if (n == 0) return true;
-	out.write(reinterpret_cast<const char*>(p), (std::streamsize)n);
-	return out.good();
-}
-
 struct PartialFileGuard {
 	std::string path;
 	bool keep = false;
@@ -126,60 +120,28 @@ struct PartialFileGuard {
 	}
 };
 
-static void buildGlobalBlock(const std::vector<uint64_t>& globalDur, std::vector<uint8_t>& block) {
-	block.clear();
-	block.insert(block.end(), { 'F', 'G', 'D', '1' });
-	fvc6::putVar(block, (uint64_t)globalDur.size());
-	for (uint64_t b : globalDur) {
-		for (int i = 0; i < 8; ++i) block.push_back((uint8_t)(b >> (8 * i)));
-	}
-	const uint16_t crc = fvc6::crc16ccitt(block.data(), block.size());
-	block.push_back((uint8_t)(crc & 0xFFu));
-	block.push_back((uint8_t)(crc >> 8));
+struct FileSinkCtx {
+	std::fstream* file = nullptr;
+};
+
+static bool fileSinkWriteAt(void* user, uint64_t offset, const uint8_t* data, size_t bytes) {
+	FileSinkCtx* c = (FileSinkCtx*)user;
+	if (!c || !c->file || (!data && bytes != 0)) return false;
+	c->file->clear();
+	c->file->seekp((std::streamoff)offset, std::ios::beg);
+	if (!*c->file) return false;
+	if (bytes) c->file->write(reinterpret_cast<const char*>(data), (std::streamsize)bytes);
+	return c->file->good();
 }
 
-static bool computeBodyHash(const std::string& path, uint64_t fileBytes, uint64_t& hashOut) {
-	std::ifstream in(path, std::ios::binary);
-	if (!in) return false;
-	in.seekg((std::streamoff)sizeof(fvc6::FileHeader), std::ios::beg);
-	if (!in) return false;
-	uint64_t hash = 0xcbf29ce484222325ull;
-	uint64_t remain = fileBytes - sizeof(fvc6::FileHeader);
-	std::vector<uint8_t> buf(1u << 20);
-	while (remain > 0) {
-		const size_t want = (size_t)std::min<uint64_t>(remain, buf.size());
-		in.read(reinterpret_cast<char*>(buf.data()), (std::streamsize)want);
-		if ((size_t)in.gcount() != want) return false;
-		hash = fvc6::fnv1a(buf.data(), want, hash);
-		remain -= want;
-	}
-	hashOut = hash;
-	return true;
-}
-
-static bool patchSeekTable(const std::string& path, uint32_t seekCount,
-						   const std::vector<uint64_t>& seekOffsets) {
-	std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
-	if (!out) return false;
-	out.seekp((std::streamoff)sizeof(fvc6::FileHeader), std::ios::beg);
-	for (uint32_t b = 0; b < seekCount; ++b) {
-		const uint64_t v = seekOffsets[(size_t)b];
-		uint8_t le[8];
-		for (int i = 0; i < 8; ++i) le[i] = (uint8_t)((v >> (8 * i)) & 0xFFu);
-		out.write(reinterpret_cast<const char*>(le), 8);
-		if (!out.good()) return false;
-	}
-	out.flush();
-	return out.good();
-}
-
-static bool patchHeader(const std::string& path, const fvc6::FileHeader& fh) {
-	std::fstream out(path, std::ios::binary | std::ios::in | std::ios::out);
-	if (!out) return false;
-	out.seekp(0, std::ios::beg);
-	out.write(reinterpret_cast<const char*>(&fh), (std::streamsize)sizeof(fh));
-	out.flush();
-	return out.good();
+static bool fileSinkReadAt(void* user, uint64_t offset, uint8_t* data, size_t bytes) {
+	FileSinkCtx* c = (FileSinkCtx*)user;
+	if (!c || !c->file || (!data && bytes != 0)) return false;
+	c->file->clear();
+	c->file->seekg((std::streamoff)offset, std::ios::beg);
+	if (!*c->file) return false;
+	if (bytes) c->file->read(reinterpret_cast<char*>(data), (std::streamsize)bytes);
+	return c->file->good() && (size_t)c->file->gcount() == bytes;
 }
 
 class GranularPlan {
@@ -348,23 +310,6 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "Invalid shard second range.\n");
 		return 1;
 	}
-	if (lastSecond - baseSecond + 1 > (int64_t)0xFFFFFFFFll) {
-		std::fprintf(stderr, "Seek table is too large.\n");
-		return 1;
-	}
-	const uint64_t seekCount64 = (uint64_t)(lastSecond - baseSecond) + 1;
-	if (seekCount64 > (fvc6::kMaxNoteCount - sizeof(fvc6::FileHeader)) / 8ull
-			|| seekCount64 > (uint64_t)(SIZE_MAX / sizeof(uint64_t))) {
-		std::fprintf(stderr, "Seek table is too large.\n");
-		return 1;
-	}
-	const uint32_t seekCount = (uint32_t)seekCount64;
-	const uint64_t seekTableBytes = seekCount64 * 8ull;
-	const uint64_t dataOffset = sizeof(fvc6::FileHeader) + seekTableBytes;
-	if (dataOffset > fvc6::kMaxNoteCount) {
-		std::fprintf(stderr, "Data offset is too large.\n");
-		return 1;
-	}
 
 	std::printf("groups: %zu unique source positions, %zu notes\n", groups.size(), source.size());
 	std::printf("amplify: %llu x %zu = %llu notes (local granular repeat)\n",
@@ -381,129 +326,27 @@ int main(int argc, char** argv) {
 	}
 	std::sort(globalDur.begin(), globalDur.end());
 	globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
-	std::vector<uint8_t> globalBlock;
-	buildGlobalBlock(globalDur, globalBlock);
-	const uint64_t shardStartOffset = dataOffset + (uint64_t)globalBlock.size();
-	if (shardStartOffset > fvc6::kMaxNoteCount) {
-		std::fprintf(stderr, "Global duration block is too large.\n");
-		return 1;
-	}
 
 	const std::string partialPath = outputPath + ".partial";
 	PartialFileGuard partialGuard{ partialPath };
 	std::remove(partialPath.c_str());
-	std::ofstream outFile(partialPath, std::ios::binary | std::ios::trunc);
+	std::fstream outFile(partialPath, std::ios::binary | std::ios::in | std::ios::out | std::ios::trunc);
 	if (!outFile) {
 		std::fprintf(stderr, "Cannot open output: %s\n", partialPath.c_str());
 		return 1;
 	}
-	std::vector<uint8_t> zeroHeader(sizeof(fvc6::FileHeader), 0);
-	if (!writeAll(outFile, zeroHeader.data(), zeroHeader.size())) {
-		std::fprintf(stderr, "Cannot write header placeholder.\n");
+	FileSinkCtx sinkCtx;
+	sinkCtx.file = &outFile;
+	fvc6::ChartStreamSink sink;
+	sink.user = &sinkCtx;
+	sink.writeAt = &fileSinkWriteAt;
+	sink.readAt = &fileSinkReadAt;
+	fvc6::HybridChartWriter writer;
+	if (!writer.begin(sink, globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(),
+			fvc6::posOfTick(firstTick), fvc6::posOfTick(finalTick), totalNotes)) {
+		std::fprintf(stderr, "Cannot start streaming chart writer.\n");
 		return 1;
 	}
-	std::vector<uint8_t> seekZeros((size_t)seekTableBytes, 0);
-	if (!writeAll(outFile, seekZeros.data(), seekZeros.size())) {
-		std::fprintf(stderr, "Cannot write seek table placeholder.\n");
-		return 1;
-	}
-	if (!writeAll(outFile, globalBlock.data(), globalBlock.size())) {
-		std::fprintf(stderr, "Cannot write global duration block.\n");
-		return 1;
-	}
-
-	const double unit = (double)fvc6::kHybridShardUnits * fvc6::kShardUnitSeconds;
-	const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
-	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
-	uint64_t cursor = shardStartOffset;
-	uint64_t written = 0;
-	uint64_t totalShards = 0;
-	std::vector<uint8_t> blob;
-	fvc6::FileShardMeta meta;
-	std::vector<Note> normalPart, densePart, curGroupNotes;
-	double curBase = 0.0;
-	bool haveCell = false;
-	bool havePrevGroup = false, havePending = false;
-	double prevGroupPos = 0.0, pendingPos = 0.0;
-	int64_t lastLoggedSecond = std::numeric_limits<int64_t>::min();
-
-	auto flushCell = [&]() -> bool {
-		if (!haveCell) return true;
-		if (normalPart.empty() && densePart.empty()) {
-			std::fprintf(stderr, "Empty hybrid cell at %.17g.\n", curBase);
-			return false;
-		}
-		if (!fvc6::encodeHybridShard(
-				normalPart.empty() ? nullptr : normalPart.data(), normalPart.size(),
-				densePart.empty() ? nullptr : densePart.data(), densePart.size(),
-				curBase, gdur, globalDur.size(), blob, meta)) {
-			std::fprintf(stderr, "encodeHybridShard failed at %.17g.\n", curBase);
-			return false;
-		}
-		if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount
-				|| cursor > fvc6::kMaxNoteCount
-				|| (uint64_t)blob.size() > fvc6::kMaxNoteCount - cursor) {
-			std::fprintf(stderr, "Shard at %.17g makes the file too large.\n", curBase);
-			return false;
-		}
-		const double endPos = curBase + unit;
-		int64_t sec = 0;
-		if (!fvc6::secondOfPos(curBase, sec)) {
-			std::fprintf(stderr, "Invalid second for shard %.17g.\n", curBase);
-			return false;
-		}
-		int guard = 0;
-		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
-			if (sec < baseSecond) continue;
-			if (sec > lastSecond) break;
-			const uint64_t bucket = (uint64_t)(sec - baseSecond);
-			if (bucket >= seekCount) return false;
-			if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = cursor;
-		}
-		if (!writeAll(outFile, blob.data(), blob.size())) {
-			std::fprintf(stderr, "Write failed at %.17g.\n", curBase);
-			return false;
-		}
-		cursor += blob.size();
-		++totalShards;
-		normalPart.clear();
-		densePart.clear();
-		haveCell = false;
-		int64_t logSec = 0;
-		if (fvc6::secondOfPos(curBase, logSec) && logSec != lastLoggedSecond) {
-			lastLoggedSecond = logSec;
-			const PeakMem pm = readPeakMem();
-			const double elapsed = std::chrono::duration<double>(
-				std::chrono::steady_clock::now() - t0).count();
-			std::printf("  sec %lld: %llu shards, %llu / %llu notes, file %llu B, peak %.1f MiB, %.1fs\n",
-				(long long)logSec, (unsigned long long)totalShards,
-				(unsigned long long)written, (unsigned long long)totalNotes,
-				(unsigned long long)cursor, mb(pm.peakWorking), elapsed);
-			std::fflush(stdout);
-		}
-		return true;
-	};
-
-	auto finalizeGroup = [&](bool hasNext, double nextPos) -> bool {
-		if (!havePending) return true;
-		const bool normal = fvc6::hybridGroupIsNormal(curGroupNotes.data(), curGroupNotes.size(),
-			hasNext, nextPos, havePrevGroup, prevGroupPos);
-		const double base = std::floor(pendingPos / unit) * unit;
-		if (haveCell && base != curBase) {
-			if (!flushCell()) return false;
-		}
-		if (!haveCell) {
-			curBase = base;
-			haveCell = true;
-		}
-		std::vector<Note>& dst = normal ? normalPart : densePart;
-		dst.insert(dst.end(), curGroupNotes.begin(), curGroupNotes.end());
-		prevGroupPos = pendingPos;
-		havePrevGroup = true;
-		havePending = false;
-		curGroupNotes.clear();
-		return true;
-	};
 
 	int64_t prevOutTick = std::numeric_limits<int64_t>::min();
 	bool genOk = true;
@@ -518,47 +361,20 @@ int main(int argc, char** argv) {
 			}
 			prevOutTick = tick;
 			const double pos = fvc6::posOfTick(tick);
-			if (havePending && pos != pendingPos) {
-				if (!finalizeGroup(true, pos)) { genOk = false; break; }
-			}
-			if (!havePending) {
-				pendingPos = pos;
-				havePending = true;
-				curGroupNotes.clear();
-			}
-			try {
-				for (uint64_t k = 0; k < g.count; ++k) {
-					Note out = source[(size_t)(g.start + k)];
-					out.pos = pos;
-					curGroupNotes.push_back(out);
-				}
-			} catch (...) {
-				std::fprintf(stderr, "Out of memory while building one note group.\n");
-				genOk = false;
-				break;
-			}
-			written += g.count;
-			if (written > totalNotes) {
-				std::fprintf(stderr, "Note count overflow during generation.\n");
+			if (!writer.addGroup(pos, source.data() + (size_t)g.start, (size_t)g.count)) {
+				std::fprintf(stderr, "Streaming chart writer failed at %.17g.\n", pos);
 				genOk = false;
 				break;
 			}
 		}
 	}
-	if (genOk) {
-		if (!finalizeGroup(false, 0.0)) genOk = false;
-		if (genOk && !flushCell()) genOk = false;
-	}
-	if (!genOk) return 1;
-	if (written != totalNotes || totalShards == 0 || havePending || haveCell
-			|| !normalPart.empty() || !densePart.empty()) {
-		std::fprintf(stderr, "Final note count mismatch: wrote %llu / %llu, shards %llu.\n",
-			(unsigned long long)written, (unsigned long long)totalNotes,
-			(unsigned long long)totalShards);
+	if (!genOk || !writer.finish()) {
+		std::fprintf(stderr, "Cannot finish streaming chart writer.\n");
 		return 1;
 	}
-	if (totalShards > 0xFFFFFFFFull) {
-		std::fprintf(stderr, "Too many shards.\n");
+	if (writer.noteCount() != totalNotes) {
+		std::fprintf(stderr, "Final note count mismatch: wrote %llu / %llu.\n",
+			(unsigned long long)writer.noteCount(), (unsigned long long)totalNotes);
 		return 1;
 	}
 	outFile.flush();
@@ -567,31 +383,8 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	outFile.close();
-	if (!patchSeekTable(partialPath, seekCount, seekOffsets)) {
-		std::fprintf(stderr, "Cannot patch seek table.\n");
-		return 1;
-	}
-	uint64_t bodyHash = 0;
-	if (!computeBodyHash(partialPath, cursor, bodyHash)) {
-		std::fprintf(stderr, "Cannot hash output body.\n");
-		return 1;
-	}
-	fvc6::FileHeader fh{};
-	std::memcpy(fh.magic, "FVC6", 4);
-	fh.ver = fvc6::kFileVersion;
-	fh.headerBytes = sizeof(fvc6::FileHeader);
-	fh.shardCount = (uint32_t)totalShards;
-	fh.flags = 0;
-	fh.noteCount = totalNotes;
-	fh.dirOffset = sizeof(fvc6::FileHeader);
-	fh.dataOffset = dataOffset;
-	fh.fileBytes = cursor;
-	fh.bodyHash = bodyHash;
-	std::memcpy(&fh.reserved, &baseSecond, 8);
-	if (!patchHeader(partialPath, fh)) {
-		std::fprintf(stderr, "Cannot patch header.\n");
-		return 1;
-	}
+	const uint64_t cursor = writer.fileBytes();
+	const uint32_t totalShards = writer.shardCount();
 
 	fvc6::MappedFile mapped;
 	if (!mapped.open(partialPath)) {
@@ -607,12 +400,6 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "Generated file header mismatch.\n");
 		return 1;
 	}
-
-	// Release the largest write buffers before verification allocates decoded notes.
-	std::vector<Note>().swap(normalPart);
-	std::vector<Note>().swap(densePart);
-	std::vector<Note>().swap(curGroupNotes);
-	std::vector<uint8_t>().swap(blob);
 
 	if (verify) {
 		std::printf("verifying every shard and note...\n");

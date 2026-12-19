@@ -835,7 +835,7 @@ static void testCompressionBudget() {
 		std::printf("dense step %.4f: %zu notes, %zu bytes, %.2f B/note, %zu shards\n",
 			step, notes.size(), bytes.size(), perNote, pf.hdr.shardCount);
 		CHECK(perNote >= 0.25);
-		CHECK(perNote <= 8.0);
+		CHECK(perNote <= 2.0);
 	}
 	const double normalSteps[] = { 0.125, 0.075 };
 	for (double step : normalSteps) {
@@ -856,7 +856,7 @@ static void testCompressionBudget() {
 		const double perNote = (double)bytes.size() / (double)notes.size();
 		std::printf("normal step %.3f: %zu notes, %zu bytes, %.2f B/note, %zu shards\n",
 			step, notes.size(), bytes.size(), perNote, pf.hdr.shardCount);
-		CHECK(perNote >= 1.0 && perNote <= 100.0);
+		CHECK(perNote >= 1.0 && perNote <= 50.0);
 	}
 	// Mixed dense chart: every 8th note has a duration and goes to part 1;
 	// the other dense taps stay in part 2.
@@ -875,7 +875,7 @@ static void testCompressionBudget() {
 		}
 		CHECK(normalTotal == notes.size() / 8 && denseTotal == notes.size() - normalTotal);
 		const double perNote = (double)bytes.size() / (double)notes.size();
-		CHECK(perNote >= 1.0 && perNote <= 20.0);
+		CHECK(perNote >= 1.0 && perNote <= 12.0);
 	}
 }
 
@@ -2560,6 +2560,122 @@ static void testHybridPartsAndInPlace() {
 		CHECK(fvc6::decodeFileStreamSoaInPlace(epf, empty.data(), empty.size(), nullptr, 0,
 			ec, 4, true, &nc, &sc, &bc));
 		CHECK(ec == 0 && nc == 0 && sc == 0 && bc == 0);
+	}
+
+	// Core streaming writer with a caller sink produces identical bytes to
+	// encodeFile, and merges equal positions into one chord.
+	{
+		std::vector<uint64_t> gdur;
+		for (const fvc6::Note& q : notes) if (q.dur > 0.0) gdur.push_back(fvc6::bitsOf(q.dur));
+		std::sort(gdur.begin(), gdur.end());
+		gdur.erase(std::unique(gdur.begin(), gdur.end()), gdur.end());
+		std::vector<uint8_t> streamed;
+		fvc6::ChartStreamSink sink;
+		sink.user = &streamed;
+		sink.writeAt = &fvc6::chartVectorSinkWriteAt;
+		sink.readAt = &fvc6::chartVectorSinkReadAt;
+		fvc6::HybridChartWriter writer;
+		CHECK(writer.begin(sink, gdur.data(), gdur.size(), notes.front().pos, notes.back().pos,
+			notes.size()));
+		for (size_t i = 0; i < notes.size();) {
+			size_t j = i + 1;
+			while (j < notes.size() && notes[j].pos == notes[i].pos) ++j;
+			CHECK(writer.addGroup(notes[i].pos, notes.data() + i, j - i));
+			i = j;
+		}
+		CHECK(writer.finish() && writer.ok());
+		CHECK(writer.noteCount() == notes.size() && writer.shardCount() == pf.hdr.shardCount);
+		CHECK(writer.fileBytes() == bytes.size());
+		CHECK(streamed == bytes);
+	}
+
+	// Large normal part: 3000 sustained notes on one chord in one cell. The
+	// stored SOA slots use stream blocks; chunked stream and in-place SOA
+	// decode must reproduce every note bit-exactly.
+	{
+		std::vector<fvc6::Note> big;
+		big.reserve(3000);
+		for (int i = 0; i < 3000; ++i)
+			big.push_back(fvc6::makeNote(0.01, 1.0 + (double)(i % 7) * 0.125,
+				(uint32_t)i, (uint32_t)(i % 13), (uint32_t)(i % 4)));
+		std::vector<uint8_t> bigBytes;
+		CHECK(fvc6::encodeFile(big.data(), big.size(), bigBytes));
+		fvc6::ParsedFile bpf;
+		CHECK(fvc6::parseFile(bigBytes.data(), bigBytes.size(), bpf));
+		CHECK(bpf.hdr.shardCount == 1 && bpf.hdr.noteCount == big.size());
+		const fvc6::DirEntry& be = bpf.dir[0];
+		CHECK(be.spanUnits == fvc6::kHybridShardUnits);
+		CHECK(be.normalCount == big.size() && be.denseCount == 0);
+		CHECK(be.normalSlots > 0 && be.denseBytes == 0);
+		std::vector<fvc6::Note> chunkedBig;
+		ChunkCollect bcc;
+		bcc.pf = &bpf;
+		bcc.out = &chunkedBig;
+		uint64_t bcn = 0;
+		uint32_t bcs = 0;
+		CHECK(fvc6::decodeFileStreamChunked(bigBytes.data(), bigBytes.size(),
+			chunkCollectVisit, &bcc, 127, &bcn, &bcs));
+		CHECK(sameNotes(big, chunkedBig));
+		CHECK(bcn == big.size() && bcs == 1 && bcc.chunks > 1 && bcc.maxChunk <= 127);
+		std::vector<double> bflat(1u << 16, 777.0);
+		uint64_t bElems = 0, bNotes = 0, bBlocks = 0;
+		uint32_t bShards = 0;
+		CHECK(fvc6::decodeFileStreamSoaInPlace(bpf, bigBytes.data(), bigBytes.size(),
+			bflat.data(), (uint64_t)bflat.size(), bElems, 127, true, &bNotes, &bShards, &bBlocks));
+		CHECK(bNotes == big.size() && bShards == 1 && bBlocks > 1);
+		CHECK(bElems > 0 && bElems <= (uint64_t)bflat.size());
+		{
+			NoteSoaReader rd;
+			rd.reset(bflat.data(), bElems);
+			std::vector<fvc6::Note> back;
+			bool ok = true;
+			for (uint64_t k = 0; k < bNotes && ok; ++k) {
+				NoteSoaNote q{};
+				if (!rd.next(q)) { ok = false; break; }
+				back.push_back(fvc6::makeNote(q.pos, q.dur, q.idx, q.type, q.lane));
+			}
+			if (!rd.ok || rd.at != bElems) ok = false;
+			if (ok) ok = sameNotes(big, back);
+			CHECK(ok);
+		}
+		// Malformed normal SOA slots with a valid outer CRC and file hash
+		// must fail decode paths cleanly.
+		{
+			std::vector<uint8_t> bad = bigBytes;
+			const size_t off = (size_t)bpf.offsets[0];
+			fvc6::ParsedFileShardRecord hrec;
+			CHECK(fvc6::parseHybridShardRecord(bad.data() + off,
+				(size_t)be.compressedBytes, hrec));
+			CHECK(hrec.hybrid && hrec.normalBody && hrec.normalBodyBytes >= 8);
+			// First normal slot claims a STREAM block with more slots than the
+			// stored normal area holds.
+			const uint64_t badBits = fvc6::bitsOf(noteSoaDouble(kNoteSoaTagStream | 1000000ull));
+			const size_t bodyRel = (size_t)(hrec.normalBody - bad.data());
+			for (int k = 0; k < 8; ++k)
+				bad[bodyRel + (size_t)k] = (uint8_t)((badBits >> (8 * k)) & 0xFFu);
+			const size_t prefixLen = (size_t)(hrec.normalBody - (bad.data() + off)) - 2u;
+			uint16_t crc = fvc6::crc16Update(0xFFFFu, bad.data() + off, prefixLen);
+			crc = fvc6::crc16Update(crc, hrec.normalBody, (size_t)hrec.bodyBytes);
+			bad[off + prefixLen] = (uint8_t)(crc & 0xFFu);
+			bad[off + prefixLen + 1] = (uint8_t)(crc >> 8);
+			fvc6::FileHeader fh;
+			std::memcpy(&fh, bad.data(), sizeof(fh));
+			fh.bodyHash = fvc6::fnv1a(bad.data() + sizeof(fvc6::FileHeader),
+				bad.size() - sizeof(fvc6::FileHeader));
+			std::memcpy(bad.data(), &fh, sizeof(fh));
+			fvc6::ParsedFile bpfBad;
+			CHECK(fvc6::parseFile(bad.data(), bad.size(), bpfBad));
+			std::vector<fvc6::Note> out;
+			CHECK(!fvc6::decodeFileShard(bad.data() + off, (size_t)be.compressedBytes,
+				bpfBad.dir[0], out));
+			out.assign(2, fvc6::makeNote(0.0, 0.0, 0, 0, 0));
+			CHECK(!fvc6::decodeFile(bad.data(), bad.size(), out));
+			CHECK(out.empty());
+			uint64_t ecBad = 5;
+			CHECK(!fvc6::decodeFileStreamSoaInPlace(bad.data(), bad.size(), bflat.data(),
+				(uint64_t)bflat.size(), ecBad, 64, true));
+			CHECK(ecBad == 0);
+		}
 	}
 }
 
