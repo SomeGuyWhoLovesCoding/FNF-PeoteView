@@ -1,0 +1,154 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+amplify_fvc_spam.cpp
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9167): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9168): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9169): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9170): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9546): warning C4305: 'initializing': truncation from 'int' to 'bool'
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10772): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10773): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10774): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(10775): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(12913): warning C4100: 'P': unreferenced parameter
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(2918): warning C4456: declaration of 'p' hides previous local declaration
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(2820): note: see declaration of 'p'
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(2918): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(2936): note: see reference to function template instantiation 'bool fvc6::decodePosIntoTarget<fvc6::FlatNoteTarget>(const uint8_t *,size_t,size_t,int,uint16_t,double,Target &)' being compiled
+        with
+        [
+            Target=fvc6::FlatNoteTarget
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): warning C4244: '=': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(8135): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): warning C4244: 'initializing': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(8135): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5299): note: see reference to function template instantiation 'void std::_Fill_memset<unsigned char*,_Ty>(_CtgIt,const _Ty,const size_t)' being compiled
+        with
+        [
+            _Ty=int,
+            _CtgIt=unsigned char *
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(8226): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9945): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\tools\../src/underlying/data/chart/chart_file_core.cpp(9970): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
+input: bin\windows\bin\assets\songs\a-random-bambi-fantrack\chart.fvc (10384 bytes, 2359436 notes, 14.712643678160902 .. 104.827473958334 s)
+groups: 639116 unique source positions, 2359436 notes
+amplify: 2 x 2359436 = 4718872 notes (local granular repeat)
+shards: 91 (1 s each), seconds 14..104, max notes/shard: 71272
+finest original unique gap: 0.000112248562 s -> nominal split step 56124.281 ns
+time range: 14.712643678160902 .. 104.8275300826155 s
+  shard [1/91] sec 14: 3 notes, 49 bytes, file 864 B, peak 71.8 MiB, 0.1s
+  shard [2/91] sec 15: 13167 notes, 171 bytes, file 1035 B, peak 72.3 MiB, 0.1s
+  shard [3/91] sec 16: 23654 notes, 236 bytes, file 1271 B, peak 72.8 MiB, 0.1s
+  shard [4/91] sec 17: 33485 notes, 128 bytes, file 1399 B, peak 73.1 MiB, 0.1s
+  shard [5/91] sec 18: 25193 notes, 213 bytes, file 1612 B, peak 73.1 MiB, 0.1s
+  shard [6/91] sec 19: 11064 notes, 136 bytes, file 1748 B, peak 73.1 MiB, 0.1s
+  shard [7/91] sec 20: 27498 notes, 148 bytes, file 1896 B, peak 73.1 MiB, 0.1s
+  shard [8/91] sec 21: 23348 notes, 236 bytes, file 2132 B, peak 73.1 MiB, 0.1s
+  shard [9/91] sec 22: 23348 notes, 244 bytes, file 2376 B, peak 73.1 MiB, 0.1s
+  shard [10/91] sec 23: 32358 notes, 127 bytes, file 2503 B, peak 73.1 MiB, 0.1s
+  shard [11/91] sec 24: 5638 notes, 115 bytes, file 2618 B, peak 73.1 MiB, 0.1s
+  shard [12/91] sec 25: 8909 notes, 86 bytes, file 2704 B, peak 73.1 MiB, 0.1s
+  shard [13/91] sec 26: 8909 notes, 87 bytes, file 2791 B, peak 73.1 MiB, 0.1s
+  shard [14/91] sec 27: 4821 notes, 124 bytes, file 2915 B, peak 73.1 MiB, 0.1s
+  shard [15/91] sec 28: 8909 notes, 96 bytes, file 3011 B, peak 73.1 MiB, 0.1s
+  shard [16/91] sec 29: 8908 notes, 87 bytes, file 3098 B, peak 73.1 MiB, 0.1s
+  shard [17/91] sec 30: 49768 notes, 118 bytes, file 3216 B, peak 73.7 MiB, 0.2s
+  shard [18/91] sec 31: 71272 notes, 89 bytes, file 3305 B, peak 74.3 MiB, 0.2s
+  shard [19/91] sec 32: 71268 notes, 293 bytes, file 3598 B, peak 74.4 MiB, 0.2s
+  shard [20/91] sec 33: 71272 notes, 171 bytes, file 3769 B, peak 74.4 MiB, 0.2s
+  shard [21/91] sec 34: 71268 notes, 90 bytes, file 3859 B, peak 74.4 MiB, 0.2s
+  shard [22/91] sec 35: 71272 notes, 86 bytes, file 3945 B, peak 74.4 MiB, 0.2s
+  shard [23/91] sec 36: 71272 notes, 89 bytes, file 4034 B, peak 74.4 MiB, 0.2s
+  shard [24/91] sec 37: 71268 notes, 96 bytes, file 4130 B, peak 74.4 MiB, 0.2s
+  shard [25/91] sec 38: 71272 notes, 87 bytes, file 4217 B, peak 74.4 MiB, 0.2s
+  shard [26/91] sec 39: 71268 notes, 340 bytes, file 4557 B, peak 74.4 MiB, 0.2s
+  shard [27/91] sec 40: 71272 notes, 83 bytes, file 4640 B, peak 74.4 MiB, 0.2s
+  shard [28/91] sec 41: 71272 notes, 87 bytes, file 4727 B, peak 74.4 MiB, 0.2s
+  shard [29/91] sec 42: 71268 notes, 89 bytes, file 4816 B, peak 74.4 MiB, 0.2s
+  shard [30/91] sec 43: 71272 notes, 88 bytes, file 4904 B, peak 74.4 MiB, 0.2s
+  shard [31/91] sec 44: 71268 notes, 87 bytes, file 4991 B, peak 74.4 MiB, 0.2s
+  shard [32/91] sec 45: 71272 notes, 93 bytes, file 5084 B, peak 74.4 MiB, 0.2s
+  shard [33/91] sec 46: 71272 notes, 183 bytes, file 5267 B, peak 74.4 MiB, 0.2s
+  shard [34/91] sec 47: 71268 notes, 88 bytes, file 5355 B, peak 74.4 MiB, 0.2s
+  shard [35/91] sec 48: 71272 notes, 243 bytes, file 5598 B, peak 74.4 MiB, 0.2s
+  shard [36/91] sec 49: 71268 notes, 88 bytes, file 5686 B, peak 74.4 MiB, 0.2s
+  shard [37/91] sec 50: 71272 notes, 84 bytes, file 5770 B, peak 74.4 MiB, 0.2s
+  shard [38/91] sec 51: 71272 notes, 92 bytes, file 5862 B, peak 74.4 MiB, 0.2s
+  shard [39/91] sec 52: 71268 notes, 95 bytes, file 5957 B, peak 74.4 MiB, 0.2s
+  shard [40/91] sec 53: 71272 notes, 194 bytes, file 6151 B, peak 74.4 MiB, 0.2s
+  shard [41/91] sec 54: 71268 notes, 89 bytes, file 6240 B, peak 74.4 MiB, 0.2s
+  shard [42/91] sec 55: 71272 notes, 224 bytes, file 6464 B, peak 74.4 MiB, 0.2s
+  shard [43/91] sec 56: 71272 notes, 88 bytes, file 6552 B, peak 74.4 MiB, 0.2s
+  shard [44/91] sec 57: 71268 notes, 89 bytes, file 6641 B, peak 74.4 MiB, 0.3s
+  shard [45/91] sec 58: 71272 notes, 88 bytes, file 6729 B, peak 74.4 MiB, 0.3s
+  shard [46/91] sec 59: 54886 notes, 128 bytes, file 6857 B, peak 74.4 MiB, 0.3s
+  shard [47/91] sec 60: 11120 notes, 167 bytes, file 7024 B, peak 74.4 MiB, 0.3s
+  shard [48/91] sec 61: 25190 notes, 220 bytes, file 7244 B, peak 74.4 MiB, 0.3s
+  shard [49/91] sec 62: 33485 notes, 130 bytes, file 7374 B, peak 74.4 MiB, 0.3s
+  shard [50/91] sec 63: 23657 notes, 228 bytes, file 7602 B, peak 74.4 MiB, 0.3s
+  shard [51/91] sec 64: 13111 notes, 134 bytes, file 7736 B, peak 74.4 MiB, 0.3s
+  shard [52/91] sec 65: 25451 notes, 149 bytes, file 7885 B, peak 74.4 MiB, 0.3s
+  shard [53/91] sec 66: 23348 notes, 240 bytes, file 8125 B, peak 74.4 MiB, 0.3s
+  shard [54/91] sec 67: 24575 notes, 228 bytes, file 8353 B, peak 74.4 MiB, 0.3s
+  shard [55/91] sec 68: 33178 notes, 136 bytes, file 8489 B, peak 74.4 MiB, 0.3s
+  shard [56/91] sec 69: 5127 notes, 115 bytes, file 8604 B, peak 74.4 MiB, 0.3s
+  shard [57/91] sec 70: 8909 notes, 87 bytes, file 8691 B, peak 74.4 MiB, 0.3s
+  shard [58/91] sec 71: 8909 notes, 88 bytes, file 8779 B, peak 74.4 MiB, 0.3s
+  shard [59/91] sec 72: 4821 notes, 121 bytes, file 8900 B, peak 74.4 MiB, 0.3s
+  shard [60/91] sec 73: 8909 notes, 90 bytes, file 8990 B, peak 74.4 MiB, 0.3s
+  shard [61/91] sec 74: 8908 notes, 91 bytes, file 9081 B, peak 74.4 MiB, 0.3s
+  shard [62/91] sec 75: 46184 notes, 120 bytes, file 9201 B, peak 74.4 MiB, 0.3s
+  shard [63/91] sec 76: 71272 notes, 89 bytes, file 9290 B, peak 74.4 MiB, 0.3s
+  shard [64/91] sec 77: 71268 notes, 283 bytes, file 9573 B, peak 74.4 MiB, 0.3s
+  shard [65/91] sec 78: 71272 notes, 242 bytes, file 9815 B, peak 74.4 MiB, 0.3s
+  shard [66/91] sec 79: 71268 notes, 329 bytes, file 10144 B, peak 74.4 MiB, 0.3s
+  shard [67/91] sec 80: 71272 notes, 83 bytes, file 10227 B, peak 74.4 MiB, 0.3s
+  shard [68/91] sec 81: 71272 notes, 87 bytes, file 10314 B, peak 74.4 MiB, 0.3s
+  shard [69/91] sec 82: 71268 notes, 97 bytes, file 10411 B, peak 74.4 MiB, 0.3s
+  shard [70/91] sec 83: 71272 notes, 88 bytes, file 10499 B, peak 74.4 MiB, 0.3s
+  shard [71/91] sec 84: 71268 notes, 293 bytes, file 10792 B, peak 74.4 MiB, 0.3s
+  shard [72/91] sec 85: 71272 notes, 176 bytes, file 10968 B, peak 74.4 MiB, 0.3s
+  shard [73/91] sec 86: 71272 notes, 330 bytes, file 11298 B, peak 74.4 MiB, 0.3s
+  shard [74/91] sec 87: 71268 notes, 88 bytes, file 11386 B, peak 74.4 MiB, 0.3s
+  shard [75/91] sec 88: 71272 notes, 261 bytes, file 11647 B, peak 74.4 MiB, 0.3s
+  shard [76/91] sec 89: 71268 notes, 88 bytes, file 11735 B, peak 74.4 MiB, 0.3s
+  shard [77/91] sec 90: 71272 notes, 91 bytes, file 11826 B, peak 74.4 MiB, 0.3s
+  shard [78/91] sec 91: 71272 notes, 273 bytes, file 12099 B, peak 74.4 MiB, 0.3s
+  shard [79/91] sec 92: 71268 notes, 87 bytes, file 12186 B, peak 74.4 MiB, 0.3s
+  shard [80/91] sec 93: 71272 notes, 356 bytes, file 12542 B, peak 74.4 MiB, 0.4s
+  shard [81/91] sec 94: 71268 notes, 89 bytes, file 12631 B, peak 74.4 MiB, 0.4s
+  shard [82/91] sec 95: 71272 notes, 273 bytes, file 12904 B, peak 74.4 MiB, 0.4s
+  shard [83/91] sec 96: 71272 notes, 88 bytes, file 12992 B, peak 74.4 MiB, 0.4s
+  shard [84/91] sec 97: 71268 notes, 97 bytes, file 13089 B, peak 74.4 MiB, 0.4s
+  shard [85/91] sec 98: 71272 notes, 279 bytes, file 13368 B, peak 74.4 MiB, 0.4s
+  shard [86/91] sec 99: 71268 notes, 91 bytes, file 13459 B, peak 74.4 MiB, 0.4s
+  shard [87/91] sec 100: 71272 notes, 93 bytes, file 13552 B, peak 74.4 MiB, 0.4s
+  shard [88/91] sec 101: 71272 notes, 143 bytes, file 13695 B, peak 74.4 MiB, 0.4s
+  shard [89/91] sec 102: 71268 notes, 98 bytes, file 13793 B, peak 74.4 MiB, 0.4s
+  shard [90/91] sec 103: 71272 notes, 123 bytes, file 13916 B, peak 74.4 MiB, 0.4s
+  shard [91/91] sec 104: 58980 notes, 90 bytes, file 14006 B, peak 74.4 MiB, 0.4s
+verifying every shard and note...
+all 4718872 notes verified in 91 shards (peak 74.8 MiB, 0.5s)
+wrote .freebuff\test_granular_2.fvc: 14006 bytes, 4718872 notes, 91 shards, peak 74.8 MiB, 0.5s

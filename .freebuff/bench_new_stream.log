@@ -1,0 +1,2 @@
+streamChunk: ok=yes api=decodeFileStreamChunked chunkNotes=262144 chunks=6970 shards=91 notes=1812046848 maxChunkNotes=262144 wall=88.948097 s cpu=82.703125 s notes/s=20371957 outGB/s=0.49 check=0x0001580A4C02E8C2
+memory: baselineWorking=2.8 MiB peakWorking=694.7 MiB baselineCommit=0.5 MiB peakCommit=753.2 MiB endWorking=61.7 MiB
