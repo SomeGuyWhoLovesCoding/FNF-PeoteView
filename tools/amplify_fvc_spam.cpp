@@ -8,10 +8,24 @@
 //         p_i_tick + floor(j * (p_{i+1}_tick - p_i_tick) / M)
 //   - Note fields (duration, index, type, lane) stay unchanged.
 //   - The last group uses the previous group's tick gap to place its copies.
-//   - The whole song keeps its original time range; positions become M times
-//     finer locally instead of compressing and repeating the whole song.
+//   - The song start and original source positions stay fixed; positions
+//     become M times finer locally instead of compressing and repeating the
+//     whole song. The last group's copies fill one previous-gap tail after
+//     the last source position (about 0.11 ms for the default chart).
 //   - Output notes are written one 1-second shard at a time, so all 1.8B
 //     notes never exist in RAM at once.
+//
+// Decode-memory note:
+//   The old global-spread monster placed every note on one uniform tick gap.
+//   That let decodeFileStreamChunked use its single-gap fused path (~9.5 MiB
+//   peak for 1.5B notes). This local repeat keeps source chords (equal
+//   positions) and per-interval gaps, so chunked decode falls back to
+//   decoding one whole shard at a time (~695 MiB peak for this chart), and
+//   seek/store loads one ~27M-note shard (~704 MiB peak). It never loads all
+//   1.8B notes at once.
+//
+// Only FVC6 input is supported. Input with more than 20M notes is rejected
+// before decode so a huge existing monster cannot request a multi-GB source.
 //
 // Usage:
 //   amplify_fvc_spam [input.fvc] [output.fvc] [multiplier] [--verify]
@@ -30,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -53,13 +68,11 @@ struct Group {
 
 struct ShardRange {
 	int64_t second = 0;
-	uint64_t first = 0;
 	uint64_t count = 0;
 };
 
 struct PeakMem {
 	uint64_t peakWorking = 0;
-	uint64_t peakCommit = 0;
 };
 
 static PeakMem readPeakMem() {
@@ -68,10 +81,25 @@ static PeakMem readPeakMem() {
 	PROCESS_MEMORY_COUNTERS_EX pmc{};
 	if (GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pmc, sizeof(pmc))) {
 		m.peakWorking = (uint64_t)pmc.PeakWorkingSetSize;
-		m.peakCommit = (uint64_t)pmc.PeakPagefileUsage;
 	}
 #endif
 	return m;
+}
+
+static bool sameFilePath(const std::string& a, const std::string& b) {
+	if (a == b) return true;
+	std::error_code ec;
+	if (std::filesystem::exists(b, ec) && !ec) {
+		const bool eq = std::filesystem::equivalent(a, b, ec);
+		if (!ec && eq) return true;
+	}
+	ec.clear();
+	const std::filesystem::path pa = std::filesystem::absolute(a, ec).lexically_normal();
+	if (ec) return false;
+	ec.clear();
+	const std::filesystem::path pb = std::filesystem::absolute(b, ec).lexically_normal();
+	if (ec) return false;
+	return pa == pb;
 }
 
 static double mb(uint64_t bytes) { return (double)bytes / (1024.0 * 1024.0); }
@@ -168,8 +196,6 @@ public:
 	GranularPlan(const std::vector<Group>& groups, uint64_t multiplier)
 		: groups_(groups), multiplier_(multiplier) {}
 
-	uint64_t multiplier() const { return multiplier_; }
-
 	// Tick interval used to place copies of group gi. The last group repeats
 	// the previous unique-position gap so its copies are still distinct.
 	int64_t spanTicks(size_t gi) const {
@@ -232,14 +258,31 @@ int main(int argc, char** argv) {
 		}
 	}
 
+	if (sameFilePath(inputPath, outputPath)) {
+		std::fprintf(stderr, "Output path must differ from input path: %s\n", inputPath.c_str());
+		return 2;
+	}
 	const auto t0 = std::chrono::steady_clock::now();
 	std::vector<uint8_t> inputBytes;
 	if (!readAll(inputPath, inputBytes)) {
 		std::fprintf(stderr, "Cannot read input: %s\n", inputPath.c_str());
 		return 1;
 	}
+	fvc6::ParsedFile inputParsed;
+	if (!fvc6::parseFile(inputBytes.data(), inputBytes.size(), inputParsed)) {
+		std::fprintf(stderr, "Input is not a valid FVC6 chart: %s\n", inputPath.c_str());
+		return 1;
+	}
+	const uint64_t kMaxSourceNotes = 20ull * 1024ull * 1024ull;
+	if (inputParsed.hdr.noteCount > kMaxSourceNotes) {
+		std::fprintf(stderr, "Input has %llu notes; this script accepts at most %llu source notes.\n",
+			(unsigned long long)inputParsed.hdr.noteCount,
+			(unsigned long long)kMaxSourceNotes);
+		return 1;
+	}
 	std::vector<Note> source;
-	if (!fvc6::decodeFile(inputBytes.data(), inputBytes.size(), source) || source.empty()) {
+	if (!fvc6::decodeFile(inputBytes.data(), inputBytes.size(), source) || source.empty()
+			|| (uint64_t)source.size() != inputParsed.hdr.noteCount) {
 		std::fprintf(stderr, "Cannot decode input chart: %s\n", inputPath.c_str());
 		return 1;
 	}
@@ -278,8 +321,9 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "No note groups.\n");
 		return 1;
 	}
-	if (source.size() > (size_t)0xFFFFFFFFull) {
-		std::fprintf(stderr, "Source has too many notes for this script.\n");
+	const uint64_t sourceTickSpan = (uint64_t)prevTick - (uint64_t)firstTick;
+	if (sourceTickSpan > (uint64_t)std::numeric_limits<int64_t>::max()) {
+		std::fprintf(stderr, "Source tick range is too wide.\n");
 		return 1;
 	}
 	if (multiplier > fvc6::kMaxNoteCount / (uint64_t)source.size()) {
@@ -304,6 +348,14 @@ int main(int argc, char** argv) {
 	if (multiplier > 1 && maxSpan > std::numeric_limits<uint64_t>::max() / (multiplier - 1)) {
 		std::fprintf(stderr, "Tick spacing multiplication would overflow.\n");
 		return 1;
+	}
+	if (maxSpan > (uint64_t)std::numeric_limits<int64_t>::max()
+			|| groups.back().tick > std::numeric_limits<int64_t>::max() - (int64_t)maxSpan) {
+		std::fprintf(stderr, "Output tick position would overflow.\n");
+		return 1;
+	}
+	if (groups.size() == 1 && multiplier > 1) {
+		std::printf("warning: only one unique source position; all copies share one tick\n");
 	}
 
 	int64_t finalTick = plan.subTick(groups.size() - 1, multiplier - 1);
@@ -361,7 +413,6 @@ int main(int argc, char** argv) {
 		if (count == 0) continue;
 		ShardRange r;
 		r.second = baseSecond + (int64_t)b;
-		r.first = firstIndex;
 		r.count = count;
 		ranges.push_back(r);
 		firstIndex += count;
@@ -593,7 +644,13 @@ int main(int argc, char** argv) {
 		std::printf("verifying every shard and note...\n");
 		std::fflush(stdout);
 		std::vector<Note> decoded;
-		decoded.reserve((size_t)maxShardNotes);
+		try {
+			decoded.reserve((size_t)maxShardNotes);
+		} catch (...) {
+			std::fprintf(stderr, "Cannot reserve %llu notes for verification.\n",
+				(unsigned long long)maxShardNotes);
+			return 1;
+		}
 		size_t vgi = 0;
 		uint64_t vj = 0;
 		uint64_t vk = 0;
