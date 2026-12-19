@@ -327,11 +327,21 @@ static void testDenseProfileStreaming() {
 	CHECK(readFile(path, bytes));
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.shardCount == 1);
+	// v11 hybrid: 0.125 s cells over the 0.4 s note span (4 cells).
+	CHECK(pf.hdr.shardCount == 4);
 	CHECK(pf.hdr.noteCount == (uint64_t)count);
-	CHECK(pf.dirOwned.size() == 1);
-	CHECK(pf.dir[0].flags == 0x30);
-	CHECK(pf.dir[0].constMask == 0x02);
+	CHECK(pf.dirOwned.size() == pf.hdr.shardCount);
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const fvc6::DirEntry& e = pf.dir[i];
+		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+		CHECK(e.denseCount + e.normalCount == e.noteCount);
+	}
+	// The first cell holds only dense taps; sustained notes start in cell 1
+	// (0.175 s) and fill cells 1 and 2; cell 3 holds dense taps again.
+	CHECK(pf.dir[0].normalCount == 0 && pf.dir[0].denseCount == 10000);
+	CHECK(pf.dir[1].normalCount > 0);
+	CHECK(pf.dir[2].normalCount > 0);
+	CHECK(pf.dir[3].normalCount == 0 && pf.dir[3].denseCount == pf.dir[3].noteCount);
 	core_destroyChart();
 
 	// Load prewarms the fused-profile file through decodeFileStream.
@@ -422,8 +432,10 @@ static void testLargeDenseTargetStreaming() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.dir[0].flags == 0x30);
-	CHECK(pf.dir[0].constMask == 0x02);
+	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
+	CHECK(pf.dir[0].normalCount > 0 && pf.dir[0].denseCount > 0);
+	CHECK(pf.dir[0].normalCount + pf.dir[0].denseCount == count);
+	CHECK(pf.dir[0].constMask == 0x0A);
 	writeFile(path, bytes);
 
 	EnvGuard env("FVC6_THREADS", "4");
@@ -431,11 +443,11 @@ static void testLargeDenseTargetStreaming() {
 	CHECK(core_getLength() == (int64_t)count);
 	ShardedNoteStore* st = core_testStore();
 	CHECK(st != nullptr);
-	if (st) CHECK(st->debugUnitDecodeThreads(0) == 3);
+	if (st) CHECK(st->debugUnitDecodeThreads(0) == 1);
 	CHECK(verifyDenseNotes(notes));
 	if (st) {
 		CHECK(st->debugDecodeUnitLeavesNoLazy(0));
-		CHECK(st->debugUnitDecodeThreads(0) == 3);
+		CHECK(st->debugUnitDecodeThreads(0) == 1);
 	}
 	CHECK(core_getLength() == (int64_t)count);
 	CHECK(verifyDenseNotes(notes));
@@ -459,8 +471,9 @@ static void testLargeLazyStoreStreaming() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.dir[0].flags == 0x30);
-	CHECK(pf.dir[0].constMask == 0x02);
+	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
+	CHECK(pf.dir[0].normalCount > 0 && pf.dir[0].denseCount > 0);
+	CHECK(pf.dir[0].constMask == 0x0A);
 	writeFile(path, bytes);
 
 	EnvGuard env("FVC6_THREADS", "4");
@@ -473,7 +486,7 @@ static void testLargeLazyStoreStreaming() {
 	CHECK(st != nullptr);
 	if (st) {
 		CHECK(st->debugEnsureOpen(0));
-		CHECK(st->debugUnitDecodeThreads(0) == 4);
+		CHECK(st->debugUnitDecodeThreads(0) == 1);
 	}
 	CHECK(verifyDenseNotes(notes));
 	core_destroyChart();

@@ -12,17 +12,23 @@
 //     become M times finer locally instead of compressing and repeating the
 //     whole song. The last group's copies fill one previous-gap tail after
 //     the last source position (about 0.11 ms for the default chart).
-//   - Output notes are written one 1-second shard at a time, so all 1.8B
-//     notes never exist in RAM at once.
+//
+// v11 hybrid output:
+//   - The file is encoded in place: header, seek table, global duration
+//     block and every hybrid shard record are written straight to the output
+//     file at their final offsets. Only one 0.125 s cell of split notes and
+//     one shard record buffer exist in memory.
+//   - Shards are 0.125 s always. Each shard has part 1 (sustained notes and
+//     notes with a gap over 32 ms, flat SOA command slots) and part 2 (dense
+//     tap notes, plane record). Any duration sends the whole equal-position
+//     chord to part 1.
 //
 // Decode-memory note:
-//   The old global-spread monster placed every note on one uniform tick gap.
-//   That let decodeFileStreamChunked use its single-gap fused path (~9.5 MiB
-//   peak for 1.5B notes). This local repeat keeps source chords (equal
-//   positions) and per-interval gaps, so chunked decode falls back to
-//   decoding one whole shard at a time (~695 MiB peak for this chart), and
-//   seek/store loads one ~27M-note shard (~704 MiB peak). It never loads all
-//   1.8B notes at once.
+//   Hybrid shards decode through the chunked streaming path. The chunked
+//   reader merges the normal SOA stream and the dense plane record into
+//   rolling chunk buffers, so a full decode does not need a whole shard or a
+//   whole chart in RAM. decodeFileStreamSoaInPlace writes STREAM blocks
+//   directly into caller-owned flat SOA slots.
 //
 // Only FVC6 input is supported. Input with more than 20M notes is rejected
 // before decode so a huge existing monster cannot request a multi-GB source.
@@ -63,11 +69,6 @@ using fvc6::Note;
 struct Group {
 	int64_t tick = 0;
 	uint64_t start = 0;
-	uint64_t count = 0;
-};
-
-struct ShardRange {
-	int64_t second = 0;
 	uint64_t count = 0;
 };
 
@@ -124,16 +125,6 @@ struct PartialFileGuard {
 		if (!keep && !path.empty()) std::remove(path.c_str());
 	}
 };
-
-static uint64_t collectGlobalDur(const std::vector<Note>& notes, std::vector<uint64_t>& out) {
-	out.clear();
-	for (const Note& n : notes) {
-		if (n.dur > 0.0) out.push_back(fvc6::bitsOf(n.dur));
-	}
-	std::sort(out.begin(), out.end());
-	out.erase(std::unique(out.begin(), out.end()), out.end());
-	return (uint64_t)out.size();
-}
 
 static void buildGlobalBlock(const std::vector<uint64_t>& globalDur, std::vector<uint8_t>& block) {
 	block.clear();
@@ -211,10 +202,6 @@ public:
 		// main() checks that j * span stays inside uint64_t.
 		const uint64_t off = (j * (uint64_t)span) / multiplier_;
 		return base + (int64_t)off;
-	}
-
-	double subPos(size_t gi, uint64_t j) const {
-		return fvc6::posOfTick(subTick(gi, j));
 	}
 
 private:
@@ -321,11 +308,6 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "No note groups.\n");
 		return 1;
 	}
-	const uint64_t sourceTickSpan = (uint64_t)prevTick - (uint64_t)firstTick;
-	if (sourceTickSpan > (uint64_t)std::numeric_limits<int64_t>::max()) {
-		std::fprintf(stderr, "Source tick range is too wide.\n");
-		return 1;
-	}
 	if (multiplier > fvc6::kMaxNoteCount / (uint64_t)source.size()) {
 		std::fprintf(stderr, "Multiplier overflows the FVC6 note count.\n");
 		return 1;
@@ -384,72 +366,21 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
-	// Count notes per 1-second output shard without materializing them.
-	std::vector<uint64_t> secCounts((size_t)seekCount64, 0);
-	for (size_t gi = 0; gi < groups.size(); ++gi) {
-		const Group& g = groups[gi];
-		for (uint64_t j = 0; j < multiplier; ++j) {
-			const int64_t tick = plan.subTick(gi, j);
-			int64_t sec = 0;
-			if (!fvc6::secondOfPos(fvc6::posOfTick(tick), sec)
-					|| sec < baseSecond || sec > lastSecond) {
-				std::fprintf(stderr, "Output position out of range.\n");
-				return 1;
-			}
-			const uint64_t b = (uint64_t)(sec - baseSecond);
-			if (g.count > std::numeric_limits<uint64_t>::max() - secCounts[(size_t)b]) {
-				std::fprintf(stderr, "Shard note count overflow.\n");
-				return 1;
-			}
-			secCounts[(size_t)b] += g.count;
-		}
-	}
-	std::vector<ShardRange> ranges;
-	ranges.reserve((size_t)seekCount64);
-	uint64_t firstIndex = 0;
-	uint64_t maxShardNotes = 0;
-	for (uint64_t b = 0; b < seekCount64; ++b) {
-		const uint64_t count = secCounts[(size_t)b];
-		if (count == 0) continue;
-		ShardRange r;
-		r.second = baseSecond + (int64_t)b;
-		r.count = count;
-		ranges.push_back(r);
-		firstIndex += count;
-		if (count > maxShardNotes) maxShardNotes = count;
-	}
-	if (firstIndex != totalNotes || ranges.empty()) {
-		std::fprintf(stderr, "Shard count mismatch: %llu vs %llu.\n",
-			(unsigned long long)firstIndex, (unsigned long long)totalNotes);
-		return 1;
-	}
-	if (ranges.size() > 0xFFFFFFFFull) {
-		std::fprintf(stderr, "Too many shards.\n");
-		return 1;
-	}
-	const int64_t minSourceGap = groups.size() > 1 ? plan.spanTicks(0) : 0;
-	int64_t smallestGap = minSourceGap > 0 ? minSourceGap : std::numeric_limits<int64_t>::max();
-	for (size_t gi = 0; gi + 1 < groups.size(); ++gi) {
-		const int64_t gap = groups[gi + 1].tick - groups[gi].tick;
-		if (gap > 0 && gap < smallestGap) smallestGap = gap;
-	}
 	std::printf("groups: %zu unique source positions, %zu notes\n", groups.size(), source.size());
 	std::printf("amplify: %llu x %zu = %llu notes (local granular repeat)\n",
 		(unsigned long long)multiplier, source.size(), (unsigned long long)totalNotes);
-	std::printf("shards: %zu (1 s each), seconds %lld..%lld, max notes/shard: %llu\n",
-		ranges.size(), (long long)baseSecond, (long long)lastSecond,
-		(unsigned long long)maxShardNotes);
-	if (smallestGap != std::numeric_limits<int64_t>::max()) {
-		std::printf("finest original unique gap: %.12g s -> nominal split step %.12g ns\n",
-			(double)smallestGap * 1e-13,
-			(double)smallestGap * 1e-4 / (double)multiplier);
-	}
+	std::printf("shards: 0.125 s hybrid cells, seconds %lld..%lld\n",
+		(long long)baseSecond, (long long)lastSecond);
 	std::printf("time range: %.17g .. %.17g s\n",
 		fvc6::posOfTick(firstTick), fvc6::posOfTick(finalTick));
 	std::fflush(stdout);
 
 	std::vector<uint64_t> globalDur;
-	collectGlobalDur(source, globalDur);
+	for (const Note& n : source) {
+		if (n.dur > 0.0) globalDur.push_back(fvc6::bitsOf(n.dur));
+	}
+	std::sort(globalDur.begin(), globalDur.end());
+	globalDur.erase(std::unique(globalDur.begin(), globalDur.end()), globalDur.end());
 	std::vector<uint8_t> globalBlock;
 	buildGlobalBlock(globalDur, globalBlock);
 	const uint64_t shardStartOffset = dataOffset + (uint64_t)globalBlock.size();
@@ -481,77 +412,100 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 
+	const double unit = (double)fvc6::kHybridShardUnits * fvc6::kShardUnitSeconds;
+	const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
 	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
 	uint64_t cursor = shardStartOffset;
+	uint64_t written = 0;
+	uint64_t totalShards = 0;
 	std::vector<uint8_t> blob;
 	fvc6::FileShardMeta meta;
-	const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
+	std::vector<Note> normalPart, densePart, curGroupNotes;
+	double curBase = 0.0;
+	bool haveCell = false;
+	bool havePrevGroup = false, havePending = false;
+	double prevGroupPos = 0.0, pendingPos = 0.0;
+	int64_t lastLoggedSecond = std::numeric_limits<int64_t>::min();
 
-	std::vector<Note> shardNotes;
-	try {
-		shardNotes.reserve((size_t)maxShardNotes);
-	} catch (...) {
-		std::fprintf(stderr, "Cannot reserve %llu notes for one shard.\n",
-			(unsigned long long)maxShardNotes);
-		return 1;
-	}
-
-	size_t rangeIndex = 0;
-	int64_t prevOutTick = std::numeric_limits<int64_t>::min();
-	auto flushShard = [&]() -> bool {
-		if (rangeIndex >= ranges.size()) {
-			std::fprintf(stderr, "Extra notes after the last shard.\n");
+	auto flushCell = [&]() -> bool {
+		if (!haveCell) return true;
+		if (normalPart.empty() && densePart.empty()) {
+			std::fprintf(stderr, "Empty hybrid cell at %.17g.\n", curBase);
 			return false;
 		}
-		const ShardRange& r = ranges[rangeIndex];
-		if ((uint64_t)shardNotes.size() != r.count) {
-			std::fprintf(stderr, "Shard note count mismatch at second %lld: %zu vs %llu.\n",
-				(long long)r.second, shardNotes.size(), (unsigned long long)r.count);
-			return false;
-		}
-		const double basePos = (double)r.second;
-		const double endPos = basePos + 1.0;
-		// Use one encode thread. The core's worker threads allocate large
-		// thread-local plane scratch and repeated shard calls would otherwise
-		// accumulate several GB of peak working set over 91 huge shards.
-		if (!fvc6::encodeFileShard(shardNotes.data(), shardNotes.size(), basePos,
-				gdur, globalDur.size(), blob, meta, endPos, 8, 1)) {
-			std::fprintf(stderr, "encodeFileShard failed for second %lld.\n",
-				(long long)r.second);
+		if (!fvc6::encodeHybridShard(
+				normalPart.empty() ? nullptr : normalPart.data(), normalPart.size(),
+				densePart.empty() ? nullptr : densePart.data(), densePart.size(),
+				curBase, gdur, globalDur.size(), blob, meta)) {
+			std::fprintf(stderr, "encodeHybridShard failed at %.17g.\n", curBase);
 			return false;
 		}
 		if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount
 				|| cursor > fvc6::kMaxNoteCount
 				|| (uint64_t)blob.size() > fvc6::kMaxNoteCount - cursor) {
-			std::fprintf(stderr, "Shard %lld makes the file too large.\n",
-				(long long)r.second);
+			std::fprintf(stderr, "Shard at %.17g makes the file too large.\n", curBase);
 			return false;
 		}
-		const uint64_t bucket = (uint64_t)(r.second - baseSecond);
-		if (bucket >= seekCount) {
-			std::fprintf(stderr, "Invalid seek bucket for second %lld.\n",
-				(long long)r.second);
+		const double endPos = curBase + unit;
+		int64_t sec = 0;
+		if (!fvc6::secondOfPos(curBase, sec)) {
+			std::fprintf(stderr, "Invalid second for shard %.17g.\n", curBase);
 			return false;
 		}
-		if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = cursor;
+		int guard = 0;
+		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
+			if (sec < baseSecond) continue;
+			if (sec > lastSecond) break;
+			const uint64_t bucket = (uint64_t)(sec - baseSecond);
+			if (bucket >= seekCount) return false;
+			if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = cursor;
+		}
 		if (!writeAll(outFile, blob.data(), blob.size())) {
-			std::fprintf(stderr, "Write failed at second %lld.\n", (long long)r.second);
+			std::fprintf(stderr, "Write failed at %.17g.\n", curBase);
 			return false;
 		}
 		cursor += blob.size();
-		++rangeIndex;
-		shardNotes.clear();
-		const PeakMem pm = readPeakMem();
-		const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-		std::printf("  shard [%zu/%zu] sec %lld: %llu notes, %zu bytes, file %llu B, peak %.1f MiB, %.1fs\n",
-			rangeIndex, ranges.size(), (long long)r.second,
-			(unsigned long long)r.count, blob.size(),
-			(unsigned long long)cursor, mb(pm.peakWorking), elapsed);
-		std::fflush(stdout);
+		++totalShards;
+		normalPart.clear();
+		densePart.clear();
+		haveCell = false;
+		int64_t logSec = 0;
+		if (fvc6::secondOfPos(curBase, logSec) && logSec != lastLoggedSecond) {
+			lastLoggedSecond = logSec;
+			const PeakMem pm = readPeakMem();
+			const double elapsed = std::chrono::duration<double>(
+				std::chrono::steady_clock::now() - t0).count();
+			std::printf("  sec %lld: %llu shards, %llu / %llu notes, file %llu B, peak %.1f MiB, %.1fs\n",
+				(long long)logSec, (unsigned long long)totalShards,
+				(unsigned long long)written, (unsigned long long)totalNotes,
+				(unsigned long long)cursor, mb(pm.peakWorking), elapsed);
+			std::fflush(stdout);
+		}
 		return true;
 	};
 
-	uint64_t written = 0;
+	auto finalizeGroup = [&](bool hasNext, double nextPos) -> bool {
+		if (!havePending) return true;
+		const bool normal = fvc6::hybridGroupIsNormal(curGroupNotes.data(), curGroupNotes.size(),
+			hasNext, nextPos, havePrevGroup, prevGroupPos);
+		const double base = std::floor(pendingPos / unit) * unit;
+		if (haveCell && base != curBase) {
+			if (!flushCell()) return false;
+		}
+		if (!haveCell) {
+			curBase = base;
+			haveCell = true;
+		}
+		std::vector<Note>& dst = normal ? normalPart : densePart;
+		dst.insert(dst.end(), curGroupNotes.begin(), curGroupNotes.end());
+		prevGroupPos = pendingPos;
+		havePrevGroup = true;
+		havePending = false;
+		curGroupNotes.clear();
+		return true;
+	};
+
+	int64_t prevOutTick = std::numeric_limits<int64_t>::min();
 	bool genOk = true;
 	for (size_t gi = 0; gi < groups.size() && genOk; ++gi) {
 		const Group& g = groups[gi];
@@ -564,30 +518,47 @@ int main(int argc, char** argv) {
 			}
 			prevOutTick = tick;
 			const double pos = fvc6::posOfTick(tick);
-			for (uint64_t k = 0; k < g.count; ++k) {
-				Note out = source[(size_t)(g.start + k)];
-				out.pos = pos;
-				shardNotes.push_back(out);
-				++written;
-				if (rangeIndex < ranges.size()
-						&& (uint64_t)shardNotes.size() > ranges[rangeIndex].count) {
-					std::fprintf(stderr, "Shard overflow at second %lld.\n",
-						(long long)ranges[rangeIndex].second);
-					genOk = false;
-					break;
+			if (havePending && pos != pendingPos) {
+				if (!finalizeGroup(true, pos)) { genOk = false; break; }
+			}
+			if (!havePending) {
+				pendingPos = pos;
+				havePending = true;
+				curGroupNotes.clear();
+			}
+			try {
+				for (uint64_t k = 0; k < g.count; ++k) {
+					Note out = source[(size_t)(g.start + k)];
+					out.pos = pos;
+					curGroupNotes.push_back(out);
 				}
-				if (rangeIndex < ranges.size()
-						&& (uint64_t)shardNotes.size() == ranges[rangeIndex].count) {
-					if (!flushShard()) { genOk = false; break; }
-				}
+			} catch (...) {
+				std::fprintf(stderr, "Out of memory while building one note group.\n");
+				genOk = false;
+				break;
+			}
+			written += g.count;
+			if (written > totalNotes) {
+				std::fprintf(stderr, "Note count overflow during generation.\n");
+				genOk = false;
+				break;
 			}
 		}
 	}
+	if (genOk) {
+		if (!finalizeGroup(false, 0.0)) genOk = false;
+		if (genOk && !flushCell()) genOk = false;
+	}
 	if (!genOk) return 1;
-	if (rangeIndex != ranges.size() || !shardNotes.empty() || written != totalNotes) {
-		std::fprintf(stderr, "Final note count mismatch: wrote %llu / %llu, shards %zu / %zu.\n",
+	if (written != totalNotes || totalShards == 0 || havePending || haveCell
+			|| !normalPart.empty() || !densePart.empty()) {
+		std::fprintf(stderr, "Final note count mismatch: wrote %llu / %llu, shards %llu.\n",
 			(unsigned long long)written, (unsigned long long)totalNotes,
-			rangeIndex, ranges.size());
+			(unsigned long long)totalShards);
+		return 1;
+	}
+	if (totalShards > 0xFFFFFFFFull) {
+		std::fprintf(stderr, "Too many shards.\n");
 		return 1;
 	}
 	outFile.flush();
@@ -609,7 +580,7 @@ int main(int argc, char** argv) {
 	std::memcpy(fh.magic, "FVC6", 4);
 	fh.ver = fvc6::kFileVersion;
 	fh.headerBytes = sizeof(fvc6::FileHeader);
-	fh.shardCount = (uint32_t)ranges.size();
+	fh.shardCount = (uint32_t)totalShards;
 	fh.flags = 0;
 	fh.noteCount = totalNotes;
 	fh.dirOffset = sizeof(fvc6::FileHeader);
@@ -632,41 +603,35 @@ int main(int argc, char** argv) {
 		std::fprintf(stderr, "Generated file failed parseFile validation.\n");
 		return 1;
 	}
-	if (pf.hdr.noteCount != totalNotes || (size_t)pf.hdr.shardCount != ranges.size()) {
+	if (pf.hdr.noteCount != totalNotes || (uint64_t)pf.hdr.shardCount != totalShards) {
 		std::fprintf(stderr, "Generated file header mismatch.\n");
 		return 1;
 	}
 
-	// Release the largest write buffer before verification allocates decoded notes.
-	std::vector<Note>().swap(shardNotes);
+	// Release the largest write buffers before verification allocates decoded notes.
+	std::vector<Note>().swap(normalPart);
+	std::vector<Note>().swap(densePart);
+	std::vector<Note>().swap(curGroupNotes);
+	std::vector<uint8_t>().swap(blob);
 
 	if (verify) {
 		std::printf("verifying every shard and note...\n");
 		std::fflush(stdout);
 		std::vector<Note> decoded;
-		try {
-			decoded.reserve((size_t)maxShardNotes);
-		} catch (...) {
-			std::fprintf(stderr, "Cannot reserve %llu notes for verification.\n",
-				(unsigned long long)maxShardNotes);
-			return 1;
-		}
 		size_t vgi = 0;
 		uint64_t vj = 0;
 		uint64_t vk = 0;
 		uint64_t checked = 0;
-		size_t cachedGi = SIZE_MAX;
-		uint64_t cachedJ = 0;
 		double cachedPos = 0.0;
-		for (size_t s = 0; s < ranges.size(); ++s) {
+		for (uint32_t s = 0; s < pf.hdr.shardCount; ++s) {
 			const fvc6::DirEntry& e = pf.dir[s];
 			if (!fvc6::decodeFileShard(mapped.data() + pf.offsets[s],
 					(size_t)e.compressedBytes, e, decoded)) {
-				std::fprintf(stderr, "Verify decode failed at shard %zu.\n", s);
+				std::fprintf(stderr, "Verify decode failed at shard %u.\n", s);
 				return 1;
 			}
-			if ((uint64_t)decoded.size() != ranges[s].count) {
-				std::fprintf(stderr, "Verify count mismatch at shard %zu.\n", s);
+			if ((uint64_t)decoded.size() != e.noteCount) {
+				std::fprintf(stderr, "Verify count mismatch at shard %u.\n", s);
 				return 1;
 			}
 			for (const Note& got : decoded) {
@@ -675,18 +640,14 @@ int main(int argc, char** argv) {
 					return 1;
 				}
 				const Group& g = groups[vgi];
-				if (vgi != cachedGi || vj != cachedJ) {
-					cachedGi = vgi;
-					cachedJ = vj;
-					cachedPos = plan.subPos(vgi, vj);
-				}
-				const double wantPos = cachedPos;
+				if (vk == 0)
+					cachedPos = fvc6::posOfTick(plan.subTick(vgi, vj));
 				const Note& src = source[(size_t)(g.start + vk)];
-				if (fvc6::bitsOf(got.pos) != fvc6::bitsOf(wantPos)
+				if (fvc6::bitsOf(got.pos) != fvc6::bitsOf(cachedPos)
 						|| fvc6::bitsOf(got.dur) != fvc6::bitsOf(src.dur)
 						|| got.idx != src.idx || got.kindLo != src.kindLo) {
-					std::fprintf(stderr, "Verify mismatch at shard %zu note %llu (group %zu j %llu k %llu).\n",
-						s, (unsigned long long)(checked), vgi,
+					std::fprintf(stderr, "Verify mismatch at shard %u note %llu (group %zu j %llu k %llu).\n",
+						s, (unsigned long long)checked, vgi,
 						(unsigned long long)vj, (unsigned long long)vk);
 					return 1;
 				}
@@ -706,8 +667,8 @@ int main(int argc, char** argv) {
 			return 1;
 		}
 		const PeakMem pm = readPeakMem();
-		std::printf("all %llu notes verified in %zu shards (peak %.1f MiB, %.1fs)\n",
-			(unsigned long long)totalNotes, ranges.size(), mb(pm.peakWorking),
+		std::printf("all %llu notes verified in %u shards (peak %.1f MiB, %.1fs)\n",
+			(unsigned long long)totalNotes, pf.hdr.shardCount, mb(pm.peakWorking),
 			std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 	}
 	mapped.close();

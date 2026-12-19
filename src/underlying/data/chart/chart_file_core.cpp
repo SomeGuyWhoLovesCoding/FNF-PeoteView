@@ -98,8 +98,18 @@ static constexpr uint32_t kShardUnitsPerSecond = 8;
 static constexpr uint32_t kShardUnitsMin = 1;
 static constexpr uint32_t kShardUnitsLongMin = 8;
 static constexpr uint32_t kShardUnitsLongMax = 32;
-static constexpr uint16_t kFileVersion = 10;
+static constexpr uint16_t kFileVersion = 11;
+static constexpr uint16_t kPlaneFileVersion = 10;
 static constexpr uint16_t kLegacyFileVersion = 9;
+// v11 hybrid chart: per-shard two parts on a 0.125 s grid.
+// Part 1 holds sustained notes and notes with a gap over 32 ms, encoded as
+// flat SOA command slots. Part 2 holds dense tap notes, encoded with the
+// plane compressor. A chord (equal-position run) stays in one part: any
+// duration sends the whole chord to part 1.
+static constexpr double  kHybridGapSeconds = 0.032;
+static constexpr uint8_t kHybridShardUnits = 1;
+static constexpr uint8_t kHybridRecordMagic = 0x48u; // 'H'
+static constexpr uint8_t kHybridRecordVersion = 1;
 static constexpr double   kMaxSeekSecond = 9007199254740992.0;
 static constexpr uint32_t kShardNotes = 32768;
 static constexpr uint32_t kShardMinNotes = 8192;
@@ -593,6 +603,10 @@ struct DirEntry {
 	uint64_t laneBytes;
 	uint64_t typeBytes;
 	uint32_t payloadHash;
+	uint64_t normalCount = 0;
+	uint64_t denseCount = 0;
+	uint64_t normalSlots = 0;
+	uint64_t denseBytes = 0;
 
 	const uint64_t* globalDurBits = nullptr;
 	uint64_t globalDurCount = 0;
@@ -744,6 +758,10 @@ struct FileShardMeta {
 	uint8_t flags = 0;
 	uint8_t constMask = 0;
 	uint8_t spanUnits = 0;
+	uint64_t normalCount = 0;
+	uint64_t denseCount = 0;
+	uint64_t normalSlots = 0;
+	uint64_t denseBytes = 0;
 };
 
 struct ParsedFileShardRecord {
@@ -751,6 +769,15 @@ struct ParsedFileShardRecord {
 	uint64_t noteCount = 0;
 	const uint8_t* body = nullptr;
 	uint64_t bodyBytes = 0;
+	bool hybrid = false;
+	const uint8_t* normalBody = nullptr;
+	uint64_t normalBodyBytes = 0;
+	const uint8_t* denseBody = nullptr;
+	uint64_t denseBodyBytes = 0;
+	uint64_t normalCount = 0;
+	uint64_t denseCount = 0;
+	uint64_t normalSlots = 0;
+	uint64_t denseBytes = 0;
 };
 
 
@@ -952,7 +979,89 @@ static inline bool parseFileShardRecord(const uint8_t* rec, size_t avail, Parsed
 	return true;
 }
 
-
+// v11 hybrid shard record:
+//   [0]     kHybridRecordMagic ('H')
+//   [1]     kHybridRecordVersion
+//   [2]     spanUnits (must be kHybridShardUnits = 1, 0.125 s)
+//   [3]     reserved (0)
+//   [4..11] basePos bits (LE)
+//   varint  normalCount, denseCount, normalSlots, denseBytes
+//   u16     CRC16-CCITT over the prefix and the whole body
+//   body    normalSlots little-endian SOA double slots (part 1)
+//           denseBytes v10 plane record bytes (part 2)
+static inline bool parseHybridShardRecord(const uint8_t* rec, size_t avail, ParsedFileShardRecord& out) {
+	out = ParsedFileShardRecord();
+	if (!rec || avail < 15) return false;
+	if (rec[0] != kHybridRecordMagic || rec[1] != kHybridRecordVersion) return false;
+	if (rec[2] != kHybridShardUnits || rec[3] != 0) return false;
+	const uint64_t baseBits = readLE64(rec + 4);
+	const double basePos = doubleOf(baseBits);
+	if (!std::isfinite(basePos)) return false;
+	const double endPos = basePos + (double)kHybridShardUnits * kShardUnitSeconds;
+	if (!std::isfinite(endPos) || !(endPos > basePos)) return false;
+	const uint8_t* p = rec + 12;
+	const uint8_t* const end = rec + avail;
+	uint64_t normalCount = 0, denseCount = 0, normalSlots = 0, denseBytes = 0;
+	if (!getVar(p, end, normalCount) || !getVar(p, end, denseCount)
+		|| !getVar(p, end, normalSlots) || !getVar(p, end, denseBytes)) return false;
+	if (normalCount > kMaxNoteCount || denseCount > kMaxNoteCount) return false;
+	if (denseBytes > kMaxNoteCount) return false;
+	if (normalSlots > kMaxNoteCount / 8u) return false;
+	if ((normalCount == 0) != (normalSlots == 0)) return false;
+	if ((denseCount == 0) != (denseBytes == 0)) return false;
+	if (denseCount == 0 && normalCount == 0) return false;
+	if (normalCount > kMaxNoteCount - denseCount) return false;
+	const uint64_t noteCount = normalCount + denseCount;
+	const uint64_t normalBodyBytes = normalSlots * 8u;
+	if (normalBodyBytes > kMaxNoteCount - denseBytes) return false;
+	const uint64_t bodyBytes = normalBodyBytes + denseBytes;
+	if (p + 2 > end) return false;
+	const size_t prefixLen = (size_t)(p - rec);
+	const uint16_t stored = readLE16(p);
+	p += 2;
+	const uint64_t headerLen = (uint64_t)(p - rec);
+	if (headerLen > kMaxNoteCount || bodyBytes > avail || headerLen > avail - bodyBytes) return false;
+	out.meta.basePos = basePos;
+	out.meta.endPos = endPos;
+	out.meta.spanUnits = kHybridShardUnits;
+	out.meta.payloadHash = stored;
+	out.meta.recordBytes = headerLen + bodyBytes;
+	out.noteCount = noteCount;
+	out.hybrid = true;
+	out.normalCount = normalCount;
+	out.denseCount = denseCount;
+	out.normalSlots = normalSlots;
+	out.denseBytes = denseBytes;
+	out.normalBody = p;
+	out.normalBodyBytes = normalBodyBytes;
+	out.denseBody = p + (size_t)normalBodyBytes;
+	out.denseBodyBytes = denseBytes;
+	out.body = p;
+	out.bodyBytes = bodyBytes;
+	out.meta.normalCount = normalCount;
+	out.meta.denseCount = denseCount;
+	out.meta.normalSlots = normalSlots;
+	out.meta.denseBytes = denseBytes;
+	uint16_t crc = crc16Update(0xFFFFu, rec, prefixLen);
+	crc = crc16Update(crc, p, (size_t)bodyBytes);
+	if (crc != stored) return false;
+	if (denseCount > 0) {
+		ParsedFileShardRecord denseRec;
+		if (!parseFileShardRecord(out.denseBody, (size_t)denseBytes, denseRec)) return false;
+		if (denseRec.hybrid || denseRec.noteCount != denseCount) return false;
+		if (denseRec.meta.basePos != basePos || denseRec.meta.endPos != endPos
+			|| denseRec.meta.spanUnits != kHybridShardUnits) return false;
+		out.meta.constMask = denseRec.meta.constMask;
+		out.meta.flags = denseRec.meta.flags;
+		out.meta.scaleExp = denseRec.meta.scaleExp;
+		out.meta.posBytes = denseRec.meta.posBytes;
+		out.meta.durBytes = denseRec.meta.durBytes;
+		out.meta.idxBytes = denseRec.meta.idxBytes;
+		out.meta.laneBytes = denseRec.meta.laneBytes;
+		out.meta.typeBytes = denseRec.meta.typeBytes;
+	}
+	return true;
+}
 
 static inline bool parseFileV9(const uint8_t* data, size_t size, ParsedFile& out) {
 	out = ParsedFile();
@@ -1045,7 +1154,8 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 	std::memcpy(&h, data, sizeof(h));
 	if (std::memcmp(h.magic, "FVC6", 4) != 0) return false;
 	if (h.ver == kLegacyFileVersion) return parseFileV9(data, size, out);
-	if (h.ver != kFileVersion || h.headerBytes != sizeof(FileHeader)) return false;
+	if (h.ver != kFileVersion && h.ver != kPlaneFileVersion) return false;
+	const bool hybrid = (h.ver == kFileVersion);
 	if (h.flags != 0 || h.dirOffset != sizeof(FileHeader)) return false;
 	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes || h.fileBytes != size) return false;
 	if (h.fileBytes > kMaxNoteCount) return false;
@@ -1085,7 +1195,11 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 		if (cursor >= size) return false;
 		const uint8_t* rec = data + (size_t)cursor;
 		ParsedFileShardRecord parsed;
-		if (!parseFileShardRecord(rec, size - (size_t)cursor, parsed)) return false;
+		if (hybrid) {
+			if (!parseHybridShardRecord(rec, size - (size_t)cursor, parsed)) return false;
+		} else {
+			if (!parseFileShardRecord(rec, size - (size_t)cursor, parsed)) return false;
+		}
 		if (s && parsed.meta.basePos < prevEnd) return false;
 		DirEntry e{};
 		e.firstPosBits = bitsOf(parsed.meta.basePos);
@@ -1096,13 +1210,17 @@ static inline bool parseFile(const uint8_t* data, size_t size, ParsedFile& out) 
 		e.constMask = parsed.meta.constMask;
 		e.spanUnits = parsed.meta.spanUnits;
 		e.flags = parsed.meta.flags;
-		e.recordVersion = kFileVersion;
+		e.recordVersion = hybrid ? kFileVersion : kPlaneFileVersion;
 		e.posBytes = parsed.meta.posBytes;
 		e.durBytes = parsed.meta.durBytes;
 		e.idxBytes = parsed.meta.idxBytes;
 		e.laneBytes = parsed.meta.laneBytes;
 		e.typeBytes = parsed.meta.typeBytes;
 		e.payloadHash = parsed.meta.payloadHash;
+		e.normalCount = parsed.normalCount;
+		e.denseCount = parsed.denseCount;
+		e.normalSlots = parsed.normalSlots;
+		e.denseBytes = parsed.denseBytes;
 		if (!out.globalDurBits.empty()) {
 			e.globalDurBits = out.globalDurBits.data();
 			e.globalDurCount = (uint64_t)out.globalDurBits.size();
@@ -5430,16 +5548,23 @@ static inline void secondNoteRange(const Note* notes, size_t n, double secStart,
 	last = lo;
 }
 
+static inline bool decodeHybridShardNotes(const ParsedFileShardRecord& r, const uint64_t* globalDur,
+		size_t globalDurCount, std::vector<Note>& out);
+
 static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const DirEntry& e,
 								   std::vector<Note>& out) {
 	out.clear();
 	if (!payload || (uint64_t)bytes != e.compressedBytes) return false;
 	ParsedFileShardRecord rec;
+	const bool hybrid = e.recordVersion == kFileVersion;
 	if (e.recordVersion == kLegacyFileVersion) {
 		if (!parseFileShardRecordV9(payload, bytes, rec)) return false;
 		rec.meta.basePos = e.basePos();
 		rec.meta.endPos = e.endPos();
+	} else if (hybrid) {
+		if (!parseHybridShardRecord(payload, bytes, rec)) return false;
 	} else {
+		if (e.recordVersion != kPlaneFileVersion) return false;
 		if (!parseFileShardRecord(payload, bytes, rec)) return false;
 	}
 	if (rec.meta.recordBytes != bytes) return false;
@@ -5451,6 +5576,11 @@ static inline bool decodeFileShard(const uint8_t* payload, size_t bytes, const D
 		|| rec.meta.idxBytes != e.idxBytes || rec.meta.laneBytes != e.laneBytes
 		|| rec.meta.typeBytes != e.typeBytes || rec.meta.payloadHash != e.payloadHash
 		|| rec.meta.spanUnits != e.spanUnits) return false;
+	if (hybrid) {
+		if (!rec.hybrid || rec.normalCount != e.normalCount || rec.denseCount != e.denseCount
+			|| rec.normalSlots != e.normalSlots || rec.denseBytes != e.denseBytes) return false;
+		return decodeHybridShardNotes(rec, e.globalDurBits, (size_t)e.globalDurCount, out);
+	}
 	return decodeFileShardBody(rec, e.basePos(), e.globalDurBits, (size_t)e.globalDurCount, out);
 }
 
@@ -5464,7 +5594,7 @@ static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t 
 	FileHeader fh;
 	std::memcpy(&fh, data, sizeof(fh));
 	if (std::memcmp(fh.magic, "FVC6", 4) != 0
-		|| (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion)
+		|| (fh.ver != kFileVersion && fh.ver != kPlaneFileVersion && fh.ver != kLegacyFileVersion)
 		|| fh.headerBytes != sizeof(FileHeader) || fh.flags != 0
 		|| fh.dirOffset != sizeof(FileHeader) || fh.dataOffset < sizeof(FileHeader)
 		|| fh.dataOffset > fh.fileBytes || fh.fileBytes != size) return false;
@@ -5477,12 +5607,19 @@ static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t 
 		rec.meta.basePos = basePos;
 		rec.meta.spanUnits = (uint8_t)kShardUnitsPerSecond;
 		rec.meta.endPos = basePos + (double)rec.meta.spanUnits * kShardUnitSeconds;
+	} else if (fh.ver == kFileVersion) {
+		if (!parseHybridShardRecord(data + (size_t)offset, size - (size_t)offset, rec)) return false;
+		if (rec.meta.basePos != basePos) return false;
 	} else {
 		if (!parseFileShardRecord(data + (size_t)offset, size - (size_t)offset, rec)) return false;
 		if (rec.meta.basePos != basePos) return false;
 	}
 	if (doubleOf(bitsOf(basePos)) != basePos) return false;
-	if (!decodeFileShardBody(rec, basePos, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
+	if (rec.hybrid) {
+		if (!decodeHybridShardNotes(rec, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
+	} else {
+		if (!decodeFileShardBody(rec, basePos, gdur.empty() ? nullptr : gdur.data(), gdur.size(), out)) return false;
+	}
 	if (info) {
 		DirEntry e{};
 		e.firstPosBits = bitsOf(rec.meta.basePos);
@@ -5500,6 +5637,10 @@ static inline bool decodeFileShardAt(const uint8_t* data, size_t size, uint64_t 
 		e.laneBytes = rec.meta.laneBytes;
 		e.typeBytes = rec.meta.typeBytes;
 		e.payloadHash = rec.meta.payloadHash;
+		e.normalCount = rec.normalCount;
+		e.denseCount = rec.denseCount;
+		e.normalSlots = rec.normalSlots;
+		e.denseBytes = rec.denseBytes;
 		*info = e;
 	}
 	return true;
@@ -5515,7 +5656,7 @@ static inline bool findSeekOffsetForTime(const uint8_t* data, size_t size, doubl
 	FileHeader h;
 	std::memcpy(&h, data, sizeof(h));
 	if (std::memcmp(h.magic, "FVC6", 4) != 0
-		|| (h.ver != kFileVersion && h.ver != kLegacyFileVersion)
+		|| (h.ver != kFileVersion && h.ver != kPlaneFileVersion && h.ver != kLegacyFileVersion)
 		|| h.headerBytes != sizeof(FileHeader) || h.flags != 0
 		|| h.dirOffset != sizeof(FileHeader)) return false;
 	if (h.dataOffset < sizeof(FileHeader) || h.dataOffset > h.fileBytes
@@ -5549,7 +5690,8 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 	if (!secondOfPos(pos, sec)) return fail();
 	FileHeader fh;
 	std::memcpy(&fh, data, sizeof(fh));
-	if (fh.ver != kFileVersion && fh.ver != kLegacyFileVersion) return fail();
+	if (fh.ver != kFileVersion && fh.ver != kPlaneFileVersion && fh.ver != kLegacyFileVersion) return fail();
+	const bool hybridFile = fh.ver == kFileVersion;
 	std::vector<uint64_t> gdur;
 	uint64_t gbytes = 0;
 	if (!parseGlobalDurBlock(data, size, fh, gdur, gbytes)) return fail();
@@ -5562,6 +5704,24 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 			return false;
 		const size_t n = (size_t)rec.noteCount;
 		const bool whole = rec.meta.basePos >= secStart && rec.meta.endPos <= secEnd;
+		if (rec.hybrid) {
+			std::vector<Note> merged;
+			if (!decodeHybridShardNotes(rec, gp, gdur.size(), merged)) return false;
+			size_t first = 0, last = merged.size();
+			if (!whole) secondNoteRange(merged.data(), merged.size(), secStart, first, last);
+			if (last <= first) return true;
+			try {
+				if (!haveOutput) {
+					out.assign(merged.begin() + (ptrdiff_t)first, merged.begin() + (ptrdiff_t)last);
+					haveOutput = true;
+				} else {
+					out.insert(out.end(), merged.begin() + (ptrdiff_t)first, merged.begin() + (ptrdiff_t)last);
+				}
+			} catch (...) {
+				return false;
+			}
+			return true;
+		}
 		if (!haveOutput) {
 			try {
 				out.resize(n);
@@ -5615,7 +5775,11 @@ static inline bool decodeFileShardAtTime(const uint8_t* data, size_t size, doubl
 	uint64_t at = off;
 	while (at < (uint64_t)size) {
 		ParsedFileShardRecord rec;
-		if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return fail();
+		if (hybridFile) {
+			if (!parseHybridShardRecord(data + (size_t)at, size - (size_t)at, rec)) return fail();
+		} else {
+			if (!parseFileShardRecord(data + (size_t)at, size - (size_t)at, rec)) return fail();
+		}
 		if (rec.meta.basePos >= secEnd) break;
 		if (rec.meta.endPos > secStart) {
 			if (!appendShard(rec, rec.meta.basePos)) return fail();
@@ -5734,7 +5898,7 @@ static inline uint8_t repeatedSectionUnits(const Note* notes, size_t n, size_t i
 	return bestUnits;
 }
 
-static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
+[[maybe_unused]] static inline std::vector<ShardSpan> planShardsAdaptiveLegacy(const Note* notes, size_t n) {
 
 
 
@@ -5789,7 +5953,36 @@ static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
 
 
 
+static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
+		const Note* dense, size_t denseCount, double basePos,
+		const uint64_t* globalDur, size_t globalDurCount,
+		std::vector<uint8_t>& out, FileShardMeta& meta);
+static inline bool splitHybridShardNotes(const Note* notes, size_t n, size_t begin, size_t count,
+		std::vector<Note>& normal, std::vector<Note>& dense);
+
+// v11 shards always sit on the 0.125 s grid: one cell per shard.
+static inline std::vector<ShardSpan> planShards(const Note* notes, size_t n) {
+	std::vector<ShardSpan> spans;
+	if (!notes || n == 0) return spans;
+	size_t i = 0;
+	while (i < n) {
+		const double unit = (double)kHybridShardUnits * kShardUnitSeconds;
+		const double base = shardGridFloor(notes[i].pos, unit);
+		const double end = base + unit;
+		size_t endIdx = lowerBoundPos(notes, n, i, end);
+		if (endIdx <= i) endIdx = i + 1;
+		spans.push_back(ShardSpan{ i, endIdx - i, base, kHybridShardUnits });
+		i = endIdx;
+	}
+	return spans;
+}
+
+// Encodes a v11 hybrid chart in place into out: the header, seek table, global
+// duration block and every 0.125 s hybrid shard record are written directly at
+// their final offsets. Only one reusable shard record buffer and one shard of
+// split notes exist at a time.
 static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>& out, int threads = 0) {
+	(void)threads;
 	out.clear();
 	std::vector<uint64_t> globalDur;
 	if (n > 0) {
@@ -5797,9 +5990,8 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 		globalDur.reserve(std::min<size_t>(n, 1024));
 		double prevPos = 0.0;
 		for (size_t i = 0; i < n; ++i) {
-			uint64_t pb = 0, db = 0;
-			std::memcpy(&pb, &notes[i].pos, 8);
-			std::memcpy(&db, &notes[i].dur, 8);
+			const uint64_t pb = bitsOf(notes[i].pos);
+			const uint64_t db = bitsOf(notes[i].dur);
 			if ((pb & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
 			if ((db & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
 			if (!(notes[i].dur >= 0.0)) return false;
@@ -5822,7 +6014,6 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	const uint64_t seekTableBytes = seekCount * 8ull;
 	const uint64_t dataOffset = (uint64_t)sizeof(FileHeader) + seekTableBytes;
 	if (dataOffset > kMaxNoteCount) return false;
-
 	const std::vector<ShardSpan> spans = planShards(notes, n);
 	if (spans.size() > 0xFFFFFFFFull) return false;
 	if (globalDur.size() > kMaxNoteCount) return false;
@@ -5834,69 +6025,52 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 		appendLE16(globalBlock, crc16ccitt(globalBlock.data(), globalBlock.size()));
 	}
 	if ((uint64_t)globalBlock.size() > kMaxNoteCount - dataOffset) return false;
-	std::vector<std::vector<uint8_t>> blobs(spans.size());
-	std::vector<FileShardMeta> metas(spans.size());
-	std::atomic<size_t> next{ 0 };
-	std::atomic<bool> failed{ false };
-	const int T = threads > 0 ? threads : encodeThreads();
-	const int outerWorkers = (int)std::min<size_t>((size_t)(T > 0 ? T : 1),
-		std::max<size_t>(spans.size(), 1u));
-	const int shardThreads = (T > 1 && outerWorkers > 0) ? std::max(1, T / outerWorkers) : 1;
-	auto work = [&]() {
-		for (;;) {
-			const size_t s = next.fetch_add(1);
-			if (s >= spans.size()) break;
-			const ShardSpan& sp = spans[s];
-			const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
-			if (!encodeFileShard(notes + sp.begin, sp.count, sp.basePos,
-				globalDur.empty() ? nullptr : globalDur.data(), globalDur.size(),
-				blobs[s], metas[s], endPos, sp.spanUnits, shardThreads)) {
-				failed.store(true);
-				break;
-			}
-		}
-	};
-	if (T <= 1 || spans.size() <= 1) {
-		work();
-	} else {
-		std::vector<std::thread> ts;
-		const int spawn = (int)std::min<size_t>((size_t)T - 1, spans.size() - 1);
-		try { ts.reserve((size_t)spawn); } catch (...) {}
-		for (int t = 0; t < spawn; ++t) {
-			try { ts.emplace_back(work); } catch (...) { break; }
-		}
-		work();
-		for (std::thread& th : ts) th.join();
+	try {
+		out.reserve((size_t)(dataOffset + globalBlock.size()) + spans.size() * 48u);
+		out.resize((size_t)(dataOffset + globalBlock.size()), 0);
+	} catch (...) {
+		out.clear();
+		return false;
 	}
-	if (failed.load()) return false;
-
-
-
-
+	if (!globalBlock.empty())
+		std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
+	const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
 	std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
-	uint64_t cursor = dataOffset + globalBlock.size();
+	std::vector<Note> normal, dense;
+	std::vector<uint8_t> shardBlob;
+	FileShardMeta shardMeta;
+	double prevEnd = -std::numeric_limits<double>::infinity();
 	for (size_t s = 0; s < spans.size(); ++s) {
 		const ShardSpan& sp = spans[s];
-		if (blobs[s].empty() || (uint64_t)blobs[s].size() > kMaxNoteCount) return false;
-		if (s && sp.basePos < spans[s - 1].basePos + (double)spans[s - 1].spanUnits * kShardUnitSeconds)
-			return false;
-		if (cursor > kMaxNoteCount - (uint64_t)blobs[s].size()) return false;
-		const uint64_t off = cursor;
+		if (sp.basePos < prevEnd) { out.clear(); return false; }
+		if (!splitHybridShardNotes(notes, n, sp.begin, sp.count, normal, dense)) { out.clear(); return false; }
+		if (!encodeHybridShard(normal.empty() ? nullptr : normal.data(), normal.size(),
+				dense.empty() ? nullptr : dense.data(), dense.size(), sp.basePos,
+				gdur, globalDur.size(), shardBlob, shardMeta)) { out.clear(); return false; }
+		if (shardBlob.empty() || (uint64_t)shardBlob.size() > kMaxNoteCount) { out.clear(); return false; }
+		const uint64_t off = (uint64_t)out.size();
+		if (off > kMaxNoteCount - (uint64_t)shardBlob.size()) { out.clear(); return false; }
 		int64_t sec = 0;
-		if (!secondOfPos(sp.basePos, sec)) return false;
+		if (!secondOfPos(sp.basePos, sec)) { out.clear(); return false; }
 		const double endPos = sp.basePos + (double)sp.spanUnits * kShardUnitSeconds;
 		int guard = 0;
 		for (; guard < 16 && (double)sec < endPos; ++sec, ++guard) {
 			if (sec < baseSecond) continue;
 			if (sec > lastSecond) break;
 			const uint64_t bucket = (uint64_t)(sec - baseSecond);
-			if (bucket >= seekCount) return false;
+			if (bucket >= seekCount) { out.clear(); return false; }
 			if (seekOffsets[(size_t)bucket] == 0) seekOffsets[(size_t)bucket] = off;
 		}
-		cursor += (uint64_t)blobs[s].size();
+		try {
+			out.insert(out.end(), shardBlob.begin(), shardBlob.end());
+		} catch (...) {
+			out.clear();
+			return false;
+		}
+		prevEnd = endPos;
 	}
-	if (n > 0 && (seekOffsets.front() == 0 || seekOffsets.back() == 0)) return false;
-
+	if (n > 0 && (seekOffsets.front() == 0 || seekOffsets.back() == 0)) { out.clear(); return false; }
+	const uint64_t cursor = (uint64_t)out.size();
 	FileHeader fh{};
 	std::memcpy(fh.magic, "FVC6", 4);
 	fh.ver = kFileVersion;
@@ -5909,24 +6083,17 @@ static inline bool encodeFile(const Note* notes, size_t n, std::vector<uint8_t>&
 	fh.fileBytes = cursor;
 	fh.bodyHash = 0;
 	std::memcpy(&fh.reserved, &baseSecond, 8);
-	if (cursor > (uint64_t)SIZE_MAX) return false;
-	out.resize((size_t)cursor);
+	if (cursor > (uint64_t)SIZE_MAX || out.size() != (size_t)cursor) { out.clear(); return false; }
 	for (size_t b = 0; b < (size_t)seekCount; ++b) {
 		uint8_t* q = out.data() + sizeof(FileHeader) + b * 8u;
 		const uint64_t v = seekOffsets[b];
 		for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
 	}
-	if (!globalBlock.empty())
-		std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
-	size_t at = (size_t)(dataOffset + globalBlock.size());
-	for (size_t s = 0; s < spans.size(); ++s) {
-		std::memcpy(out.data() + at, blobs[s].data(), blobs[s].size());
-		at += blobs[s].size();
-	}
 	fh.bodyHash = fnv1a(out.data() + sizeof(FileHeader), (size_t)(cursor - sizeof(FileHeader)));
 	std::memcpy(out.data(), &fh, sizeof(fh));
 	return true;
 }
+
 
 
 
@@ -5940,6 +6107,17 @@ static inline bool fileShardRecordFromDir(const ParsedFile& pf, const uint8_t* d
 	if (n == 0) return false;
 	const uint64_t offset = pf.offsets[index];
 	if (offset >= pf.hdr.fileBytes || offset > (uint64_t)SIZE_MAX) return false;
+	if (e.recordVersion == kFileVersion) {
+		if (e.compressedBytes > pf.hdr.fileBytes - offset || e.compressedBytes > (uint64_t)SIZE_MAX) return false;
+		if (!parseHybridShardRecord(data + (size_t)offset, (size_t)e.compressedBytes, rec)) return false;
+		if (!rec.hybrid || rec.meta.recordBytes != e.compressedBytes
+			|| rec.meta.basePos != e.basePos() || rec.meta.endPos != e.endPos()
+			|| rec.meta.spanUnits != e.spanUnits || rec.noteCount != n
+			|| rec.normalCount != e.normalCount || rec.denseCount != e.denseCount
+			|| rec.normalSlots != e.normalSlots || rec.denseBytes != e.denseBytes
+			|| rec.meta.payloadHash != e.payloadHash) return false;
+		return true;
+	}
 	if ((e.flags & kFlagShardRaw) && n > kMaxNoteCount / sizeof(Note)) return false;
 	const uint64_t bodyBytes = (e.flags & kFlagShardRaw)
 		? n * sizeof(Note)
@@ -5979,6 +6157,7 @@ static inline bool decodeFileShardTrusted(const ParsedFile& pf, const uint8_t* d
 	if (!fileShardRecordFromDir(pf, data, index, rec)) return false;
 	const DirEntry& e = pf.dirOwned[index];
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	if (rec.hybrid) return decodeHybridShardNotes(rec, gdur, pf.globalDurBits.size(), out);
 	return decodeFileShardBody(rec, e.basePos(), gdur, pf.globalDurBits.size(), out);
 }
 
@@ -7479,6 +7658,491 @@ struct SoaBlock {
 	uint64_t blockBytes() const { return (uint64_t)data.size() * sizeof(double); }
 };
 
+// ---------------------------------------------------------------------------
+// v11 hybrid shard helpers
+// ---------------------------------------------------------------------------
+
+// A chord (equal-position run) stays in one part. Any duration sends it to part
+// 1. A run with no duration goes to part 1 only when the gap to the next
+// distinct position is over 32 ms (the last run uses the gap to the previous
+// one). Dense tap runs with gaps of 32 ms or less go to part 2.
+static inline bool hybridGroupIsNormal(const Note* group, size_t groupCount,
+		bool hasNext, double nextPos, bool hasPrev, double prevPos) {
+	for (size_t i = 0; i < groupCount; ++i)
+		if (group[i].dur > 0.0) return true;
+	if (hasNext) return nextPos - group[0].pos > kHybridGapSeconds;
+	if (hasPrev) return group[0].pos - prevPos > kHybridGapSeconds;
+	return true;
+}
+
+// Splits one shard slice (sorted notes [begin, begin + count)) into the two
+// hybrid parts. Uses notes outside the slice only to see the next gap after the
+// last chord of the slice.
+static inline bool splitHybridShardNotes(const Note* notes, size_t n, size_t begin, size_t count,
+		std::vector<Note>& normal, std::vector<Note>& dense) {
+	normal.clear();
+	dense.clear();
+	if (!notes || count == 0 || begin > n || count > n - begin) return false;
+	try {
+		const size_t end = begin + count;
+		size_t i = begin;
+		while (i < end) {
+			const double pos = notes[i].pos;
+			size_t j = i + 1;
+			while (j < end && notes[j].pos == pos) ++j;
+			// The next distinct position can be in a later slice. Equal positions
+			// always share one grid cell, so a chord never straddles the slice.
+			size_t nj = j;
+			while (nj < n && notes[nj].pos == pos) ++nj;
+			const bool hasNext = nj < n;
+			const double nextPos = hasNext ? notes[nj].pos : 0.0;
+			const bool hasPrev = i > 0;
+			const double prevPos = hasPrev ? notes[i - 1].pos : 0.0;
+			std::vector<Note>& dst = hybridGroupIsNormal(notes + i, j - i, hasNext, nextPos,
+				hasPrev, prevPos) ? normal : dense;
+			dst.insert(dst.end(), notes + i, notes + j);
+			i = j;
+		}
+	} catch (...) {
+		return false;
+	}
+	return true;
+}
+
+// Encodes one 0.125 s hybrid shard record. Part 1 is stored as flat SOA command
+// slots (part 2 is a v10 plane record). The record is written directly into
+// out. When normalCount is zero, normal may be null; the same holds for dense.
+static inline bool encodeHybridShard(const Note* normal, size_t normalCount,
+		const Note* dense, size_t denseCount, double basePos,
+		const uint64_t* globalDur, size_t globalDurCount,
+		std::vector<uint8_t>& out, FileShardMeta& meta) {
+	out.clear();
+	meta = FileShardMeta();
+	const double endPos = basePos + (double)kHybridShardUnits * kShardUnitSeconds;
+	if (!std::isfinite(basePos) || !std::isfinite(endPos) || !(endPos > basePos)) return false;
+	if (normalCount > kMaxNoteCount || denseCount > kMaxNoteCount) return false;
+	if (normalCount == 0 && denseCount == 0) return false;
+	if (normalCount > kMaxNoteCount - denseCount) return false;
+	if ((normalCount && !normal) || (denseCount && !dense)) return false;
+	auto checkPart = [&](const Note* p, size_t cnt, bool densePart) -> bool {
+		for (size_t i = 0; i < cnt; ++i) {
+			const Note& q = p[i];
+			if (!std::isfinite(q.pos) || !std::isfinite(q.dur) || !(q.dur >= 0.0)) return false;
+			if (!(q.pos >= basePos && q.pos < endPos)) return false;
+			if (i && q.pos < p[i - 1].pos) return false;
+			if (densePart && q.dur > 0.0) return false;
+		}
+		return true;
+	};
+	if (!checkPart(normal, normalCount, false) || !checkPart(dense, denseCount, true)) return false;
+	// Equal positions must stay in one part so the merge cannot reorder notes.
+	if (normalCount && denseCount) {
+		size_t a = 0, b = 0;
+		while (a < denseCount && b < normalCount) {
+			if (dense[a].pos < normal[b].pos) ++a;
+			else if (normal[b].pos < dense[a].pos) ++b;
+			else return false;
+		}
+	}
+	SoaBlock soa;
+	if (normalCount > 0) {
+		if (!soa.buildFromNotes(normal, normalCount, 0, true)) return false;
+		if (soa.elemCount() == 0 || soa.elemCount() > kMaxNoteCount / 8u) return false;
+	}
+	const uint64_t normalSlots = soa.elemCount();
+	std::vector<uint8_t> denseBlob;
+	FileShardMeta denseMeta;
+	if (denseCount > 0) {
+		if (!encodeFileShard(dense, denseCount, basePos, globalDur, globalDurCount,
+				denseBlob, denseMeta, endPos, kHybridShardUnits, 1)) return false;
+		if ((uint64_t)denseBlob.size() > kMaxNoteCount / 2u) return false;
+	}
+	const uint64_t denseBytes = (uint64_t)denseBlob.size();
+	try {
+		out.reserve(32u + (size_t)(normalSlots * 8u) + denseBlob.size());
+	} catch (...) {
+		out.clear();
+		return false;
+	}
+	out.push_back(kHybridRecordMagic);
+	out.push_back(kHybridRecordVersion);
+	out.push_back(kHybridShardUnits);
+	out.push_back(0);
+	appendLE64(out, bitsOf(basePos));
+	putVar(out, (uint64_t)normalCount);
+	putVar(out, (uint64_t)denseCount);
+	putVar(out, normalSlots);
+	putVar(out, denseBytes);
+	// CRC16 over the header prefix and the whole body, in body byte order.
+	uint16_t crc = crc16Update(0xFFFFu, out.data(), out.size());
+	if (normalSlots > 0) {
+		const double* nd = soa.flatDoubles();
+		for (size_t k = 0; k < (size_t)normalSlots; ++k) {
+			const uint64_t b = bitsOf(nd[k]);
+			uint8_t le[8];
+			for (int j = 0; j < 8; ++j) le[j] = (uint8_t)((b >> (8 * j)) & 0xFFu);
+			crc = crc16Update(crc, le, 8u);
+		}
+	}
+	if (denseBytes > 0) crc = crc16Update(crc, denseBlob.data(), denseBlob.size());
+	appendLE16(out, crc);
+	if (normalSlots > 0) {
+		const size_t at = out.size();
+		out.resize(at + (size_t)(normalSlots * 8u));
+		const double* nd = soa.flatDoubles();
+		for (size_t k = 0; k < (size_t)normalSlots; ++k) {
+			const uint64_t b = bitsOf(nd[k]);
+			for (int j = 0; j < 8; ++j) out[at + k * 8u + (size_t)j] = (uint8_t)((b >> (8 * j)) & 0xFFu);
+		}
+	}
+	if (denseBytes > 0) out.insert(out.end(), denseBlob.begin(), denseBlob.end());
+	if ((uint64_t)out.size() > kMaxNoteCount) {
+		out.clear();
+		return false;
+	}
+	meta.basePos = basePos;
+	meta.endPos = endPos;
+	meta.spanUnits = kHybridShardUnits;
+	meta.payloadHash = crc;
+	meta.recordBytes = out.size();
+	meta.normalCount = normalCount;
+	meta.denseCount = denseCount;
+	meta.normalSlots = normalSlots;
+	meta.denseBytes = denseBytes;
+	if (denseCount > 0) {
+		meta.flags = denseMeta.flags;
+		meta.constMask = denseMeta.constMask;
+		meta.scaleExp = denseMeta.scaleExp;
+		meta.posBytes = denseMeta.posBytes;
+		meta.durBytes = denseMeta.durBytes;
+		meta.idxBytes = denseMeta.idxBytes;
+		meta.laneBytes = denseMeta.laneBytes;
+		meta.typeBytes = denseMeta.typeBytes;
+	}
+	return true;
+}
+
+// Streaming merge reader for one hybrid shard: normal notes come lazily from
+// the stored SOA slots, dense notes come from the inner plane record. Both
+// parts are already sorted, so a two-way merge keeps exact order.
+struct HybridShardCursor {
+	const ParsedFileShardRecord* hrec = nullptr;
+	std::vector<double> normalElems;
+	NoteSoaReader normalRd;
+	uint64_t normalLeft = 0;
+	bool haveNormalPending = false;
+	Note normalPending{};
+	std::vector<Note> denseNotes;
+	uint64_t denseAt = 0;
+	double basePos = 0.0;
+	double endPos = 0.0;
+	double lastPos = 0.0;
+	bool haveLast = false;
+	uint64_t total = 0;
+	uint64_t produced = 0;
+
+	bool init(const ParsedFileShardRecord& r, const uint64_t* globalDur, size_t globalDurCount) {
+		hrec = nullptr;
+		normalLeft = 0;
+		haveNormalPending = false;
+		denseAt = 0;
+		haveLast = false;
+		produced = 0;
+		total = 0;
+		denseNotes.clear();
+		if (!r.hybrid || r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+		basePos = r.meta.basePos;
+		endPos = r.meta.endPos;
+		if (!std::isfinite(basePos) || !std::isfinite(endPos) || !(endPos > basePos)) return false;
+		hrec = &r;
+		total = r.noteCount;
+		if (r.normalCount > 0) {
+			if (!r.normalBody || r.normalSlots == 0 || r.normalBodyBytes != r.normalSlots * 8u) return false;
+			if (r.normalSlots > (uint64_t)(SIZE_MAX / sizeof(double))) return false;
+			try {
+				normalElems.resize((size_t)r.normalSlots);
+			} catch (...) {
+				return false;
+			}
+			for (size_t k = 0; k < (size_t)r.normalSlots; ++k)
+				normalElems[k] = doubleOf(readLE64(r.normalBody + k * 8u));
+			normalRd.reset(normalElems.data(), (uint64_t)normalElems.size());
+			if (!normalRd.ok) return false;
+			normalLeft = r.normalCount;
+		}
+		if (r.denseCount > 0) {
+			if (!r.denseBody || r.denseBytes == 0) return false;
+			ParsedFileShardRecord drec;
+			if (!parseFileShardRecord(r.denseBody, (size_t)r.denseBytes, drec)) return false;
+			if (drec.hybrid || drec.noteCount != r.denseCount) return false;
+			if (drec.meta.basePos != basePos || drec.meta.endPos != endPos
+				|| drec.meta.spanUnits != kHybridShardUnits) return false;
+			if (r.denseCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+			try {
+				denseNotes.resize((size_t)r.denseCount);
+			} catch (...) {
+				return false;
+			}
+			static thread_local DecodeScratch decodeScratch;
+			if (!decodeFileShardBodyTo(drec, basePos, globalDur, globalDurCount,
+					denseNotes.data(), &decodeScratch)) {
+				denseNotes.clear();
+				return false;
+			}
+		}
+		return true;
+	}
+
+	bool nextNormal(Note& out) {
+		NoteSoaNote q;
+		if (!normalRd.next(q)) return false;
+		if (!std::isfinite(q.pos) || !std::isfinite(q.dur) || !(q.dur >= 0.0)) return false;
+		if (q.type > 0xFFFFFFu || q.lane > 0xFFu) return false;
+		out = makeNote(q.pos, q.dur, q.idx, q.type, q.lane);
+		return true;
+	}
+
+	bool next(Note& out) {
+		if (produced >= total) return false;
+		if (!haveNormalPending && normalLeft > 0) {
+			if (!nextNormal(normalPending)) return false;
+			haveNormalPending = true;
+		}
+		Note d{};
+		const bool hasN = haveNormalPending;
+		bool hasD = false;
+		if (denseAt < denseNotes.size()) {
+			const Note& cand = denseNotes[(size_t)denseAt];
+			if (!std::isfinite(cand.pos) || !std::isfinite(cand.dur) || !(cand.dur >= 0.0)) return false;
+			if (cand.dur > 0.0) return false;
+			d = cand;
+			hasD = true;
+		}
+		if (!hasN && !hasD) return false;
+		if (!hasD || (hasN && normalPending.pos <= d.pos)) {
+			out = normalPending;
+			haveNormalPending = false;
+			--normalLeft;
+		} else {
+			out = d;
+			++denseAt;
+		}
+		if (!(out.pos >= basePos && out.pos < endPos)) return false;
+		if (haveLast && out.pos < lastPos) return false;
+		lastPos = out.pos;
+		haveLast = true;
+		++produced;
+		return true;
+	}
+
+	bool finish() {
+		if (produced != total) return false;
+		if (denseAt != denseNotes.size()) return false;
+		if (normalLeft != 0 || haveNormalPending) return false;
+		return true;
+	}
+};
+
+static inline bool decodeHybridShardNotes(const ParsedFileShardRecord& r, const uint64_t* globalDur,
+		size_t globalDurCount, std::vector<Note>& out) {
+	out.clear();
+	if (!r.hybrid || r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	HybridShardCursor cur;
+	if (!cur.init(r, globalDur, globalDurCount)) return false;
+	const size_t n = (size_t)r.noteCount;
+	try {
+		out.resize(n);
+	} catch (...) {
+		out.clear();
+		return false;
+	}
+	for (size_t i = 0; i < n; ++i) {
+		if (!cur.next(out[i])) {
+			out.clear();
+			return false;
+		}
+	}
+	if (!cur.finish()) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
+template <class Target>
+static inline bool decodeHybridShardIntoTarget(const ParsedFileShardRecord& r, const uint64_t* globalDur,
+		size_t globalDurCount, Target& out) {
+	if (!r.hybrid || r.noteCount == 0 || r.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	HybridShardCursor cur;
+	if (!cur.init(r, globalDur, globalDurCount)) return false;
+	const size_t n = (size_t)r.noteCount;
+	if (!out.configure(n, 0, 0, 0, 0, 0.0)) return false;
+	if constexpr (Fvc6HasTargetWorkerReport<Target>::value) out.decodeTargetWorkers(1);
+	for (size_t i = 0; i < n; ++i) {
+		Note q{};
+		if (!cur.next(q)) return false;
+		out.setPos(i, q.pos);
+		out.setDur(i, q.dur);
+		out.setIdx(i, q.idx);
+		out.setLane(i, laneOf(q));
+		out.setType(i, typeOf(q));
+	}
+	return cur.finish();
+}
+
+// Merges a hybrid shard chunk by chunk. Each chunk has at most chunkNotes notes
+// and its own rolling buffer, so dense and normal parts never need a full-shard
+// note array.
+template <class Emit>
+static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const uint64_t* globalDur,
+		size_t globalDurCount, size_t chunkNotes, uint32_t shardIndex, uint64_t fileNoteBase,
+		Emit& emit) {
+	if (chunkNotes == 0) return false;
+	const uint64_t total = r.noteCount;
+	if (total == 0 || total > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	HybridShardCursor cur;
+	if (!cur.init(r, globalDur, globalDurCount)) return false;
+	const size_t cap = (size_t)std::min<uint64_t>(total, (uint64_t)chunkNotes);
+	try {
+		std::vector<Note> chunk(cap);
+		uint64_t off = 0;
+		while (off < total) {
+			const size_t take = (size_t)std::min<uint64_t>(total - off, (uint64_t)cap);
+			for (size_t k = 0; k < take; ++k)
+				if (!cur.next(chunk[k])) return false;
+			if (!emit(chunk.data(), take, shardIndex, off, fileNoteBase + off)) return false;
+			off += take;
+		}
+	} catch (...) {
+		return false;
+	}
+	return cur.finish();
+}
+
+// Appends notes as one or more STREAM blocks straight into caller-owned flat
+// SOA slots. No intermediate SOA block is built.
+static inline bool soaInPlaceAppendNotes(const Note* notes, size_t count, bool includeDuration,
+		double* outElems, uint64_t outCapacity, uint64_t& used, uint64_t& blocks) {
+	if (count == 0) return true;
+	if (!notes || !outElems) return false;
+	static thread_local std::vector<double> posBuf, durBuf;
+	static thread_local std::vector<uint64_t> keyBuf;
+	static thread_local std::vector<uint8_t> bytes;
+	for (size_t at = 0; at < count;) {
+		const size_t take = std::min<size_t>(count - at, (size_t)kNoteSoaStreamMaxNotes);
+		try {
+			posBuf.resize(take);
+			durBuf.resize(take);
+			keyBuf.resize(take);
+		} catch (...) {
+			return false;
+		}
+		for (size_t i = 0; i < take; ++i) {
+			const Note& q = notes[at + i];
+			if (!std::isfinite(q.pos) || !std::isfinite(q.dur) || !(q.dur >= 0.0)) return false;
+			posBuf[i] = q.pos;
+			durBuf[i] = (includeDuration && q.dur > 0.0) ? q.dur : 0.0;
+			keyBuf[i] = ((uint64_t)q.idx << 32u)
+				| ((uint64_t)typeOf(q) << 8u) | (uint64_t)laneOf(q);
+		}
+		if (!soaEncodeStreamChunk(posBuf.data(), durBuf.data(), keyBuf.data(),
+				(uint32_t)take, includeDuration, bytes)) return false;
+		const size_t slots = bytes.size() / 8u;
+		if (slots == 0 || slots > 0xFFFFFFFFu) return false;
+		if (used >= outCapacity || (uint64_t)slots + 1u > outCapacity - used) return false;
+		outElems[used++] = noteSoaDouble(kNoteSoaTagStream | (uint64_t)(uint32_t)slots);
+		for (size_t s = 0; s < slots; ++s)
+			outElems[used++] = noteSoaDouble(noteSoaReadLE64(bytes.data() + s * 8u));
+		++blocks;
+		at += take;
+	}
+	return true;
+}
+
+// In-place SOA decode for hybrid charts (legacy records are accepted too).
+// The caller owns outElems with outCapacity double slots. Normal notes read
+// from the stored SOA slots, dense notes decode through one rolling chunk, and
+// merged runs write STREAM blocks straight into outElems. Peak note memory is
+// one chunk plus the current shard's dense part; the result is a valid flat SOA
+// array that NoteSoaReader reads in order.
+static inline bool decodeFileStreamSoaInPlace(const ParsedFile& pf, const uint8_t* data, size_t size,
+		double* outElems, uint64_t outCapacity, uint64_t& outElemCount,
+		size_t chunkNotes = 262144, bool includeDuration = true,
+		uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr,
+		uint64_t* outBlockCount = nullptr) {
+	outElemCount = 0;
+	if (!pf.ok || pf.dirOwned.size() != pf.hdr.shardCount
+		|| pf.offsets.size() != pf.hdr.shardCount) return false;
+	if (pf.hdr.fileBytes > (uint64_t)size) return false;
+	if (chunkNotes == 0) return false;
+	if (!outElems && outCapacity > 0) return false;
+	if (pf.hdr.shardCount == 0) {
+		if (pf.hdr.noteCount != 0) return false;
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		if (outBlockCount) *outBlockCount = 0;
+		return true;
+	}
+	if (!data) return false;
+	uint64_t total = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		if (n == 0) return false;
+		if (total > pf.hdr.noteCount || n > pf.hdr.noteCount - total) return false;
+		total += n;
+	}
+	if (total != pf.hdr.noteCount) return false;
+	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	uint64_t used = 0, done = 0, blocks = 0;
+	auto emit = [&](const Note* notes, size_t count, uint32_t, uint64_t, uint64_t) -> bool {
+		return soaInPlaceAppendNotes(notes, count, includeDuration, outElems, outCapacity, used, blocks);
+	};
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const uint64_t n = pf.dirOwned[i].noteCount;
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, i, rec)) { outElemCount = 0; return false; }
+		if (rec.hybrid) {
+			if (!emitHybridShardChunks(rec, gdur, pf.globalDurBits.size(), chunkNotes, i, done, emit)) {
+				outElemCount = 0;
+				return false;
+			}
+		} else {
+			std::vector<Note> notes;
+			if (!decodeFileShardBody(rec, rec.meta.basePos, gdur, pf.globalDurBits.size(), notes)
+					|| notes.size() != n) {
+				outElemCount = 0;
+				return false;
+			}
+			for (uint64_t off = 0; off < n;) {
+				const size_t take = (size_t)std::min<uint64_t>(n - off, (uint64_t)chunkNotes);
+				if (!emit(notes.data() + (size_t)off, take, i, off, done + off)) {
+					outElemCount = 0;
+					return false;
+				}
+				off += take;
+			}
+		}
+		done += n;
+	}
+	if (done != total) { outElemCount = 0; return false; }
+	outElemCount = used;
+	if (outNoteCount) *outNoteCount = done;
+	if (outShardCount) *outShardCount = pf.hdr.shardCount;
+	if (outBlockCount) *outBlockCount = blocks;
+	return true;
+}
+
+static inline bool decodeFileStreamSoaInPlace(const uint8_t* data, size_t size,
+		double* outElems, uint64_t outCapacity, uint64_t& outElemCount,
+		size_t chunkNotes = 262144, bool includeDuration = true,
+		uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr,
+		uint64_t* outBlockCount = nullptr) {
+	ParsedFile pf;
+	if (!parseFile(data, size, pf)) { outElemCount = 0; return false; }
+	return decodeFileStreamSoaInPlace(pf, data, size, outElems, outCapacity, outElemCount,
+		chunkNotes, includeDuration, outNoteCount, outShardCount, outBlockCount);
+}
+
 using FileNoteVisitor = bool (*)(const Note* notes, size_t count, uint32_t shardIndex, void* user);
 
 
@@ -7532,7 +8196,9 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
 		try {
-			if (!decodeFileShardBodyIntoTarget(rec, e.basePos(), gdur,
+			if (rec.hybrid) {
+				if (!decodeHybridShardIntoTarget(rec, gdur, pf.globalDurBits.size(), sink)) return false;
+			} else if (!decodeFileShardBodyIntoTarget(rec, e.basePos(), gdur,
 					pf.globalDurBits.size(), sink, scratch)) return false;
 		} catch (...) {
 			return false;
@@ -7581,10 +8247,18 @@ static inline bool decodeFileStream(const ParsedFile& pf, const uint8_t* data, s
 	DecodeScratch scratch;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
 	uint64_t done = 0;
+	std::vector<Note> hybridNotes;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dirOwned[i];
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		if (rec.hybrid) {
+			if (!decodeHybridShardNotes(rec, gdur, pf.globalDurBits.size(), hybridNotes)) return false;
+			if (hybridNotes.size() != e.noteCount) return false;
+			if (!visit(hybridNotes.data(), hybridNotes.size(), i, user)) return false;
+			done += e.noteCount;
+			continue;
+		}
 		FusedShardDecoder fused;
 		const int fs = initFusedFileShard(rec, e.basePos(), fused, nullptr, 0, true);
 		if (fs < 0) return false;
@@ -7654,6 +8328,12 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 		const uint64_t n = e.noteCount;
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		if (rec.hybrid) {
+			if (e.recordVersion != kFileVersion) return false;
+			if (!emitHybridShardChunks(rec, gdur, pf.globalDurBits.size(), chunkNotes, i, done, emit)) return false;
+			done += n;
+			continue;
+		}
 		FusedShardDecoder fused;
 		const int fs = initFusedFileShard(rec, e.basePos(), fused, nullptr, 0, true);
 		if (fs < 0) return false;
@@ -7785,7 +8465,10 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 		}
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return fail();
-		if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
+		if (rec.hybrid) {
+			FlatNoteTarget target{ out.data() + at };
+			if (!decodeHybridShardIntoTarget(rec, gdur, pf.globalDurBits.size(), target)) return fail();
+		} else if (!decodeFileShardBodyTo(rec, e.basePos(), gdur,
 				pf.globalDurBits.size(), out.data() + at, &scratch)) return fail();
 		at += n;
 	}
@@ -10146,7 +10829,7 @@ public:
 	static constexpr size_t EDITOR_WARM_NOTE_BUDGET = 2 * 1024 * 1024;
 	static constexpr int64_t STREAM_SNAPSHOT_MIN_NOTES = 8ll * 1024ll * 1024ll;
 	static constexpr int64_t STREAM_SNAPSHOT_FALLBACK_MAX_NOTES = 32ll * 1024ll * 1024ll;
-	static constexpr uint8_t STREAM_SAVE_SPAN_UNITS = 2; // 0.25 s buckets
+	static constexpr uint8_t STREAM_SAVE_SPAN_UNITS = 1; // 0.125 s hybrid shards
 	static constexpr size_t   SEGMENT_MIN_SHARDS = 2;
 	static constexpr size_t   SEGMENT_MAX_SHARDS = 32;
 	static constexpr uint32_t SEGMENT_NOTE_BUDGET = 4096;
@@ -11639,6 +12322,20 @@ private:
 
 	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
 			double basePos, const uint64_t* gdur, size_t gcount, bool allowLazy = true) {
+		if (rec.hybrid) {
+			Unit::LeafTarget target;
+			target.u = &u;
+			try {
+				if (!fvc6::decodeHybridShardIntoTarget(rec, gdur, gcount, target)) {
+					u.freeBlock();
+					return false;
+				}
+			} catch (...) {
+				u.freeBlock();
+				return false;
+			}
+			return u.liveCount == u.noteCount;
+		}
 		fvc6::FusedShardDecoder fused;
 		const bool lazyCandidate = allowLazy && u.noteCount >= 32768u;
 		const int fs = fvc6::initFusedFileShard(rec, basePos, fused,
@@ -13117,25 +13814,56 @@ private:
 		const uint64_t* gdur = globalDur.empty() ? nullptr : globalDur.data();
 		const double unit = fvc6::kShardUnitSeconds;
 		std::vector<uint64_t> seekOffsets((size_t)seekCount, 0);
-		std::vector<uint8_t> shardsData;
-		shardsData.reserve(fileBytes.size());
-		std::vector<ChartNote> bucket;
-		uint64_t cursor = dataOffset + globalBlock.size();
+		try {
+			out.resize((size_t)(dataOffset + globalBlock.size()), 0);
+		} catch (...) {
+			out.clear();
+			return false;
+		}
+		if (!globalBlock.empty())
+			std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
+		std::vector<fvc6::Note> bucket, normalPart, densePart;
+		std::vector<uint8_t> shardBlob;
+		fvc6::FileShardMeta shardMeta;
+		uint64_t cursor = (uint64_t)out.size();
 		double curBase = 0.0, curEnd = 0.0, prevEnd = 0.0;
 		bool haveShard = false;
 		uint32_t shardCount = 0;
-		auto flush = [&]() -> bool {
+		bool havePrevGroup = false;
+		double prevGroupPos = 0.0;
+		auto flushShard = [&](bool hasNext, double nextPos) -> bool {
 			if (bucket.empty()) return true;
-			const double endPos = curBase + (double)STREAM_SAVE_SPAN_UNITS * unit;
-			std::vector<uint8_t> blob;
-			fvc6::FileShardMeta meta;
-			if (!fvc6::encodeFileShard(bucket.data(), bucket.size(), curBase, gdur, globalDur.size(),
-					blob, meta, endPos, STREAM_SAVE_SPAN_UNITS, fvc6::encodeThreads())) return false;
-			if (blob.empty() || (uint64_t)blob.size() > fvc6::kMaxNoteCount) return false;
+			normalPart.clear();
+			densePart.clear();
+			const size_t nb = bucket.size();
+			size_t i = 0;
+			while (i < nb) {
+				const double p = bucket[i].pos;
+				size_t j = i + 1;
+				while (j < nb && bucket[j].pos == p) ++j;
+				bool hasN = hasNext;
+				double nPos = nextPos;
+				if (j < nb) {
+					hasN = true;
+					nPos = bucket[j].pos;
+				}
+				const bool hasP = (i > 0) || havePrevGroup;
+				const double pPos = i > 0 ? bucket[i - 1].pos : prevGroupPos;
+				std::vector<fvc6::Note>& dst = fvc6::hybridGroupIsNormal(bucket.data() + i, j - i,
+						hasN, nPos, hasP, pPos) ? normalPart : densePart;
+				dst.insert(dst.end(), bucket.begin() + (ptrdiff_t)i, bucket.begin() + (ptrdiff_t)j);
+				i = j;
+			}
+			if (!fvc6::encodeHybridShard(
+					normalPart.empty() ? nullptr : normalPart.data(), normalPart.size(),
+					densePart.empty() ? nullptr : densePart.data(), densePart.size(),
+					curBase, gdur, globalDur.size(), shardBlob, shardMeta)) return false;
+			if (shardBlob.empty() || (uint64_t)shardBlob.size() > fvc6::kMaxNoteCount) return false;
 			if (haveShard && curBase < prevEnd) return false;
-			if (cursor > fvc6::kMaxNoteCount - (uint64_t)blob.size()) return false;
 			if (shardCount == 0xFFFFFFFFu) return false;
 			const uint64_t off = cursor;
+			if (off > fvc6::kMaxNoteCount - (uint64_t)shardBlob.size()) return false;
+			const double endPos = curBase + (double)STREAM_SAVE_SPAN_UNITS * unit;
 			int64_t sec = 0;
 			if (!fvc6::secondOfPos(curBase, sec)) return false;
 			int guard = 0;
@@ -13146,11 +13874,17 @@ private:
 				if (b >= seekCount) return false;
 				if (seekOffsets[(size_t)b] == 0) seekOffsets[(size_t)b] = off;
 			}
-			shardsData.insert(shardsData.end(), blob.begin(), blob.end());
-			cursor += (uint64_t)blob.size();
+			try {
+				out.insert(out.end(), shardBlob.begin(), shardBlob.end());
+			} catch (...) {
+				return false;
+			}
+			cursor = (uint64_t)out.size();
 			prevEnd = endPos;
 			haveShard = true;
 			++shardCount;
+			havePrevGroup = true;
+			prevGroupPos = bucket.back().pos;
 			bucket.clear();
 			return true;
 		};
@@ -13162,7 +13896,7 @@ private:
 			const bool ok = visitUnitNotes(ui,
 				[&](double pos, double dur, uint32_t idx, uint32_t kindLo) -> bool {
 					if (!bucket.empty() && pos >= curEnd) {
-						if (!flush()) { emitOk = false; return false; }
+						if (!flushShard(true, pos)) { emitOk = false; return false; }
 					}
 					if (bucket.empty()) {
 						double base = std::floor(pos / unit) * unit;
@@ -13175,7 +13909,7 @@ private:
 						startUpdates.push_back({ ui, chart_keyOfPos(pos) });
 						unitFirst = false;
 					}
-					ChartNote cn;
+					fvc6::Note cn;
 					cn.pos = pos; cn.dur = dur; cn.idx = idx; cn.kindLo = kindLo;
 					bucket.push_back(cn);
 					++emitted;
@@ -13183,10 +13917,9 @@ private:
 				});
 			if (!ok) return false;
 		}
-		if (!emitOk || !flush()) return false;
+		if (!emitOk || !flushShard(false, 0.0)) return false;
 		if (emitted != count || shardCount == 0) return false;
-		if (cursor > (uint64_t)SIZE_MAX) return false;
-		if (shardsData.size() != (size_t)(cursor - (dataOffset + globalBlock.size()))) return false;
+		if (cursor > (uint64_t)SIZE_MAX || out.size() != (size_t)cursor) return false;
 		fvc6::FileHeader fh{};
 		std::memcpy(fh.magic, "FVC6", 4);
 		fh.ver = fvc6::kFileVersion;
@@ -13199,16 +13932,11 @@ private:
 		fh.fileBytes = cursor;
 		fh.bodyHash = 0;
 		std::memcpy(&fh.reserved, &baseSecond, 8);
-		out.resize((size_t)cursor);
 		for (size_t b = 0; b < (size_t)seekCount; ++b) {
 			uint8_t* q = out.data() + sizeof(fvc6::FileHeader) + b * 8u;
 			const uint64_t v = seekOffsets[b];
 			for (int k = 0; k < 8; ++k) q[k] = (uint8_t)((v >> (8 * k)) & 0xFFu);
 		}
-		if (!globalBlock.empty())
-			std::memcpy(out.data() + (size_t)dataOffset, globalBlock.data(), globalBlock.size());
-		std::memcpy(out.data() + (size_t)(dataOffset + globalBlock.size()),
-			shardsData.data(), shardsData.size());
 		fh.bodyHash = fvc6::fnv1a(out.data() + sizeof(fvc6::FileHeader),
 			(size_t)(cursor - sizeof(fvc6::FileHeader)));
 		std::memcpy(out.data(), &fh, sizeof(fh));

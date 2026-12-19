@@ -1,0 +1,100 @@
+input: bin/windows/bin/assets/songs/a-random-bambi-fantrack/chart.fvc (10384 bytes, 2359436 notes, 14.712643678160902 .. 104.827473958334 s)
+groups: 639116 unique source positions, 2359436 notes
+amplify: 768 x 2359436 = 1812046848 notes (local granular repeat)
+shards: 0.125 s hybrid cells, seconds 14..104
+time range: 14.712643678160902 .. 104.82758606073999 s
+  sec 14: 1 shards, 126 / 1812046848 notes, file 1898 B, peak 71.9 MiB, 0.1s
+  sec 15: 4 shards, 1379 / 1812046848 notes, file 12694 B, peak 71.9 MiB, 0.1s
+  sec 16: 12 shards, 6767468 / 1812046848 notes, file 14972 B, peak 144.5 MiB, 0.5s
+  sec 17: 20 shards, 15732792 / 1812046848 notes, file 15975 B, peak 144.5 MiB, 1.2s
+  sec 18: 28 shards, 27426049 / 1812046848 notes, file 16900 B, peak 144.5 MiB, 1.9s
+  sec 19: 36 shards, 38382036 / 1812046848 notes, file 17821 B, peak 144.5 MiB, 2.6s
+  sec 20: 44 shards, 40923150 / 1812046848 notes, file 31594 B, peak 144.5 MiB, 2.8s
+  sec 21: 52 shards, 53190764 / 1812046848 notes, file 32533 B, peak 144.5 MiB, 3.5s
+  sec 22: 60 shards, 62156088 / 1812046848 notes, file 33562 B, peak 144.5 MiB, 4.1s
+  sec 23: 68 shards, 71121412 / 1812046848 notes, file 34567 B, peak 144.5 MiB, 4.8s
+  sec 24: 76 shards, 81837995 / 1812046848 notes, file 35604 B, peak 144.5 MiB, 5.6s
+  sec 25: 84 shards, 84429928 / 1812046848 notes, file 36670 B, peak 144.5 MiB, 5.9s
+  sec 26: 92 shards, 87850907 / 1812046848 notes, file 37515 B, peak 144.5 MiB, 6.4s
+  sec 27: 100 shards, 91271886 / 1812046848 notes, file 38358 B, peak 144.5 MiB, 6.9s
+  sec 28: 108 shards, 93123073 / 1812046848 notes, file 39632 B, peak 144.5 MiB, 7.1s
+  sec 29: 116 shards, 96544053 / 1812046848 notes, file 40467 B, peak 144.5 MiB, 7.6s
+  sec 30: 124 shards, 99965032 / 1812046848 notes, file 41306 B, peak 144.5 MiB, 8.1s
+  sec 31: 132 shards, 122068692 / 1812046848 notes, file 42227 B, peak 192.5 MiB, 9.4s
+  sec 32: 140 shards, 149436524 / 1812046848 notes, file 43119 B, peak 192.5 MiB, 10.9s
+  sec 33: 148 shards, 176804356 / 1812046848 notes, file 44468 B, peak 192.5 MiB, 12.4s
+  sec 34: 156 shards, 204172192 / 1812046848 notes, file 45356 B, peak 192.5 MiB, 13.9s
+  sec 35: 164 shards, 231540024 / 1812046848 notes, file 46241 B, peak 192.5 MiB, 15.5s
+  sec 36: 172 shards, 258907860 / 1812046848 notes, file 47131 B, peak 192.5 MiB, 17.1s
+  sec 37: 180 shards, 286275692 / 1812046848 notes, file 48021 B, peak 192.5 MiB, 18.7s
+  sec 38: 188 shards, 313643524 / 1812046848 notes, file 48921 B, peak 192.5 MiB, 20.3s
+  sec 39: 196 shards, 341011360 / 1812046848 notes, file 49821 B, peak 192.5 MiB, 22.0s
+  sec 40: 204 shards, 368379192 / 1812046848 notes, file 51163 B, peak 192.6 MiB, 23.7s
+  sec 41: 212 shards, 395747028 / 1812046848 notes, file 52052 B, peak 192.6 MiB, 25.4s
+  sec 42: 220 shards, 423114860 / 1812046848 notes, file 52945 B, peak 192.6 MiB, 27.0s
+  sec 43: 228 shards, 450482692 / 1812046848 notes, file 53832 B, peak 192.6 MiB, 28.6s
+  sec 44: 236 shards, 477850528 / 1812046848 notes, file 54720 B, peak 192.6 MiB, 30.3s
+  sec 45: 244 shards, 505218360 / 1812046848 notes, file 55632 B, peak 192.6 MiB, 32.0s
+  sec 46: 252 shards, 532586196 / 1812046848 notes, file 56524 B, peak 192.6 MiB, 33.8s
+  sec 47: 260 shards, 559954028 / 1812046848 notes, file 57595 B, peak 192.6 MiB, 35.4s
+  sec 48: 268 shards, 587321860 / 1812046848 notes, file 58487 B, peak 192.6 MiB, 36.9s
+  sec 49: 276 shards, 614689696 / 1812046848 notes, file 59703 B, peak 192.6 MiB, 38.3s
+  sec 50: 284 shards, 642057528 / 1812046848 notes, file 60608 B, peak 192.6 MiB, 39.7s
+  sec 51: 292 shards, 669425364 / 1812046848 notes, file 61494 B, peak 192.6 MiB, 41.0s
+  sec 52: 300 shards, 696793196 / 1812046848 notes, file 62378 B, peak 192.6 MiB, 42.4s
+  sec 53: 308 shards, 724161028 / 1812046848 notes, file 63273 B, peak 192.6 MiB, 43.8s
+  sec 54: 316 shards, 751528864 / 1812046848 notes, file 64361 B, peak 192.6 MiB, 45.2s
+  sec 55: 324 shards, 778896696 / 1812046848 notes, file 65244 B, peak 192.6 MiB, 46.7s
+  sec 56: 332 shards, 806264532 / 1812046848 notes, file 66484 B, peak 192.6 MiB, 48.1s
+  sec 57: 340 shards, 833632364 / 1812046848 notes, file 67374 B, peak 192.6 MiB, 49.5s
+  sec 58: 348 shards, 861000196 / 1812046848 notes, file 68268 B, peak 192.6 MiB, 50.9s
+  sec 59: 356 shards, 888368032 / 1812046848 notes, file 69151 B, peak 192.6 MiB, 52.3s
+  sec 60: 364 shards, 906024611 / 1812046848 notes, file 79993 B, peak 192.6 MiB, 53.2s
+  sec 61: 372 shards, 912004460 / 1812046848 notes, file 83857 B, peak 192.6 MiB, 53.6s
+  sec 62: 380 shards, 920969784 / 1812046848 notes, file 84858 B, peak 192.6 MiB, 54.2s
+  sec 63: 388 shards, 933252865 / 1812046848 notes, file 85757 B, peak 192.6 MiB, 54.9s
+  sec 64: 396 shards, 943619028 / 1812046848 notes, file 86706 B, peak 192.6 MiB, 55.6s
+  sec 65: 404 shards, 946945672 / 1812046848 notes, file 100487 B, peak 192.6 MiB, 55.7s
+  sec 66: 412 shards, 958427756 / 1812046848 notes, file 101410 B, peak 192.6 MiB, 56.4s
+  sec 67: 420 shards, 967393080 / 1812046848 notes, file 102396 B, peak 192.6 MiB, 57.0s
+  sec 68: 428 shards, 976358404 / 1812046848 notes, file 103402 B, peak 192.6 MiB, 57.6s
+  sec 69: 436 shards, 987861035 / 1812046848 notes, file 106313 B, peak 192.6 MiB, 58.2s
+  sec 70: 444 shards, 990256744 / 1812046848 notes, file 110195 B, peak 192.6 MiB, 58.5s
+  sec 71: 452 shards, 993677723 / 1812046848 notes, file 111041 B, peak 192.6 MiB, 59.0s
+  sec 72: 460 shards, 997098702 / 1812046848 notes, file 111884 B, peak 192.6 MiB, 59.4s
+  sec 73: 468 shards, 998949889 / 1812046848 notes, file 117838 B, peak 192.6 MiB, 59.6s
+  sec 74: 476 shards, 1002370869 / 1812046848 notes, file 118680 B, peak 192.6 MiB, 60.1s
+  sec 75: 484 shards, 1005791848 / 1812046848 notes, file 119520 B, peak 192.6 MiB, 60.5s
+  sec 76: 492 shards, 1026519252 / 1812046848 notes, file 120432 B, peak 193.9 MiB, 61.7s
+  sec 77: 500 shards, 1053887084 / 1812046848 notes, file 121322 B, peak 193.9 MiB, 63.1s
+  sec 78: 508 shards, 1081254916 / 1812046848 notes, file 122757 B, peak 193.9 MiB, 64.5s
+  sec 79: 516 shards, 1108622752 / 1812046848 notes, file 123748 B, peak 193.9 MiB, 66.0s
+  sec 80: 524 shards, 1135990584 / 1812046848 notes, file 125184 B, peak 193.9 MiB, 67.4s
+  sec 81: 532 shards, 1163358420 / 1812046848 notes, file 126073 B, peak 193.9 MiB, 68.8s
+  sec 82: 540 shards, 1190726252 / 1812046848 notes, file 126966 B, peak 193.9 MiB, 70.2s
+  sec 83: 548 shards, 1218094084 / 1812046848 notes, file 127861 B, peak 193.9 MiB, 71.7s
+  sec 84: 556 shards, 1245461920 / 1812046848 notes, file 128749 B, peak 193.9 MiB, 73.1s
+  sec 85: 564 shards, 1272829752 / 1812046848 notes, file 130240 B, peak 193.9 MiB, 74.6s
+  sec 86: 572 shards, 1300197588 / 1812046848 notes, file 131132 B, peak 193.9 MiB, 76.0s
+  sec 87: 580 shards, 1327565420 / 1812046848 notes, file 132590 B, peak 193.9 MiB, 77.4s
+  sec 88: 588 shards, 1354933252 / 1812046848 notes, file 133482 B, peak 193.9 MiB, 78.8s
+  sec 89: 596 shards, 1382301088 / 1812046848 notes, file 134762 B, peak 193.9 MiB, 80.2s
+  sec 90: 604 shards, 1409668920 / 1812046848 notes, file 135676 B, peak 193.9 MiB, 81.6s
+  sec 91: 612 shards, 1437036756 / 1812046848 notes, file 136562 B, peak 193.9 MiB, 83.0s
+  sec 92: 620 shards, 1464404588 / 1812046848 notes, file 137880 B, peak 193.9 MiB, 84.4s
+  sec 93: 628 shards, 1491772420 / 1812046848 notes, file 138767 B, peak 193.9 MiB, 85.8s
+  sec 94: 636 shards, 1519140256 / 1812046848 notes, file 140322 B, peak 193.9 MiB, 87.2s
+  sec 95: 644 shards, 1546508088 / 1812046848 notes, file 141205 B, peak 193.9 MiB, 88.5s
+  sec 96: 652 shards, 1573875924 / 1812046848 notes, file 142559 B, peak 193.9 MiB, 89.9s
+  sec 97: 660 shards, 1601243756 / 1812046848 notes, file 143449 B, peak 193.9 MiB, 91.4s
+  sec 98: 668 shards, 1628611588 / 1812046848 notes, file 144352 B, peak 193.9 MiB, 92.9s
+  sec 99: 676 shards, 1655979424 / 1812046848 notes, file 145624 B, peak 193.9 MiB, 94.6s
+  sec 100: 684 shards, 1683347256 / 1812046848 notes, file 146529 B, peak 193.9 MiB, 96.1s
+  sec 101: 692 shards, 1710715092 / 1812046848 notes, file 147513 B, peak 194.9 MiB, 97.8s
+  sec 102: 700 shards, 1738082924 / 1812046848 notes, file 148567 B, peak 194.9 MiB, 99.4s
+  sec 103: 708 shards, 1765450756 / 1812046848 notes, file 149561 B, peak 194.9 MiB, 100.9s
+  sec 104: 716 shards, 1792818592 / 1812046848 notes, file 150587 B, peak 194.9 MiB, 102.5s
+verifying every shard and note...
+all 1812046848 notes verified in 722 shards (peak 291.1 MiB, 226.5s)
+wrote bin/windows/bin/assets/songs/a-random-bambi-fantrack/chart-spam-768.fvc: 151330 bytes, 1812046848 notes, 722 shards, peak 291.1 MiB, 226.6s
+FULL_AMPLIFY_RC=0

@@ -83,20 +83,20 @@ static void testRoundTrip() {
 }
 
 static void testConstantShards() {
-	// Sparse notes with 1 s gaps: the short-gap rule was measured harmful
-	// (2-8x larger files), so adaptive shards keep multi-second spans.
+	// Sparse notes with 1 s gaps: v11 hybrid keeps one 0.125 s cell per shard
+	// and sends every note to part 1 because the gaps exceed 32 ms.
 	{
 		std::vector<fvc6::Note> notes = makeChart(40, 1.0, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount > 0 && pf.hdr.shardCount < 40);
+		CHECK(pf.hdr.shardCount == 40);
 		uint64_t total = 0;
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 			const fvc6::DirEntry& e = pf.dir[i];
-			CHECK(e.spanUnits >= fvc6::kShardUnitsMin
-				&& e.spanUnits <= fvc6::kShardUnitsLongMax);
+			CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+			CHECK(e.normalCount == e.noteCount && e.denseCount == 0);
 			const double grid = e.basePos() * 8.0;
 			CHECK(grid == std::floor(grid));
 			CHECK(e.noteCount > 0);
@@ -107,23 +107,27 @@ static void testConstantShards() {
 		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 		CHECK(sameNotes(notes, decoded));
 	}
-	// Dense: 25k notes inside one second -> one shard, at most 4 s.
+	// Dense: 25k notes at 40 us over 1 s fill eight 0.125 s hybrid shards.
 	{
 		std::vector<fvc6::Note> notes = makeChart(25000, 0.00004, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount == 1);
-		CHECK(pf.dir[0].noteCount == 25000);
+		CHECK(pf.hdr.shardCount == 8);
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
 		CHECK(fvc6::doubleOf(pf.dir[0].firstPosBits) == 0.0);
-		CHECK(pf.dir[0].spanUnits >= fvc6::kShardUnitsMin
-			&& pf.dir[0].spanUnits <= fvc6::kShardUnitsLongMax);
-		std::vector<fvc6::Note> one;
-		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[0],
-			pf.dir[0].compressedBytes, pf.dir[0], one));
-		CHECK(one.size() == notes.size());
-		CHECK(sameNotes(notes, one));
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			CHECK(pf.dir[i].normalCount == 0 && pf.dir[i].denseCount == pf.dir[i].noteCount);
+			std::vector<fvc6::Note> one;
+			CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
+				pf.dir[i].compressedBytes, pf.dir[i], one));
+			CHECK(one.size() == pf.dir[i].noteCount);
+		}
+		std::vector<fvc6::Note> all;
+		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), all));
+		CHECK(sameNotes(notes, all));
 	}
 	// Shard starts are aligned to the 1/8 s grid, including negatives.
 	{
@@ -177,9 +181,11 @@ static void testSoaPlanes() {
 	CHECK(fvc6::parseFile(mixedBytes.data(), mixedBytes.size(), mpf));
 	CHECK(mpf.hdr.shardCount > 0);
 	const fvc6::DirEntry& mh = mpf.dir[0];
-	CHECK(mh.constMask == 0);
-	CHECK(mh.posBytes > 0 && mh.durBytes > 0);
+	// Dense part stores taps only: duration is constant zero, other planes vary.
+	CHECK(mh.constMask == 0x08);
+	CHECK(mh.posBytes > 0 && mh.durBytes == 0);
 	CHECK(mh.idxBytes > 0 && mh.laneBytes > 0 && mh.typeBytes > 0);
+	CHECK(mh.normalCount > 0 && mh.denseCount > 0);
 	const size_t recordBytes = mpf.dir[0].compressedBytes;
 	CHECK(recordBytes > (size_t)mh.posBytes + mh.durBytes + mh.idxBytes + mh.laneBytes
 		+ mh.typeBytes); // embedded record header, no checkpoint bloat
@@ -205,7 +211,8 @@ static void testSeekTables() {
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 	CHECK(pf.hdr.ver == fvc6::kFileVersion);
-	CHECK(pf.hdr.shardCount > 0 && pf.hdr.shardCount <= 25);
+	CHECK(pf.hdr.shardCount > 0 && pf.hdr.shardCount <= 25 * 8);
+	CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
 	CHECK(pf.seekBaseSecond == 0);
 	CHECK(pf.seekOffsets.size() == 25);
 	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 8u);
@@ -236,17 +243,16 @@ static void testSeekTables() {
 		CHECK(e.spanUnits >= fvc6::kShardUnitsMin
 			&& e.spanUnits <= fvc6::kShardUnitsLongMax);
 		CHECK(e.endPos() - e.basePos() == (double)e.spanUnits * fvc6::kShardUnitSeconds);
-		// Position form is carried by bit 7 (row) and bit 6 (tick) of the
-		// record scale byte, not a payload marker byte.
-		const uint8_t scaleByte = bytes[(size_t)pf.offsets[i] + 1];
-		const bool recordRow = (scaleByte & 0x80u) != 0;
-		const bool recordTick = (scaleByte & 0x40u) != 0;
-		const bool dirRow = (e.flags & fvc6::kFlagPosRow) != 0;
-		const bool dirTick = (e.flags & fvc6::kFlagPosTick) != 0;
-		CHECK((recordRow || recordTick) == dirRow);
-		CHECK(recordTick == dirTick);
-		CHECK(!(recordRow && recordTick));
-		CHECK((scaleByte & 0x3Fu) == (uint8_t)e.scaleExp);
+		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+		// Hybrid record header: magic 'H', version 1, 0.125 s span, basePos bits.
+		const uint8_t* rec = bytes.data() + (size_t)pf.offsets[i];
+		CHECK(rec[0] == fvc6::kHybridRecordMagic);
+		CHECK(rec[1] == fvc6::kHybridRecordVersion);
+		CHECK(rec[2] == fvc6::kHybridShardUnits);
+		CHECK(fvc6::readLE64(rec + 4) == fvc6::bitsOf(e.basePos()));
+		CHECK(e.normalCount + e.denseCount == e.noteCount);
+		CHECK(e.normalCount == 0 || e.normalSlots > 0);
+		CHECK(e.denseCount == 0 || e.denseBytes > 0);
 	}
 	// Routing probes (including gaps/out of range fallback).
 	const double probes[] = { -0.5, 0.0, 0.5, 1.0, 1.999, 2.0, 7.25, 12.5, 24.99, 100.0 };
@@ -316,7 +322,7 @@ static void testSeekTables() {
 		const uint32_t si = pf.shardForPosition(7.25);
 		const fvc6::DirEntry& se = pf.dir[si];
 		std::vector<fvc6::Note> byOffset;
-		CHECK(fvc6::decodeFileShardAt(bytes.data(), bytes.size(), pf.seekOffsets[7],
+		CHECK(fvc6::decodeFileShardAt(bytes.data(), bytes.size(), pf.offsets[si],
 			se.basePos(), byOffset));
 		CHECK(byOffset.size() == se.noteCount);
 	}
@@ -330,12 +336,14 @@ static void testSeekTables() {
 		CHECK(fvc6::encodeFile(gapNotes.data(), gapNotes.size(), gapBytes));
 		fvc6::ParsedFile gpf;
 		CHECK(fvc6::parseFile(gapBytes.data(), gapBytes.size(), gpf));
-		// One adaptive 4 s shard covers both notes and all buckets it spans.
-		CHECK(gpf.hdr.shardCount == 1);
+		// Two 0.125 s hybrid shards; seconds 1 and 2 have no shard (seek 0).
+		CHECK(gpf.hdr.shardCount == 2);
 		CHECK(gpf.seekBaseSecond == 0);
 		CHECK(gpf.seekOffsets.size() == 4);
-		for (size_t b = 0; b < gpf.seekOffsets.size(); ++b)
-			CHECK(gpf.seekOffsets[b] == gpf.offsets[0]);
+		CHECK(gpf.seekOffsets[0] == gpf.offsets[0]);
+		CHECK(gpf.seekOffsets[1] == 0);
+		CHECK(gpf.seekOffsets[2] == 0);
+		CHECK(gpf.seekOffsets[3] == gpf.offsets[1]);
 		std::vector<fvc6::Note> empty;
 		CHECK(fvc6::decodeFileShardAtTime(gapBytes.data(), gapBytes.size(), 1.2, empty));
 		CHECK(empty.empty());
@@ -723,11 +731,17 @@ static void testTickPositions() {
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
 	fvc6::ParsedFile pf;
 	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.shardCount >= 1 && pf.hdr.shardCount <= 2);
+	// v11 hybrid: one 0.125 s shard per occupied cell. All notes are dense
+	// taps (gaps below 32 ms), so each shard's dense plane keeps tick form.
+	CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
+	CHECK(pf.hdr.shardCount >= 2);
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+		CHECK(pf.dir[i].normalCount + pf.dir[i].denseCount == pf.dir[i].noteCount);
 		CHECK((pf.dir[i].flags & fvc6::kFlagPosTick) != 0);
 		CHECK((pf.dir[i].flags & fvc6::kFlagPosRow) != 0);
 	}
+	CHECK(pf.dir[0].normalCount == 0 && pf.dir[0].denseCount == pf.dir[0].noteCount);
 	std::vector<fvc6::Note> decoded;
 	CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 	CHECK(sameNotes(notes, decoded));
@@ -754,36 +768,38 @@ static void testTickPositions() {
 	for (size_t i = 0; i < one.size(); ++i)
 		sameOne = sameOne && fvc6::bitsOf(one[i].pos) == fvc6::bitsOf(notes[i].pos);
 	CHECK(sameOne);
-	// A tick record with a valid recomputed CRC that decodes outside its
-	// adaptive shard span must still be rejected.
+		// A hybrid shard whose inner dense record is mutated to decode outside the
+	// shard span (with both CRCs and the file hash recomputed) must still fail
+	// decode and leave the output empty.
 	{
 		std::vector<uint8_t> bad = bytes;
-		const uint8_t* rec = bad.data() + pf.offsets[0];
-		const uint8_t* rp = rec + 11;
-		const uint8_t* recEnd = rec + pf.dir[0].compressedBytes;
-		uint64_t nc = 0, posBytes = 0;
-		CHECK(fvc6::getVar(rp, recEnd, nc));
-		CHECK(fvc6::getVar(rp, recEnd, posBytes));
-		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
-		for (int k = 1; k < 5; ++k) {
-			if (!(pf.dir[0].constMask & constBits[k])) {
-				uint64_t sz = 0;
-				CHECK(fvc6::getVar(rp, recEnd, sz));
-			}
-		}
-		const size_t crcOff = (size_t)(rp - rec);
-		uint8_t* body = bad.data() + (size_t)pf.offsets[0] + crcOff + 2;
-		const size_t bodyBytes = pf.dir[0].compressedBytes - crcOff - 2;
-		uint8_t* posAt = body + fvc6::constMetaBytes(pf.dir[0].constMask);
+		const uint64_t recOff = pf.offsets[0];
+		const uint8_t* rec = bad.data() + (size_t)recOff;
+		fvc6::ParsedFileShardRecord hrec;
+		CHECK(fvc6::parseHybridShardRecord(rec, (size_t)pf.dir[0].compressedBytes, hrec));
+		CHECK(hrec.hybrid && hrec.denseCount > 0 && hrec.denseBytes > 0 && hrec.normalBody);
+		const size_t denseRel = (size_t)(hrec.denseBody - rec);
+		fvc6::ParsedFileShardRecord drec;
+		CHECK(fvc6::parseFileShardRecord(rec + denseRel, (size_t)hrec.denseBytes, drec));
+		const size_t denseHeaderLen = (size_t)(drec.body - (rec + denseRel));
+		CHECK(denseHeaderLen >= 2);
+		const size_t denseCrcOff = denseRel + denseHeaderLen - 2;
+		uint8_t* denseBody = bad.data() + (size_t)recOff + denseRel + denseHeaderLen;
+		uint8_t* posAt = denseBody + fvc6::constMetaBytes(pf.dir[0].constMask);
 		std::vector<uint8_t> oldV, newV;
 		fvc6::putSVar(oldV, 500000000000LL);
 		fvc6::putSVar(newV, -500000000000LL);
 		CHECK(oldV.size() == newV.size());
 		std::memcpy(posAt, newV.data(), newV.size());
-		uint16_t crc = fvc6::crc16Update(0xFFFFu, rec, crcOff);
-		crc = fvc6::crc16Update(crc, body, bodyBytes);
-		bad[(size_t)pf.offsets[0] + crcOff] = (uint8_t)(crc & 0xFFu);
-		bad[(size_t)pf.offsets[0] + crcOff + 1] = (uint8_t)(crc >> 8);
+		uint16_t dcrc = fvc6::crc16Update(0xFFFFu, bad.data() + (size_t)recOff + denseRel, denseHeaderLen - 2);
+		dcrc = fvc6::crc16Update(dcrc, denseBody, (size_t)drec.bodyBytes);
+		bad[(size_t)recOff + denseCrcOff] = (uint8_t)(dcrc & 0xFFu);
+		bad[(size_t)recOff + denseCrcOff + 1] = (uint8_t)(dcrc >> 8);
+		const size_t hybridPrefixLen = (size_t)(hrec.normalBody - rec) - 2u;
+		uint16_t hcrc = fvc6::crc16Update(0xFFFFu, rec, hybridPrefixLen);
+		hcrc = fvc6::crc16Update(hcrc, hrec.normalBody, (size_t)hrec.bodyBytes);
+		bad[(size_t)recOff + hybridPrefixLen] = (uint8_t)(hcrc & 0xFFu);
+		bad[(size_t)recOff + hybridPrefixLen + 1] = (uint8_t)(hcrc >> 8);
 		fvc6::FileHeader fh;
 		std::memcpy(&fh, bad.data(), sizeof(fh));
 		fh.bodyHash = fvc6::fnv1a(bad.data() + sizeof(fvc6::FileHeader), bad.size() - sizeof(fvc6::FileHeader));
@@ -791,7 +807,7 @@ static void testTickPositions() {
 		fvc6::ParsedFile bp;
 		CHECK(fvc6::parseFile(bad.data(), bad.size(), bp));
 		std::vector<fvc6::Note> badOut;
-		CHECK(!fvc6::decodeFileShard(bad.data() + pf.offsets[0], bp.dir[0].compressedBytes,
+		CHECK(!fvc6::decodeFileShard(bad.data() + recOff, bp.dir[0].compressedBytes,
 			bp.dir[0], badOut));
 		badOut.assign(3, fvc6::makeNote(0.0, 0.0, 0, 0, 0));
 		CHECK(!fvc6::decodeFile(bad.data(), bad.size(), badOut));
@@ -800,24 +816,66 @@ static void testTickPositions() {
 }
 
 static void testCompressionBudget() {
-	// Normal 4-column charts at several note densities. The 0.075 s case
-	// is the 200 BPM 16th-note reference; the others show the overhead
-	// trend without making the test depend on one BPM.
-	const double steps[] = { 0.125, 0.1, 0.075, 0.05 };
-	// Previous FVC6 (2 s adaptive) B/note ceilings: the constant 1-second
-	// literal-seek format must not grow files past these numbers.
-	const double previousPerNote[] = { 4.57, 4.52, 3.64, 2.69 };
-	for (size_t i = 0; i < 4; ++i) {
-		const double step = steps[i];
+	// v11 hybrid parts: dense taps (gaps <= 32 ms) go to part 2 (plane
+	// compression) and must stay compact; gappy/sustained notes go to part 1
+	// (light SOA) and pay the 0.125 s shard header per occupied cell.
+	const double denseSteps[] = { 0.002, 0.001, 0.0005 };
+	for (double step : denseSteps) {
+		std::vector<fvc6::Note> notes = makeChart(12000, step, false);
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			CHECK(pf.dir[i].normalCount == 0 && pf.dir[i].denseCount == pf.dir[i].noteCount);
+		}
+		const double perNote = (double)bytes.size() / (double)notes.size();
+		std::printf("dense step %.4f: %zu notes, %zu bytes, %.2f B/note, %zu shards\n",
+			step, notes.size(), bytes.size(), perNote, pf.hdr.shardCount);
+		CHECK(perNote >= 0.25);
+		CHECK(perNote <= 8.0);
+	}
+	const double normalSteps[] = { 0.125, 0.075 };
+	for (double step : normalSteps) {
 		std::vector<fvc6::Note> notes = makeChart(12000, step, true);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
+		size_t normalTotal = 0, denseTotal = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			normalTotal += (size_t)pf.dir[i].normalCount;
+			denseTotal += (size_t)pf.dir[i].denseCount;
+		}
+		// Gaps over 32 ms send every note to part 1, including taps.
+		CHECK(normalTotal == notes.size() && denseTotal == 0);
 		const double perNote = (double)bytes.size() / (double)notes.size();
-		std::printf("step %.3f: %zu notes, %zu bytes, %.2f B/note, %zu shards\n",
-			step, notes.size(), bytes.size(), perNote,
-			fvc6::planShards(notes.data(), notes.size()).size());
-		CHECK(perNote >= 1.0);
-		CHECK(perNote <= previousPerNote[i]);
+		std::printf("normal step %.3f: %zu notes, %zu bytes, %.2f B/note, %zu shards\n",
+			step, notes.size(), bytes.size(), perNote, pf.hdr.shardCount);
+		CHECK(perNote >= 1.0 && perNote <= 100.0);
+	}
+	// Mixed dense chart: every 8th note has a duration and goes to part 1;
+	// the other dense taps stay in part 2.
+	{
+		std::vector<fvc6::Note> notes = makeChart(12000, 0.01, true);
+		std::vector<uint8_t> bytes;
+		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
+		fvc6::ParsedFile pf;
+		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
+		size_t normalTotal = 0, denseTotal = 0;
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			normalTotal += (size_t)pf.dir[i].normalCount;
+			denseTotal += (size_t)pf.dir[i].denseCount;
+		}
+		CHECK(normalTotal == notes.size() / 8 && denseTotal == notes.size() - normalTotal);
+		const double perNote = (double)bytes.size() / (double)notes.size();
+		CHECK(perNote >= 1.0 && perNote <= 20.0);
 	}
 }
 
@@ -829,8 +887,8 @@ static void testDeterministicOutput() {
 	CHECK(fvc6::encodeFile(notes.data(), notes.size(), all));
 	CHECK(one == four);
 	CHECK(one == all);
-	CHECK(one.size() == 23841);
-	CHECK(fvc6::fnv1a(one.data(), one.size()) == 0x700407c8d7a1f224ull);
+	CHECK(one.size() == 410479);
+	CHECK(fvc6::fnv1a(one.data(), one.size()) == 0x2ac0e215326e511aull);
 	std::vector<fvc6::Note> decoded;
 	CHECK(fvc6::decodeFile(one.data(), one.size(), decoded));
 	CHECK(sameNotes(notes, decoded));
@@ -1158,10 +1216,13 @@ static void testStreamingDecode() {
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 			fvc6::ParsedFileShardRecord rec;
 			CHECK(fvc6::fileShardRecordFromDir(pf, bytes.data(), i, rec));
+			CHECK(rec.hybrid);
 			std::vector<fvc6::Note> buf(pf.dir[i].noteCount);
 			std::memset(buf.data(), 0xA5, buf.size() * sizeof(fvc6::Note));
-			CHECK(fvc6::decodeFileShardBodyTo(rec, pf.dir[i].basePos(),
-				gdur, pf.globalDurBits.size(), buf.data()));
+			fvc6::FlatNoteTarget target;
+			target.out = buf.data();
+			CHECK(fvc6::decodeHybridShardIntoTarget(rec, gdur,
+				pf.globalDurBits.size(), target));
 			bool same = at + buf.size() <= notes.size();
 			CHECK(same);
 			for (size_t k = 0; same && k < buf.size(); ++k) {
@@ -1198,15 +1259,15 @@ static void testStreamingDecode() {
 		checkPoison(notes, bytes);
 	}
 
-	// Dense-chart fused profile: unique constant-gap ticks, 0x60 duration
-	// RLE, implicit LZP index/lane planes, constant type.
+	// Dense-chart fused profile: unique constant-gap ticks, zero duration,
+	// constant type, implicit LZP index/lane planes. All notes are dense taps,
+	// so one 0.125 s cell shard holds them all in part 2.
 	{
 		std::vector<fvc6::Note> notes;
 		notes.reserve(8000);
 		for (int i = 0; i < 8000; ++i) {
 			const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
-			const double dur = (i >= 3000 && i < 6000) ? 1.0 / 3.0 : 0.0;
-			notes.push_back(fvc6::makeNote(fvc6::posOfTick(tick), dur,
+			notes.push_back(fvc6::makeNote(fvc6::posOfTick(tick), 0.0,
 				(uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
 		}
 		std::vector<uint8_t> bytes;
@@ -1215,22 +1276,33 @@ static void testStreamingDecode() {
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 		CHECK(pf.hdr.shardCount == 1);
 		const fvc6::DirEntry& e = pf.dir[0];
+		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+		CHECK(e.normalCount == 0 && e.denseCount == notes.size());
 		CHECK(e.flags == (uint8_t)(fvc6::kFlagPosRow | fvc6::kFlagPosTick));
-		CHECK(e.constMask == 0x02u);
+		CHECK(e.constMask == 0x0Au);
 		CHECK(e.noteCount == notes.size());
+		const size_t recOff = (size_t)pf.offsets[0];
 		fvc6::ParsedFileShardRecord rec;
 		CHECK(fvc6::fileShardRecordFromDir(pf, bytes.data(), 0, rec));
-		const size_t metaBytes = fvc6::constMetaBytes(e.constMask);
-		const uint8_t* ps = rec.body + metaBytes;
-		const uint8_t* ds = ps + e.posBytes;
-		const uint8_t* is = ds + e.durBytes;
-		const uint8_t* ls = is + e.idxBytes;
+		CHECK(rec.hybrid && rec.denseCount == notes.size());
+		const size_t denseRel = (size_t)(rec.denseBody - bytes.data()) - recOff;
+		fvc6::ParsedFileShardRecord drec;
+		CHECK(fvc6::parseFileShardRecord(rec.denseBody, (size_t)rec.denseBytes, drec));
+		CHECK(drec.meta.constMask == 0x0Au);
+		const uint8_t* denseBodyAt = drec.body;
+		const size_t denseHeaderLen = (size_t)(drec.body - rec.denseBody);
+		const size_t hybridPrefixLen = (size_t)(rec.normalBody - bytes.data()) - recOff - 2u;
+		const size_t hybridBodyRel = (size_t)(rec.body - bytes.data());
+		const size_t hybridBodyBytes = (size_t)rec.bodyBytes;
+		const uint8_t* ps = denseBodyAt + fvc6::constMetaBytes(drec.meta.constMask);
+		const uint8_t* is = ps + drec.meta.posBytes + drec.meta.durBytes;
+		const uint8_t* ls = is + drec.meta.idxBytes;
 		int64_t firstDelta = 0;
 		uint64_t gap = 0;
-		CHECK(fvc6::parseConstTickSingleRows(ps, e.posBytes, notes.size(), firstDelta, gap));
-		CHECK(ds[0] == 0x60u);
-		CHECK(fvc6::isImplicitLzpPlane(is, e.idxBytes));
-		CHECK(fvc6::isImplicitLzpPlane(ls, e.laneBytes));
+		CHECK(drec.meta.durBytes == 0);
+		CHECK(fvc6::parseConstTickSingleRows(ps, drec.meta.posBytes, notes.size(), firstDelta, gap));
+		CHECK(fvc6::isImplicitLzpPlane(is, drec.meta.idxBytes));
+		CHECK(fvc6::isImplicitLzpPlane(ls, drec.meta.laneBytes));
 		std::vector<fvc6::Note> got;
 		StreamCollect col;
 		col.out = &got;
@@ -1243,28 +1315,19 @@ static void testStreamingDecode() {
 		checkPoison(notes, bytes);
 		CHECK(!fvc6::decodeFileStream(bytes.data(), bytes.size(), stopVisit, nullptr));
 
-		// Malformed fused-profile records with valid checksums must fail in
-		// both whole-file and streaming decode.
-		const size_t recOff = (size_t)pf.offsets[0];
-		const uint8_t* rp = bytes.data() + recOff + 11;
-		const uint8_t* rend = bytes.data() + bytes.size();
-		uint64_t tmp = 0;
-		CHECK(fvc6::getVar(rp, rend, tmp)); // noteCount
-		CHECK(fvc6::getVar(rp, rend, tmp)); // posBytes
-		const uint8_t constBits[5] = { 0, 8, 1, 4, 2 };
-		for (int k = 1; k < 5; ++k) {
-			if (!(e.constMask & constBits[k])) CHECK(fvc6::getVar(rp, rend, tmp));
-		}
-		const size_t crcOff = (size_t)(rp - bytes.data());
-		const size_t bodyOff = crcOff + 2;
-		CHECK(bodyOff == (size_t)(rec.body - bytes.data()));
+		// Malformed inner dense records with valid inner and outer checksums
+		// must fail in both whole-file and streaming decode.
 		auto refresh = [&](std::vector<uint8_t>& f) {
-			const size_t crcRel = crcOff - recOff;
-			uint16_t crc = fvc6::crc16Update(0xFFFFu, f.data() + recOff, crcRel);
-			crc = fvc6::crc16Update(crc, f.data() + bodyOff,
-				e.compressedBytes - crcRel - 2);
-			f[recOff + crcRel] = (uint8_t)(crc & 0xFFu);
-			f[recOff + crcRel + 1] = (uint8_t)(crc >> 8);
+			uint8_t* drecAt = f.data() + recOff + denseRel;
+			uint16_t inner = fvc6::crc16Update(0xFFFFu, drecAt, denseHeaderLen - 2u);
+			inner = fvc6::crc16Update(inner, drecAt + denseHeaderLen, (size_t)drec.bodyBytes);
+			drecAt[denseHeaderLen - 2u] = (uint8_t)(inner & 0xFFu);
+			drecAt[denseHeaderLen - 1u] = (uint8_t)(inner >> 8);
+			uint8_t* hrecAt = f.data() + recOff;
+			uint16_t outer = fvc6::crc16Update(0xFFFFu, hrecAt, hybridPrefixLen);
+			outer = fvc6::crc16Update(outer, f.data() + hybridBodyRel, hybridBodyBytes);
+			hrecAt[hybridPrefixLen] = (uint8_t)(outer & 0xFFu);
+			hrecAt[hybridPrefixLen + 1u] = (uint8_t)(outer >> 8);
 			fvc6::FileHeader fh;
 			std::memcpy(&fh, f.data(), sizeof(fh));
 			fh.bodyHash = fvc6::fnv1a(f.data() + sizeof(fvc6::FileHeader),
@@ -1285,7 +1348,7 @@ static void testStreamingDecode() {
 		{
 			// Tick header row count becomes 2 (2 * rows > noteCount).
 			const uint8_t* p = ps;
-			const uint8_t* end = ps + e.posBytes;
+			const uint8_t* end = ps + drec.meta.posBytes;
 			int64_t fd = 0;
 			uint64_t rows = 0;
 			CHECK(fvc6::getSVar(p, end, fd));
@@ -1296,21 +1359,9 @@ static void testStreamingDecode() {
 			expectRejected(bad);
 		}
 		{
-			// Duration RLE run id outside the palette.
-			const uint8_t* p = ds + 2 + (size_t)ds[1] * 8u;
-			const uint8_t* end = ds + e.durBytes;
-			uint64_t runs = 0, runLen = 0;
-			CHECK(fvc6::getVar(p, end, runs));
-			CHECK(fvc6::getVar(p, end, runLen));
-			CHECK(p < end);
-			std::vector<uint8_t> bad = bytes;
-			bad[(size_t)(p - bytes.data())] = ds[1];
-			expectRejected(bad);
-		}
-		{
 			// Implicit LZP index mismatch count overruns the bitstream.
 			const uint8_t* p = is + 2;
-			const uint8_t* end = is + e.idxBytes;
+			const uint8_t* end = is + drec.meta.idxBytes;
 			uint64_t lag = 0, mis = 0;
 			CHECK(fvc6::getVar(p, end, lag));
 			const uint8_t* misAt = p;
@@ -1322,7 +1373,7 @@ static void testStreamingDecode() {
 		{
 			// Implicit LZP lane mismatch count overruns the bitstream.
 			const uint8_t* p = ls + 2;
-			const uint8_t* end = ls + e.laneBytes;
+			const uint8_t* end = ls + drec.meta.laneBytes;
 			uint64_t lag = 0, mis = 0;
 			CHECK(fvc6::getVar(p, end, lag));
 			const uint8_t* misAt = p;
@@ -1492,11 +1543,12 @@ static void testStreamingDecode() {
 		CHECK(sc.sawWideIdx && sc.sawWideType && sc.sawWideLane && sc.sawLane255);
 		CHECK(sc.sawNeg);
 	}
-	// All-zero field values use width 0 and keep only the position stream.
+	// All-zero field values keep only the position stream; dense taps in one
+	// 0.125 s shard use a range-encoded position block with no commands.
 	{
 		std::vector<fvc6::Note> notes;
 		for (int i = 0; i < 64; ++i)
-			notes.push_back(fvc6::makeNote((double)i * 0.5, 0.0, 0u, 0u, 0u));
+			notes.push_back(fvc6::makeNote((double)i * 0.0005, 0.0, 0u, 0u, 0u));
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		std::vector<fvc6::Note> got;
@@ -2083,8 +2135,8 @@ static void testSoaRangeCoder() {
 }
 
 static void testAdaptiveAnd63Bit() {
-	// Adaptive spans: a 2 s repetitive run gets a ~2 s shard, while a later
-	// irregular section gets the 4 s fallback; all spans stay on the grid.
+	// v11 hybrid grid: every note goes to a fixed 0.125 s cell shard; gaps
+	// over 32 ms keep notes in part 1 (the normal SOA part).
 	{
 		std::vector<fvc6::Note> notes;
 		for (int i = 0; i < 32; ++i)
@@ -2097,35 +2149,32 @@ static void testAdaptiveAnd63Bit() {
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
 		CHECK(pf.hdr.shardCount >= 2);
-		CHECK(pf.dir[0].spanUnits == 16); // 2 s repeated run
-		bool sawLong = false;
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 			const fvc6::DirEntry& e = pf.dir[i];
-			CHECK(e.spanUnits >= fvc6::kShardUnitsMin
-				&& e.spanUnits <= fvc6::kShardUnitsLongMax);
-			if (e.spanUnits == fvc6::kShardUnitsLongMax) sawLong = true;
+			CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+			CHECK(e.normalCount + e.denseCount == e.noteCount);
+			CHECK(e.normalCount == e.noteCount && e.denseCount == 0);
 		}
-		CHECK(sawLong);
 		std::vector<fvc6::Note> decoded;
 		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 		CHECK(sameNotes(notes, decoded));
 	}
-	// Dense rollback: 200k notes over 2 s measured smaller at 0.5 s than at
-	// 2 s, so the planner caps shard density and uses 0.5 s shards.
+	// Dense taps: 200k notes at 10 us over 2 s fill sixteen 0.125 s shards,
+	// all in part 2 (gaps are 10 us, below the 32 ms threshold).
 	{
 		std::vector<fvc6::Note> notes = makeChart(200000, 0.00001, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes, 2));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount == 4);
+		CHECK(pf.hdr.shardCount == 16);
+		CHECK(pf.hdr.shardCount == fvc6::planShards(notes.data(), notes.size()).size());
 		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			CHECK(pf.dir[i].noteCount == 50000);
-			if (i + 1 < pf.hdr.shardCount) CHECK(pf.dir[i].spanUnits == 4); // 0.5 s
-			else CHECK(pf.dir[i].spanUnits >= fvc6::kShardUnitsMin
-				&& pf.dir[i].spanUnits <= fvc6::kShardUnitsLongMax);
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			CHECK(pf.dir[i].normalCount == 0 && pf.dir[i].denseCount == pf.dir[i].noteCount);
 		}
-		CHECK(bytes.size() <= 47200);
+		CHECK(bytes.size() <= 60000);
 		std::vector<fvc6::Note> decoded;
 		CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), decoded));
 		CHECK(sameNotes(notes, decoded));
@@ -2215,21 +2264,23 @@ static void testAdaptiveAnd63Bit() {
 		CHECK(!fvc6::decodeFileShardAtTime(badV9.data(), badV9.size(), 0.25, got));
 		CHECK(got.empty());
 	}
-	// Gappy rollback: 1 s gaps measured much larger with short shards, so
-	// the planner keeps multi-second spans and the file stays small.
+	// Gappy chart: 1 s gaps exceed 32 ms, so all notes go to part 1. Each
+	// occupied 0.125 s cell still gets its own small hybrid shard.
 	{
 		std::vector<fvc6::Note> notes = makeChart(40, 1.0, false);
 		std::vector<uint8_t> bytes;
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
-		CHECK(bytes.size() < 1000);
+		CHECK(bytes.size() < 4000);
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount < 40);
-		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i)
-			CHECK(pf.dir[i].spanUnits >= fvc6::kShardUnitsLongMin);
+		CHECK(pf.hdr.shardCount == 40);
+		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+			CHECK(pf.dir[i].spanUnits == fvc6::kHybridShardUnits);
+			CHECK(pf.dir[i].normalCount == pf.dir[i].noteCount && pf.dir[i].denseCount == 0);
+		}
 	}
-	// One 4 s shard with notes before, inside, and after the requested second:
-	// the seek path must compact only the middle range and keep exact bits.
+	// Notes before, inside, and after the requested second; the seek path
+	// returns only the notes whose floor(pos) equals the requested second.
 	{
 		std::vector<fvc6::Note> notes;
 		notes.push_back(fvc6::makeNote(0.25, 0.0, 0, 0, 0));
@@ -2240,7 +2291,7 @@ static void testAdaptiveAnd63Bit() {
 		CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
 		fvc6::ParsedFile pf;
 		CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-		CHECK(pf.hdr.shardCount == 1);
+		CHECK(pf.hdr.shardCount == 4);
 		std::vector<fvc6::Note> middle;
 		CHECK(fvc6::decodeFileShardAtTime(bytes.data(), bytes.size(), 1.5, middle));
 		std::vector<fvc6::Note> expect;
@@ -2321,7 +2372,7 @@ static void testAdaptiveAnd63Bit() {
 		std::memcpy(file.data() + recOff, rec.data(), rec.size());
 		fvc6::FileHeader fh{};
 		std::memcpy(fh.magic, "FVC6", 4);
-		fh.ver = fvc6::kFileVersion;
+		fh.ver = fvc6::kPlaneFileVersion;
 		fh.headerBytes = sizeof(fvc6::FileHeader);
 		fh.shardCount = 1;
 		fh.noteCount = n;
@@ -2372,6 +2423,146 @@ static void testAdaptiveAnd63Bit() {
 	}
 }
 
+static void testHybridPartsAndInPlace() {
+	// Hybrid split rules: a chord with any duration goes as a whole to part 1;
+	// taps go to part 1 only when their gap to the next distinct position is
+	// over 32 ms (the global last group uses its previous gap). A gap of
+	// exactly 32 ms stays dense, and a tap can be normal because of a gap
+	// that reaches into the next 0.125 s shard.
+	std::vector<fvc6::Note> notes;
+	notes.push_back(fvc6::makeNote(0.0, 0.25, 1, 0, 0));
+	notes.push_back(fvc6::makeNote(0.0, 0.0, 2, 0, 1));
+	for (int i = 1; i <= 59; ++i)
+		notes.push_back(fvc6::makeNote(i * 0.001, 0.0, (uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
+	notes.push_back(fvc6::makeNote(0.060, 0.0, 0, 0, 0));
+	notes.push_back(fvc6::makeNote(0.100, 0.0, 1, 0, 0));
+	notes.push_back(fvc6::makeNote(0.100, 0.0, 2, 0, 1));
+	notes.push_back(fvc6::makeNote(0.120, 0.0, 3, 0, 0));
+	notes.push_back(fvc6::makeNote(0.200, 0.0, 0, 0, 0));
+	notes.push_back(fvc6::makeNote(0.210, 0.5, 1, 0, 0));
+	notes.push_back(fvc6::makeNote(0.240, 0.0, 2, 0, 1));
+	notes.push_back(fvc6::makeNote(0.250, 0.0, 3, 0, 0));
+	notes.push_back(fvc6::makeNote(0.300, 0.0, 0, 0, 0));
+	notes.push_back(fvc6::makeNote(0.400, 0.0, 1, 0, 0));
+	notes.push_back(fvc6::makeNote(0.432, 0.0, 2, 0, 1));
+	std::vector<uint8_t> bytes;
+	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 4);
+	CHECK(pf.hdr.noteCount == notes.size());
+	const uint64_t expectNormal[4] = { 4, 1, 2, 0 };
+	const uint64_t expectDense[4] = { 61, 2, 0, 2 };
+	const uint64_t expectNotes[4] = { 65, 3, 2, 2 };
+	std::vector<fvc6::Note> all;
+	CHECK(fvc6::decodeFile(bytes.data(), bytes.size(), all));
+	CHECK(sameNotes(notes, all));
+	size_t noteBase = 0;
+	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
+		const fvc6::DirEntry& e = pf.dir[i];
+		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
+		CHECK(e.normalCount == expectNormal[i] && e.denseCount == expectDense[i]);
+		CHECK(e.noteCount == expectNotes[i]);
+		CHECK(e.normalCount + e.denseCount == e.noteCount);
+		std::vector<fvc6::Note> one;
+		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i], e.compressedBytes, e, one));
+		bool same = one.size() == expectNotes[i] && noteBase + one.size() <= notes.size();
+		CHECK(same);
+		for (size_t k = 0; same && k < one.size(); ++k)
+			same = fvc6::bitsOf(one[k].pos) == fvc6::bitsOf(notes[noteBase + k].pos)
+				&& fvc6::bitsOf(one[k].dur) == fvc6::bitsOf(notes[noteBase + k].dur)
+				&& one[k].idx == notes[noteBase + k].idx
+				&& one[k].kindLo == notes[noteBase + k].kindLo;
+		CHECK(same);
+		// Every sustained note must be in part 1 (normalCount covers it).
+		uint64_t sustained = 0;
+		for (size_t k = 0; k < one.size(); ++k) if (one[k].dur > 0.0) ++sustained;
+		CHECK(sustained <= e.normalCount);
+		noteBase += one.size();
+	}
+	CHECK(noteBase == notes.size());
+
+	// Chunked stream across both parts: chunks stay inside shards and keep order.
+	std::vector<fvc6::Note> chunked;
+	ChunkCollect cc;
+	cc.pf = &pf;
+	cc.out = &chunked;
+	uint64_t chunkNotes = 0;
+	uint32_t chunkShards = 0;
+	CHECK(fvc6::decodeFileStreamChunked(bytes.data(), bytes.size(), chunkCollectVisit, &cc,
+		3, &chunkNotes, &chunkShards));
+	CHECK(sameNotes(notes, chunked));
+	CHECK(chunkNotes == notes.size() && chunkShards == pf.hdr.shardCount);
+	CHECK(cc.nextShard == pf.hdr.shardCount && cc.chunks > pf.hdr.shardCount && cc.maxChunk <= 3);
+
+	// In-place hybrid SOA decode: writes STREAM blocks into the caller buffer,
+	// keeps memory past the capacity untouched, and NoteSoaReader reads it back.
+	const uint64_t cap = 4096;
+	std::vector<double> flat((size_t)cap + 4, 12345.0);
+	uint64_t elemCount = 0, outNotes = 0, blockCount = 0;
+	uint32_t outShards = 0;
+	CHECK(fvc6::decodeFileStreamSoaInPlace(bytes.data(), bytes.size(), flat.data(), cap,
+		elemCount, 2, true, &outNotes, &outShards, &blockCount));
+	CHECK(elemCount > 0 && elemCount <= cap);
+	CHECK(outNotes == notes.size() && outShards == pf.hdr.shardCount);
+	CHECK(blockCount > 0);
+	for (int k = 0; k < 4; ++k) CHECK(flat[(size_t)cap + (size_t)k] == 12345.0);
+	std::vector<fvc6::Note> soaGot;
+	{
+		NoteSoaReader rd;
+		rd.reset(flat.data(), elemCount);
+		for (uint64_t k = 0; k < outNotes; ++k) {
+			NoteSoaNote q{};
+			CHECK(rd.next(q));
+			soaGot.push_back(fvc6::makeNote(q.pos, q.dur, q.idx, q.type, q.lane));
+		}
+		CHECK(rd.ok && rd.at == elemCount);
+	}
+	CHECK(sameNotes(notes, soaGot));
+	// Duration-free mode zeroes every duration and keeps the other fields.
+	uint64_t noDurElems = 0, noDurNotes = 0;
+	CHECK(fvc6::decodeFileStreamSoaInPlace(bytes.data(), bytes.size(), flat.data(), cap,
+		noDurElems, 5, false, &noDurNotes, nullptr, nullptr));
+	CHECK(noDurNotes == notes.size() && noDurElems > 0 && noDurElems <= cap);
+	{
+		NoteSoaReader rd;
+		rd.reset(flat.data(), noDurElems);
+		bool same = true;
+		for (uint64_t k = 0; k < noDurNotes && same; ++k) {
+			NoteSoaNote q{};
+			if (!rd.next(q) || q.dur != 0.0
+					|| fvc6::bitsOf(q.pos) != fvc6::bitsOf(notes[(size_t)k].pos)
+					|| q.idx != notes[(size_t)k].idx
+					|| q.type != (notes[(size_t)k].kindLo >> 8)
+					|| q.lane != (notes[(size_t)k].kindLo & 0xFFu)) same = false;
+		}
+		if (!rd.ok || rd.at != noDurElems) same = false;
+		CHECK(same);
+	}
+	// Too-small capacity fails and reports zero elements written.
+	uint64_t smallElems = 99;
+	CHECK(!fvc6::decodeFileStreamSoaInPlace(bytes.data(), bytes.size(), flat.data(), 1,
+		smallElems, 2, true));
+	CHECK(smallElems == 0);
+	// Parsed-file overload matches the data overload on the same chart.
+	uint64_t elemCount2 = 0, outNotes2 = 0;
+	CHECK(fvc6::decodeFileStreamSoaInPlace(pf, bytes.data(), bytes.size(), flat.data(), cap,
+		elemCount2, 7, true, &outNotes2, nullptr, nullptr));
+	CHECK(outNotes2 == notes.size() && elemCount2 > 0 && elemCount2 <= cap);
+	// Empty chart succeeds with zero counts and needs no buffer.
+	{
+		std::vector<uint8_t> empty;
+		CHECK(fvc6::encodeFile(nullptr, 0, empty));
+		fvc6::ParsedFile epf;
+		CHECK(fvc6::parseFile(empty.data(), empty.size(), epf));
+		uint64_t ec = 9, nc = 9, bc = 9;
+		uint32_t sc = 9;
+		CHECK(fvc6::decodeFileStreamSoaInPlace(epf, empty.data(), empty.size(), nullptr, 0,
+			ec, 4, true, &nc, &sc, &bc));
+		CHECK(ec == 0 && nc == 0 && sc == 0 && bc == 0);
+	}
+}
+
 int main() {
 	std::setvbuf(stdout, nullptr, _IONBF, 0);
 	testRoundTrip();
@@ -2392,6 +2583,7 @@ int main() {
 	testEmpty();
 	testStore();
 	testStreamingDecode();
+	testHybridPartsAndInPlace();
 	if (gFailures) {
 		std::printf("%d/%d checks failed\n", gFailures, gChecks);
 		return 1;

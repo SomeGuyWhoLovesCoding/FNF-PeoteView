@@ -1,0 +1,67 @@
+'vswhere.exe' is not recognized as an internal or external command,
+operable program or batch file.
+test_fvc6_codec.cpp
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9850): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9851): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9852): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(9853): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10229): warning C4305: 'initializing': truncation from 'int' to 'bool'
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(11455): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(11456): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(11457): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(11458): warning C4310: cast truncates constant value
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(13610): warning C4100: 'P': unreferenced parameter
+test_fvc6_codec.cpp(835): warning C4477: 'printf' : format string '%zu' requires an argument of type 'unsigned __int64', but variadic argument 5 has type 'uint32_t'
+test_fvc6_codec.cpp(835): note: consider using '%u' in the format string
+test_fvc6_codec.cpp(835): note: consider using '%I32u' in the format string
+test_fvc6_codec.cpp(857): warning C4477: 'printf' : format string '%zu' requires an argument of type 'unsigned __int64', but variadic argument 5 has type 'uint32_t'
+test_fvc6_codec.cpp(857): note: consider using '%u' in the format string
+test_fvc6_codec.cpp(857): note: consider using '%I32u' in the format string
+test_fvc6_codec.cpp(2070): warning C4244: 'argument': conversion from 'uint64_t' to 'int32_t', possible loss of data
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(3036): warning C4456: declaration of 'p' hides previous local declaration
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(2938): note: see declaration of 'p'
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(3036): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(3054): note: see reference to function template instantiation 'bool fvc6::decodePosIntoTarget<fvc6::FlatNoteTarget>(const uint8_t *,size_t,size_t,int,uint16_t,double,Target &)' being compiled
+        with
+        [
+            Target=fvc6::FlatNoteTarget
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): warning C4244: '=': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5310): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8818): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): warning C4244: 'initializing': conversion from 'const _Ty' to 'unsigned char', possible loss of data
+        with
+        [
+            _Ty=int
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5264): note: the template instantiation context (the oldest one first) is
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8818): note: see reference to function template instantiation 'void std::fill<std::_Vector_iterator<std::_Vector_val<std::_Simple_types<_Ty>>>,int>(const _FwdIt,const _FwdIt,const int &)' being compiled
+        with
+        [
+            _Ty=uint8_t,
+            _FwdIt=std::_Vector_iterator<std::_Vector_val<std::_Simple_types<uint8_t>>>
+        ]
+C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC\14.44.35207\include\xutility(5299): note: see reference to function template instantiation 'void std::_Fill_memset<unsigned char*,_Ty>(_CtgIt,const _Ty,const size_t)' being compiled
+        with
+        [
+            _Ty=int,
+            _CtgIt=unsigned char *
+        ]
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(8909): warning C4505: 'radix_sort_notes_inplace': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10628): warning C4505: 'fvc5_decodeAll': unreferenced function with internal linkage has been removed
+F:\jerem\Downloads+\FNF-PeoteView\fvc-tests\../src/underlying/data/chart/chart_file_core.cpp(10653): warning C4505: 'chart_plan_segments': unreferenced function with internal linkage has been removed
+dense step 0.0020: 12000 notes, 17376 bytes, 1.45 B/note, 192 shards
+dense step 0.0010: 12000 notes, 9803 bytes, 0.82 B/note, 96 shards
+dense step 0.0005: 12000 notes, 5517 bytes, 0.46 B/note, 48 shards
+normal step 0.125: 12000 notes, 516079 bytes, 43.01 B/note, 12000 shards
+normal step 0.075: 12000 notes, 410479 bytes, 34.21 B/note, 7200 shards
+all 237313 checks passed
