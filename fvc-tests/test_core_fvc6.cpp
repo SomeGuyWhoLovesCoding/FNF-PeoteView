@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -225,35 +226,134 @@ static void testCodecShapes() {
 }
 
 static void testBlockLimit() {
-	const size_t N = (size_t)fvc6::kMaxBlockNotes + 16;
+	// Adaptive limit starts at 2^16, doubles for a stable run and caps at 2^28.
+	CHECK(fvc6::kDeltaLimitStart == (1u << 16));
+	CHECK(fvc6::kDeltaLimitMax == (1u << 28));
+	CHECK(fvc6::kMaxBlockNotes == fvc6::kDeltaLimitMax);
+	const size_t N = (size_t)fvc6::kDeltaLimitStart + 4464; // 70,000 notes
 	std::vector<ChartNote> notes;
 	notes.reserve(N);
 	// Exact power-of-two spacing keeps every tick delta identical; total span
-	// stays under one second so the shard needs two blocks.
-	const double step = std::ldexp(1.0, -22);
+	// stays under one second, so this is one one-second shard with one block.
+	const double step = std::ldexp(1.0, -17);
 	for (size_t i = 0; i < N; ++i) {
 		const double p = (double)i * step;
-		notes.push_back(packNote(p, 0.0, (uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
+		const double dur = ((i % 97) == 5) ? 0.125 : 0.0;
+		notes.push_back(packNote(p, dur, (uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
 	}
 	std::vector<uint8_t> file = fvc6::encodeFile(notes);
 	fvc6::DirEntry d;
 	fvc6::dirEntryAt(file.data(), 0, d);
+	CHECK(d.noteCount == N);
 	std::vector<fvc6::ShardBlockRef> blocks;
 	CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks));
-	CHECK(blocks.size() == 2);
-	CHECK(blocks[0].noteCount == fvc6::kMaxBlockNotes);
-	CHECK(blocks[1].noteCount == 16);
+	CHECK(blocks.size() == 1);
+	CHECK(blocks[0].noteCount == N);
 	std::vector<ChartNote> back;
 	CHECK(fvc6::decodeShard(file.data() + d.payloadOffset, d.payloadBytes, back));
 	CHECK(back.size() == N);
 	bool ok = true;
 	for (size_t i = 0; i < N && ok; ++i) {
-		if (std::memcmp(&back[i].pos, &notes[i].pos, 8) != 0 || back[i].dur != notes[i].dur
+		if (std::memcmp(&back[i].pos, &notes[i].pos, 8) != 0 || std::memcmp(&back[i].dur, &notes[i].dur, 8) != 0
 			|| back[i].idx != notes[i].idx || back[i].kindLo != notes[i].kindLo) ok = false;
 	}
 	CHECK(ok);
-	// Regular grid + cycling fields should compress very well.
 	CHECK(file.size() < 4096);
+
+	// Cold-store partial reads on the large block: point, bounds, window and
+	// time cursor must not open the shard (compressed bytes stay in RAM).
+	fvc6::ShardedNoteStore st;
+	CHECK(st.adoptFvc6(std::vector<uint8_t>(file)));
+	CHECK(st.size() == (int64_t)N);
+	CHECK(st.debugOpenUnitCount() == 0);
+	const size_t samples[] = { 0, 1, 12345, 65535, 65536, N - 1 };
+	for (size_t r : samples) {
+		double p = 0.0, dd = 0.0; uint64_t k = 0;
+		CHECK(st.getNoteFields((int64_t)r, p, dd, k));
+		CHECK(std::memcmp(&p, &notes[r].pos, 8) == 0 && std::memcmp(&dd, &notes[r].dur, 8) == 0
+			&& k == chart_kindOf(notes[r]));
+	}
+	CHECK(st.debugOpenUnitCount() == 0);
+	CHECK(st.lowerBoundPos(notes[12345].pos) == 12345);
+	CHECK(st.lowerBoundPos(notes[12345].pos + step * 0.5) == 12346);
+	CHECK(st.upperBoundPos(notes[12345].pos) == 12346);
+	CHECK(st.lowerBoundPos(-1.0) == 0);
+	CHECK(st.lowerBoundPos(10.0) == (int64_t)N);
+	CHECK(st.upperBoundPos(-1.0) == 0);
+
+	// External scratch vector grows in powers of two; ids match global ranks.
+	std::vector<ChartNote> scratch;
+	std::vector<int64_t> ids;
+	CHECK(st.readTimeWindow(notes[1000].pos, notes[3000].pos, 0.0, scratch, &ids));
+	CHECK(scratch.size() == 2000 && ids.size() == 2000);
+	CHECK(fvc6::isPowerOfTwoSize(scratch.capacity()) && scratch.capacity() >= scratch.size());
+	ok = scratch.size() == 2000 && ids.size() == 2000;
+	for (size_t i = 0; i < scratch.size() && ok; ++i) {
+		const ChartNote& a = scratch[i];
+		const ChartNote& b = notes[1000 + i];
+		if (ids[i] != (int64_t)(1000 + i) || std::memcmp(&a.pos, &b.pos, 8) != 0
+			|| std::memcmp(&a.dur, &b.dur, 8) != 0 || a.idx != b.idx || a.kindLo != b.kindLo) ok = false;
+	}
+	CHECK(ok);
+	CHECK(st.debugOpenUnitCount() == 0);
+	// Window crossing the 2^16 boundary also uses a power-of-two scratch.
+	std::vector<ChartNote> window;
+	CHECK(st.readTimeWindow(notes[64000].pos, notes[66000].pos, 0.0, window));
+	CHECK(window.size() == 2000);
+	CHECK(fvc6::isPowerOfTwoSize(window.capacity()) && window.capacity() >= window.size());
+	CHECK(st.debugOpenUnitCount() == 0);
+
+	// Time cursor keeps its scratch in RAM and reuses capacity.
+	CHECK(st.timePrepare(notes[65000].pos, notes[66000].pos, 0.0) == 1);
+	CHECK(st.debugTimeScratchSize() == 1000);
+	CHECK(fvc6::isPowerOfTwoSize(st.debugTimeScratchCapacity()));
+	const size_t capBefore = st.debugTimeScratchCapacity();
+	int64_t walked = 0;
+	while (st.timeNext()) {
+		const int64_t expect = 65000 + walked;
+		if (st.timeId() != expect) ok = false;
+		const double tp = st.timePos();
+		const double td = st.timeDur();
+		if (std::memcmp(&tp, &notes[(size_t)expect].pos, 8) != 0) ok = false;
+		if (std::memcmp(&td, &notes[(size_t)expect].dur, 8) != 0) ok = false;
+		++walked;
+	}
+	CHECK(walked == 1000);
+	CHECK(st.debugOpenUnitCount() == 0);
+	CHECK(st.timePrepare(notes[65530].pos, notes[65560].pos, 0.0) == 1);
+	CHECK(st.debugTimeScratchCapacity() == capBefore);
+	while (st.timeNext()) {}
+	CHECK(st.debugOpenUnitCount() == 0);
+
+	// skipGap over a partial window matches the sequential rule.
+	std::vector<ChartNote> skipWin;
+	CHECK(st.readTimeWindow(notes[0].pos, notes[5000].pos, step * 2.5, skipWin));
+	std::vector<size_t> expectIdx;
+	for (size_t i = 0; i < 5000; ) {
+		expectIdx.push_back(i);
+		i += 3;
+	}
+	CHECK(skipWin.size() == expectIdx.size());
+	ok = skipWin.size() == expectIdx.size();
+	for (size_t i = 0; i < skipWin.size() && ok; ++i)
+		if (std::memcmp(&skipWin[i].pos, &notes[expectIdx[i]].pos, 8) != 0) ok = false;
+	CHECK(ok);
+
+	// Snapshot of open units uses the parallel encoder and stays deterministic.
+	{
+		fvc6::ShardedNoteStore par;
+		std::vector<ChartNote> decoded = notes;
+		CHECK(par.adoptDecoded(std::move(decoded)));
+		_putenv_s("FVC6_THREADS", "1");
+		std::vector<uint8_t> snap1;
+		CHECK(par.snapshotTo(snap1));
+		_putenv_s("FVC6_THREADS", "8");
+		std::vector<uint8_t> snap8;
+		CHECK(par.snapshotTo(snap8));
+		_putenv_s("FVC6_THREADS", "");
+		CHECK(snap1 == snap8);
+		CHECK(snap1 == file);
+	}
 }
 
 static void testCoreSaveLoadAndStream() {

@@ -21,6 +21,9 @@ static int gChecks = 0;
 } while (0)
 
 static bool bitsEq(double a, double b) { return fvc6::dbits(a) == fvc6::dbits(b); }
+static bool noteBitsEq(const ChartNote& a, const ChartNote& b) {
+	return bitsEq(a.pos, b.pos) && bitsEq(a.dur, b.dur) && a.idx == b.idx && a.kindLo == b.kindLo;
+}
 
 static bool decodeFileAll(const std::vector<uint8_t>& file, std::vector<ChartNote>& out) {
 	out.clear();
@@ -508,25 +511,27 @@ static void testRegularChart() {
 }
 
 static void testPositionModes() {
-	// Compact regular grid: one command across 1,047,592 notes and 1T size check.
+	// Adaptive delta limit: starts at 2^16, doubles for a stable run, caps at
+	// 2^28. The same limits are used as hard decode bounds.
+	CHECK(fvc6::kDeltaLimitStart == (1u << 16));
+	CHECK(fvc6::kDeltaLimitMax == (1u << 28));
+	CHECK(fvc6::kMaxBlockNotes == fvc6::kDeltaLimitMax);
 	{
-		const size_t n = (size_t)fvc6::kMaxBlockNotes + 16;
-		const double step = std::ldexp(1.0, -22);
+		// A stable run longer than 2^16 stays in one block.
+		const size_t n = (size_t)fvc6::kDeltaLimitStart + 4464; // 70,000 notes
+		const double step = std::ldexp(1.0, -17);
 		std::vector<ChartNote> notes;
 		notes.reserve(n);
 		for (size_t i = 0; i < n; ++i)
 			notes.push_back(packNote((double)i * step, 0.0, (uint32_t)(i % 2), (uint32_t)((i / 4) % 2), (uint32_t)(i % 4)));
 		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
-		// Block limit splits into two blocks in one one-second shard.
 		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
 		CHECK(d.noteCount == n);
 		std::vector<fvc6::ShardBlockRef> blocks;
 		CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks));
-		CHECK(blocks.size() == 2);
-		CHECK(blocks[0].noteCount == fvc6::kMaxBlockNotes);
-		CHECK(blocks[1].noteCount == 16);
-		// Under 1/1000 byte per note: extrapolates to < 1 GB for 1e12 notes.
-		CHECK(file.size() < n / 1000);
+		CHECK(blocks.size() == 1);
+		CHECK(blocks[0].noteCount == n);
+		CHECK(file.size() < 2048);
 		std::vector<ChartNote> dec;
 		CHECK(decodeFileAll(file, dec));
 		CHECK(dec.size() == n);
@@ -535,6 +540,36 @@ static void testPositionModes() {
 			if (!bitsEq(dec[i].pos, notes[i].pos) || dec[i].idx != notes[i].idx || dec[i].kindLo != notes[i].kindLo) { same = false; break; }
 		}
 		CHECK(same);
+	}
+	{
+		// Small override limits exercise the doubling plan and the cap.
+		std::vector<ChartNote> stable;
+		for (int i = 0; i < 40; ++i) stable.push_back(packNote((double)i * 0.01, 0.0, 0, 0, 0));
+		std::vector<fvc6::EncodeBlockRange> ranges;
+		fvc6::planShardBlocksImpl(stable.data(), stable.size(), 4, 16, ranges);
+		CHECK(ranges.size() == 3);
+		CHECK(ranges[0].count == 16 && ranges[1].count == 16 && ranges[2].count == 8);
+		std::vector<ChartNote> jump;
+		double t = 0.0;
+		for (int i = 0; i < 5; ++i) { jump.push_back(packNote(t, 0.0, 0, 0, 0)); t += 0.01; }
+		t += 0.25;
+		for (int i = 0; i < 5; ++i) { jump.push_back(packNote(t, 0.0, 0, 0, 0)); t += 0.01; }
+		fvc6::planShardBlocksImpl(jump.data(), jump.size(), 4, 16, ranges);
+		CHECK(ranges.size() == 2);
+		CHECK(ranges[0].count == 5 && ranges[1].count == 5);
+		// Noisy gaps cut at the start limit instead of doubling to the max.
+		std::vector<ChartNote> noisy;
+		for (int i = 0; i < 600; ++i) {
+			const double p = (double)i * 0.001 + (double)i * (double)i * 1e-8;
+			noisy.push_back(packNote(p, 0.0, 0, 0, 0));
+		}
+		fvc6::planShardBlocksImpl(noisy.data(), noisy.size(), 256, 1024, ranges);
+		CHECK(ranges.size() == 3);
+		CHECK(ranges[0].count == 256 && ranges[1].count == 256 && ranges[2].count == 88);
+		std::vector<ChartNote> smooth;
+		for (int i = 0; i < 600; ++i) smooth.push_back(packNote((double)i * 0.001, 0.0, 0, 0, 0));
+		fvc6::planShardBlocksImpl(smooth.data(), smooth.size(), 256, 1024, ranges);
+		CHECK(ranges.size() == 1 && ranges[0].count == 600);
 	}
 
 	// Repeated chord-gap pattern: zstd on the tick-delta stream beats RLE
@@ -573,6 +608,27 @@ static void testPositionModes() {
 		for (size_t i = 0; i < notes.size(); ++i) {
 			CHECK(bitsEq(dec[i].pos, notes[i].pos));
 			CHECK(bitsEq(dec[i].dur, notes[i].dur));
+		}
+		// Window decode inside the tick-zstd block, and corrupted payload rejection.
+		{
+			const uint8_t* sp = file.data() + d.payloadOffset;
+			const double wFrom = notes[notes.size() / 4].pos;
+			const double wTo = notes[(3 * notes.size()) / 4].pos;
+			std::vector<ChartNote> win;
+			CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, wFrom, wTo, 0.0, win));
+			std::vector<ChartNote> wExpect;
+			for (const auto& nn : notes) if (nn.pos >= wFrom && nn.pos < wTo) wExpect.push_back(nn);
+			CHECK(win.size() == wExpect.size());
+			bool wOk = win.size() == wExpect.size();
+			for (size_t k = 0; k < win.size() && wOk; ++k) {
+				if (!bitsEq(win[k].pos, wExpect[k].pos) || !bitsEq(win[k].dur, wExpect[k].dur)
+					|| win[k].idx != wExpect[k].idx || win[k].kindLo != wExpect[k].kindLo) wOk = false;
+			}
+			CHECK(wOk);
+			std::vector<uint8_t> badShard(sp, sp + d.payloadBytes);
+			badShard[blocks[0].offset + posOff] = 0xAA;
+			std::vector<ChartNote> badWin;
+			CHECK(!fvc6::decodeShardWindow(badShard.data(), badShard.size(), wFrom, wTo, 0.0, badWin));
 		}
 		if (posOff < blk.size()) blk[posOff] = 0xAA; // break zstd magic
 		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), dec));
@@ -666,6 +722,220 @@ static void testPositionModes() {
 		CHECK(decodeFileAll(file, dec));
 		CHECK(dec.size() == 5);
 		for (int i = 0; i < 5; ++i) CHECK(bitsEq(dec[i].pos, pos[i]));
+	}
+}
+
+static void testAdaptiveWindowAndThreads() {
+	// ZstdByteStream must report EOF (not a buffer hit) at frame end.
+	{
+		const std::vector<uint8_t> empty;
+		const std::vector<uint8_t> ef = fvc6::zstdWrap(empty);
+		CHECK(!ef.empty());
+		fvc6::ZstdByteStream zs;
+		CHECK(zs.init(ef.data(), ef.size(), 1024));
+		uint8_t b = 0;
+		CHECK(!zs.getByte(b));
+		CHECK(zs.atEnd());
+	}
+	// skipGap uses the legacy `pos - last < skip` rule (exact equal passes).
+	{
+		const double last = -0.05394512194919798;
+		const double skip = 0.06648509232666701;
+		const double pos = 0.012539970377469024;
+		CHECK(!(pos - last < skip));
+		fvc6::WindowFilter wf(-1e100, 1e100, skip);
+		CHECK(wf.feed(last) == fvc6::WindowFilter::Accept);
+		CHECK(wf.feed(pos) == fvc6::WindowFilter::Accept);
+	}
+	// Window decode of a tick-position shard (mode 0/1/4/5), including
+	// skipGap, scratch power-of-two growth and empty windows.
+	{
+		std::vector<ChartNote> notes;
+		double t = 0.0;
+		for (int i = 0; i < 600; ++i) {
+			t += ((i % 2) == 0) ? 0.001 : 0.0015;
+			const double dur = ((i % 7) == 2) ? 0.125 : 0.0;
+			notes.push_back(packNote(t, dur, (uint32_t)(i % 4), (uint32_t)(i % 3), (uint32_t)(i % 2)));
+		}
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		const uint8_t* sp = file.data() + d.payloadOffset;
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+		const uint8_t* bp = sp + blocks[0].offset;
+		CHECK(bp[8] == 0 || bp[8] == 1 || bp[8] == 4 || bp[8] == 5);
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeShard(sp, d.payloadBytes, full));
+		CHECK(full.size() == d.noteCount && full.size() > 64);
+		const double from = full[full.size() / 4].pos;
+		const double to = full[(3 * full.size()) / 4].pos;
+		std::vector<ChartNote> win;
+		win.reserve(3); // non-power capacity must be normalized on append
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, from, to, 0.0, win));
+		CHECK(!win.empty() && win.size() < full.size());
+		CHECK(fvc6::isPowerOfTwoSize(win.capacity()) && win.capacity() >= win.size());
+		std::vector<ChartNote> expect;
+		for (const auto& n : full) if (n.pos >= from && n.pos < to) expect.push_back(n);
+		CHECK(win.size() == expect.size());
+		bool ok = win.size() == expect.size();
+		for (size_t i = 0; i < win.size() && ok; ++i) if (!noteBitsEq(win[i], expect[i])) ok = false;
+		CHECK(ok);
+		// Empty and reversed windows.
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, to, from, 0.0, win) && win.empty());
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, 100.0, 200.0, 0.0, win) && win.empty());
+		// skipGap matches the sequential rule over the full note list.
+		const double skip = 0.0025;
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, from, to, skip, win));
+		std::vector<ChartNote> refSkip;
+		bool have = false;
+		double last = 0.0;
+		for (const auto& n : full) {
+			if (!(n.pos >= from)) continue;
+			if (n.pos >= to) break;
+			bool take = false;
+			if (!have) { take = true; last = n.pos; have = true; }
+			else if (!(n.pos > last)) take = true;
+			else if (!(n.pos - last < skip)) { take = true; last = n.pos; }
+			if (take) refSkip.push_back(n);
+		}
+		CHECK(win.size() == refSkip.size());
+		bool skOk = win.size() == refSkip.size();
+		for (size_t i = 0; i < win.size() && skOk; ++i) if (!noteBitsEq(win[i], refSkip[i])) skOk = false;
+		CHECK(skOk);
+		// Rank and bound helpers on the first block.
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(bp, blocks[0].bytes, 37, rn));
+		CHECK(noteBitsEq(rn, full[37]));
+		uint32_t rank = 0; bool found = false;
+		CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, full[40].pos, false, rank, found));
+		CHECK(found && rank == 40);
+		CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, full[40].pos, true, rank, found));
+		CHECK(found && rank == 41);
+		// Window stop at exactly a note position keeps [from, to) semantics.
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, full[10].pos, full[12].pos, 0.0, win));
+		CHECK(win.size() == 2 && noteBitsEq(win[0], full[10]) && noteBitsEq(win[1], full[11]));
+	}
+
+	// XOR mode 2 window decode.
+	{
+		std::vector<ChartNote> notes;
+		for (int i = 0; i < 600; ++i) {
+			const double pos = 1.0e-6 + (double)i * 1.0e-9 + (((i % 7) == 0) ? 1.0e-13 : 0.0);
+			const double dur = ((i % 5) == 1) ? 0.125 : 0.0;
+			notes.push_back(packNote(pos, dur, (uint32_t)(i % 4), 1, (uint32_t)(i % 2)));
+		}
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		const uint8_t* sp = file.data() + d.payloadOffset;
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+		const uint8_t* bp = sp + blocks[0].offset;
+		CHECK(bp[8] == 2);
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeShard(sp, d.payloadBytes, full));
+		std::vector<ChartNote> win;
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, notes[100].pos, notes[500].pos, 0.0, win));
+		CHECK(win.size() == 400);
+		bool ok = win.size() == 400;
+		for (size_t i = 0; i < win.size() && ok; ++i) if (!noteBitsEq(win[i], notes[100 + i])) ok = false;
+		CHECK(ok);
+	}
+
+	// Raw stored doubles (mode 3) window decode.
+	{
+		std::vector<ChartNote> notes;
+		const double pos[] = { 1.0e-7, 4.0e-7, 9.0e-7, 2.0e-5, 5.0e-5 };
+		for (int i = 0; i < 5; ++i) notes.push_back(packNote(pos[i], 0.0, 0, 0, (uint32_t)i));
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		const uint8_t* sp = file.data() + d.payloadOffset;
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+		CHECK(blocks.size() == 1 && sp[blocks[0].offset + 8] == 3);
+		std::vector<ChartNote> win;
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, pos[1], pos[4], 0.0, win));
+		CHECK(win.size() == 3);
+		for (size_t i = 0; i < 3 && i < win.size(); ++i) CHECK(noteBitsEq(win[i], notes[1 + i]));
+	}
+
+	// Chunked XOR+zstd (mode 6): a block larger than 2^16 with near-uniform
+	// non-dyadic gaps uses two 2^16 chunks; window decode and partial point
+	// decode work inside the second chunk.
+	{
+		const size_t n = (size_t)fvc6::kXorDirectMax + 5000; // 70,536 notes
+		std::vector<ChartNote> notes;
+		notes.reserve(n);
+		for (size_t i = 0; i < n; ++i) {
+			const double pos = 1.0e-6 + (double)i * 1.0e-8 + (((i % 7) == 0) ? 1.0e-13 : 0.0);
+			const double dur = ((i % 11) == 3) ? 0.125 : 0.0;
+			notes.push_back(packNote(pos, dur, (uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 3)));
+		}
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		CHECK(d.noteCount == n);
+		const uint8_t* sp = file.data() + d.payloadOffset;
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+		CHECK(blocks.size() == 1 && blocks[0].noteCount == n);
+		const uint8_t* bp = sp + blocks[0].offset;
+		CHECK(bp[8] == 6);
+		const size_t posLocal = 64 + (size_t)fvc6::u32At(bp + 32) + (size_t)fvc6::u32At(bp + 36) + (size_t)fvc6::u32At(bp + 40);
+		const uint8_t* posP = bp + posLocal;
+		CHECK(fvc6::u32At(posP) == fvc6::kXorChunkNotes);
+		CHECK(fvc6::u32At(posP + 4) == 2);
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeShard(sp, d.payloadBytes, full));
+		CHECK(full.size() == n);
+		bool ok = full.size() == n;
+		for (size_t i = 0; i < full.size() && ok; ++i) if (!noteBitsEq(full[i], notes[i])) ok = false;
+		CHECK(ok);
+		std::vector<ChartNote> win;
+		CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, notes[66000].pos, notes[68000].pos, 0.0, win));
+		CHECK(win.size() == 2000);
+		ok = win.size() == 2000;
+		for (size_t i = 0; i < win.size() && ok; ++i) if (!noteBitsEq(win[i], notes[66000 + i])) ok = false;
+		CHECK(ok);
+		CHECK(fvc6::isPowerOfTwoSize(win.capacity()) && win.capacity() >= win.size());
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(bp, blocks[0].bytes, 12345, rn));
+		CHECK(noteBitsEq(rn, notes[12345]));
+		uint32_t rank = 0; bool found = false;
+		CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, notes[66000].pos, false, rank, found));
+		CHECK(found && rank == 66000);
+		CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, notes[66000].pos, true, rank, found));
+		CHECK(found && rank == 66001);
+		// Corrupt the first chunk frame / chunk table: full decode rejects.
+		std::vector<uint8_t> blk(bp, bp + blocks[0].bytes);
+		const size_t table = 8 + 2 * 4;
+		if (posLocal + table < blk.size()) blk[posLocal + table] ^= 0xFF;
+		std::vector<ChartNote> out;
+		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), out));
+		blk.assign(bp, bp + blocks[0].bytes);
+		blk[posLocal + 4] = 3;
+		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), out));
+	}
+
+	// Parallel encoding must produce exactly the same bytes as serial mode.
+	{
+		std::vector<ChartNote> notes;
+		for (int s = 0; s < 4; ++s)
+			for (int i = 0; i < 500; ++i) {
+				const double pos = (double)s + (double)i * 0.0017 + (double)(i % 5) * 1.0e-7;
+				notes.push_back(packNote(pos, ((i % 9) == 1) ? 0.25 : 0.0,
+					(uint32_t)(i % 4), (uint32_t)(i % 3), (uint32_t)(i % 2)));
+			}
+		_putenv_s("FVC6_THREADS", "1");
+		const std::vector<uint8_t> serial = fvc6::encodeFile(notes);
+		_putenv_s("FVC6_THREADS", "8");
+		const std::vector<uint8_t> parallel = fvc6::encodeFile(notes);
+		_putenv_s("FVC6_THREADS", "");
+		CHECK(serial == parallel);
+		std::vector<ChartNote> dec;
+		CHECK(decodeFileAll(parallel, dec));
+		CHECK(dec.size() == notes.size());
+		bool ok = dec.size() == notes.size();
+		for (size_t i = 0; i < dec.size() && ok; ++i) if (!noteBitsEq(dec[i], notes[i])) ok = false;
+		CHECK(ok);
 	}
 }
 
@@ -997,6 +1267,49 @@ static void testFileErrors() {
 	}
 }
 
+static void testLargeDictionary() {
+	// >65,536 distinct duration values in one adaptive block: both the legacy
+	// gap-dict decoder and the streaming duration cursor must handle it.
+	const size_t n = (size_t)fvc6::kDeltaLimitStart + 464; // 66,000 notes
+	const double step = std::ldexp(1.0, -17);
+	std::vector<ChartNote> notes;
+	notes.reserve(n);
+	for (size_t i = 0; i < n; ++i) {
+		const double pos = (double)i * step;
+		const double dur = (double)(i + 1) * 1.0e-6;
+		notes.push_back(packNote(pos, dur, (uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
+	}
+	const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+	fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+	CHECK(d.noteCount == n);
+	const uint8_t* sp = file.data() + d.payloadOffset;
+	std::vector<fvc6::ShardBlockRef> blocks;
+	CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+	CHECK(blocks.size() == 1 && blocks[0].noteCount == n);
+	const uint8_t* bp = sp + blocks[0].offset;
+	const uint32_t l0 = fvc6::u32At(bp + 32), l1 = fvc6::u32At(bp + 36), l2 = fvc6::u32At(bp + 40);
+	const uint32_t l3 = fvc6::u32At(bp + 44), l4 = fvc6::u32At(bp + 48);
+	const uint8_t* durP = bp + 64 + l0 + l1 + l2 + l3;
+	fvc6::ByteReader r(durP, l4);
+	const uint64_t dictCount = r.getVarint();
+	CHECK(r.ok && dictCount > 65536);
+	std::vector<ChartNote> dec;
+	CHECK(fvc6::decodeShard(sp, d.payloadBytes, dec));
+	CHECK(dec.size() == n);
+	bool ok = dec.size() == n;
+	for (size_t i = 0; i < dec.size() && ok; ++i) if (!noteBitsEq(dec[i], notes[i])) ok = false;
+	CHECK(ok);
+	std::vector<ChartNote> win;
+	const double wf = notes[65000].pos;
+	const double wt = notes[n - 1].pos + step;
+	CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, wf, wt, 0.0, win));
+	CHECK(win.size() == 1000);
+	CHECK(fvc6::isPowerOfTwoSize(win.capacity()) && win.capacity() >= win.size());
+	ok = win.size() == 1000;
+	for (size_t i = 0; i < win.size() && ok; ++i) if (!noteBitsEq(win[i], notes[65000 + i])) ok = false;
+	CHECK(ok);
+}
+
 int main() {
 	testVarint();
 	testFieldCommands();
@@ -1006,6 +1319,8 @@ int main() {
 	testBitPlane();
 	testRegularChart();
 	testPositionModes();
+	testAdaptiveWindowAndThreads();
+	testLargeDictionary();
 	testTickDurationPlane();
 	testXorZstdFallback();
 	testMajorGapFinalize();
