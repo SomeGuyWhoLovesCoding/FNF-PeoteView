@@ -1066,7 +1066,7 @@ static int runChartStore(const std::string& path, uint64_t expectedNotes) {
 		if (!r) ok = false;
 	}
 
-	double lazyOpenSec = -1.0, coldOpenSec = -1.0;
+			double lazyOpenSec = -1.0, coldOpenSec = -1.0;
 	int lazyOpenWorkers = 0, coldOpenWorkers = 0;
 	bool lazyOpenOk = false, coldOpenOk = false;
 	if (st) {

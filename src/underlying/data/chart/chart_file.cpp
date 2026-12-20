@@ -252,55 +252,45 @@ uint64_t chartSoaBlockBytes(void) {
     return core_soaBlockBytes();
 }
 
-static NoteSoaReader gSoaViewReader;
-static NoteSoaNote gSoaViewNote;
 static std::vector<double> gSoaViewPacked;
 
 bool chartSoaViewBegin(void) {
-    if (!gSoaViewPacked.empty() || gSoaViewPacked.capacity() != 0u)
-        std::vector<double>().swap(gSoaViewPacked);
-    const double* flat = core_soaFlat();
-    const uint64_t n = core_soaElemCount();
-    if (!flat || n == 0) return false;
-    gSoaViewReader.reset(flat, n);
-    return gSoaViewReader.ok;
+    return core_soaViewBegin();
 }
 
 bool chartSoaViewNext(void) {
-    return gSoaViewReader.next(gSoaViewNote);
+    return core_soaViewNext();
 }
 
 double chartSoaViewPos(void) {
-    return gSoaViewNote.pos;
+    return core_soaViewPos();
 }
 
 double chartSoaViewDur(void) {
-    return gSoaViewNote.dur;
+    return core_soaViewDur();
 }
 
 int64_t chartSoaViewKind(void) {
-    return (int64_t)(((uint64_t)gSoaViewNote.idx << 32)
-        | ((uint64_t)(gSoaViewNote.type & 0xFFFFFFu) << 8)
-        | (uint64_t)(gSoaViewNote.lane & 0xFFu));
+    return core_soaViewKind();
 }
 
 double* chartSoaViewNext3(void) {
     static thread_local double packed[3];
-    if (!gSoaViewReader.next(gSoaViewNote)) return nullptr;
-    packed[0] = gSoaViewNote.pos;
-    packed[1] = gSoaViewNote.dur;
-    const uint64_t kind = ((uint64_t)gSoaViewNote.idx << 32)
-        | ((uint64_t)(gSoaViewNote.type & 0xFFFFFFu) << 8)
-        | (uint64_t)(gSoaViewNote.lane & 0xFFu);
+    if (!core_soaViewNext()) return nullptr;
+    packed[0] = core_soaViewPos();
+    packed[1] = core_soaViewDur();
+    const uint64_t kind = (uint64_t)core_soaViewKind();
     std::memcpy(&packed[2], &kind, 8);
     return packed;
 }
 
 double* chartSoaViewPack(void) {
     try {
-        if (!gSoaViewReader.elems || gSoaViewReader.elemCount == 0u) return nullptr;
+        const double* flat = core_soaFlat();
+        const uint64_t elemCount = core_soaElemCount();
+        if (!flat || elemCount == 0u) return nullptr;
         NoteSoaReader tmp;
-        tmp.reset(gSoaViewReader.elems, gSoaViewReader.elemCount);
+        tmp.reset(flat, elemCount);
         if (!tmp.ok || tmp.streamNotes_ == 0u) return nullptr;
         const size_t expect = (size_t)tmp.streamNotes_;
         if (expect > SIZE_MAX / 3u) return nullptr;
@@ -327,9 +317,5 @@ double* chartSoaViewPack(void) {
 }
 
 int64_t chartSoaViewPackedCount(void) {
-    if (gSoaViewReader.streamNotes_ != 0u)
-        return (int64_t)gSoaViewReader.streamNotes_;
-    if (gSoaViewReader.streamMode_ && !gSoaViewReader.entries_.empty())
-        return (int64_t)gSoaViewReader.entries_.size();
-    return (int64_t)(gSoaViewPacked.size() / 3u);
+    return core_soaViewCount();
 }

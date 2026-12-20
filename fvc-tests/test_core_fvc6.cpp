@@ -395,7 +395,9 @@ static void testDenseProfileStreaming() {
 	if (st) {
 		CHECK(st->debugUnitDecodeThreads(0) == 1);
 		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 + 25000 / 4 + 15000 * 3) * 8u);
+		// 25000 dense notes at 8 bytes/note, 15000 duration notes at 16 bytes/note.
+		CHECK(st->debugFlatPayloadBytes() == (size_t)(25000 * 8 + 15000 * 16));
+		CHECK(st->debugFlatBytes() == (size_t)(14 + 8 * 2 + 52 + 25000 + 15000 * 2) * 8u);
 		CHECK(st->debugFlatHeaderValid());
 		st->forceCloseAll();
 	}
@@ -403,7 +405,8 @@ static void testDenseProfileStreaming() {
 	CHECK(verify());
 	if (st) {
 		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 + 25000 / 4 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatPayloadBytes() == (size_t)(25000 * 8 + 15000 * 16));
+		CHECK(st->debugFlatBytes() == (size_t)(14 + 8 * 2 + 52 + 25000 + 15000 * 2) * 8u);
 		CHECK(st->debugFlatHeaderValid());
 	}
 	core_destroyChart();
@@ -455,7 +458,8 @@ static void testHybridFlatConstCompact() {
 	if (st) {
 		CHECK(st->debugEnsureOpen(0));
 		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatBytes() == (size_t)(9 + (count + 7) / 8) * 8u);
+		CHECK(st->debugFlatPayloadBytes() == (size_t)count * 8u);
+		CHECK(st->debugFlatBytes() == (size_t)(14 + 5 * 2 + 43 + count) * 8u);
 		CHECK(st->debugFlatHeaderValid());
 	}
 	const double insertPos = fvc6::posOfTick(10000000000000LL + (int64_t)count * 1000000LL + 500000LL);

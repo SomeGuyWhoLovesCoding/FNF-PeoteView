@@ -76,6 +76,11 @@ static constexpr uint64_t kNoteSoaTagRange = 0x7FFE000000000000ull;
 // order-1 arithmetic streams still decode: channel mode 3, and flag bit 5
 // for adaptive position symbols. Flag bit 6 selects combined fields.
 static constexpr uint64_t kNoteSoaTagStream = 0x7FFF000000000000ull;
+// Self-describing runtime flat array header/directory tags. FlatMeta carries a
+// 48-bit payload (note count, slab count/flags, version, directory offset).
+// FlatDir carries a 48-bit payload (slab offset, or count<<1|hasDuration).
+static constexpr uint64_t kNoteSoaTagFlatDir = 0x7FF6000000000000ull;
+static constexpr uint64_t kNoteSoaTagFlatMeta = 0x7FF7000000000000ull;
 
 static constexpr uint32_t kNoteSoaRangeMinNotes = 8;
 static constexpr uint32_t kNoteSoaRangeMaxNotes = 128;

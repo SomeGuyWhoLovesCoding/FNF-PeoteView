@@ -206,36 +206,20 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
 
-// === Flat slab-command note window ===
-// Builds one double array from the live chart store for [start, start+count).
-// There is no header or directory. The block starts with lane=0, type=0,
-// index=0. LANEINC/TYPEINC/INDEXINC command slots add signed deltas to the
-// current lane/type/index. Normal blocks hold one slab per lane/type/index
-// combination: the command run announces the slab, then its positions and
-// optional durations follow. Slabs with 8..128 notes use RANGE blocks: exact
-// double-key or 1e-13 tick delta palettes coded with a byte-rANS range coder.
-// Each RANGE block is independent of LANEINC/TYPEINC/INDEXINC overrides and
-// holds only note positions and durations. Shorter slabs keep raw 64-bit
-// position slots. Slabs are in first-appearance order, or sorted
-// lane/type/index order when needed to match ties, and the reader merges them
-// by position. Tie orders that cannot merge cleanly fall back to the inline
-// command stream with an ORDER marker when needed. Command bits 32..47 hold a
-// 16-bit duration mask for the next up to 16 raw notes; bit k means note k has
-// a duration slot. DURMASK refreshes that mask when a duration is needed
-// farther along a raw slab. Every raw note has one raw 64-bit position slot,
-// followed by one raw 64-bit duration slot when its mask bit is set. Positions
-// and durations are stored bit-exact with no sign-flip carriers. Returns the
-// number of notes loaded (<= count, clamped at chart end), 0 when the range is
-// empty/out of range, or -1 on failure. The array stays valid until the next
-// chartSoaPrepare call. includeDuration=false emits no durations;
-// includeDuration=true stores a duration only when duration > 0.
+// === Note window for the Haxe spawner and SOA tests ===
+// chartSoaPrepare records [start, start+count) and returns the number of notes
+// in range (clamped at chart end), or 0 when empty/out of range. It does not
+// build a block. chartSoaViewBegin/Next3 stream notes directly from the store
+// flat layout; includeDuration=false makes returned durations 0.
+// chartSoaFlat/ElemCount/BlockBytes lazily build the legacy C++ SoaBlock for
+// the prepared range; the returned array stays valid until the next prepare.
 int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
 double* chartSoaFlat(void);
 uint64_t chartSoaElemCount(void);
 uint64_t chartSoaBlockBytes(void);
 
-// Cursor view over the block built by chartSoaPrepare, used by the Haxe
-// component. chartSoaViewBegin parses the block and prepares ordered output.
+// Cursor view over the range recorded by chartSoaPrepare, used by the Haxe
+// component. It reads notes directly from the store flat layout.
 bool chartSoaViewBegin(void);
 bool chartSoaViewNext(void);
 double* chartSoaViewNext3(void);
