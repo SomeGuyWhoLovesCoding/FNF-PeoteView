@@ -394,10 +394,18 @@ static void testDenseProfileStreaming() {
 	CHECK(st != nullptr);
 	if (st) {
 		CHECK(st->debugUnitDecodeThreads(0) == 1);
+		CHECK(st->debugFlatArrayCount() == 1);
+		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 * 2 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatHeaderValid());
 		st->forceCloseAll();
 	}
 	editorQueries();
 	CHECK(verify());
+	if (st) {
+		CHECK(st->debugFlatArrayCount() == 1);
+		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 * 2 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatHeaderValid());
+	}
 	core_destroyChart();
 	std::remove(path.c_str());
 }

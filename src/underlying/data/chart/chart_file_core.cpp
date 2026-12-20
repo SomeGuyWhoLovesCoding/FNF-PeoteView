@@ -6366,8 +6366,89 @@ struct FusedShardDecoder {
 	}
 
 	template <class Target>
+	bool decodeTargetInline(Target& out) {
+		if (!ok || at != 0 || !inlineIds) return false;
+		DecodeCursor cur = initialCursor();
+		constexpr size_t kBlock = 1024;
+		uint8_t idxBlock[kBlock];
+		uint8_t laneBlock[kBlock];
+		while (cur.at < n) {
+			if (cur.runLeft == 0) {
+				if (cur.runsRead >= runCount) { ok = false; return false; }
+				uint64_t len = 0;
+				if (!getVar(cur.dp, dend, len) || len == 0
+						|| len > (uint64_t)(n - cur.at) || cur.dp >= dend) { ok = false; return false; }
+				const uint8_t id = *cur.dp++;
+				if (id >= dc) { ok = false; return false; }
+				const double d = doubleOf(dictBits[id]);
+				if (!std::isfinite(d) || d < 0.0) { ok = false; return false; }
+				cur.runDur = d;
+				cur.runLeft = len;
+				++cur.runsRead;
+			}
+			uint64_t take = (uint64_t)(n - cur.at);
+			if (take > cur.runLeft) take = cur.runLeft;
+			const size_t stop = cur.at + (size_t)take;
+			const double d = cur.runDur;
+			size_t k = cur.at;
+			if (rowMode) {
+				while (k < stop) {
+					const size_t block = std::min<size_t>(kBlock, stop - k);
+					if (!cur.idxCur.readBlock(idxBlock, block)
+							|| !cur.laneCur.readBlock(laneBlock, block)) { ok = false; return false; }
+					size_t j = 0;
+					while (j < block) {
+						if (cur.row >= rowTotal) { ok = false; return false; }
+						const double p = rowPosition(cur.row);
+						const uint64_t room = rowLen(cur.row) - cur.rowOff;
+						const size_t seg = (size_t)std::min<uint64_t>(room, (uint64_t)(block - j));
+						for (size_t q = 0; q < seg; ++q) {
+							const size_t ni = k + j + q;
+							out.setPos(ni, p);
+							out.setDur(ni, d);
+							out.setIdx(ni, idxBlock[j + q]);
+							out.setLane(ni, laneBlock[j + q]);
+						}
+						j += seg;
+						cur.rowOff += (uint32_t)seg;
+						if ((uint64_t)cur.rowOff == rowLen(cur.row)) {
+							cur.rowOff = 0;
+							++cur.row;
+						}
+					}
+					k += block;
+				}
+			} else {
+				while (k < stop) {
+					const size_t block = std::min<size_t>(kBlock, stop - k);
+					if (!cur.idxCur.readBlock(idxBlock, block)
+							|| !cur.laneCur.readBlock(laneBlock, block)) { ok = false; return false; }
+					for (size_t j = 0; j < block; ++j) {
+						const size_t ni = k + j;
+						out.setPos(ni, posOfTick(cur.tick));
+						out.setDur(ni, d);
+						out.setIdx(ni, idxBlock[j]);
+						out.setLane(ni, laneBlock[j]);
+						if (ni + 1 < n) cur.tick += gap;
+					}
+					k += block;
+				}
+			}
+			cur.at = stop;
+			cur.runLeft -= take;
+		}
+		if (!finishCursor(cur)) { ok = false; return false; }
+		return finish();
+	}
+
+	template <class Target>
 	bool decodeTarget(Target& out) {
 		if (!ok || at != 0) return false;
+		if (inlineIds) {
+			const bool r = decodeTargetInline(out);
+			reportTargetWorkers(out, 1);
+			return r;
+		}
 		int cap = 1;
 		if constexpr (Fvc6HasTargetThreadCap<Target>::value) cap = out.decodeThreadCap();
 		const int T = decodeThreadsForNotes(n, cap);
@@ -13384,10 +13465,174 @@ private:
 		std::unique_ptr<uint8_t[]> lazyIdx;
 		std::unique_ptr<uint8_t[]> lazyLane;
 		std::vector<LazyRun> lazyRuns;
+		// Runtime hybrid shards keep one flat double array. The array starts
+		// with three NaN command blocks (3 NaNs+INF for lane, 2+INF for type,
+		// 1+INF for index), then the dense and normal sections. Constant fields
+		// take no per-note slots. No leaf arrays are allocated for this mode.
+		ChartRawVec<double> flat;
+		bool flatHybrid = false;
+		size_t fDense = 0, fNormal = 0;
+		size_t fDensePosOff = 0, fDenseDurOff = 0, fDenseFieldOff = 0;
+		size_t fNormalPosOff = 0, fNormalDurOff = 0, fNormalFieldOff = 0;
+		bool fDensePosStored = false, fDenseDurStored = false, fDenseFieldsStored = false;
+		uint8_t fDenseConstMask = 0;
+		uint32_t fDenseConstIdx = 0, fDenseConstType = 0, fDenseConstLane = 0;
+		double fDenseConstDur = 0.0;
+		bool fDenseUniform = false;
+		int64_t fDenseTick0 = 0, fDenseGap = 0;
 		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;
 		mutable bool prefixDirty = true;
 		size_t liveCount = 0;
+
+		static constexpr size_t kFlatHeaderElems = 9;
+		static double flatFillerNaN() { return noteSoaDouble(0x7FF8000000000000ull); }
+		static void fillFlatHeader(double* h, uint32_t lane, uint32_t type, uint32_t idx) {
+			h[0] = noteSoaDouble(kNoteSoaTagLaneInc | (uint64_t)lane);
+			h[1] = flatFillerNaN();
+			h[2] = flatFillerNaN();
+			h[3] = std::numeric_limits<double>::infinity();
+			h[4] = noteSoaDouble(kNoteSoaTagTypeInc | (uint64_t)(type & 0xFFFFFFu));
+			h[5] = flatFillerNaN();
+			h[6] = std::numeric_limits<double>::infinity();
+			h[7] = noteSoaDouble(kNoteSoaTagIndexInc | (uint64_t)idx);
+			h[8] = std::numeric_limits<double>::infinity();
+		}
+		double flatDensePosAt(size_t i) const {
+			if (fDensePosStored) return flat[fDensePosOff + i];
+			return fvc6::posOfTick(fDenseTick0 + (int64_t)((uint64_t)i * (uint64_t)fDenseGap));
+		}
+		ChartNote flatDenseNoteAt(size_t i) const {
+			ChartNote n;
+			n.pos = flatDensePosAt(i);
+			n.dur = fDenseDurStored ? flat[fDenseDurOff + i] : fDenseConstDur;
+			uint32_t idx = fDenseConstIdx, ty = fDenseConstType, la = fDenseConstLane;
+			if (fDenseFieldsStored) {
+				const uint64_t b = noteSoaBits(flat[fDenseFieldOff + i]);
+				idx = (uint32_t)(b >> 32u);
+				ty = (uint32_t)((b >> 8u) & 0xFFFFFFu);
+				la = (uint32_t)(b & 0xFFu);
+			}
+			n.idx = idx;
+			n.kindLo = ((ty & 0xFFFFFFu) << 8) | (la & 0xFFu);
+			return n;
+		}
+		ChartNote flatNormalNoteAt(size_t j) const {
+			ChartNote n;
+			n.pos = flat[fNormalPosOff + j];
+			n.dur = flat[fNormalDurOff + j];
+			const uint64_t b = noteSoaBits(flat[fNormalFieldOff + j]);
+			n.idx = (uint32_t)(b >> 32u);
+			n.kindLo = ((uint32_t)((b >> 8u) & 0xFFFFFFu) << 8) | (uint32_t)(b & 0xFFu);
+			return n;
+		}
+		size_t flatDenseLower(double target, bool upper) const {
+			size_t lo = 0, hi = fDense;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p = flatDensePosAt(mid);
+				if (upper ? (p <= target) : (p < target)) lo = mid + 1;
+				else hi = mid;
+			}
+			return lo;
+		}
+		size_t flatNormalLower(double target, bool upper) const {
+			size_t lo = 0, hi = fNormal;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p = flat[fNormalPosOff + mid];
+				if (upper ? (p <= target) : (p < target)) lo = mid + 1;
+				else hi = mid;
+			}
+			return lo;
+		}
+		size_t flatLowerBound(double target) const {
+			return flatDenseLower(target, false) + flatNormalLower(target, false);
+		}
+		size_t flatUpperBound(double target) const {
+			return flatDenseLower(target, true) + flatNormalLower(target, true);
+		}
+		// Select rank k from the merge of dense and normal by position. Normal
+		// notes come first at equal positions, matching HybridShardCursor.
+		void flatKth(size_t k, bool& isNormal, size_t& idx) const {
+			if (fNormal == 0) { isNormal = false; idx = k; return; }
+			if (fDense == 0) { isNormal = true; idx = k; return; }
+			// Partition k notes before rank k so the right side starts at rank k.
+			size_t lo = k >= fNormal ? k - fNormal : 0;
+			size_t hi = std::min(k, fDense);
+			for (;;) {
+				const size_t i = lo + (hi - lo) / 2;
+				const size_t j = k - i;
+				if (j > 0 && i < fDense) {
+					const double np = flat[fNormalPosOff + j - 1];
+					const double dp = flatDensePosAt(i);
+					if (np > dp) { lo = i + 1; continue; }
+				}
+				if (i > 0 && j < fNormal) {
+					const double dp = flatDensePosAt(i - 1);
+					const double np = flat[fNormalPosOff + j];
+					if (dp >= np) { hi = i - 1; continue; }
+				}
+				if (i < fDense && j < fNormal) {
+					if (flat[fNormalPosOff + j] <= flatDensePosAt(i)) {
+						isNormal = true;
+						idx = j;
+					} else {
+						isNormal = false;
+						idx = i;
+					}
+					return;
+				}
+				if (i < fDense) { isNormal = false; idx = i; return; }
+				isNormal = true; idx = j; return;
+			}
+		}
+		ChartNote flatNoteAtRank(size_t r) const {
+			bool isNormal = false;
+			size_t idx = 0;
+			flatKth(r, isNormal, idx);
+			return isNormal ? flatNormalNoteAt(idx) : flatDenseNoteAt(idx);
+		}
+		bool materializeFlatHybrid() {
+			if (!flatHybrid) return true;
+			try {
+				std::vector<Leaf> out;
+				out.reserve((liveCount + HLQT_LEAF_CAP - 1) / HLQT_LEAF_CAP);
+				for (size_t beg = 0; beg < liveCount; ) {
+					const size_t take = std::min<size_t>(HLQT_LEAF_CAP, liveCount - beg);
+					Leaf lf;
+					lf.pos.resize(take);
+					lf.dur.resize(take);
+					lf.idx.resize(take);
+					lf.type.resize(take);
+					lf.lane.resize(take);
+					for (size_t k = 0; k < take; ++k) {
+						const ChartNote n = flatNoteAtRank(beg + k);
+						lf.pos[k] = n.pos;
+						lf.dur[k] = n.dur;
+						lf.idx[k] = n.idx;
+						lf.type[k] = chart_typeOf(n);
+						lf.lane[k] = (uint8_t)chart_laneOf(n);
+					}
+					out.push_back(std::move(lf));
+					beg += take;
+				}
+				leaves.swap(out);
+			} catch (...) {
+				return false;
+			}
+			ChartRawVec<double>().swap(flat);
+			flatHybrid = false;
+			fDense = fNormal = 0;
+			fDensePosStored = fDenseDurStored = fDenseFieldsStored = false;
+			constMask = 0;
+			constIdx = constType = constLane = 0;
+			constDur = 0.0;
+			prefixDirty = true;
+			hlqtRebuildPrefix();
+			return true;
+		}
+		size_t flatByteCount() const { return flat.capacity() * sizeof(double); }
 
 		Leaf qbLeaf;
 		size_t qbTotal = 0;
@@ -13610,6 +13855,27 @@ private:
 		template <bool Reverse, class Emit>
 		bool scanPlaneMatches(size_t loRank, size_t hiRank, int32_t strumlineCount,
 				int32_t lane, int32_t index, Emit&& emit) const {
+			if (flatHybrid) {
+				if (loRank > hiRank || liveCount == 0 || lane < 0 || index < 0) return true;
+				if (hiRank >= liveCount) hiRank = liveCount - 1;
+				if (loRank >= liveCount) return true;
+				if constexpr (Reverse) {
+					for (size_t r = hiRank + 1; r-- > loRank; ) {
+						const ChartNote n = flatNoteAtRank(r);
+						if ((int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
+								&& n.idx == (uint32_t)index)
+							if (!emit(r)) return false;
+					}
+				} else {
+					for (size_t r = loRank; r <= hiRank; ++r) {
+						const ChartNote n = flatNoteAtRank(r);
+						if ((int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
+								&& n.idx == (uint32_t)index)
+							if (!emit(r)) return false;
+					}
+				}
+				return true;
+			}
 			if (loRank > hiRank || leaves.empty()) return true;
 			if (prefixDirty) hlqtRebuildPrefix();
 			if (hiRank >= liveCount) hiRank = liveCount - 1;
@@ -13706,15 +13972,29 @@ private:
 			return true;
 		}
 		double positionAtRank(size_t r) const {
+			if (flatHybrid) return r < liveCount ? flatNoteAtRank(r).pos : 0.0;
 			size_t li = 0, off = 0;
 			hlqtLocate(r, li, off);
 			return leafPosAt(li, off);
 		}
 		double lastPos() const {
+			if (flatHybrid) return liveCount ? flatNoteAtRank(liveCount - 1).pos : 0.0;
 			return leaves.empty() ? 0.0 : leafLastPos(leaves.back());
 		}
 		int64_t findNoteAt(uint32_t index, uint32_t lane, double position,
 				int32_t strumlineCount) const {
+			if (flatHybrid) {
+				if (liveCount == 0) return -1;
+				size_t r = flatLowerBound(position);
+				for (; r < liveCount; ++r) {
+					const ChartNote n = flatNoteAtRank(r);
+					if (n.pos != position) break;
+					if (chart_effective_lane(chart_laneOf(n), strumlineCount) != lane) continue;
+					if (n.idx != index) continue;
+					return (int64_t)r;
+				}
+				return -1;
+			}
 			if (liveCount == 0 || leaves.empty()) return -1;
 			size_t li = 0, off = 0;
 			const size_t slot = lowerBoundInUnit(position, li, off);
@@ -13974,6 +14254,11 @@ private:
 
 
 		size_t lowerBoundInUnit(double target, size_t& liOut, size_t& offOut) const {
+			if (flatHybrid) {
+				liOut = 0;
+				offOut = flatLowerBound(target);
+				return offOut;
+			}
 			if (liveCount == 0 || leaves.empty()) {
 				liOut = leaves.size();
 				offOut = 0;
@@ -14005,17 +14290,36 @@ private:
 			return lowerBoundInUnit(target, li, off);
 		}
 		size_t upperBoundInUnit(double target) const {
+			if (flatHybrid) return flatUpperBound(target);
 			if (liveCount == 0 || leaves.empty()) return 0;
 			if (prefixDirty) hlqtRebuildPrefix();
 			const size_t li = hlqtSlotFor(target);
 			if (li == SIZE_MAX) return 0;
 			return prefix[li] + leafBoundInLeaf<true>(li, target);
 		}
+		size_t quadUpperBound(double pos) const {
+			if (flatHybrid) return flatUpperBound(pos);
+			if (liveCount == 0) return 0;
+			if (prefixDirty) hlqtRebuildPrefix();
+			const size_t s = hlqtSlotFor(pos);
+			const Leaf& lf = leaves[s];
+			size_t lo = 0, hi = leafCount(lf);
+			while (lo < hi) {
+				const size_t mid = (lo + hi) / 2;
+				if (leafPos(lf, mid) <= pos) lo = mid + 1;
+				else hi = mid;
+			}
+			return prefix[s] + lo;
+		}
 
 
 
 		ChartNote note(size_t r) {
 			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
+			if (flatHybrid) {
+				if (r >= liveCount) return ChartNote{ 0, 0, 0, 0 };
+				return flatNoteAtRank(r);
+			}
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			if (leaves[li].lazyCount && !ensureLeaf(li)) return ChartNote{ 0, 0, 0, 0 };
@@ -14023,6 +14327,10 @@ private:
 		}
 		ChartNote noteNoExpand(size_t r) const {
 			if (liveCount == 0) return ChartNote{ 0, 0, 0, 0 };
+			if (flatHybrid) {
+				if (r >= liveCount) return ChartNote{ 0, 0, 0, 0 };
+				return flatNoteAtRank(r);
+			}
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			if (leaves[li].lazyCount) return lazyNoteAt(li, off);
@@ -14030,6 +14338,7 @@ private:
 		}
 		void setNote(size_t r, const ChartNote& cn) {
 			if (liveCount == 0) return;
+			if (flatHybrid && !materializeFlatHybrid()) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			breakConstants(cn);
@@ -14371,6 +14680,18 @@ private:
 		void quadExport(std::vector<ChartNote>& out) {
 			out.clear();
 			out.reserve(liveCount);
+			if (flatHybrid) {
+				size_t di = 0, ni = 0;
+				while (di < fDense || ni < fNormal) {
+					if (ni < fNormal && (di >= fDense
+							|| flat[fNormalPosOff + ni] <= flatDensePosAt(di))) {
+						out.push_back(flatNormalNoteAt(ni++));
+					} else {
+						out.push_back(flatDenseNoteAt(di++));
+					}
+				}
+				return;
+			}
 			for (size_t li = 0; li < leaves.size(); ++li) {
 				if (leaves[li].lazyCount && !ensureLeaf(li)) {
 
@@ -14388,6 +14709,7 @@ private:
 
 
 		size_t quadInsert(const ChartNote& cn) {
+			if (flatHybrid && !materializeFlatHybrid()) return SIZE_MAX;
 			if (liveCount == 0) {
 				leaves.clear();
 
@@ -14450,6 +14772,7 @@ private:
 
 		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
+			if (flatHybrid && !materializeFlatHybrid()) return;
 			if (liveCount == 0) {
 				computeConstants(cns, m);
 				leaves.clear();
@@ -14482,6 +14805,7 @@ private:
 
 		void quadErase(size_t r) {
 			if (liveCount == 0) return;
+			if (flatHybrid && !materializeFlatHybrid()) return;
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			leafErase(leaves[li], off);
@@ -14493,23 +14817,6 @@ private:
 				leaves.erase(leaves.begin() + (long)li);
 			}
 		}
-
-
-
-		size_t quadUpperBound(double pos) const {
-			if (liveCount == 0) return 0;
-			if (prefixDirty) hlqtRebuildPrefix();
-			const size_t s = hlqtSlotFor(pos);
-			const Leaf& lf = leaves[s];
-			size_t lo = 0, hi = leafCount(lf);
-			while (lo < hi) {
-				const size_t mid = (lo + hi) / 2;
-				if (leafPos(lf, mid) <= pos) lo = mid + 1;
-				else hi = mid;
-			}
-			return prefix[s] + lo;
-		}
-
 
 
 
@@ -14527,6 +14834,17 @@ private:
 			for (Leaf& lf : leaves) leafClear(lf);
 			std::vector<Leaf>().swap(leaves);
 			std::vector<size_t>().swap(prefix);
+			ChartRawVec<double>().swap(flat);
+			flatHybrid = false;
+			fDense = fNormal = 0;
+			fDensePosOff = fDenseDurOff = fDenseFieldOff = 0;
+			fNormalPosOff = fNormalDurOff = fNormalFieldOff = 0;
+			fDensePosStored = fDenseDurStored = fDenseFieldsStored = false;
+			fDenseConstMask = 0;
+			fDenseConstIdx = fDenseConstType = fDenseConstLane = 0;
+			fDenseConstDur = 0.0;
+			fDenseUniform = false;
+			fDenseTick0 = fDenseGap = 0;
 			lazyFused = false;
 			lazyN = 0;
 			lazyTick0 = 0;
@@ -14683,6 +15001,183 @@ private:
 
 
 
+	struct FlatDenseTarget {
+		Unit* u = nullptr;
+		size_t normalCount = 0;
+		bool uniform = false;
+		int64_t tick0 = 0, gap = 0;
+		bool configure(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
+				uint32_t cLane, double cDur) {
+			if (!u) return false;
+			const bool idxC = (mask & 1u) != 0;
+			const bool typeC = (mask & 2u) != 0;
+			const bool laneC = (mask & 4u) != 0;
+			const bool durC = (mask & 8u) != 0;
+			u->fDense = n;
+			u->fDenseConstMask = mask;
+			u->fDenseConstIdx = cIdx;
+			u->fDenseConstType = cType & 0xFFFFFFu;
+			u->fDenseConstLane = cLane & 0xFFu;
+			u->fDenseConstDur = cDur;
+			u->fDenseUniform = uniform;
+			u->fDenseTick0 = tick0;
+			u->fDenseGap = gap;
+			u->fDensePosStored = !uniform;
+			u->fDenseDurStored = !durC;
+			u->fDenseFieldsStored = !(idxC && typeC && laneC);
+			const size_t stride = (u->fDensePosStored ? 1u : 0u)
+				+ (u->fDenseDurStored ? 1u : 0u)
+				+ (u->fDenseFieldsStored ? 1u : 0u);
+			if (n > (SIZE_MAX - Unit::kFlatHeaderElems) / (stride ? stride : 1u)) return false;
+			const size_t denseSlots = n * stride;
+			if (denseSlots > SIZE_MAX - Unit::kFlatHeaderElems) return false;
+			if (normalCount > (SIZE_MAX - Unit::kFlatHeaderElems - denseSlots) / 3u) return false;
+			const size_t total = Unit::kFlatHeaderElems + denseSlots + normalCount * 3u;
+			try {
+				u->flat.resize(total);
+			} catch (...) {
+				return false;
+			}
+			Unit::fillFlatHeader(u->flat.data(), cLane, cType, cIdx);
+			size_t off = Unit::kFlatHeaderElems;
+			if (u->fDensePosStored) { u->fDensePosOff = off; off += n; }
+			else u->fDensePosOff = 0;
+			if (u->fDenseDurStored) { u->fDenseDurOff = off; off += n; }
+			else u->fDenseDurOff = 0;
+			if (u->fDenseFieldsStored) {
+				u->fDenseFieldOff = off;
+				const uint64_t initBits = ((uint64_t)cIdx << 32u)
+					| ((uint64_t)(cType & 0xFFFFFFu) << 8u) | (uint64_t)(cLane & 0xFFu);
+				const double initVal = noteSoaDouble(initBits);
+				for (size_t i = 0; i < n; ++i) u->flat[off + i] = initVal;
+				off += n;
+			} else u->fDenseFieldOff = 0;
+			u->fNormalPosOff = off; off += normalCount;
+			u->fNormalDurOff = off; off += normalCount;
+			u->fNormalFieldOff = off; off += normalCount;
+			return off == total;
+		}
+		int decodeThreadCap() const { return 1; }
+		void decodeTargetWorkers(int) {}
+		fvc6::Note* flatNotePtr() { return nullptr; }
+		void setPos(size_t i, double v) {
+			if (u->fDensePosStored) u->flat[u->fDensePosOff + i] = v;
+		}
+		double getPos(size_t i) const { return u->flatDensePosAt(i); }
+		void setDur(size_t i, double v) {
+			if (u->fDenseDurStored) u->flat[u->fDenseDurOff + i] = v;
+		}
+		void setIdx(size_t i, uint32_t v) {
+			if (!u->fDenseFieldsStored) return;
+			double& slot = u->flat[u->fDenseFieldOff + i];
+			const uint64_t b = (noteSoaBits(slot) & 0x00000000FFFFFFFFull) | ((uint64_t)v << 32u);
+			slot = noteSoaDouble(b);
+		}
+		void setLane(size_t i, uint32_t v) {
+			if (!u->fDenseFieldsStored) return;
+			double& slot = u->flat[u->fDenseFieldOff + i];
+			const uint64_t b = (noteSoaBits(slot) & ~0xFFull) | (uint64_t)(v & 0xFFu);
+			slot = noteSoaDouble(b);
+		}
+		void setType(size_t i, uint32_t v) {
+			if (!u->fDenseFieldsStored) return;
+			double& slot = u->flat[u->fDenseFieldOff + i];
+			const uint64_t b = (noteSoaBits(slot) & ~0xFFFFFF00ull)
+				| ((uint64_t)(v & 0xFFFFFFu) << 8u);
+			slot = noteSoaDouble(b);
+		}
+		void fillConstDur(size_t, double) {}
+		void fillConstIdx(size_t, uint32_t) {}
+		void fillConstLane(size_t, uint32_t) {}
+		void fillConstType(size_t, uint32_t) {}
+	};
+
+	bool streamHybridIntoUnitFlat(Unit& u, const fvc6::ParsedFileShardRecord& rec,
+			double basePos, const uint64_t* gdur, size_t gcount) {
+		if (!rec.hybrid || rec.noteCount == 0) return false;
+		if (rec.normalCount > (uint64_t)(SIZE_MAX / 3u)
+				|| rec.denseCount > (uint64_t)(SIZE_MAX / 4u)) return false;
+		const size_t nc = (size_t)rec.normalCount;
+		u.freeBlock();
+		try {
+			FlatDenseTarget target;
+			target.u = &u;
+			target.normalCount = nc;
+			if (rec.denseCount > 0) {
+				if (!rec.denseBody || rec.denseBytes == 0) return false;
+				fvc6::ParsedFileShardRecord drec;
+				if (!fvc6::parseFileShardRecord(rec.denseBody, (size_t)rec.denseBytes, drec)) return false;
+				if (drec.hybrid || drec.noteCount != rec.denseCount
+						|| drec.meta.basePos != rec.meta.basePos || drec.meta.endPos != rec.meta.endPos
+						|| drec.meta.spanUnits != rec.meta.spanUnits) return false;
+				fvc6::FusedShardDecoder dec;
+				const int fs = fvc6::initFusedFileShard(drec, basePos, dec, nullptr, 0, true);
+				if (fs < 0) return false;
+				if (fs > 0) {
+					target.uniform = !dec.rowMode && dec.gap > 0;
+					target.tick0 = dec.tick;
+					target.gap = dec.gap;
+					if (!target.configure(dec.n, drec.meta.constMask,
+							dec.idxConst ? dec.constIdx : 0u,
+							(dec.typeKind >> 8u) & 0xFFFFFFu,
+							dec.laneConst ? (uint32_t)dec.constLane : 0u, 0.0)) return false;
+					if (!dec.decodeTarget(target)) { u.freeBlock(); return false; }
+				} else {
+					if (!fvc6::decodeFileShardBodyIntoTarget(drec, basePos, gdur, gcount,
+							target, &decodeScratch)) { u.freeBlock(); return false; }
+				}
+			} else {
+				if (nc > (SIZE_MAX - Unit::kFlatHeaderElems) / 3u) return false;
+				const size_t total = Unit::kFlatHeaderElems + nc * 3u;
+				u.flat.resize(total);
+				Unit::fillFlatHeader(u.flat.data(), 0, 0, 0);
+				u.fDense = 0;
+				u.fDensePosStored = false;
+				u.fDenseDurStored = false;
+				u.fDenseFieldsStored = false;
+				size_t off = Unit::kFlatHeaderElems;
+				u.fNormalPosOff = off; off += nc;
+				u.fNormalDurOff = off; off += nc;
+				u.fNormalFieldOff = off; off += nc;
+			}
+			if (nc > 0) {
+				if (!rec.normalBody || rec.normalSlots == 0 || rec.normalBodyBytes != rec.normalSlots * 8u)
+					return false;
+				NoteSoaReader rd;
+				rd.reset(reinterpret_cast<const double*>(rec.normalBody), rec.normalSlots);
+				if (!rd.ok) return false;
+				for (size_t j = 0; j < nc; ++j) {
+					NoteSoaNote q;
+					if (!rd.next(q)) return false;
+					if (!std::isfinite(q.pos) || !std::isfinite(q.dur) || !(q.dur >= 0.0)
+							|| q.type > 0xFFFFFFu || q.lane > 0xFFu) return false;
+					u.flat[u.fNormalPosOff + j] = q.pos;
+					u.flat[u.fNormalDurOff + j] = q.dur;
+					const uint64_t bits = ((uint64_t)q.idx << 32u)
+						| ((uint64_t)(q.type & 0xFFFFFFu) << 8u) | (uint64_t)(q.lane & 0xFFu);
+					u.flat[u.fNormalFieldOff + j] = noteSoaDouble(bits);
+				}
+				if (!rd.ok) return false;
+			}
+			u.fNormal = nc;
+			u.liveCount = (size_t)rec.noteCount;
+			u.noteCount = rec.noteCount;
+			u.flatHybrid = true;
+			u.lazyFused = false;
+			u.constMask = 0;
+			u.constIdx = u.constType = u.constLane = 0;
+			u.constDur = 0.0;
+			u.prefixDirty = true;
+#ifdef CHART_FILE_TEST
+			u.debugDecodeThreads = 1;
+#endif
+			return u.liveCount == u.noteCount;
+		} catch (...) {
+			u.freeBlock();
+			return false;
+		}
+	}
+
 	bool initLazyFused(Unit& u, fvc6::FusedShardDecoder& dec) {
 		if (!dec.ok || dec.n < 2 || dec.rowMode) return false;
 		if (dec.idxConst || dec.laneConst) return false;
@@ -14738,14 +15233,7 @@ private:
 	bool streamShardIntoUnit(Unit& u, const fvc6::ParsedFileShardRecord& rec,
 			double basePos, const uint64_t* gdur, size_t gcount, bool allowLazy = true) {
 		if (rec.hybrid) {
-			Unit::LeafTarget target;
-			target.u = &u;
-			try {
-				if (!fvc6::decodeHybridShardIntoTarget(rec, gdur, gcount, target)) {
-					u.freeBlock();
-					return false;
-				}
-			} catch (...) {
+			if (!streamHybridIntoUnitFlat(u, rec, basePos, gdur, gcount)) {
 				u.freeBlock();
 				return false;
 			}
@@ -14871,6 +15359,25 @@ private:
 			warmCount = 0;
 			warmLru.clear();
 		};
+		bool anyHybrid = false;
+		for (uint32_t i = 0; i < fileParsed6.hdr.shardCount; ++i)
+			if (fileParsed6.dir[i].spanUnits == fvc6::kHybridShardUnits) { anyHybrid = true; break; }
+		if (anyHybrid) {
+			for (size_t ui = 0; ui < units.size(); ++ui) {
+				Unit& u = units[ui];
+				if (!u.fromFile || u.warm) { cleanup(); return; }
+				if (!decodeUnitLeaves(ui, false)) { cleanup(); return; }
+				u.warm = true;
+			}
+			warmCount = 0;
+			warmLru.clear();
+			warmLru.reserve(units.size());
+			for (size_t ui = units.size(); ui-- > 0;) {
+				warmLru.push_back(ui);
+				++warmCount;
+			}
+			return;
+		}
 		StoreLeafSink sink;
 		sink.store = this;
 		uint64_t noteCount = 0;
@@ -14971,6 +15478,7 @@ public:
 		size_t b = 0;
 		for (const Unit& u : units) {
 			if (!u.open) continue;
+			if (u.flatHybrid) { b += u.flatByteCount(); continue; }
 			for (const Unit::Leaf& lf : u.leaves) {
 				b += lf.pos.capacity() * sizeof(double);
 				b += lf.dur.capacity() * sizeof(double);
@@ -14982,6 +15490,33 @@ public:
 		return b;
 	}
 
+	size_t debugFlatBytes() const {
+		size_t b = 0;
+		for (const Unit& u : units)
+			if (u.flatHybrid) b += u.flatByteCount();
+		return b;
+	}
+	size_t debugFlatArrayCount() const {
+		size_t n = 0;
+		for (const Unit& u : units)
+			if (u.flatHybrid && !u.flat.empty()) ++n;
+		return n;
+	}
+	bool debugFlatHeaderValid() const {
+		for (const Unit& u : units) {
+			if (!u.flatHybrid) continue;
+			if (u.flat.size() < Unit::kFlatHeaderElems) return false;
+			const double* h = u.flat.data();
+			if ((noteSoaBits(h[0]) & kNoteSoaTagMask) != kNoteSoaTagLaneInc) return false;
+			if ((noteSoaBits(h[4]) & kNoteSoaTagMask) != kNoteSoaTagTypeInc) return false;
+			if ((noteSoaBits(h[7]) & kNoteSoaTagMask) != kNoteSoaTagIndexInc) return false;
+			if (!std::isnan(h[1]) || !std::isnan(h[2]) || !std::isnan(h[5])) return false;
+			if (!std::isinf(h[3]) || h[3] < 0.0) return false;
+			if (!std::isinf(h[6]) || h[6] < 0.0) return false;
+			if (!std::isinf(h[8]) || h[8] < 0.0) return false;
+		}
+		return true;
+	}
 	uint8_t debugConstMask() const {
 		for (const Unit& u : units)
 			if (u.open) return u.constMask;
