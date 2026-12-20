@@ -424,7 +424,7 @@ class NotePool {
 		note.y = -9999;
 		note.initialAlpha = 0;
 		note.addedAlpha = 0;
-		//NoteSystem.notesBuf.addElement(note);
+		NoteSystem.notesBuf.addElement(note);
 		noteStore.push(note);
 		return note;
 	}
