@@ -160,7 +160,7 @@ class NoteSystem {
 		_renderDirty = false;
 		_bufferDirty = true;
 
-		//Sys.println('${notesBuf.length}, ${noteSpawner.top}, ${noteSpawner.bottom}'); test
+		Sys.println('${notesBuf.length}, ${noteSpawner.top}, ${noteSpawner.bottom}');
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
