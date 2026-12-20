@@ -1729,22 +1729,8 @@ static void bwtWriteGapRanks(ArithCoder& ac, const std::vector<uint8_t>& ranks, 
 	}
 	bwtPutGamma(ac, pUnary, pRem, run);
 }
-#ifdef FVC6_BWT_PROBE
-static double gProbeBwtTotal = 0, gProbeBwtWalk = 0, gProbeBwtTicks = 0, gProbeParseRow = 0;
-static uint64_t gProbeBwtRuns = 0, gProbeBwtSteps = 0, gProbeBwtSingle = 0,
-	gProbeBwtBatch = 0, gProbeBwtBatchBytes = 0, gProbeBwtFallback = 0;
-static double gProbeInitFused = 0, gProbeHybridTotal = 0;
-static double gProbeChunkDecode = 0, gProbeChunkEmit = 0;
-static double gProbePre = 0, gProbeTeam = 0, gProbePost = 0;
-static uint64_t gProbeChunks = 0;
-#endif
 static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t primary,
 							std::vector<uint8_t>& syms) {
-#ifdef FVC6_BWT_PROBE
-	const auto probeT0 = std::chrono::steady_clock::now();
-	struct ProbeScope { std::chrono::steady_clock::time_point t0; ~ProbeScope() {
-		gProbeBwtTotal += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } probeScope{ probeT0 };
-#endif
 	if (K < 2 || K > 64) return false;
 	if ((uint64_t)gapLen > kMaxNoteCount - 1u) return false;
 	const size_t m = gapLen + 1u;
@@ -1811,9 +1797,6 @@ static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t 
 	// Lbuf has few runs, and LF inside a run is row + delta. Batch the inverse
 	// walk per run and use a coarse block table for O(1) run lookup.
 	if (runs.size() <= 4096u && m <= (size_t)0x7FFFFFFFu) {
-#ifdef FVC6_BWT_PROBE
-		gProbeBwtRuns += runs.size();
-#endif
 		struct FastRun { uint32_t start, end; int32_t delta; uint8_t sym; };
 		static thread_local std::vector<FastRun> fastRuns;
 		fastRuns.resize(runs.size());
@@ -1827,7 +1810,7 @@ static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t 
 			fastRuns[i] = FastRun{ (uint32_t)r.start, (uint32_t)(r.start + r.len), (int32_t)d,
 				r.v == 0 ? (uint8_t)0xFFu : (uint8_t)(r.v - 1u) };
 		}
-		static constexpr size_t kBlockShift = 11u;
+		static constexpr size_t kBlockShift = 12u;
 		const size_t blocks = (m + ((size_t)1u << kBlockShift) - 1u) >> kBlockShift;
 		struct BlockInfo { uint32_t start, end; int32_t delta; uint8_t sym; uint8_t pad[3]; };
 		static_assert(sizeof(BlockInfo) == 16, "BlockInfo size");
@@ -1861,13 +1844,7 @@ static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t 
 		if (firstNext < 0 || (uint64_t)firstNext >= (uint64_t)m) return false;
 		uint64_t row = (uint64_t)firstNext;
 		size_t left = gapLen;
-#ifdef FVC6_BWT_PROBE
-		const auto probeWalk0 = std::chrono::steady_clock::now();
-#endif
 		while (left > 0) {
-#ifdef FVC6_BWT_PROBE
-			++gProbeBwtSteps;
-#endif
 			const size_t block = (size_t)(row >> kBlockShift);
 			const BlockInfo& bi = bip[block];
 			uint32_t rstart, rend;
@@ -1906,14 +1883,8 @@ static bool bwtReadGapRanks(ArithCoder& ac, size_t gapLen, uint32_t K, uint64_t 
 				row = (uint64_t)nn;
 			}
 		}
-#ifdef FVC6_BWT_PROBE
-		gProbeBwtWalk += std::chrono::duration<double>(std::chrono::steady_clock::now() - probeWalk0).count();
-#endif
 		return true;
 	}
-#ifdef FVC6_BWT_PROBE
-	++gProbeBwtFallback;
-#endif
 	nextBuf.resize(m);
 	for (size_t i = 0; i < m; ++i) nextBuf[i] = count[Lbuf[i]]++;
 	uint64_t row = primary;
@@ -5350,11 +5321,6 @@ struct FusedRowTicks {
 // (mode 0x83) keep a fixed count; the other BWT count modes store row starts.
 static inline bool parseBwtRowTicks(const uint8_t* data, size_t bytes, size_t n,
 		int64_t baseTick, FusedRowTicks& out) {
-#ifdef FVC6_BWT_PROBE
-	const auto probeParse0 = std::chrono::steady_clock::now();
-	struct ProbeParseScope { std::chrono::steady_clock::time_point t0; ~ProbeParseScope() {
-		gProbeParseRow += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); } } probeParseScope{ probeParse0 };
-#endif
 	out.constCount = false;
 	out.rowCount = 0;
 	out.ticks.clear();
@@ -5493,9 +5459,6 @@ static inline bool parseBwtRowTicks(const uint8_t* data, size_t bytes, size_t n,
 		if (maxGap == 0 || steps > limit / maxGap) return false;
 	}
 	int64_t tick = firstTick;
-#ifdef FVC6_BWT_PROBE
-	const auto probeTick0 = std::chrono::steady_clock::now();
-#endif
 	out.ticks.resize(r);
 	int64_t* const tp = out.ticks.data();
 	tp[0] = tick;
@@ -5503,15 +5466,33 @@ static inline bool parseBwtRowTicks(const uint8_t* data, size_t bytes, size_t n,
 		const uint8_t* const gs = gapSyms.data();
 		const size_t nsteps = r - 1u;
 		size_t k = 0;
-		for (; k + 3u < nsteps; k += 4u) {
-			tick += (int64_t)gapPal[gs[k]];
-			tp[k + 1u] = tick;
-			tick += (int64_t)gapPal[gs[k + 1u]];
-			tp[k + 2u] = tick;
-			tick += (int64_t)gapPal[gs[k + 2u]];
-			tp[k + 3u] = tick;
-			tick += (int64_t)gapPal[gs[k + 3u]];
-			tp[k + 4u] = tick;
+		for (; k + 7u < nsteps; k += 8u) {
+			const int64_t g0 = (int64_t)gapPal[gs[k]];
+			const int64_t g1 = (int64_t)gapPal[gs[k + 1u]];
+			const int64_t g2 = (int64_t)gapPal[gs[k + 2u]];
+			const int64_t g3 = (int64_t)gapPal[gs[k + 3u]];
+			const int64_t g4 = (int64_t)gapPal[gs[k + 4u]];
+			const int64_t g5 = (int64_t)gapPal[gs[k + 5u]];
+			const int64_t g6 = (int64_t)gapPal[gs[k + 6u]];
+			const int64_t g7 = (int64_t)gapPal[gs[k + 7u]];
+			const int64_t s01 = g0 + g1;
+			const int64_t s23 = g2 + g3;
+			const int64_t s45 = g4 + g5;
+			const int64_t s67 = g6 + g7;
+			const int64_t s0123 = s01 + s23;
+			const int64_t s4567 = s45 + s67;
+			const int64_t p0 = tick + g0;
+			const int64_t p1 = tick + s01;
+			const int64_t t1 = tick + s0123;
+			tp[k + 1u] = p0;
+			tp[k + 2u] = p1;
+			tp[k + 3u] = p1 + g2;
+			tp[k + 4u] = t1;
+			tp[k + 5u] = t1 + g4;
+			tp[k + 6u] = t1 + s45;
+			tp[k + 7u] = t1 + s45 + g6;
+			tp[k + 8u] = t1 + s4567;
+			tick = t1 + s4567;
 		}
 		for (; k < nsteps; ++k) {
 			tick += (int64_t)gapPal[gs[k]];
@@ -5524,9 +5505,6 @@ static inline bool parseBwtRowTicks(const uint8_t* data, size_t bytes, size_t n,
 			tp[k + 1u] = tick;
 		}
 	}
-#ifdef FVC6_BWT_PROBE
-	gProbeBwtTicks += std::chrono::duration<double>(std::chrono::steady_clock::now() - probeTick0).count();
-#endif
 	out.constCount = constCountMode;
 	out.rowCount = constCountMode ? constCount : 0u;
 	if (!constCountMode) {
@@ -6735,62 +6713,90 @@ struct FusedShardDecoder {
 					}
 					k += block;
 				}
-			} else {
+			} else if constexpr (Stream) {
 				while (k < stopAt) {
 					if (cur.row >= rowTotal) return false;
 					const uint64_t bits = rowPosBits(cur.row);
 					const uint64_t rl = rowLen(cur.row);
 					const uint64_t room = rl - cur.rowOff;
 					const size_t seg = (size_t)std::min<uint64_t>(room, (uint64_t)(stopAt - k));
-					if constexpr (Stream) {
-						for (size_t q = 0; q < seg; ++q) {
-							const size_t atPos = k + q;
-							emitScalar<true>(dst[atPos - dstBase], idxAt(atPos), laneAt(atPos),
-								bits, dBits, d);
-						}
-					} else {
-						Note* const qd = dst + (k - dstBase);
-						const double p = doubleOf(bits);
-						if (idxConst) {
-							if (laneConst) {
-								const uint32_t kind = typeKind | (uint32_t)constLane;
-								const uint32_t iv = constIdx;
-								for (size_t q = 0; q < seg; ++q) {
-									qd[q].pos = p;
-									qd[q].dur = d;
-									qd[q].idx = iv;
-									qd[q].kindLo = kind;
-								}
-							} else {
-								const uint8_t* const lp = laneIds + k;
-								const uint32_t iv = constIdx;
-								for (size_t q = 0; q < seg; ++q) {
-									qd[q].pos = p;
-									qd[q].dur = d;
-									qd[q].idx = iv;
-									qd[q].kindLo = typeKind | (uint32_t)lp[q];
-								}
-							}
-						} else if (laneConst) {
-							const uint8_t* const ip = idxIds + k;
+					for (size_t q = 0; q < seg; ++q) {
+						const size_t atPos = k + q;
+						emitScalar<true>(dst[atPos - dstBase], idxAt(atPos), laneAt(atPos),
+							bits, dBits, d);
+					}
+					k += seg;
+					cur.rowOff += (uint32_t)seg;
+					if ((uint64_t)cur.rowOff == rl) {
+						cur.rowOff = 0;
+						++cur.row;
+					}
+				}
+			} else {
+				auto emitRowSeg = [&](size_t outNote, size_t src, size_t seg, uint64_t bits) {
+					Note* const qd = dst + (outNote - dstBase);
+					const double p = doubleOf(bits);
+					if (idxConst) {
+						if (laneConst) {
 							const uint32_t kind = typeKind | (uint32_t)constLane;
+							const uint32_t iv = constIdx;
 							for (size_t q = 0; q < seg; ++q) {
 								qd[q].pos = p;
 								qd[q].dur = d;
-								qd[q].idx = (uint32_t)ip[q];
+								qd[q].idx = iv;
 								qd[q].kindLo = kind;
 							}
 						} else {
-							const uint8_t* const ip = idxIds + k;
-							const uint8_t* const lp = laneIds + k;
+							const uint8_t* const lp = laneIds + src;
+							const uint32_t iv = constIdx;
 							for (size_t q = 0; q < seg; ++q) {
 								qd[q].pos = p;
 								qd[q].dur = d;
-								qd[q].idx = (uint32_t)ip[q];
+								qd[q].idx = iv;
 								qd[q].kindLo = typeKind | (uint32_t)lp[q];
 							}
 						}
+					} else if (laneConst) {
+						const uint8_t* const ip = idxIds + src;
+						const uint32_t kind = typeKind | (uint32_t)constLane;
+						for (size_t q = 0; q < seg; ++q) {
+							qd[q].pos = p;
+							qd[q].dur = d;
+							qd[q].idx = (uint32_t)ip[q];
+							qd[q].kindLo = kind;
+						}
+					} else {
+						const uint8_t* const ip = idxIds + src;
+						const uint8_t* const lp = laneIds + src;
+						for (size_t q = 0; q < seg; ++q) {
+							qd[q].pos = p;
+							qd[q].dur = d;
+							qd[q].idx = (uint32_t)ip[q];
+							qd[q].kindLo = typeKind | (uint32_t)lp[q];
+						}
 					}
+				};
+				while (k < stopAt) {
+					if (cur.row >= rowTotal) return false;
+					if (constRowCount && cur.rowOff == 0 && cur.row + 1u < rowTotal
+							&& rowCount <= (uint64_t)(stopAt - k) / 2u) {
+						const size_t rc = (size_t)rowCount;
+						do {
+							double p0 = 0.0, p1 = 0.0;
+							posOfTickPair(rowTicks[cur.row], rowTicks[cur.row + 1u], p0, p1);
+							emitRowSeg(k, k, rc, bitsOf(p0));
+							emitRowSeg(k + rc, k + rc, rc, bitsOf(p1));
+							k += rc * 2u;
+							cur.row += 2u;
+						} while (cur.row + 1u < rowTotal
+								&& rowCount <= (uint64_t)(stopAt - k) / 2u);
+						continue;
+					}
+					const uint64_t bits = rowPosBits(cur.row);
+					const uint64_t rl = rowLen(cur.row);
+					const uint64_t room = rl - cur.rowOff;
+					const size_t seg = (size_t)std::min<uint64_t>(room, (uint64_t)(stopAt - k));
+					emitRowSeg(k, k, seg, bits);
 					k += seg;
 					cur.rowOff += (uint32_t)seg;
 					if ((uint64_t)cur.rowOff == rl) {
@@ -10012,13 +10018,51 @@ struct DenseDecodePool {
 	}
 };
 
+// Holds the per-shard fused decoder for the dense part of a hybrid shard.
+// A background thread can initialize the next shard's BWT row table while
+// the current shard decodes.
+struct DensePrefetchSlot {
+	ParsedFileShardRecord drec;
+	FusedShardDecoder dec;
+	DecodeScratch scratch;
+	int fs = 0;
+	bool usable = false;
+};
+
+static inline void prepareDensePrefetchSlot(const ParsedFileShardRecord& r, DensePrefetchSlot& slot) {
+	slot.usable = false;
+	slot.fs = 0;
+	const uint64_t total = r.noteCount;
+	if (!r.hybrid || total == 0 || total > (uint64_t)(SIZE_MAX / sizeof(Note))) return;
+	const bool mixedFast = r.normalCount > 0 && r.denseCount > 0
+		&& r.normalCount == total - r.denseCount
+		&& r.normalBody && r.normalSlots > 0
+		&& r.normalSlots <= (uint64_t)(SIZE_MAX / sizeof(double))
+		&& r.normalSlots <= UINT64_MAX / 8u
+		&& r.normalBodyBytes == r.normalSlots * 8u;
+	const uint64_t denseTotal = mixedFast ? r.denseCount : total;
+	if (!((r.normalCount == 0 && r.denseCount == total) || mixedFast)
+			|| !r.denseBody || r.denseBytes == 0) return;
+	if (denseTotal == 0 || denseTotal > (uint64_t)(SIZE_MAX / sizeof(Note))) return;
+	ParsedFileShardRecord drec;
+	if (!parseFileShardRecord(r.denseBody, (size_t)r.denseBytes, drec)) return;
+	if (drec.hybrid || drec.noteCount != denseTotal
+			|| drec.meta.basePos != r.meta.basePos || drec.meta.endPos != r.meta.endPos
+			|| drec.meta.spanUnits != r.meta.spanUnits) return;
+	slot.drec = drec;
+	const int fs = initFusedFileShard(slot.drec, r.meta.basePos, slot.dec, &slot.scratch, 0, false);
+	if (fs <= 0) return;
+	slot.fs = fs;
+	slot.usable = true;
+}
+
 // Merges a hybrid shard chunk by chunk. Each chunk has at most chunkNotes notes
 // and its own rolling buffer, so dense and normal parts never need a full-shard
 // note array. Dense-only shards decode their fused rows in parallel chunks.
 template <class Emit>
 static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const uint64_t* globalDur,
 		size_t globalDurCount, size_t chunkNotes, uint32_t shardIndex, uint64_t fileNoteBase,
-		Emit& emit, DenseDecodePool* pool = nullptr) {
+		Emit& emit, DenseDecodePool* pool = nullptr, DensePrefetchSlot* pre = nullptr) {
 	if (chunkNotes == 0) return false;
 	const uint64_t total = r.noteCount;
 	if (total == 0 || total > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
@@ -10030,30 +10074,35 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 		&& r.normalBodyBytes == r.normalSlots * 8u;
 	if (((r.normalCount == 0 && r.denseCount == total) || mixedFast)
 			&& r.denseBody && r.denseBytes > 0) {
-		ParsedFileShardRecord drec;
-#ifdef FVC6_BWT_PROBE
-		const auto probePre0 = std::chrono::steady_clock::now();
-#endif
-		const bool preOk = parseFileShardRecord(r.denseBody, (size_t)r.denseBytes, drec);
-#ifdef FVC6_BWT_PROBE
-		gProbePre += std::chrono::duration<double>(std::chrono::steady_clock::now() - probePre0).count();
-#endif
-		if (!preOk) return false;
-		if (!drec.hybrid && drec.noteCount == (mixedFast ? r.denseCount : total)
-				&& drec.meta.basePos == r.meta.basePos && drec.meta.endPos == r.meta.endPos
-				&& drec.meta.spanUnits == r.meta.spanUnits) {
-			static thread_local FusedShardDecoder decCached;
-			static thread_local DecodeScratch scratch;
-			FusedShardDecoder& dec = decCached;
-#ifdef FVC6_BWT_PROBE
-			const auto probeInit0 = std::chrono::steady_clock::now();
-#endif
-			const int fs = initFusedFileShard(drec, r.meta.basePos, dec, &scratch, 0, false);
-#ifdef FVC6_BWT_PROBE
-			gProbeInitFused += std::chrono::duration<double>(std::chrono::steady_clock::now() - probeInit0).count();
-#endif
+		ParsedFileShardRecord drecLocal;
+		FusedShardDecoder* decPtr = nullptr;
+		DecodeScratch* scratchPtr = nullptr;
+		int fs = -1;
+		bool canFused = false;
+		if (pre && pre->usable) {
+			drecLocal = pre->drec;
+			decPtr = &pre->dec;
+			scratchPtr = &pre->scratch;
+			fs = pre->fs;
+			canFused = true;
+		} else {
+			const bool preOk = parseFileShardRecord(r.denseBody, (size_t)r.denseBytes, drecLocal);
+			if (!preOk) return false;
+			if (!drecLocal.hybrid && drecLocal.noteCount == (mixedFast ? r.denseCount : total)
+					&& drecLocal.meta.basePos == r.meta.basePos && drecLocal.meta.endPos == r.meta.endPos
+					&& drecLocal.meta.spanUnits == r.meta.spanUnits) {
+				static thread_local FusedShardDecoder decCached;
+				static thread_local DecodeScratch scratch;
+				decPtr = &decCached;
+				scratchPtr = &scratch;
+				fs = initFusedFileShard(drecLocal, r.meta.basePos, *decPtr, scratchPtr, 0, false);
+				canFused = true;
+			}
+		}
+		if (canFused) {
 			if (fs < 0) return false;
 			if (fs > 0) {
+				FusedShardDecoder& dec = *decPtr;
 				const bool mixed = mixedFast;
 				const uint64_t denseTotal = mixed ? r.denseCount : total;
 				if (denseTotal == 0) return false;
@@ -10127,7 +10176,7 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 								if (!fetchNormal(nPending)) return false;
 								haveNP = true;
 							}
-							if (used == chunkNotes) {
+							if (used == chunk.size()) {
 								if (!emit(chunk.data(), used, shardIndex, produced, fileNoteBase + produced))
 									return false;
 								produced += used;
@@ -10145,6 +10194,7 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 						return produced == total;
 					};
 					int T = decodeThreadsForNotes((size_t)denseTotal);
+					if (pre && pre->usable && T > 1) --T;
 					if (T <= 1) {
 						FusedShardDecoder::DecodeCursor cur = dec.initialCursor();
 						uint64_t off = 0;
@@ -10178,9 +10228,6 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 						ChunkDecodeBarrier* bar = box.bar;
 						const int active = box.active;
 						for (uint64_t off = 0; off < denseTotal; off += (uint64_t)chunkNotes) {
-#ifdef FVC6_BWT_PROBE
-							const auto probeC0 = std::chrono::steady_clock::now();
-#endif
 							const size_t take = (size_t)std::min<uint64_t>(denseTotal - off, (uint64_t)chunkNotes);
 							const size_t segStart = (size_t)off
 								+ (size_t)((uint64_t)take * (uint64_t)tid / (uint64_t)active);
@@ -10194,13 +10241,6 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 									failed.store(true);
 							}
 							bar->wait();
-#ifdef FVC6_BWT_PROBE
-							const auto probeC1 = std::chrono::steady_clock::now();
-							if (tid == 0) {
-								gProbeChunkDecode += std::chrono::duration<double>(probeC1 - probeC0).count();
-								++gProbeChunks;
-							}
-#endif
 							if (tid == 0 && !failed.load()) {
 								try {
 									if (mixed) {
@@ -10213,12 +10253,6 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 								}
 							}
 							bar->wait();
-#ifdef FVC6_BWT_PROBE
-							if (tid == 0) {
-								gProbeChunkEmit += std::chrono::duration<double>(
-									std::chrono::steady_clock::now() - probeC1).count();
-							}
-#endif
 							if (failed.load()) break;
 						}
 					};
@@ -10256,15 +10290,9 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 						job.active = active;
 						job.failed = &failed;
 						job.bar = &bar;
-#ifdef FVC6_BWT_PROBE
-						const auto probeT0 = std::chrono::steady_clock::now();
-#endif
 						pool->start(job);
 						team(0);
 						pool->finish();
-#ifdef FVC6_BWT_PROBE
-						gProbeTeam += std::chrono::duration<double>(std::chrono::steady_clock::now() - probeT0).count();
-#endif
 					} else {
 						box.cv.notify_all();
 						team(0);
@@ -10272,15 +10300,9 @@ static inline bool emitHybridShardChunks(const ParsedFileShardRecord& r, const u
 					}
 					if (failed.load()) return false;
 					if (!flushNormals()) return false;
-#ifdef FVC6_BWT_PROBE
-					const auto probePost0 = std::chrono::steady_clock::now();
-#endif
 					FusedShardDecoder::DecodeCursor check = dec.initialCursor();
 					if (!dec.advanceCursorTo(check, (size_t)denseTotal)) return false;
 					const bool postOk = dec.finishCursor(check);
-#ifdef FVC6_BWT_PROBE
-					gProbePost += std::chrono::duration<double>(std::chrono::steady_clock::now() - probePost0).count();
-#endif
 					return postOk;
 				} catch (...) {
 					return false;
@@ -10631,22 +10653,98 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 	DecodeScratch scratch;
 	DenseDecodePool decodePool;
 	const uint64_t* gdur = pf.globalDurBits.empty() ? nullptr : pf.globalDurBits.data();
+	static constexpr size_t kPrefetchSlots = 2;
+	DensePrefetchSlot prefetchSlots[kPrefetchSlots];
+	std::mutex prefetchMu;
+	std::condition_variable prefetchCvWorker;
+	std::condition_variable prefetchCvMain;
+	uint32_t prefetchPrepared = 0;
+	uint32_t prefetchDone = 0;
+	bool prefetchStop = false;
+	bool usePrefetch = decodeThreads() > 1;
+	auto prepareSlotFromDir = [&](uint32_t idx, DensePrefetchSlot& slot) {
+		slot.usable = false;
+		if (idx >= pf.hdr.shardCount) return;
+		if (pf.dirOwned[idx].recordVersion != kFileVersion) return;
+		ParsedFileShardRecord rec;
+		if (!fileShardRecordFromDir(pf, data, idx, rec)) return;
+		if (!rec.hybrid) return;
+		prepareDensePrefetchSlot(rec, slot);
+	};
+	std::thread prefetchWorker;
+	if (usePrefetch) {
+		try {
+			prefetchWorker = std::thread([&]() {
+				for (;;) {
+					uint32_t idx = 0;
+					{
+						std::unique_lock<std::mutex> lk(prefetchMu);
+						prefetchCvWorker.wait(lk, [&]() {
+							return prefetchStop || (prefetchPrepared < pf.hdr.shardCount
+								&& prefetchPrepared < prefetchDone + (uint32_t)kPrefetchSlots);
+						});
+						if (prefetchStop) break;
+						idx = prefetchPrepared;
+						prefetchSlots[idx % kPrefetchSlots].usable = false;
+					}
+					try {
+						prepareSlotFromDir(idx, prefetchSlots[idx % kPrefetchSlots]);
+					} catch (...) {
+						prefetchSlots[idx % kPrefetchSlots].usable = false;
+					}
+					{
+						std::lock_guard<std::mutex> lk(prefetchMu);
+						++prefetchPrepared;
+					}
+					prefetchCvMain.notify_all();
+				}
+			});
+		} catch (...) {
+			prefetchWorker = std::thread();
+			usePrefetch = false;
+		}
+	}
+	struct PrefetchWorkerJoin {
+		std::thread& t;
+		std::mutex& mu;
+		std::condition_variable& cv;
+		bool& stop;
+		~PrefetchWorkerJoin() {
+			{
+				std::lock_guard<std::mutex> lk(mu);
+				stop = true;
+			}
+			cv.notify_all();
+			if (t.joinable()) t.join();
+		}
+	} prefetchJoin{ prefetchWorker, prefetchMu, prefetchCvWorker, prefetchStop };
+	auto releasePrefetchSlot = [&]() {
+		if (!usePrefetch) return;
+		{
+			std::lock_guard<std::mutex> lk(prefetchMu);
+			++prefetchDone;
+		}
+		prefetchCvWorker.notify_all();
+	};
 	uint64_t done = 0;
 	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
 		const DirEntry& e = pf.dirOwned[i];
 		const uint64_t n = e.noteCount;
 		ParsedFileShardRecord rec;
 		if (!fileShardRecordFromDir(pf, data, i, rec)) return false;
+		DensePrefetchSlot* pre = nullptr;
+		if (usePrefetch) {
+			{
+				std::unique_lock<std::mutex> lk(prefetchMu);
+				prefetchCvMain.wait(lk, [&]() { return prefetchPrepared > i; });
+			}
+			pre = &prefetchSlots[i % kPrefetchSlots];
+		}
 		if (rec.hybrid) {
 			if (e.recordVersion != kFileVersion) return false;
-#ifdef FVC6_BWT_PROBE
-			const auto probeHyb0 = std::chrono::steady_clock::now();
-#endif
-			if (!emitHybridShardChunks(rec, gdur, pf.globalDurBits.size(), chunkNotes, i, done, emit, &decodePool)) return false;
-#ifdef FVC6_BWT_PROBE
-			gProbeHybridTotal += std::chrono::duration<double>(std::chrono::steady_clock::now() - probeHyb0).count();
-#endif
+			if (!emitHybridShardChunks(rec, gdur, pf.globalDurBits.size(), chunkNotes, i, done, emit, &decodePool, pre)) return false;
 			done += n;
+			releasePrefetchSlot();
 			continue;
 		}
 		FusedShardDecoder fused;
@@ -10692,6 +10790,7 @@ static inline bool decodeFileStreamChunkedImpl(const ParsedFile& pf, const uint8
 			}
 		}
 		done += n;
+		releasePrefetchSlot();
 	}
 	if (done != total) return false;
 	if (outNoteCount) *outNoteCount = done;

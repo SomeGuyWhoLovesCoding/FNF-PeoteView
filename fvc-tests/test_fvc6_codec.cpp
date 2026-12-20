@@ -3700,6 +3700,35 @@ static void testHybridPartsAndInPlace() {
 			CHECK(ecBad == 0);
 		}
 	}
+
+	// Mixed shard where the dense part is smaller than the chunk limit and the
+	// normal part is larger: flushNormals must never write past the dense cap.
+	{
+		std::vector<fvc6::Note> mixed;
+		mixed.reserve(428);
+		for (int i = 0; i < 128; ++i)
+			mixed.push_back(fvc6::makeNote(i * 0.001, 0.0, 0, 0, 0));
+		for (int i = 0; i < 300; ++i)
+			mixed.push_back(fvc6::makeNote(0.25 + i * 0.0005, 0.01,
+				(uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
+		std::vector<uint8_t> mixedBytes;
+		CHECK(fvc6::encodeFile(mixed.data(), mixed.size(), mixedBytes));
+		fvc6::ParsedFile mpf;
+		CHECK(fvc6::parseFile(mixedBytes.data(), mixedBytes.size(), mpf));
+		CHECK(mpf.hdr.shardCount == 1 && mpf.hdr.noteCount == mixed.size());
+		const fvc6::DirEntry& me = mpf.dir[0];
+		CHECK(me.normalCount > me.denseCount && me.denseCount > 0 && me.denseCount < 200);
+		std::vector<fvc6::Note> got;
+		ChunkCollect mcc;
+		mcc.pf = &mpf;
+		mcc.out = &got;
+		uint64_t mn = 0;
+		uint32_t ms = 0;
+		CHECK(fvc6::decodeFileStreamChunked(mixedBytes.data(), mixedBytes.size(),
+			chunkCollectVisit, &mcc, 200, &mn, &ms));
+		CHECK(sameNotes(mixed, got));
+		CHECK(mn == mixed.size() && ms == 1 && mcc.maxChunk <= 200);
+	}
 }
 
 static void testBwtChordRowsFusedAndStreaming() {
