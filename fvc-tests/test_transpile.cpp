@@ -107,7 +107,7 @@ int main() {
 		const fs::path custom = dir / "custom.json";
 		std::ofstream cf(custom, std::ios::binary | std::ios::trunc);
 		cf << "{\"song\":{\"song\":\"Custom\",\"bpm\":120,\"speed\":1,\"mania\":4,\"notes\":["
-		   << "{\"sectionNotes\":[[0,0,0,5],[500,2,0],[1000,4,0,2],[1500,7,250,7]],\"mustHitSection\":true},"
+		   << "{\"sectionNotes\":[[-500,2,0],[-1000,3,100],[0,0,0,5],[500,2,0],[1000,4,0,2],[1500,7,250,7],[1750,1,-250]],\"mustHitSection\":true},"
 		   << "{\"mustHitSection\":false,\"sectionNotes\":[[2000,0,0],[2500,4,0,9],[3000,1,0,3],[3500,6,0,4]]}]}}";
 		cf.close();
 		core_loadChart(custom.string().c_str());

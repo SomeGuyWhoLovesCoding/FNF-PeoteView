@@ -13551,7 +13551,7 @@ private:
 				return ((uint64_t)idx << 32u) | ((uint64_t)(type & 0xFFFFFFu) << 8u)
 					| (uint64_t)(lane & 0xFFu);
 			}
-			static bool durPresent(double d) { return fvc5_dbits(d) != 0ull; }
+			static bool durPresent(double d) { return d > 0.0; }
 			void beginCount(bool run) {
 				for (FastKeySlot& f : fast) { f.key = UINT64_MAX; f.slot[0] = f.slot[1] = SIZE_MAX; }
 				map.clear();
@@ -13824,10 +13824,12 @@ private:
 			}
 		};
 		struct FlatCand { double v; size_t w; };
+		struct FlatScanCand { size_t si = 0, i = 0; };
 		struct FlatScratch {
 			std::vector<FlatSlab> slabs;
 			std::vector<size_t> lo, hi, less, eq, cur, scanCur;
 			std::vector<FlatCand> cand;
+			std::vector<FlatScanCand> flatScanSlabs;
 			FlatHeaderInfo parsedHeader{};
 			bool parsedValid = false;
 			const void* cacheOwner = nullptr;
@@ -13991,6 +13993,29 @@ private:
 				else hi = mid;
 			}
 			return lo;
+		}
+		size_t flatSlabLowerPos(const FlatSlab& s, double p) const {
+			if (s.count == 0) return 0;
+			if (p <= s.firstPos) return 0;
+			if (p > s.lastPos) return s.count;
+			return flatBoundSlab(s, 0, s.count, p, false);
+		}
+		size_t flatSlabUpperPos(const FlatSlab& s, double p) const {
+			if (s.count == 0) return 0;
+			if (p < s.firstPos) return 0;
+			if (p >= s.lastPos) return s.count;
+			return flatBoundSlab(s, 0, s.count, p, true);
+		}
+		size_t flatRankOfNote(FlatScratch& w, size_t si, size_t idx) const {
+			const FlatSlab& s = w.slabs[si];
+			const double p = flatSlabPos(s, idx);
+			size_t rank = idx;
+			const size_t S = w.slabs.size();
+			for (size_t t = 0; t < si; ++t)
+				rank += flatSlabUpperPos(w.slabs[t], p);
+			for (size_t t = si + 1u; t < S; ++t)
+				rank += flatSlabLowerPos(w.slabs[t], p);
+			return rank;
 		}
 		size_t flatBound(double target, bool upper) const {
 			FlatScratch& w = flatScratch();
@@ -14627,26 +14652,99 @@ private:
 				FlatScratch& w = flatScratch();
 				FlatHeaderInfo h;
 				if (!flatFillScratch(w, h) || h.totalNotes != liveCount) return false;
-				auto match = [&](const ChartNote& n) -> bool {
-					return (int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
-						&& n.idx == (uint32_t)index;
+				auto slabMatch = [&](size_t si) -> bool {
+					const FlatSlab& s = w.slabs[si];
+					return s.idx == (uint32_t)index
+						&& (int32_t)chart_effective_lane(s.lane, strumlineCount) == lane;
 				};
-				if constexpr (Reverse) {
-					if (!flatMakeScanCursor(w, hiRank + 1)) return false;
-					for (size_t r = hiRank + 1; r-- > loRank; ) {
-						size_t si = 0, idx = 0;
-						if (!flatScanCursorPrev(w, si, idx)) break;
-						const ChartNote n = flatSlabNote(w.slabs[si], idx);
-						if (match(n) && !emit(r)) return false;
+				const size_t span = hiRank - loRank + 1u;
+				if (span > 512u) {
+					if constexpr (Reverse) {
+						if (!flatMakeScanCursor(w, hiRank + 1)) return false;
+						for (size_t r = hiRank + 1; r-- > loRank; ) {
+							size_t si = 0, idx = 0;
+							if (!flatScanCursorPrev(w, si, idx)) break;
+							if (slabMatch(si) && !emit(r)) return false;
+						}
+					} else {
+						if (!flatMakeScanCursor(w, loRank)) return false;
+						for (size_t r = loRank; r <= hiRank; ++r) {
+							size_t si = 0, idx = 0;
+							if (!flatScanCursorNext(w, si, idx)) break;
+							if (slabMatch(si) && !emit(r)) return false;
+						}
 					}
-				} else {
-					if (!flatMakeScanCursor(w, loRank)) return false;
-					for (size_t r = loRank; r <= hiRank; ++r) {
-						size_t si = 0, idx = 0;
-						if (!flatScanCursorNext(w, si, idx)) break;
-						const ChartNote n = flatSlabNote(w.slabs[si], idx);
-						if (match(n) && !emit(r)) return false;
+					return true;
+				}
+				try {
+					w.flatScanSlabs.clear();
+					if constexpr (Reverse) {
+						if (!flatMakeScanCursor(w, hiRank + 1)) return false;
+						size_t peekSi = 0, peekIdx = 0;
+						if (!flatScanCursorPrev(w, peekSi, peekIdx)) return true;
+						const double pHi = flatSlabPos(w.slabs[peekSi], peekIdx);
+						for (size_t si = 0; si < w.slabs.size(); ++si) {
+							const FlatSlab& s = w.slabs[si];
+							if (s.count == 0 || s.idx != (uint32_t)index) continue;
+							if ((int32_t)chart_effective_lane(s.lane, strumlineCount) != lane) continue;
+							const size_t b = flatSlabUpperPos(s, pHi);
+							if (b == 0) continue;
+							w.flatScanSlabs.push_back(FlatScanCand{ si, b });
+						}
+						for (;;) {
+							size_t bestK = SIZE_MAX, bestSi = 0;
+							double bestPos = 0.0;
+							for (size_t k = 0; k < w.flatScanSlabs.size(); ++k) {
+								const FlatScanCand& c = w.flatScanSlabs[k];
+								if (c.i == 0) continue;
+								const double p = flatSlabPos(w.slabs[c.si], c.i - 1u);
+								if (bestK == SIZE_MAX || p > bestPos
+										|| (p == bestPos && c.si > bestSi)) {
+									bestK = k; bestPos = p; bestSi = c.si;
+								}
+							}
+							if (bestK == SIZE_MAX) break;
+							FlatScanCand& c = w.flatScanSlabs[bestK];
+							--c.i;
+							const size_t rank = flatRankOfNote(w, c.si, c.i);
+							if (rank < loRank) break;
+							if (rank <= hiRank && !emit(rank)) return false;
+						}
+					} else {
+						if (!flatMakeScanCursor(w, loRank)) return false;
+						size_t peekSi = 0, peekIdx = 0;
+						if (!flatScanCursorNext(w, peekSi, peekIdx)) return true;
+						const double pLo = flatSlabPos(w.slabs[peekSi], peekIdx);
+						for (size_t si = 0; si < w.slabs.size(); ++si) {
+							const FlatSlab& s = w.slabs[si];
+							if (s.count == 0 || s.idx != (uint32_t)index) continue;
+							if ((int32_t)chart_effective_lane(s.lane, strumlineCount) != lane) continue;
+							const size_t a = flatSlabLowerPos(s, pLo);
+							if (a >= s.count) continue;
+							w.flatScanSlabs.push_back(FlatScanCand{ si, a });
+						}
+						for (;;) {
+							size_t bestK = SIZE_MAX, bestSi = 0;
+							double bestPos = 0.0;
+							for (size_t k = 0; k < w.flatScanSlabs.size(); ++k) {
+								const FlatScanCand& c = w.flatScanSlabs[k];
+								if (c.i >= w.slabs[c.si].count) continue;
+								const double p = flatSlabPos(w.slabs[c.si], c.i);
+								if (bestK == SIZE_MAX || p < bestPos
+										|| (p == bestPos && c.si < bestSi)) {
+									bestK = k; bestPos = p; bestSi = c.si;
+								}
+							}
+							if (bestK == SIZE_MAX) break;
+							FlatScanCand& c = w.flatScanSlabs[bestK];
+							const size_t idx = c.i++;
+							const size_t rank = flatRankOfNote(w, c.si, idx);
+							if (rank > hiRank) break;
+							if (rank >= loRank && !emit(rank)) return false;
+						}
 					}
+				} catch (...) {
+					return false;
 				}
 				return true;
 			}
@@ -16375,6 +16473,39 @@ public:
 		ensureOpen(ui);
 		return units[ui].open;
 	}
+	bool debugUnitWarm(size_t ui) const {
+		return ui < units.size() && units[ui].warm;
+	}
+	void debugForgetWarm(size_t ui) {
+		if (ui >= units.size() || !units[ui].warm) return;
+		Unit& u = units[ui];
+		u.freeWarm();
+		u.freeBits();
+		--warmCount;
+		warmForget(ui);
+	}
+	bool debugFlatNegZeroDuration() {
+		Unit::FlatLayoutBuilder b;
+		b.beginCapture();
+		if (!b.addCapture(0.5, -0.0, 3u, 2u, 1u)) return false;
+		if (!b.finishCapture() || b.total != 1u) return false;
+		Unit u;
+		u.flat.swap(b.out);
+		u.flatHybrid = true;
+		u.liveCount = 1u;
+		u.noteCount = 1u;
+		if (u.flat.size() != 26u) return false;
+		Unit::FlatHeaderInfo h;
+		if (!u.flatParseHeader(u.flat.data(), u.flat.size(), h)) return false;
+		if (h.slabCount != 1u || h.flags != 0u || h.totalNotes != 1u) return false;
+		Unit::FlatSlab s;
+		if (!u.flatReadSlab(h, 0u, u.flat.size(), s)) return false;
+		if (s.hasDur || s.count != 1u) return false;
+		const ChartNote n = u.flatSlabNote(s, 0u);
+		return fvc6::bitsOf(n.pos) == fvc6::bitsOf(0.5)
+			&& fvc6::bitsOf(n.dur) == 0ull
+			&& n.idx == 3u && chart_typeOf(n) == 2u && chart_laneOf(n) == 1u;
+	}
 	bool debugDecodeUnitLeavesNoLazy(size_t ui) {
 		if (ui >= units.size()) return false;
 		units[ui].freeWarm();
@@ -16615,6 +16746,51 @@ private:
 
 
 
+	// Cold file units whose whole shard has constant fields can be rejected
+	// before decoding or warming the unit when lane/index cannot match.
+	bool unitConstCannotMatch(const Unit& u, int32_t strumlineCount, int32_t lane,
+			int32_t index) const {
+		if (lane < 0 || index < 0) return false;
+		if (u.open || u.warm || u.dirty || !u.image.empty()) return false;
+		if (!u.fromFile || !haveFile6 || u.imageIsFvc5) return false;
+		if (u.segIndex >= fileParsed6.hdr.shardCount
+				|| u.segIndex >= fileParsed6.dirOwned.size()) return false;
+		const fvc6::DirEntry& e = fileParsed6.dir[u.segIndex];
+		if (e.noteCount != u.noteCount || e.noteCount == 0) return false;
+		if (e.recordVersion != fvc6::kFileVersion && e.recordVersion != fvc6::kPlaneFileVersion) return false;
+		if (e.recordVersion == fvc6::kFileVersion && e.normalCount != 0) return false;
+		fvc6::ParsedFileShardRecord rec;
+		if (!fvc6::fileShardRecordFromDir(fileParsed6, fileBytes.data(), u.segIndex, rec)) return false;
+		uint8_t mask = 0;
+		const uint8_t* meta = nullptr;
+		if (rec.hybrid) {
+			if (rec.normalCount != 0 || rec.denseCount == 0 || rec.denseBytes == 0
+					|| rec.denseBytes > (uint64_t)SIZE_MAX || !rec.denseBody) return false;
+			fvc6::ParsedFileShardRecord drec;
+			if (!fvc6::parseFileShardRecord(rec.denseBody, (size_t)rec.denseBytes, drec)) return false;
+			if (drec.meta.flags & fvc6::kFlagShardRaw) return false;
+			mask = drec.meta.constMask;
+			meta = drec.body;
+		} else {
+			if (rec.meta.flags & fvc6::kFlagShardRaw) return false;
+			mask = rec.meta.constMask;
+			meta = rec.body;
+		}
+		if (!meta || mask == 0) return false;
+		const uint8_t* p = meta;
+		if (mask & 1u) {
+			const uint32_t cIdx = fvc6::readLE32(p);
+			p += 4;
+			if (cIdx != (uint32_t)index) return true;
+		}
+		if (mask & 2u) p += 3;
+		if (mask & 4u) {
+			const uint32_t cLane = *p;
+			if ((int32_t)chart_effective_lane(cLane, strumlineCount) != lane) return true;
+		}
+		return false;
+	}
+
 	template <bool Reverse>
 	int64_t findUnitRangeMatch(size_t ui, int64_t fromId, int64_t toId,
 			uint32_t index, uint32_t lane, int32_t strumlineCount) {
@@ -16626,6 +16802,8 @@ private:
 		const int64_t hiId = std::min(toId, end - 1);
 		if (loId > hiId) return -1;
 		if (!u.open && !u.warm) {
+			if (unitConstCannotMatch(u, strumlineCount, (int32_t)lane, (int32_t)index))
+				return -1;
 			if (!ensureWarm(ui))
 				return findRangeMatchFallback<Reverse>(loId, hiId, index, lane, strumlineCount);
 		}
@@ -16648,6 +16826,7 @@ private:
 		const int64_t hi = std::min(toId, end - 1);
 		if (lo > hi) return;
 		if (!u.open && !u.warm) {
+			if (unitConstCannotMatch(u, strumlineCount, lane, index)) return;
 			if (!ensureWarm(ui)) {
 				if (corruptFallback)
 					appendLaneIndexFallback(lo, hi, strumlineCount, lane, index, out);
@@ -18263,6 +18442,7 @@ public:
 		}
 		const int index = lane % totalColumns;
 
+		if (!(time_ms >= 0.0) || !(sustain_ms >= 0.0)) return false;
 		const int type = (noteType >= 0 && noteType <= 0xFFFFFF) ? noteType : 0;
 		const double pos = time_ms / 1000.0;
 		const double dur = sustain_ms > 0.0 ? sustain_ms / 1000.0 : 0.0;

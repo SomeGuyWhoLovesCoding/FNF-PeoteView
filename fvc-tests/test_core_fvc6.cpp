@@ -1237,6 +1237,182 @@ static void testStreamingSnapshotSave() {
 	std::remove(path.c_str());
 }
 
+static void testFlatNegZeroDuration() {
+	const std::string path = "core_fvc6_negzero.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) CHECK(st->debugFlatNegZeroDuration());
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testHybridConstQuerySkip() {
+	const std::string path = "core_fvc6_const_skip.fvc";
+	std::remove(path.c_str());
+	core_createChart(path.c_str());
+	const int count = 40;
+	for (int i = 0; i < count; ++i) {
+		const double pos = 1.0 + (double)i * 0.01;
+		CHECK(core_addNote(pos, 0.0, 5, 3, 2) == (int64_t)i);
+	}
+	CHECK(core_saveChart());
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) {
+		const size_t ui = st->unitIdOf(0);
+		CHECK(ui == 0 && st->unitIdOf(count - 1) == ui);
+		st->debugForgetWarm(ui);
+		CHECK(!st->debugUnitWarm(ui));
+		CHECK(core_getNotesFromRange(4, 1, 5, 0, count - 1) == 0);
+		CHECK(!st->debugUnitWarm(ui));
+		CHECK(core_getNotesFromRange(4, 2, 4, 0, count - 1) == 0);
+		CHECK(!st->debugUnitWarm(ui));
+		CHECK(core_getNotesFromRange(2, 2, 5, 0, count - 1) == 0);
+		CHECK(!st->debugUnitWarm(ui));
+		st->debugForgetWarm(ui);
+		CHECK(core_getNotesFromRange(1, 1, 5, 0, count - 1) == 0);
+		st->debugForgetWarm(ui);
+		st->debugForgetWarm(ui);
+		CHECK(!st->debugUnitWarm(ui));
+		CHECK(core_getNotesFromRange(1, 0, 5, 0, count - 1) == count);
+		CHECK(st->debugUnitWarm(ui));
+		CHECK(core_getRangeNoteAt(0) == 0);
+		CHECK(core_getRangeNoteAt(count - 1) == count - 1);
+	}
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testHybridFlatScanTies() {
+	const std::string path = "core_fvc6_flat_ties.fvc";
+	std::remove(path.c_str());
+	const int count = 1200;
+	struct N { double pos, dur; uint32_t idx, type, lane; };
+	std::vector<N> added;
+	added.reserve(count);
+	core_createChart(path.c_str());
+	for (int i = 0; i < count; ++i) {
+		N n;
+		n.pos = fvc6::posOfTick(10000000000000LL + (int64_t)(i / 20) * 1000000LL);
+		n.dur = (i % 3 == 0) ? 0.25 : 0.0;
+		n.idx = (uint32_t)(i % 4);
+		n.type = (uint32_t)((i / 2) % 2);
+		n.lane = (uint32_t)((i / 4) % 4);
+		added.push_back(n);
+		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) == (int64_t)i);
+	}
+	CHECK(core_saveChart());
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) {
+		CHECK(st->debugFlatArrayCount() >= 1);
+		CHECK(st->debugFlatHeaderValid());
+	}
+	std::vector<N> notes;
+	notes.reserve(count);
+	for (int i = 0; i < count; ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		CHECK(core_getNoteFields(i, p, d, k));
+		N n;
+		n.pos = p; n.dur = d;
+		n.idx = (uint32_t)(k >> 32);
+		n.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
+		n.lane = (uint32_t)(k & 0xFFu);
+		notes.push_back(n);
+		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(added[(size_t)i].pos));
+	}
+	auto matchesIn = [&](int strum, int lane, int idx, int64_t from, int64_t to) {
+		std::vector<int64_t> out;
+		for (int64_t i = from; i <= to && i < count; ++i) {
+			if (i < 0) continue;
+			const uint32_t el = chart_effective_lane(notes[(size_t)i].lane, strum);
+			if ((int32_t)el == lane && (int32_t)notes[(size_t)i].idx == idx)
+				out.push_back(i);
+		}
+		return out;
+	};
+	auto checkRange = [&](int strum, int lane, int idx, int64_t from, int64_t to) {
+		const std::vector<int64_t> want = matchesIn(strum, lane, idx, from, to);
+		const int64_t got = core_getNotesFromRange(strum, lane, idx, from, to);
+		CHECK(got == (int64_t)want.size());
+		if (got != (int64_t)want.size()) return;
+		for (int64_t j = 0; j < got; ++j)
+			CHECK(core_getRangeNoteAt((int32_t)j) == want[(size_t)j]);
+	};
+	for (int strum = 1; strum <= 4; ++strum) {
+		for (int lane = 0; lane < 4; ++lane) {
+			for (int idx = 0; idx < 4; ++idx) {
+				checkRange(strum, lane, idx, 0, count - 1);
+				checkRange(strum, lane, idx, 250, 900);
+				checkRange(strum, lane, idx, 500, 520);
+			}
+		}
+	}
+	const int posGroups[] = { 0, 1, 25, 59 };
+	for (int gi = 0; gi < 4; ++gi) {
+		const double p = notes[(size_t)(posGroups[gi] * 20)].pos;
+		for (int strum = 1; strum <= 4; ++strum) {
+			for (int lane = 0; lane < 4; ++lane) {
+				for (int idx = 0; idx < 4; ++idx) {
+					const double tols[] = { 0.0, 1.5e-6 };
+					for (int ti = 0; ti < 2; ++ti) {
+						const double tol = tols[ti];
+						const int64_t loId = core_lowerBoundPos(p - tol);
+						const int64_t hiId = core_upperBoundPos(p + tol);
+						const std::vector<int64_t> want = loId < hiId
+							? matchesIn(strum, lane, idx, loId, hiId - 1) : std::vector<int64_t>();
+						const int64_t got = core_findNotesNear(idx, lane, p, tol, strum);
+						CHECK(got == (int64_t)want.size());
+						if (got != (int64_t)want.size()) continue;
+						for (int64_t j = 0; j < got; ++j)
+							CHECK(core_getRangeNoteAt((int32_t)j) == want[(size_t)j]);
+					}
+				}
+			}
+		}
+	}
+	{
+		const double p = notes[500].pos;
+		const double dp = notes[520].pos - p;
+		const int64_t loId = core_lowerBoundPos(p);
+		const int64_t hiId = core_upperBoundPos(p);
+		for (int strum = 1; strum <= 4; ++strum) {
+			for (int lane = 0; lane < 4; ++lane) {
+				for (int idx = 0; idx < 4; ++idx) {
+					const std::vector<int64_t> want = matchesIn(strum, lane, idx, loId, hiId - 1);
+					const int64_t expect = want.empty() ? -1 : want.front();
+					CHECK(core_findNoteNear(idx, lane, p, 0.0, strum) == expect);
+					const int64_t expectRev = want.empty() ? -1 : want.front();
+					CHECK(core_findNoteNear(idx, lane, p + dp * 0.25, dp * 0.4, strum) == expectRev);
+				}
+			}
+		}
+	}
+	{
+		const double lastP = notes[(size_t)(count - 1)].pos;
+		const double target = lastP + 2e-7;
+		const double tol = 1.0e-5;
+		const int64_t loId = core_lowerBoundPos(target - tol);
+		const int64_t hiId = core_upperBoundPos(target + tol);
+		const int64_t groupStart = core_lowerBoundPos(lastP);
+		const int lane = (int)notes[(size_t)(count - 1)].lane;
+		const int idx = (int)notes[(size_t)(count - 1)].idx;
+		const std::vector<int64_t> want = matchesIn(4, lane, idx, groupStart, count - 1);
+		const int64_t expect = want.empty() ? -1 : want.front();
+		CHECK(hiId - loId > 512);
+		CHECK(core_findNoteNear(idx, lane, target, tol, 4) == expect);
+	}
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
 int main() {
 	testCreateSaveLoad();
 	testEditsAndPersistence();
@@ -1244,6 +1420,9 @@ int main() {
 	testLegacyFvc5Load();
 	testDenseProfileStreaming();
 	testHybridFlatConstCompact();
+	testFlatNegZeroDuration();
+	testHybridFlatScanTies();
+	testHybridConstQuerySkip();
 	testLargeDenseTargetStreaming();
 	testLargeLazyStoreStreaming();
 	testLazyFusedConstStore();
