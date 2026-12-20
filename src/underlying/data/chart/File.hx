@@ -80,11 +80,11 @@ extern class File {
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	// === Streaming time window for the note spawner ===
-	// Positions are seconds. timePrepare selects [fromSec, toSec); timeNext
-	// streams the notes (fills the scratch fields below) and returns true
-	// while a note remains. A positive skipGap skips notes whose gap from the
-	// last emitted note is below skipGap (0.005 ms = 0.000005 s), by binary
-	// search, keeping same-position chords.
+	// Positions are seconds. timePrepare selects [fromSec, toSec); each
+	// timeNext() call publishes the next note in the scratch fields below and
+	// returns true; after the last note it returns false. A positive skipGap
+	// skips notes whose gap from the last emitted note is below skipGap
+	// (0.005 ms = 0.000005 s), by binary search, keeping same-position chords.
 	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
 	@:native("timeNext") static function timeNext():Bool;
 	@:native("timePos") static function timePos():Float;

@@ -918,11 +918,11 @@ class PlayFieldEditorMode {
 		           system consumes it (ms)
 		  rate   — the current playback rate (x0.5 .. x2)
 		  kbd    — ON when F2 keybind-placement is active
-		  bot/top— the note spawner's live cull window as RAW global chart
-		           indices (bottom = first note not yet despawned,
-		           top = first note outside spawn range), read straight
-		           off NoteSpawner.bottom/top after this frame's
-		           noteSystem.update ran the cull loops.
+		  bot/top— the note spawner's live cull window times in ms
+		           (bottomTime = pos - despawnDist, topTime = pos +
+		           spawnDist), read straight off NoteSpawner.bottomTime/
+		           topTime after this frame's noteSystem.update ran the
+		           cull / window sync.
 	**/
 	function updateReadout() {
 		if (field.hud == null)

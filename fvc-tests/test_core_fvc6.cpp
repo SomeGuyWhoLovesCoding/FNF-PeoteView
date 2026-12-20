@@ -890,6 +890,44 @@ static void testRandomEditorStress() {
 	std::remove(path);
 }
 
+// Re-entrant reads between timeNext() calls must not invalidate the cursor
+// when the shared 4-entry block cache evicts the cursor's decoded block.
+static void testCursorReentry() {
+	const char* path = "core_reentry.fvc";
+	std::remove(path);
+	core_createChart(path);
+	for (int s = 0; s < 6; ++s)
+		for (int k = 0; k < 8; ++k)
+			core_addNote((double)s + (double)k * 0.05, 0.0, (uint32_t)(k % 4), 0, (uint32_t)(s % 2));
+	CHECK(core_getLength() == 48);
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path);
+	CHECK(core_getLength() == 48);
+	CHECK(core_timePrepare(0.0, 6.0, 0.0) == 1);
+	int64_t got = 0;
+	bool ok = true;
+	while (core_timeNext()) {
+		const double p = core_timePos();
+		const int64_t id = core_timeId();
+		const double sec = std::floor(p);
+		const int64_t expectId = (int64_t)sec * 8 + (int64_t)std::llround((p - sec) / 0.05);
+		if (!(p >= 0.0 && p < 6.0) || id != expectId || id != got) ok = false;
+		// Read notes from 5 other shards: the 4-entry cache evicts the
+		// block the cursor is streaming.
+		for (int s = 1; s <= 5; ++s) {
+			double pp = 0.0, dd = 0.0; uint64_t kk = 0;
+			const int64_t rid = (id + (int64_t)s * 8) % 48;
+			if (!core_getNoteFields(rid, pp, dd, kk)) ok = false;
+		}
+		++got;
+	}
+	CHECK(ok);
+	CHECK(got == 48);
+	core_destroyChart();
+	std::remove(path);
+}
+
 int main() {
 	testCodecShapes();
 	testBlockLimit();
@@ -898,6 +936,7 @@ int main() {
 	testJudgeState();
 	testEditorOps();
 	testRandomEditorStress();
+	testCursorReentry();
 	std::printf("core_fvc6 tests: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }

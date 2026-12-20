@@ -133,9 +133,11 @@ class NoteSpawner {
 		if (!(toMs > fromMs))
 			return;
 
-		// Stream the window from the core. The core decodes shards/blocks
-		// lazily and skips < 0.005 ms dense runs by binary search.
-		File.timePrepare(toSec(fromMs), toSec(toMs), SKIP_GAP_SECONDS);
+		// Stream the window from the core. Gameplay skips < 0.005 ms dense
+		// runs by binary search; the editor streams every note so dense notes
+		// stay visible and editable.
+		var skipGap = parent.parent.playfieldEditorMode ? 0.0 : SKIP_GAP_SECONDS;
+		File.timePrepare(toSec(fromMs), toSec(toMs), skipGap);
 		while (File.timeNext()) {
 			var p = File.timePos();
 			var d = File.timeDur();

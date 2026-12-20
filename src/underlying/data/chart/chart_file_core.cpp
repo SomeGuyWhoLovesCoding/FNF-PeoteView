@@ -2673,11 +2673,11 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 		gaps.reserve(n > 0 ? n - 1 : 0);
 		bool mono = true;
 		for (size_t i = 1; i < n; ++i) {
-			const int64_t d = ticks[i] - ticks[i - 1];
-			if (d < 0) { mono = false; break; }
-			gaps.push_back((uint64_t)d);
+			if (ticks[i] < ticks[i - 1]) { mono = false; break; }
+			gaps.push_back((uint64_t)ticks[i] - (uint64_t)ticks[i - 1]);
 		}
 		if (mono) {
+			// (gaps built above)
 			std::vector<uint8_t> a0;
 			encodeGapDictRle(gaps, a0);
 			ByteWriter raw1;
@@ -2763,6 +2763,14 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 	return w.b;
 }
 
+static inline bool addTickGap(int64_t cur, uint64_t gap, int64_t& out) {
+	if (gap > (uint64_t)INT64_MAX) return false;
+	const int64_t g = (int64_t)gap;
+	if (g > 0 && cur > INT64_MAX - g) return false;
+	out = cur + g;
+	return true;
+}
+
 static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out) {
 	out.clear();
 	if (len < kBlockHeaderBytes) return false;
@@ -2777,7 +2785,7 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 	const int64_t firstTick = (int64_t)u64At(p + 24);
 	size_t off = kBlockHeaderBytes;
 	const uint32_t lens[7] = { u32At(p + 32), u32At(p + 36), u32At(p + 40), u32At(p + 44), u32At(p + 48), u32At(p + 52), u32At(p + 56) };
-	if (n > kMaxBlockNotes || posMode > 3 || E > 62) return false;
+	if (n == 0 || n > kMaxBlockNotes || posMode > 3 || E > 62) return false;
 	size_t total = off;
 	for (int i = 0; i < 7; ++i) total += lens[i];
 	if (total != len) return false;
@@ -2813,7 +2821,13 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 			ByteReader r(posP, lens[3]);
 			int64_t tick = firstTick;
 			for (size_t i = 0; i < n; ++i) {
-				if (i > 0) tick += (int64_t)r.getVarint();
+				if (i > 0) {
+					const uint64_t g = r.getVarint();
+					if (!r.ok) return false;
+					int64_t nt = 0;
+					if (!addTickGap(tick, g, nt)) return false;
+					tick = nt;
+				}
 				pos[i] = std::ldexp((double)tick, -(int)E);
 			}
 			if (!r.ok || r.left() != 0) return false;
@@ -2823,7 +2837,9 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 			int64_t tick = firstTick;
 			pos[0] = std::ldexp((double)tick, -(int)E);
 			for (size_t i = 0; i + 1 < n; ++i) {
-				tick += (int64_t)gaps[i];
+				int64_t nt = 0;
+				if (!addTickGap(tick, gaps[i], nt)) return false;
+				tick = nt;
 				pos[i + 1] = std::ldexp((double)tick, -(int)E);
 			}
 		}
@@ -2957,6 +2973,7 @@ static bool parseShardBlocks(const uint8_t* p, size_t len, std::vector<ShardBloc
 	if (u16At(p + 4) != 2) return false;
 	const uint32_t blockCount = u32At(p + 8);
 	const uint32_t n = u32At(p + 12);
+	if (n == 0 || blockCount == 0) return false;
 	if ((uint64_t)kShardHeaderBytes + (uint64_t)blockCount * kShardDirEntryBytes > len) return false;
 	if (firstPos) *firstPos = f64At(p + 32);
 	if (lastPos) *lastPos = f64At(p + 40);
@@ -2974,6 +2991,9 @@ static bool parseShardBlocks(const uint8_t* p, size_t len, std::vector<ShardBloc
 		b.firstPos = f64At(e + 8);
 		b.lastPos = f64At(e + 16);
 		b.rankBase = rank;
+		if (b.noteCount == 0 || b.noteCount > n) return false;
+		if (b.bytes < kBlockHeaderBytes || b.bytes > len - off) return false;
+		if (!(b.firstPos <= b.lastPos)) return false;
 		if (off + b.bytes > len) return false;
 		b.offset = off;
 		rank += b.noteCount;
@@ -3069,7 +3089,13 @@ static bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, ui
 	totalNotes = u64At(data + 16);
 	const uint64_t dirOffset = u64At(data + 24);
 	if (dirOffset != kFileHeaderBytes) return false;
-	if ((uint64_t)kFileHeaderBytes + (uint64_t)shardCount * kFileDirEntryBytes > size) return false;
+	const uint64_t dataOffset = u64At(data + 32);
+	const uint64_t dirBytes = (uint64_t)kFileHeaderBytes + (uint64_t)shardCount * kFileDirEntryBytes;
+	if (dataOffset != dirBytes) return false;
+	if (u64At(data + 40) != (uint64_t)size) return false;
+	if (dirBytes > size) return false;
+	uint64_t sum = 0;
+	int64_t prevSec = INT64_MIN;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const uint8_t* e = data + kFileHeaderBytes + (size_t)s * kFileDirEntryBytes;
 		DirEntry d;
@@ -3079,8 +3105,15 @@ static bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, ui
 		d.firstPos = f64At(e + 24);
 		d.lastPos = f64At(e + 32);
 		d.payloadBytes = u32At(e + 40);
-		if (d.payloadOffset > size || d.payloadBytes > size - d.payloadOffset) return false;
+		if (d.noteCount == 0) return false;
+		if (s > 0 && d.sec <= prevSec) return false;
+		prevSec = d.sec;
+		if (!(d.firstPos <= d.lastPos)) return false;
+		if (d.payloadOffset < dirBytes || d.payloadOffset > size || d.payloadBytes < kShardHeaderBytes) return false;
+		if (d.payloadBytes > size - d.payloadOffset) return false;
+		sum += d.noteCount;
 	}
+	if (sum != totalNotes) return false;
 	return true;
 }
 
@@ -3221,6 +3254,10 @@ public:
 		double from = 0.0, to = 0.0, skipGap = 0.0;
 		size_t ui = 0;
 		uint8_t uiMode = 0; // 0 none, 1 open notes, 2 raw block
+		// For raw blocks the cursor owns a copy: the thread-local decoded
+		// block cache can be evicted by re-entrant reads (drawNote/hover ->
+		// File.readCmd) between two timeNext() calls.
+		std::vector<ChartNote> owned;
 		const std::vector<ChartNote>* src = nullptr;
 		size_t i = 0;
 		int64_t srcBaseId = 0;
@@ -3852,6 +3889,7 @@ public:
 		tc.ui = ui;
 		tc.uiMode = 1;
 		tc.srcBaseId = u.baseId;
+		tc.owned.clear();
 		tc.src = &u.notes;
 		tc.i = (size_t)(it - u.notes.begin());
 		tc.bi = 0;
@@ -3865,17 +3903,18 @@ public:
 		const uint8_t* p = rawShardData(u);
 		if (!p) return false;
 		const std::vector<ChartNote>* bn = cacheDecodeBlock(p + br.offset, br.bytes, fileGen);
-		if (!bn) return false;
+		if (!bn || bn->empty()) return false;
 		size_t at = 0;
 		if (seekTarget) {
 			const auto it = std::lower_bound(bn->begin(), bn->end(), target, posLess);
 			at = (size_t)(it - bn->begin());
 			if (at >= bn->size()) return false;
 		}
+		tc.owned.assign(bn->begin(), bn->end());
 		tc.ui = ui;
 		tc.uiMode = 2;
 		tc.bi = bi;
-		tc.src = bn;
+		tc.src = &tc.owned;
 		tc.srcBaseId = u.baseId + (int64_t)br.rankBase;
 		tc.i = at;
 		return true;

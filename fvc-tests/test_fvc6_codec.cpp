@@ -816,6 +816,38 @@ static void testFileErrors() {
 		b[12] = 0xFF; b[13] = 0xFF; b[14] = 0xFF; b[15] = 0x7F;
 		CHECK(!fvc6::parseFile(b.data(), b.size(), sc, tn));
 	}
+	// Zero-note shards and blocks are rejected (no empty-vector indexing).
+	{
+		std::vector<uint64_t> none;
+		std::vector<uint8_t> emptyGap;
+		CHECK(fvc6::encodeGapDictRle(none, emptyGap));
+		fvc6::ByteWriter w;
+		w.put32(0x32423646u); // F6B2
+		w.put32(0);           // n = 0
+		w.put8(0); w.put8(0); // posMode 0, E 0
+		w.put16(0);
+		w.put32(0); w.put32(0); w.put32(0);
+		w.put64(0);
+		w.put32(0); w.put32(0); w.put32(0);
+		w.put32((uint32_t)emptyGap.size());
+		w.put32(0); w.put32(0); w.put32(0); w.put32(0);
+		w.putBytes(emptyGap.data(), emptyGap.size());
+		std::vector<ChartNote> out;
+		CHECK(!fvc6::decodeBlock(w.b.data(), w.b.size(), out));
+
+		// A valid shard edited to zero notes or a zero block count is rejected.
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		std::vector<uint8_t> sh(file.begin() + (long)d.payloadOffset, file.begin() + (long)(d.payloadOffset + d.payloadBytes));
+		std::vector<uint8_t> z = sh;
+		z[12] = z[13] = z[14] = z[15] = 0; // shard noteCount = 0
+		CHECK(!fvc6::decodeShard(z.data(), z.size(), out));
+		z = sh;
+		z[8] = z[9] = z[10] = z[11] = 0; // blockCount = 0
+		CHECK(!fvc6::decodeShard(z.data(), z.size(), out));
+		z = sh;
+		z[48] = z[49] = z[50] = z[51] = 0; // first block dir noteCount = 0
+		CHECK(!fvc6::decodeShard(z.data(), z.size(), out));
+	}
 	// Shard and block corruption.
 	{
 		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
