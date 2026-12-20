@@ -1,7 +1,5 @@
 package underlying.rhythm;
 
-import haxe.io.FPHelper;
-
 /**
  * This is where notes behave when interconnected to the note system.
  * The behavior pass COUNTS EVERY NOTE: processNotes draws — and therefore
@@ -52,8 +50,6 @@ class NoteSpawner {
 	// ONE flat feed record for the whole loop. File.readCmd refills it
 	// per note; NotePool copies it into the stable per-slot MetaNote.
 	var cmd = new MetaNoteCmd();
-	// Flat command-stream note reader shared across frames; no per-frame alloc.
-	var soa = new NoteSOAComponent();
 	// One ghost head per lane, reset each frame. A separate cmd for the
 	// cull probes so they do not allocate a MetaNote per note.
 	var cullCmd = new MetaNoteCmd();
@@ -153,65 +149,43 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
-		var chunkSize = 65536;
-#if cpp
-		var packed:cpp.Pointer<Float> = null;
-#end
 		while (i < top) {
 			if (lanes == 0)
-				break;
-			var remaining = top - i;
-			var req:Int64 = remaining > chunkSize ? Int64.ofInt(chunkSize) : remaining;
-			var got:Int64 = 0;
-#if cpp
-			got = soa.prepare(i, req, true);
-#end
-			var useSoa = got > 0;
-			var cnt = Int64.toInt(req);
-#if cpp
-			if (useSoa) {
-				packed = soa.pack();
-				if (packed != null)
-					cnt = Int64.toInt(got);
-				else
-					useSoa = false;
+				break; // no receptors available; nothing can be drawn
+			// Flat feed: no MetaNote allocation in the hot loop.
+			//
+			// REUSE OVER RE-READ: a note that kept its pooled binding from
+			// the previous frame is not read from the chart again — the
+			// binding proves the note at this index is unchanged, and a
+			// scroll keeps almost every visible note. That removes three
+			// FFI crossings per unchanged note per frame; only the notes
+			// that scrolled INTO the window are read.
+			var bound = parent.notePool.peekNote(i);
+			if (bound != null)
+				cmd.setFields(bound.position, bound.duration, bound.kindWord);
+			else
+				File.readCmd(i, cmd);
+			var lane = cmd.lane;
+			if (lane < 0)
+				lane = 0;
+			else if (lane >= lanes)
+				lane = lanes - 1;
+			var hp = ghostHeadPos[lane];
+			if (cmd.position > hp
+				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
+				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
+				// Same lane/type/duration and within 0.1 ms of the head:
+				// render on the head's row. Do NOT move the head, or the
+				// rest of the chain drifts off the head row.
+				cmd.renderPosition = hp;
+			} else {
+				ghostHeadPos[lane] = cmd.position;
+				ghostHeadType[lane] = cmd.type;
+				ghostHeadDur[lane] = cmd.duration;
 			}
-#end
-			for (k in 0...cnt) {
-				var gi = i + k;
-				var bound = parent.notePool.peekNote(gi);
-				if (bound != null) {
-					cmd.setFields(bound.position, bound.duration, bound.kindWord);
-				} else {
-#if cpp
-					if (useSoa) {
-						var off = k * 3;
-						cmd.setFields(packed[off], packed[off + 1], FPHelper.doubleToI64(packed[off + 2]));
-					} else
-#end
-					{
-						File.readCmd(gi, cmd);
-					}
-				}
-				var lane = cmd.lane;
-				if (lane < 0)
-					lane = 0;
-				else if (lane >= lanes)
-					lane = lanes - 1;
-				var hp = ghostHeadPos[lane];
-				if (cmd.position > hp
-					&& cmd.position - hp <= GHOST_WINDOW_SECONDS
-					&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
-					cmd.renderPosition = hp;
-				} else {
-					ghostHeadPos[lane] = cmd.position;
-					ghostHeadType[lane] = cmd.type;
-					ghostHeadDur[lane] = cmd.duration;
-				}
-				var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
-				parent.drawNote(pos, cmd, diff, gi);
-			}
-			i += (useSoa ? got : req);
+			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
+			parent.drawNote(pos, cmd, diff, i);
+			++i;
 		}
 
 	}
@@ -456,4 +430,3 @@ class NoteSpawner {
 		// the slot arrays at 0, so there is nothing left to compact here.)
 	}
 }
-

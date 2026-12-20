@@ -81,10 +81,6 @@ bool getHitFlag(int64_t globalIndex) {
     return core_getHitFlag(globalIndex);
 }
 
-int getJudgeState(int64_t globalIndex) {
-    return core_getJudgeState(globalIndex);
-}
-
 void setHitFlag(int64_t globalIndex, bool value) {
     core_setHitFlag(globalIndex, value);
 }
@@ -237,59 +233,4 @@ int64_t lowerBoundPos(double position) {
 
 int64_t upperBoundPos(double position) {
     return core_upperBoundPos(position);
-}
-
-// === Flat command-stream note window ===
-int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration) {
-    return core_soaPrepare(start, count, includeDuration);
-}
-
-double* chartSoaFlat(void) {
-    return core_soaFlat();
-}
-
-uint64_t chartSoaElemCount(void) {
-    return core_soaElemCount();
-}
-
-uint64_t chartSoaBlockBytes(void) {
-    return core_soaBlockBytes();
-}
-
-bool chartSoaViewBegin(void) {
-    return core_soaViewBegin();
-}
-
-bool chartSoaViewNext(void) {
-    return core_soaViewNext();
-}
-
-double chartSoaViewPos(void) {
-    return core_soaViewPos();
-}
-
-double chartSoaViewDur(void) {
-    return core_soaViewDur();
-}
-
-int64_t chartSoaViewKind(void) {
-    return core_soaViewKind();
-}
-
-double* chartSoaViewNext3(void) {
-    static thread_local double packed[3];
-    if (!core_soaViewNext()) return nullptr;
-    packed[0] = core_soaViewPos();
-    packed[1] = core_soaViewDur();
-    const uint64_t kind = (uint64_t)core_soaViewKind();
-    std::memcpy(&packed[2], &kind, 8);
-    return packed;
-}
-
-double* chartSoaViewPack(void) {
-    return core_soaPack();
-}
-
-int64_t chartSoaViewPackedCount(void) {
-    return core_soaPackedCount();
 }

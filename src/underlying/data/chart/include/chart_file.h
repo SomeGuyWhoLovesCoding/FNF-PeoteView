@@ -3,7 +3,6 @@
 #include <vector>
 #include <cstdio>
 #include <cstdint>
-#include "note_soa.h"
 
 void loadChart(const char* inFile);
 // v4 note record: 24 bytes = pos:float64 seconds (exact source double) |
@@ -42,8 +41,6 @@ bool getJudgement(int64_t globalIndex);
 void setJudgement(int64_t globalIndex, bool value);
 bool getHitFlag(int64_t globalIndex);
 void setHitFlag(int64_t globalIndex, bool value);
-// Combined judgement + hit flag read: bit 0 = judged, bit 1 = hit/missed.
-int getJudgeState(int64_t globalIndex);
 void setEditorMode(bool value);
 //void destroyAllJudgements(void);
 
@@ -207,27 +204,4 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 // Both return getLength() when no note qualifies.
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
-
-// === Note window for the Haxe spawner and SOA tests ===
-// chartSoaPrepare records [start, start+count) and returns the number of notes
-// in range (clamped at chart end), or 0 when empty/out of range. It does not
-// build a block. chartSoaViewBegin/Next3 stream notes directly from the store
-// flat layout; includeDuration=false makes returned durations 0.
-// chartSoaFlat/ElemCount/BlockBytes lazily build the legacy C++ SoaBlock for
-// the prepared range; the returned array stays valid until the next prepare.
-int64_t chartSoaPrepare(int64_t start, int64_t count, bool includeDuration);
-double* chartSoaFlat(void);
-uint64_t chartSoaElemCount(void);
-uint64_t chartSoaBlockBytes(void);
-
-// Cursor view over the range recorded by chartSoaPrepare, used by the Haxe
-// component. It reads notes directly from the store flat layout.
-bool chartSoaViewBegin(void);
-bool chartSoaViewNext(void);
-double* chartSoaViewNext3(void);
-double chartSoaViewPos(void);
-double chartSoaViewDur(void);
-int64_t chartSoaViewKind(void);
-double* chartSoaViewPack(void);
-int64_t chartSoaViewPackedCount(void);
 #endif /* CHART_FILE_H */
