@@ -81,6 +81,10 @@ bool getHitFlag(int64_t globalIndex) {
     return core_getHitFlag(globalIndex);
 }
 
+int getJudgeState(int64_t globalIndex) {
+    return core_getJudgeState(globalIndex);
+}
+
 void setHitFlag(int64_t globalIndex, bool value) {
     core_setHitFlag(globalIndex, value);
 }
@@ -252,8 +256,6 @@ uint64_t chartSoaBlockBytes(void) {
     return core_soaBlockBytes();
 }
 
-static std::vector<double> gSoaViewPacked;
-
 bool chartSoaViewBegin(void) {
     return core_soaViewBegin();
 }
@@ -285,37 +287,9 @@ double* chartSoaViewNext3(void) {
 }
 
 double* chartSoaViewPack(void) {
-    try {
-        const double* flat = core_soaFlat();
-        const uint64_t elemCount = core_soaElemCount();
-        if (!flat || elemCount == 0u) return nullptr;
-        NoteSoaReader tmp;
-        tmp.reset(flat, elemCount);
-        if (!tmp.ok || tmp.streamNotes_ == 0u) return nullptr;
-        const size_t expect = (size_t)tmp.streamNotes_;
-        if (expect > SIZE_MAX / 3u) return nullptr;
-        gSoaViewPacked.clear();
-        gSoaViewPacked.reserve(expect * 3u);
-        NoteSoaNote n;
-        for (size_t i = 0; i < expect; ++i) {
-            if (!tmp.next(n)) { gSoaViewPacked.clear(); return nullptr; }
-            gSoaViewPacked.push_back(n.pos);
-            gSoaViewPacked.push_back(n.dur);
-            const uint64_t kind = ((uint64_t)n.idx << 32)
-                | ((uint64_t)(n.type & 0xFFFFFFu) << 8)
-                | (uint64_t)(n.lane & 0xFFu);
-            double kd = 0.0;
-            std::memcpy(&kd, &kind, 8);
-            gSoaViewPacked.push_back(kd);
-        }
-        if (gSoaViewPacked.empty()) return nullptr;
-        return gSoaViewPacked.data();
-    } catch (...) {
-        gSoaViewPacked.clear();
-        return nullptr;
-    }
+    return core_soaPack();
 }
 
 int64_t chartSoaViewPackedCount(void) {
-    return core_soaViewCount();
+    return core_soaPackedCount();
 }

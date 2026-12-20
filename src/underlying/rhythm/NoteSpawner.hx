@@ -1,5 +1,7 @@
 package underlying.rhythm;
 
+import haxe.io.FPHelper;
+
 /**
  * This is where notes behave when interconnected to the note system.
  * The behavior pass COUNTS EVERY NOTE: processNotes draws — and therefore
@@ -152,6 +154,9 @@ class NoteSpawner {
 		}
 
 		var chunkSize = 65536;
+#if cpp
+		var packed:cpp.Pointer<Float> = null;
+#end
 		while (i < top) {
 			if (lanes == 0)
 				break;
@@ -165,50 +170,27 @@ class NoteSpawner {
 			var cnt = Int64.toInt(req);
 #if cpp
 			if (useSoa) {
-				if (soa.begin(got))
+				packed = soa.pack();
+				if (packed != null)
 					cnt = Int64.toInt(got);
 				else
 					useSoa = false;
 			}
 #end
 			for (k in 0...cnt) {
-				var ai = 0, at = 0, al = 0;
-				var ak:Int64 = 0;
 				var gi = i + k;
-				var soaPos = 0.0;
-				var soaDur = 0.0;
-#if cpp
-				if (useSoa) {
-					soa.next();
-					soaPos = soa.position;
-					soaDur = soa.duration;
-					ai = soa.index;
-					at = soa.type;
-					al = soa.lane;
-					ak = (Int64.ofInt(ai) << MetaNote.IDX_SHIFT)
-						| (Int64.ofInt(at & 0xFFFFFF) << MetaNote.TYPE_SHIFT)
-						| Int64.ofInt(al & 0xFF);
-				}
-#end
 				var bound = parent.notePool.peekNote(gi);
 				if (bound != null) {
 					cmd.setFields(bound.position, bound.duration, bound.kindWord);
-					ai = cmd.index; at = cmd.type; al = cmd.lane; ak = cmd.kind;
 				} else {
 #if cpp
 					if (useSoa) {
-						cmd.position = soaPos;
-						cmd.renderPosition = soaPos;
-						cmd.duration = soaDur;
-						cmd.kind = ak;
-						cmd.index = ai;
-						cmd.type = at;
-						cmd.lane = al;
+						var off = k * 3;
+						cmd.setFields(packed[off], packed[off + 1], FPHelper.doubleToI64(packed[off + 2]));
 					} else
 #end
 					{
 						File.readCmd(gi, cmd);
-						ai = cmd.index; at = cmd.type; al = cmd.lane; ak = cmd.kind;
 					}
 				}
 				var lane = cmd.lane;

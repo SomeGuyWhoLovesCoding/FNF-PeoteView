@@ -42,6 +42,8 @@ bool getJudgement(int64_t globalIndex);
 void setJudgement(int64_t globalIndex, bool value);
 bool getHitFlag(int64_t globalIndex);
 void setHitFlag(int64_t globalIndex, bool value);
+// Combined judgement + hit flag read: bit 0 = judged, bit 1 = hit/missed.
+int getJudgeState(int64_t globalIndex);
 void setEditorMode(bool value);
 //void destroyAllJudgements(void);
 

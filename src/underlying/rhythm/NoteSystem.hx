@@ -160,7 +160,6 @@ class NoteSystem {
 		_renderDirty = false;
 		_bufferDirty = true;
 
-		Sys.println('${notesBuf.length}, ${noteSpawner.top}, ${noteSpawner.bottom}');
 	}
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
@@ -650,9 +649,10 @@ class NoteSystem {
 		if (sustainExists)
 			leftover = Std.int(pos - position);   // ms - ms
 
-		var judged:Bool = File.getJudgement(_id);
-		var isHit:Bool = judged && !File.getHitFlag(_id); // judged + flag=false → hit
-		var isMissed:Bool = judged && File.getHitFlag(_id); // judged + flag=true → missed
+		var judgeState = File.getJudgeState(_id);
+		var judged:Bool = (judgeState & 1) != 0;
+		var isHit:Bool = judged && (judgeState & 2) == 0; // judged + flag=false → hit
+		var isMissed:Bool = judged && (judgeState & 2) != 0; // judged + flag=true → missed
 		var isResolved:Bool = receptor.sustainResolved;
 
 		var noteSprX = rec.x;

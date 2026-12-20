@@ -13317,6 +13317,12 @@ public:
 
 
 	static constexpr size_t OPEN_NOTE_BUDGET = 512 * 1024;
+	// Dense shards can be far larger than the note budget on their own
+	// (the 1.8B chart has 4-14M-note units). Evicting the hot large unit
+	// just to make room for a tiny neighbour made alternating reads
+	// re-decode the large unit on every crossing. Keep up to two oversize
+	// units resident and apply the note budget to the remaining units.
+	static constexpr size_t WARM_LARGE_UNITS = 1;
 
 
 
@@ -14257,6 +14263,53 @@ private:
 		}
 		bool flatScanCursorPrev(FlatScratch& w, size_t& slabOut, size_t& idxOut) const {
 			return flatCursorPrevCur(w, w.scanCur, slabOut, idxOut);
+		}
+		bool flatFillPacked(size_t rankStart, size_t count, bool includeDuration,
+				double* dst) const {
+			if (count == 0) return true;
+			if (rankStart > liveCount || count > liveCount - rankStart) return false;
+			FlatScratch& w = flatScratch();
+			FlatHeaderInfo h;
+			if (!flatFillScratch(w, h)) return false;
+			if (!flatMakeCursor(w, rankStart)) return false;
+			if (w.slabs.size() == 1u) {
+				const FlatSlab& s = w.slabs[0];
+				const uint64_t kind = ((uint64_t)s.idx << 32)
+					| ((uint64_t)(s.type & 0xFFFFFFu) << 8)
+					| (uint64_t)(s.lane & 0xFFu);
+				double kd = 0.0;
+				std::memcpy(&kd, &kind, 8);
+				const double* src = flat.data() + s.payload;
+				for (size_t k = 0; k < count; ++k) {
+					const size_t idx = rankStart + k;
+					const size_t off = k * 3u;
+					if (s.hasDur) {
+						dst[off] = flatUnflipPos(src[2u * idx]);
+						dst[off + 1u] = includeDuration ? src[2u * idx + 1u] : 0.0;
+					} else {
+						dst[off] = src[idx];
+						dst[off + 1u] = 0.0;
+					}
+					dst[off + 2u] = kd;
+				}
+				return true;
+			}
+			for (size_t k = 0; k < count; ++k) {
+				size_t si = 0, idx = 0;
+				if (!flatCursorNext(w, si, idx)) return false;
+				const FlatSlab& s = w.slabs[si];
+				const size_t off = k * 3u;
+				dst[off] = flatSlabPos(s, idx);
+				dst[off + 1u] = (includeDuration && s.hasDur)
+					? flat[s.payload + 2u * idx + 1u] : 0.0;
+				const uint64_t kind = ((uint64_t)s.idx << 32)
+					| ((uint64_t)(s.type & 0xFFFFFFu) << 8)
+					| (uint64_t)(s.lane & 0xFFu);
+				double kd = 0.0;
+				std::memcpy(&kd, &kind, 8);
+				dst[off + 2u] = kd;
+			}
+			return true;
 		}
 		ChartNote flatNoteAtRank(size_t r) const {
 			FlatScratch& w = flatScratch();
@@ -15830,17 +15883,53 @@ private:
 			}
 		}
 		warmLru.insert(warmLru.begin(), ui);
-		while (warmLru.size() > OPEN_SHARD_BUDGET || warmNoteCount() > warmBudgetNotes()) {
+		warmTrim(ui);
+	}
 
-
-
-			if (warmLru.back() == ui) break;
-			Unit& u = units[warmLru.back()];
-			if (u.open) break;
-			u.freeWarm();
-			u.freeBits();
-			--warmCount;
-			warmLru.pop_back();
+	void warmTrim(size_t keepUi) {
+		const size_t budget = warmBudgetNotes();
+		for (;;) {
+			if (warmLru.size() > OPEN_SHARD_BUDGET) {
+				bool evicted = false;
+				for (size_t pos = warmLru.size(); pos-- > 0;) {
+					const size_t k = warmLru[pos];
+					if (k == keepUi || units[k].open) continue;
+					units[k].freeWarm();
+					units[k].freeBits();
+					--warmCount;
+					warmLru.erase(warmLru.begin() + (long)pos);
+					evicted = true;
+					break;
+				}
+				if (evicted) continue;
+			}
+			size_t largeCount = 0;
+			size_t smallNotes = 0;
+			for (size_t k : warmLru) {
+				const size_t n = units[k].live();
+				if (n > budget) ++largeCount;
+				else smallNotes += n;
+			}
+			if (largeCount <= WARM_LARGE_UNITS && smallNotes <= budget) break;
+			bool evicted = false;
+			for (size_t pos = warmLru.size(); pos-- > 0;) {
+				const size_t k = warmLru[pos];
+				if (k == keepUi) continue;
+				Unit& u = units[k];
+				if (u.open) continue;
+				const size_t n = u.live();
+				const bool isLarge = n > budget;
+				if ((largeCount > WARM_LARGE_UNITS && isLarge)
+						|| (smallNotes > budget && !isLarge)) {
+					u.freeWarm();
+					u.freeBits();
+					--warmCount;
+					warmLru.erase(warmLru.begin() + (long)pos);
+					evicted = true;
+					break;
+				}
+			}
+			if (!evicted) break;
 		}
 	}
 
@@ -17336,6 +17425,53 @@ public:
 		return u.hit.get((size_t)(id - u.baseId));
 	}
 
+	int getJudgeState(int64_t id) {
+		const size_t ui = unitById(id);
+		Unit& u = units[ui];
+		u.ensureBits();
+		const size_t slot = (size_t)(id - u.baseId);
+		return (u.judge.get(slot) ? 1 : 0) | (u.hit.get(slot) ? 2 : 0);
+	}
+
+	bool fillSoaPacked(int64_t start, int64_t count, bool includeDuration, double* dst) {
+		if (count <= 0) return true;
+		if (count > totalNotes || start < 0 || start > totalNotes - count) return false;
+		size_t ui = unitById(start);
+		int64_t id = start;
+		int64_t done = 0;
+		while (done < count) {
+			if (ui >= units.size()) return false;
+			Unit& u = units[ui];
+			const int64_t base = u.baseId;
+			const int64_t end = base + (int64_t)u.size();
+			if (end <= id) { ++ui; continue; }
+			if (id < base) return false;
+			if (!u.open && !u.warm) {
+				if (!ensureWarm(ui)) return false;
+			}
+			const size_t lo = (size_t)(id - base);
+			int64_t avail = end - id;
+			if (avail > count - done) avail = count - done;
+			const size_t take = (size_t)avail;
+			double* out = dst + (size_t)done * 3u;
+			if (!(u.flatHybrid && u.flatFillPacked(lo, take, includeDuration, out))) {
+				for (size_t j = 0; j < take; ++j) {
+					const ChartNote cn = u.note(lo + j);
+					const size_t off = j * 3u;
+					out[off] = cn.pos;
+					out[off + 1u] = includeDuration ? cn.dur : 0.0;
+					uint64_t kind = chart_kindOf(cn);
+					double kd = 0.0;
+					std::memcpy(&kd, &kind, 8);
+					out[off + 2u] = kd;
+				}
+			}
+			id += (int64_t)take;
+			done += (int64_t)take;
+		}
+		return true;
+	}
+
 
 
 
@@ -18263,6 +18399,8 @@ private:
 	int64_t soaStart = 0, soaCount = 0;
 	bool soaIncludeDuration = true;
 	bool soaBlockValid = false;
+	std::vector<double> soaPacked;
+	bool soaPackedValid = false;
 	int64_t soaViewAt = 0, soaViewEnd = 0;
 	bool soaViewHave = false;
 	NoteSoaNote soaViewNote{};
@@ -19043,6 +19181,7 @@ public:
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t len = store.size();
 		soaBlockValid = false;
+		soaPackedValid = false;
 		soaStart = soaCount = 0;
 		soaIncludeDuration = includeDuration;
 		if (start < 0 || count <= 0 || start >= len) return 0;
@@ -19115,6 +19254,37 @@ public:
 	}
 	int64_t soaViewCount() const { return soaCount; }
 
+	// One native packed block per prepared range: [pos, dur, kindBits] x count.
+	// Built in one pass over the store flat layout under one lock, so the Haxe
+	// spawner reads notes through a pointer instead of crossing FFI per note.
+	double* soaPack() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		if (soaPackedValid)
+			return soaPacked.empty() ? nullptr : soaPacked.data();
+		soaPackedValid = false;
+		const int64_t len = store.size();
+		if (soaStart < 0 || soaCount <= 0 || soaStart >= len) return nullptr;
+		int64_t n = soaCount;
+		if (n > len - soaStart) n = len - soaStart;
+		if (n <= 0 || (uint64_t)n > (uint64_t)(SIZE_MAX / 3u)) return nullptr;
+		try {
+			soaPacked.resize((size_t)n * 3u);
+		} catch (...) {
+			soaPacked.clear();
+			return nullptr;
+		}
+		if (!store.fillSoaPacked(soaStart, n, soaIncludeDuration, soaPacked.data())) {
+			soaPacked.clear();
+			return nullptr;
+		}
+		const int64_t count = n;
+		if (soaCount != count) soaCount = count;
+		soaPackedValid = true;
+		return soaPacked.empty() ? nullptr : soaPacked.data();
+	}
+
+	int64_t soaPackedCount() const { return soaPackedValid ? soaCount : 0; }
+
 
 
 	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
@@ -19164,6 +19334,12 @@ public:
 		if (index < 0 || index >= store.size()) return false;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.getHit(index);
+	}
+
+	int getJudgeState(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.getJudgeState(index);
 	}
 
 	void setHitFlag(int64_t index, bool value) {
@@ -20009,6 +20185,8 @@ double core_soaViewPos() { return gReader ? gReader->soaViewPos() : 0.0; }
 double core_soaViewDur() { return gReader ? gReader->soaViewDur() : 0.0; }
 int64_t core_soaViewKind() { return gReader ? gReader->soaViewKind() : 0; }
 int64_t core_soaViewCount() { return gReader ? gReader->soaViewCount() : 0; }
+double* core_soaPack() { return gReader ? gReader->soaPack() : nullptr; }
+int64_t core_soaPackedCount() { return gReader ? gReader->soaPackedCount() : 0; }
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {
@@ -20054,6 +20232,11 @@ void core_setJudgement(int64_t globalIndex, bool value) {
 bool core_getHitFlag(int64_t globalIndex) {
 	if (!gReader) return false;
 	return gReader->getHitFlag(globalIndex);
+}
+
+int core_getJudgeState(int64_t globalIndex) {
+	if (!gReader) return 0;
+	return gReader->getJudgeState(globalIndex);
 }
 
 ShardedNoteStore* core_testStore() { return gReader ? gReader->testStore() : nullptr; }

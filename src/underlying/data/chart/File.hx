@@ -75,6 +75,8 @@ extern class File {
 	@:native("setJudgement") static function setJudgement(globalIndex:Int64, value:Bool):Void;
 	@:native("getHitFlag") static function getHitFlag(globalIndex:Int64):Bool;
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
+	/** Combined judgement + hit flag: bit 0 = judged, bit 1 = missed. */
+	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	// === Judgement state (per-shard, in-RAM, flat) ===
@@ -245,6 +247,7 @@ extern class ChartSoaExtern {
 	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
 	@:native("chartSoaViewBegin") static function viewBegin():Bool;
 	@:native("chartSoaViewNext3") static function viewNext3():cpp.Pointer<Float>;
+	@:native("chartSoaViewPack") static function viewPack():cpp.Pointer<Float>;
 }
 #elseif hl
 class File {
@@ -356,6 +359,10 @@ class File {
 	@:hlNative("chart_file", "getHitFlag")
 	public static function getHitFlag(globalIndex:hl.I64):Bool {
 		return false;
+	}
+
+	public static function getJudgeState(globalIndex:hl.I64):Int {
+		return (getJudgement(globalIndex) ? 1 : 0) | (getHitFlag(globalIndex) ? 2 : 0);
 	}
 
 	@:hlNative("chart_file", "setHitFlag")
