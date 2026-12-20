@@ -66,7 +66,7 @@ class NoteSOAComponent {
 }
 
 #if cpp
-@:include("./include/chart_file.h")
+@:include(".././/data/chart/include/chart_file.h")
 @:unreflective @:keep
 extern class ChartSoaExtern {
 	@:native("chartSoaPrepare") static function prepare(start:Int64, count:Int64, includeDuration:Bool):Int64;
