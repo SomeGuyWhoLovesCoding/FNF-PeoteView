@@ -395,7 +395,7 @@ static void testDenseProfileStreaming() {
 	if (st) {
 		CHECK(st->debugUnitDecodeThreads(0) == 1);
 		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 * 2 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 + 25000 / 4 + 15000 * 3) * 8u);
 		CHECK(st->debugFlatHeaderValid());
 		st->forceCloseAll();
 	}
@@ -403,7 +403,73 @@ static void testDenseProfileStreaming() {
 	CHECK(verify());
 	if (st) {
 		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 * 2 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatBytes() == (size_t)(9 + 25000 + 25000 / 4 + 15000 * 3) * 8u);
+		CHECK(st->debugFlatHeaderValid());
+	}
+	core_destroyChart();
+	std::remove(path.c_str());
+}
+
+static void testHybridFlatConstCompact() {
+	const std::string path = "core_fvc6_flat_compact.fvc";
+	std::remove(path.c_str());
+	const int count = 12000;
+	core_createChart(path.c_str());
+	for (int i = 0; i < count; ++i) {
+		const double pos = fvc6::posOfTick(10000000000000LL + (int64_t)i * 1000000LL);
+		CHECK(core_addNote(pos, 0.0, i % 5, 3, 2) == (int64_t)i);
+	}
+	CHECK(core_saveChart());
+	std::vector<uint8_t> bytes;
+	CHECK(readFile(path, bytes));
+	fvc6::ParsedFile pf;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
+	CHECK(pf.hdr.shardCount == 1);
+	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
+	CHECK(pf.dir[0].denseCount == (uint64_t)count && pf.dir[0].normalCount == 0);
+	CHECK(pf.dir[0].constMask == 0x0Eu);
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count);
+	auto verify = [&](int n) {
+		bool ok = true;
+		for (int i = 0; i < n; ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			const uint32_t idx = (i == count) ? 3u : (uint32_t)(i % 5);
+			const uint32_t ty = (i == count) ? 4u : 3u;
+			const uint32_t lane = (i == count) ? 1u : 2u;
+			const double dur = (i == count) ? 0.25 : 0.0;
+			const double pos = (i == count)
+				? fvc6::posOfTick(10000000000000LL + (int64_t)count * 1000000LL + 500000LL)
+				: fvc6::posOfTick(10000000000000LL + (int64_t)i * 1000000LL);
+			if (!core_getNoteFields(i, p, d, k)
+					|| fvc6::bitsOf(p) != fvc6::bitsOf(pos)
+					|| fvc6::bitsOf(d) != fvc6::bitsOf(dur)
+					|| k != kindOf(idx, ty, lane)) { ok = false; break; }
+		}
+		return ok;
+	};
+	CHECK(verify(count));
+	ShardedNoteStore* st = core_testStore();
+	CHECK(st != nullptr);
+	if (st) {
+		CHECK(st->debugEnsureOpen(0));
+		CHECK(st->debugFlatArrayCount() == 1);
+		CHECK(st->debugFlatBytes() == (size_t)(9 + (count + 7) / 8) * 8u);
+		CHECK(st->debugFlatHeaderValid());
+	}
+	const double insertPos = fvc6::posOfTick(10000000000000LL + (int64_t)count * 1000000LL + 500000LL);
+	CHECK(core_addNote(insertPos, 0.25, 3, 4, 1) == (int64_t)count);
+	CHECK(core_getLength() == count + 1);
+	CHECK(verify(count + 1));
+	CHECK(core_saveChart());
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == count + 1);
+	CHECK(verify(count + 1));
+	st = core_testStore();
+	if (st) {
+		CHECK(st->debugEnsureOpen(0));
+		CHECK(st->debugFlatArrayCount() == 1);
 		CHECK(st->debugFlatHeaderValid());
 	}
 	core_destroyChart();
@@ -1173,6 +1239,7 @@ int main() {
 	testStreamingSnapshotSave();
 	testLegacyFvc5Load();
 	testDenseProfileStreaming();
+	testHybridFlatConstCompact();
 	testLargeDenseTargetStreaming();
 	testLargeLazyStoreStreaming();
 	testLazyFusedConstStore();

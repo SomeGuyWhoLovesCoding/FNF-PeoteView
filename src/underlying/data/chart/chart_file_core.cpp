@@ -13476,9 +13476,9 @@ private:
 		size_t fNormalPosOff = 0, fNormalDurOff = 0, fNormalFieldOff = 0;
 		bool fDensePosStored = false, fDenseDurStored = false, fDenseFieldsStored = false;
 		uint8_t fDenseConstMask = 0;
+		uint8_t fDenseFieldBits = 0;
 		uint32_t fDenseConstIdx = 0, fDenseConstType = 0, fDenseConstLane = 0;
 		double fDenseConstDur = 0.0;
-		bool fDenseUniform = false;
 		int64_t fDenseTick0 = 0, fDenseGap = 0;
 		std::vector<Leaf> leaves;
 		mutable std::vector<size_t> prefix;
@@ -13502,16 +13502,34 @@ private:
 			if (fDensePosStored) return flat[fDensePosOff + i];
 			return fvc6::posOfTick(fDenseTick0 + (int64_t)((uint64_t)i * (uint64_t)fDenseGap));
 		}
+		static void flatPackedWrite(ChartRawVec<double>& arr, size_t base, size_t i,
+				uint32_t bitsPerNote, uint32_t fieldOff, uint32_t width, uint64_t val) {
+			const uint32_t perWord = 64u / bitsPerNote;
+			const size_t wi = base + i / perWord;
+			const uint32_t shift = (uint32_t)(i % perWord) * bitsPerNote + fieldOff;
+			const uint64_t fm = width >= 64u ? ~0ull : ((1ull << width) - 1ull);
+			const uint64_t b = noteSoaBits(arr[wi]);
+			arr[wi] = noteSoaDouble((b & ~(fm << shift)) | ((val & fm) << shift));
+		}
 		ChartNote flatDenseNoteAt(size_t i) const {
 			ChartNote n;
 			n.pos = flatDensePosAt(i);
 			n.dur = fDenseDurStored ? flat[fDenseDurOff + i] : fDenseConstDur;
 			uint32_t idx = fDenseConstIdx, ty = fDenseConstType, la = fDenseConstLane;
 			if (fDenseFieldsStored) {
-				const uint64_t b = noteSoaBits(flat[fDenseFieldOff + i]);
-				idx = (uint32_t)(b >> 32u);
-				ty = (uint32_t)((b >> 8u) & 0xFFFFFFu);
-				la = (uint32_t)(b & 0xFFu);
+				if (fDenseFieldBits) {
+					const uint32_t perWord = 64u / fDenseFieldBits;
+					const uint32_t shift = (uint32_t)(i % perWord) * fDenseFieldBits;
+					const uint64_t word = noteSoaBits(flat[fDenseFieldOff + i / perWord]) >> shift;
+					const uint32_t bits = (uint32_t)(word & ((1ull << fDenseFieldBits) - 1ull));
+					if (!(fDenseConstMask & 1u)) idx = bits & 0xFFu;
+					if (!(fDenseConstMask & 4u)) la = (bits >> ((fDenseConstMask & 1u) ? 0u : 8u)) & 0xFFu;
+				} else {
+					const uint64_t b = noteSoaBits(flat[fDenseFieldOff + i]);
+					idx = (uint32_t)(b >> 32u);
+					ty = (uint32_t)((b >> 8u) & 0xFFFFFFu);
+					la = (uint32_t)(b & 0xFFu);
+				}
 			}
 			n.idx = idx;
 			n.kindLo = ((ty & 0xFFFFFFu) << 8) | (la & 0xFFu);
@@ -13555,9 +13573,22 @@ private:
 		// Select rank k from the merge of dense and normal by position. Normal
 		// notes come first at equal positions, matching HybridShardCursor.
 		void flatKth(size_t k, bool& isNormal, size_t& idx) const {
-			if (fNormal == 0) { isNormal = false; idx = k; return; }
-			if (fDense == 0) { isNormal = true; idx = k; return; }
-			// Partition k notes before rank k so the right side starts at rank k.
+			size_t di = 0, nj = 0;
+			flatPartition(k, di, nj);
+			if (di < fDense && nj < fNormal) {
+				isNormal = flat[fNormalPosOff + nj] <= flatDensePosAt(di);
+				idx = isNormal ? nj : di;
+				return;
+			}
+			if (di < fDense) { isNormal = false; idx = di; return; }
+			isNormal = true;
+			idx = nj;
+		}
+		// Count dense/normal notes before rank k. Normal comes first on ties.
+		void flatPartition(size_t k, size_t& di, size_t& nj) const {
+			if (k >= fDense + fNormal) { di = fDense; nj = fNormal; return; }
+			if (fNormal == 0) { di = k; nj = 0; return; }
+			if (fDense == 0) { di = 0; nj = k; return; }
 			size_t lo = k >= fNormal ? k - fNormal : 0;
 			size_t hi = std::min(k, fDense);
 			for (;;) {
@@ -13573,64 +13604,182 @@ private:
 					const double np = flat[fNormalPosOff + j];
 					if (dp >= np) { hi = i - 1; continue; }
 				}
-				if (i < fDense && j < fNormal) {
-					if (flat[fNormalPosOff + j] <= flatDensePosAt(i)) {
-						isNormal = true;
-						idx = j;
-					} else {
-						isNormal = false;
-						idx = i;
-					}
-					return;
-				}
-				if (i < fDense) { isNormal = false; idx = i; return; }
-				isNormal = true; idx = j; return;
+				di = i; nj = j;
+				return;
 			}
 		}
 		ChartNote flatNoteAtRank(size_t r) const {
-			bool isNormal = false;
-			size_t idx = 0;
-			flatKth(r, isNormal, idx);
-			return isNormal ? flatNormalNoteAt(idx) : flatDenseNoteAt(idx);
+			size_t di = 0, nj = 0;
+			flatPartition(r, di, nj);
+			if (di < fDense && nj < fNormal)
+				return flat[fNormalPosOff + nj] <= flatDensePosAt(di)
+					? flatNormalNoteAt(nj) : flatDenseNoteAt(di);
+			return di < fDense ? flatDenseNoteAt(di) : flatNormalNoteAt(nj);
 		}
-		bool materializeFlatHybrid() {
-			if (!flatHybrid) return true;
-			try {
-				std::vector<Leaf> out;
-				out.reserve((liveCount + HLQT_LEAF_CAP - 1) / HLQT_LEAF_CAP);
-				for (size_t beg = 0; beg < liveCount; ) {
-					const size_t take = std::min<size_t>(HLQT_LEAF_CAP, liveCount - beg);
-					Leaf lf;
-					lf.pos.resize(take);
-					lf.dur.resize(take);
-					lf.idx.resize(take);
-					lf.type.resize(take);
-					lf.lane.resize(take);
-					for (size_t k = 0; k < take; ++k) {
-						const ChartNote n = flatNoteAtRank(beg + k);
-						lf.pos[k] = n.pos;
-						lf.dur[k] = n.dur;
-						lf.idx[k] = n.idx;
-						lf.type[k] = chart_typeOf(n);
-						lf.lane[k] = (uint8_t)chart_laneOf(n);
-					}
-					out.push_back(std::move(lf));
-					beg += take;
+		template <class Emit>
+		bool flatEmitEdited(size_t insAt, const ChartNote* ins, size_t m,
+				bool doErase, size_t eraseRank, bool doReplace, size_t replaceAt,
+				const ChartNote& replaceNote, Emit&& emit) const {
+			size_t di = 0, ni = 0;
+			auto next = [&](ChartNote& out) -> bool {
+				if (di >= fDense && ni >= fNormal) return false;
+				if (ni < fNormal && (di >= fDense
+						|| flat[fNormalPosOff + ni] <= flatDensePosAt(di))) {
+					out = flatNormalNoteAt(ni++);
+				} else {
+					out = flatDenseNoteAt(di++);
 				}
-				leaves.swap(out);
+				return true;
+			};
+			if (ins && m > 0) {
+				const size_t at = std::min(insAt, liveCount);
+				ChartNote x;
+				for (size_t rank = 0; rank < at; ++rank)
+					if (!next(x) || !emit(x)) return false;
+				for (size_t k = 0; k < m; ++k)
+					if (!emit(ins[k])) return false;
+				while (next(x))
+					if (!emit(x)) return false;
+				return true;
+			}
+			for (size_t rank = 0; rank < liveCount; ++rank) {
+				ChartNote x;
+				if (!next(x)) return false;
+				if (doErase && rank == eraseRank) continue;
+				if (doReplace && rank == replaceAt) x = replaceNote;
+				if (!emit(x)) return false;
+			}
+			return true;
+		}
+		bool rebuildFlatEdited(size_t insAt, const ChartNote* ins, size_t m,
+				bool doErase, size_t eraseRank, bool doReplace, size_t replaceAt,
+				const ChartNote& replaceNote) {
+			if (!flatHybrid) return false;
+			if (doErase && eraseRank >= liveCount) return false;
+			if (doReplace && replaceAt >= liveCount) return false;
+			const size_t newCount = liveCount + ((ins && m > 0) ? m : 0u)
+				- (doErase ? 1u : 0u);
+			try {
+				bool first = true, idxC = true, typeC = true, laneC = true, durC = true;
+				uint32_t cIdx = 0, cType = 0, cLane = 0, maxIdx = 0, maxLane = 0;
+				double cDur = 0.0;
+				uint64_t cDurBits = 0;
+				auto scan = [&](const ChartNote& cn) -> bool {
+					const uint32_t lane = chart_laneOf(cn);
+					if (cn.idx > maxIdx) maxIdx = cn.idx;
+					if (lane > maxLane) maxLane = lane;
+					if (first) {
+						first = false;
+						cIdx = cn.idx;
+						cType = chart_typeOf(cn);
+						cLane = lane;
+						cDur = cn.dur;
+						cDurBits = fvc5_dbits(cn.dur);
+						return true;
+					}
+					if (idxC && cn.idx != cIdx) idxC = false;
+					if (typeC && chart_typeOf(cn) != cType) typeC = false;
+					if (laneC && lane != cLane) laneC = false;
+					if (durC && fvc5_dbits(cn.dur) != cDurBits) durC = false;
+					return true;
+				};
+				if (!flatEmitEdited(insAt, ins, m, doErase, eraseRank,
+						doReplace, replaceAt, replaceNote, scan)) return false;
+				ChartRawVec<double> nf;
+				if (newCount == 0) {
+					nf.resize(Unit::kFlatHeaderElems);
+					Unit::fillFlatHeader(nf.data(), 0, 0, 0);
+					flat.swap(nf);
+					fDense = fNormal = 0;
+					fDensePosOff = fDenseDurOff = fDenseFieldOff = 0;
+					fNormalPosOff = fNormalDurOff = fNormalFieldOff = 0;
+					fDensePosStored = fDenseDurStored = fDenseFieldsStored = false;
+					fDenseConstMask = 0;
+					fDenseFieldBits = 0;
+					fDenseConstIdx = fDenseConstType = fDenseConstLane = 0;
+					fDenseConstDur = 0.0;
+					liveCount = 0;
+					prefixDirty = true;
+					return true;
+				}
+				const bool durStored = !durC;
+				const bool fieldsStored = !(idxC && typeC && laneC);
+				const uint8_t dmask = (uint8_t)((idxC ? 1u : 0u) | (typeC ? 2u : 0u)
+					| (laneC ? 4u : 0u) | (durC ? 8u : 0u));
+				const bool compactFields = fieldsStored && typeC
+					&& (idxC || maxIdx <= 255u) && (laneC || maxLane <= 255u);
+				const uint32_t fieldBits = compactFields
+					? ((idxC ? 0u : 8u) + (laneC ? 0u : 8u)) : 0u;
+				const size_t perWord = fieldBits ? (64u / fieldBits) : 1u;
+				const size_t fieldSlots = fieldsStored
+					? (fieldBits ? (newCount + perWord - 1u) / perWord : newCount) : 0u;
+				if (newCount > SIZE_MAX - Unit::kFlatHeaderElems) return false;
+				size_t used = Unit::kFlatHeaderElems + newCount;
+				if (durStored) {
+					if (newCount > SIZE_MAX - used) return false;
+					used += newCount;
+				}
+				if (fieldSlots > SIZE_MAX - used) return false;
+				used += fieldSlots;
+				nf.resize(used);
+				Unit::fillFlatHeader(nf.data(), cLane, cType, cIdx);
+				const size_t posOff = Unit::kFlatHeaderElems;
+				size_t off = posOff + newCount;
+				size_t durOff = 0, fieldOff = 0;
+				if (durStored) { durOff = off; off += newCount; }
+				if (fieldsStored) {
+					fieldOff = off;
+					if (fieldBits) {
+						for (size_t k = 0; k < fieldSlots; ++k) nf[fieldOff + k] = 0.0;
+					}
+					off += fieldSlots;
+				}
+				size_t oi = 0;
+				auto write = [&](const ChartNote& cn) -> bool {
+					const size_t j = oi++;
+					nf[posOff + j] = cn.pos;
+					if (durStored) nf[durOff + j] = cn.dur;
+					if (fieldsStored) {
+						if (fieldBits) {
+							const uint64_t val = ((!idxC) ? (uint64_t)(cn.idx & 0xFFu) : 0ull)
+								| ((!laneC) ? ((uint64_t)(chart_laneOf(cn) & 0xFFu)
+									<< (idxC ? 0u : 8u)) : 0ull);
+							Unit::flatPackedWrite(nf, fieldOff, j, fieldBits, 0, fieldBits, val);
+						} else {
+							const uint64_t bits = ((uint64_t)cn.idx << 32u)
+								| ((uint64_t)(chart_typeOf(cn) & 0xFFFFFFu) << 8u)
+								| (uint64_t)(chart_laneOf(cn) & 0xFFu);
+							nf[fieldOff + j] = noteSoaDouble(bits);
+						}
+					}
+					return true;
+				};
+				if (!flatEmitEdited(insAt, ins, m, doErase, eraseRank,
+						doReplace, replaceAt, replaceNote, write) || oi != newCount)
+					return false;
+				flat.swap(nf);
+				fDense = newCount;
+				fNormal = 0;
+				fDensePosOff = posOff;
+				fDenseDurOff = durOff;
+				fDenseFieldOff = fieldOff;
+				fNormalPosOff = fNormalDurOff = fNormalFieldOff = 0;
+				fDensePosStored = true;
+				fDenseDurStored = durStored;
+				fDenseFieldsStored = fieldsStored;
+				fDenseConstMask = dmask;
+				fDenseFieldBits = (uint8_t)fieldBits;
+				fDenseConstIdx = cIdx;
+				fDenseConstType = cType & 0xFFFFFFu;
+				fDenseConstLane = cLane & 0xFFu;
+				fDenseConstDur = cDur;
+				fDenseTick0 = fDenseGap = 0;
+				liveCount = newCount;
+				prefixDirty = true;
+				return true;
 			} catch (...) {
 				return false;
 			}
-			ChartRawVec<double>().swap(flat);
-			flatHybrid = false;
-			fDense = fNormal = 0;
-			fDensePosStored = fDenseDurStored = fDenseFieldsStored = false;
-			constMask = 0;
-			constIdx = constType = constLane = 0;
-			constDur = 0.0;
-			prefixDirty = true;
-			hlqtRebuildPrefix();
-			return true;
 		}
 		size_t flatByteCount() const { return flat.capacity() * sizeof(double); }
 
@@ -13859,19 +14008,32 @@ private:
 				if (loRank > hiRank || liveCount == 0 || lane < 0 || index < 0) return true;
 				if (hiRank >= liveCount) hiRank = liveCount - 1;
 				if (loRank >= liveCount) return true;
+				auto match = [&](const ChartNote& n) -> bool {
+					return (int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
+						&& n.idx == (uint32_t)index;
+				};
+				size_t di = 0, nj = 0;
 				if constexpr (Reverse) {
+					flatPartition(hiRank + 1, di, nj);
 					for (size_t r = hiRank + 1; r-- > loRank; ) {
-						const ChartNote n = flatNoteAtRank(r);
-						if ((int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
-								&& n.idx == (uint32_t)index)
-							if (!emit(r)) return false;
+						ChartNote n;
+						if (di > 0 && (nj == 0
+								|| flatDensePosAt(di - 1) >= flat[fNormalPosOff + nj - 1]))
+							n = flatDenseNoteAt(--di);
+						else
+							n = flatNormalNoteAt(--nj);
+						if (match(n) && !emit(r)) return false;
 					}
 				} else {
+					flatPartition(loRank, di, nj);
 					for (size_t r = loRank; r <= hiRank; ++r) {
-						const ChartNote n = flatNoteAtRank(r);
-						if ((int32_t)chart_effective_lane(chart_laneOf(n), strumlineCount) == lane
-								&& n.idx == (uint32_t)index)
-							if (!emit(r)) return false;
+						ChartNote n;
+						if (nj < fNormal && (di >= fDense
+								|| flat[fNormalPosOff + nj] <= flatDensePosAt(di)))
+							n = flatNormalNoteAt(nj++);
+						else
+							n = flatDenseNoteAt(di++);
+						if (match(n) && !emit(r)) return false;
 					}
 				}
 				return true;
@@ -14338,7 +14500,11 @@ private:
 		}
 		void setNote(size_t r, const ChartNote& cn) {
 			if (liveCount == 0) return;
-			if (flatHybrid && !materializeFlatHybrid()) return;
+			if (flatHybrid) {
+				if (r < liveCount)
+					rebuildFlatEdited(0, nullptr, 0, false, 0, true, r, cn);
+				return;
+			}
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			breakConstants(cn);
@@ -14681,15 +14847,8 @@ private:
 			out.clear();
 			out.reserve(liveCount);
 			if (flatHybrid) {
-				size_t di = 0, ni = 0;
-				while (di < fDense || ni < fNormal) {
-					if (ni < fNormal && (di >= fDense
-							|| flat[fNormalPosOff + ni] <= flatDensePosAt(di))) {
-						out.push_back(flatNormalNoteAt(ni++));
-					} else {
-						out.push_back(flatDenseNoteAt(di++));
-					}
-				}
+				flatEmitEdited(0, nullptr, 0, false, 0, false, 0, ChartNote{},
+					[&](const ChartNote& n) { out.push_back(n); return true; });
 				return;
 			}
 			for (size_t li = 0; li < leaves.size(); ++li) {
@@ -14709,7 +14868,15 @@ private:
 
 
 		size_t quadInsert(const ChartNote& cn) {
-			if (flatHybrid && !materializeFlatHybrid()) return SIZE_MAX;
+			if (flatHybrid) {
+				const size_t rank = liveCount == 0 ? 0
+					: std::min(flatUpperBound(cn.pos), liveCount);
+				if (!rebuildFlatEdited(rank, &cn, 1, false, 0, false, 0, cn))
+					return SIZE_MAX;
+				judge.insert(rank, false);
+				hit.insert(rank, false);
+				return rank;
+			}
 			if (liveCount == 0) {
 				leaves.clear();
 
@@ -14772,7 +14939,12 @@ private:
 
 		void quadInsertRun(size_t slot, const ChartNote* cns, size_t m) {
 			if (m == 0) return;
-			if (flatHybrid && !materializeFlatHybrid()) return;
+			if (flatHybrid) {
+				const ChartNote dummy{};
+				if (!rebuildFlatEdited(slot, cns, m, false, 0, false, 0, dummy))
+					return;
+				return;
+			}
 			if (liveCount == 0) {
 				computeConstants(cns, m);
 				leaves.clear();
@@ -14805,7 +14977,15 @@ private:
 
 		void quadErase(size_t r) {
 			if (liveCount == 0) return;
-			if (flatHybrid && !materializeFlatHybrid()) return;
+			if (flatHybrid) {
+				if (r >= liveCount) return;
+				const ChartNote dummy{};
+				if (!rebuildFlatEdited(0, nullptr, 0, true, r, false, 0, dummy))
+					return;
+				judge.erase(r);
+				hit.erase(r);
+				return;
+			}
 			size_t li, off;
 			hlqtLocate(r, li, off);
 			leafErase(leaves[li], off);
@@ -14841,9 +15021,9 @@ private:
 			fNormalPosOff = fNormalDurOff = fNormalFieldOff = 0;
 			fDensePosStored = fDenseDurStored = fDenseFieldsStored = false;
 			fDenseConstMask = 0;
+			fDenseFieldBits = 0;
 			fDenseConstIdx = fDenseConstType = fDenseConstLane = 0;
 			fDenseConstDur = 0.0;
-			fDenseUniform = false;
 			fDenseTick0 = fDenseGap = 0;
 			lazyFused = false;
 			lazyN = 0;
@@ -15005,6 +15185,7 @@ private:
 		Unit* u = nullptr;
 		size_t normalCount = 0;
 		bool uniform = false;
+		bool compactFields = false;
 		int64_t tick0 = 0, gap = 0;
 		bool configure(size_t n, uint8_t mask, uint32_t cIdx, uint32_t cType,
 				uint32_t cLane, double cDur) {
@@ -15019,20 +15200,27 @@ private:
 			u->fDenseConstType = cType & 0xFFFFFFu;
 			u->fDenseConstLane = cLane & 0xFFu;
 			u->fDenseConstDur = cDur;
-			u->fDenseUniform = uniform;
 			u->fDenseTick0 = tick0;
 			u->fDenseGap = gap;
 			u->fDensePosStored = !uniform;
 			u->fDenseDurStored = !durC;
 			u->fDenseFieldsStored = !(idxC && typeC && laneC);
-			const size_t stride = (u->fDensePosStored ? 1u : 0u)
-				+ (u->fDenseDurStored ? 1u : 0u)
-				+ (u->fDenseFieldsStored ? 1u : 0u);
-			if (n > (SIZE_MAX - Unit::kFlatHeaderElems) / (stride ? stride : 1u)) return false;
-			const size_t denseSlots = n * stride;
-			if (denseSlots > SIZE_MAX - Unit::kFlatHeaderElems) return false;
-			if (normalCount > (SIZE_MAX - Unit::kFlatHeaderElems - denseSlots) / 3u) return false;
-			const size_t total = Unit::kFlatHeaderElems + denseSlots + normalCount * 3u;
+			const bool compact = u->fDenseFieldsStored && compactFields && typeC
+				&& (idxC || cIdx <= 255u) && (laneC || cLane <= 255u);
+			const uint32_t fieldBits = compact
+				? ((idxC ? 0u : 8u) + (laneC ? 0u : 8u)) : 0u;
+			const size_t perWord = fieldBits ? (64u / fieldBits) : 1u;
+			const size_t fieldSlots = u->fDenseFieldsStored
+				? (fieldBits ? (n + perWord - 1u) / perWord : n) : 0u;
+			const size_t posSlots = u->fDensePosStored ? n : 0u;
+			const size_t durSlots = u->fDenseDurStored ? n : 0u;
+			if (n > SIZE_MAX - Unit::kFlatHeaderElems) return false;
+			if (durSlots > SIZE_MAX - Unit::kFlatHeaderElems - posSlots) return false;
+			if (fieldSlots > SIZE_MAX - Unit::kFlatHeaderElems - posSlots - durSlots) return false;
+			const size_t denseSlots = posSlots + durSlots + fieldSlots;
+			const size_t base = Unit::kFlatHeaderElems + denseSlots;
+			if (normalCount > (SIZE_MAX - base) / 3u) return false;
+			const size_t total = base + normalCount * 3u;
 			try {
 				u->flat.resize(total);
 			} catch (...) {
@@ -15044,13 +15232,18 @@ private:
 			else u->fDensePosOff = 0;
 			if (u->fDenseDurStored) { u->fDenseDurOff = off; off += n; }
 			else u->fDenseDurOff = 0;
+			u->fDenseFieldBits = (uint8_t)fieldBits;
 			if (u->fDenseFieldsStored) {
 				u->fDenseFieldOff = off;
-				const uint64_t initBits = ((uint64_t)cIdx << 32u)
-					| ((uint64_t)(cType & 0xFFFFFFu) << 8u) | (uint64_t)(cLane & 0xFFu);
-				const double initVal = noteSoaDouble(initBits);
-				for (size_t i = 0; i < n; ++i) u->flat[off + i] = initVal;
-				off += n;
+				if (fieldBits) {
+					for (size_t k = 0; k < fieldSlots; ++k) u->flat[off + k] = 0.0;
+				} else {
+					const uint64_t initBits = ((uint64_t)cIdx << 32u)
+						| ((uint64_t)(cType & 0xFFFFFFu) << 8u) | (uint64_t)(cLane & 0xFFu);
+					const double initVal = noteSoaDouble(initBits);
+					for (size_t i = 0; i < n; ++i) u->flat[off + i] = initVal;
+				}
+				off += fieldSlots;
 			} else u->fDenseFieldOff = 0;
 			u->fNormalPosOff = off; off += normalCount;
 			u->fNormalDurOff = off; off += normalCount;
@@ -15069,18 +15262,31 @@ private:
 		}
 		void setIdx(size_t i, uint32_t v) {
 			if (!u->fDenseFieldsStored) return;
+			if (u->fDenseFieldBits) {
+				if (!(u->fDenseConstMask & 1u))
+					Unit::flatPackedWrite(u->flat, u->fDenseFieldOff, i,
+						u->fDenseFieldBits, 0, 8, v);
+				return;
+			}
 			double& slot = u->flat[u->fDenseFieldOff + i];
 			const uint64_t b = (noteSoaBits(slot) & 0x00000000FFFFFFFFull) | ((uint64_t)v << 32u);
 			slot = noteSoaDouble(b);
 		}
 		void setLane(size_t i, uint32_t v) {
 			if (!u->fDenseFieldsStored) return;
+			if (u->fDenseFieldBits) {
+				if (!(u->fDenseConstMask & 4u))
+					Unit::flatPackedWrite(u->flat, u->fDenseFieldOff, i,
+						u->fDenseFieldBits,
+						(u->fDenseConstMask & 1u) ? 0u : 8u, 8, v);
+				return;
+			}
 			double& slot = u->flat[u->fDenseFieldOff + i];
 			const uint64_t b = (noteSoaBits(slot) & ~0xFFull) | (uint64_t)(v & 0xFFu);
 			slot = noteSoaDouble(b);
 		}
 		void setType(size_t i, uint32_t v) {
-			if (!u->fDenseFieldsStored) return;
+			if (!u->fDenseFieldsStored || u->fDenseFieldBits) return;
 			double& slot = u->flat[u->fDenseFieldOff + i];
 			const uint64_t b = (noteSoaBits(slot) & ~0xFFFFFF00ull)
 				| ((uint64_t)(v & 0xFFFFFFu) << 8u);
@@ -15114,6 +15320,7 @@ private:
 				const int fs = fvc6::initFusedFileShard(drec, basePos, dec, nullptr, 0, true);
 				if (fs < 0) return false;
 				if (fs > 0) {
+					target.compactFields = true;
 					target.uniform = !dec.rowMode && dec.gap > 0;
 					target.tick0 = dec.tick;
 					target.gap = dec.gap;
@@ -16664,7 +16871,20 @@ private:
 			if (!ensureWarm(ui)) return false;
 		}
 		size_t emitted = 0;
-		if (u.lazyFused) {
+		if (u.flatHybrid) {
+			size_t di = 0, nj = 0;
+			while (di < u.fDense || nj < u.fNormal) {
+				ChartNote n;
+				if (nj < u.fNormal && (di >= u.fDense
+						|| u.flat[u.fNormalPosOff + nj] <= u.flatDensePosAt(di)))
+					n = u.flatNormalNoteAt(nj++);
+				else
+					n = u.flatDenseNoteAt(di++);
+				if (!emit(n.pos, n.dur, n.idx, n.kindLo)) return false;
+				++emitted;
+			}
+		}
+		else if (u.lazyFused) {
 			const uint64_t n = u.lazyN;
 			size_t ri = 0;
 			uint64_t runEnd = u.lazyRuns.empty() ? 0u
