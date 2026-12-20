@@ -714,17 +714,20 @@ class NoteSystem {
 		// The old Haxe binary search paid two crossings (kind word +
 		// position getter) per probe — about 21 probes on a 2.35M-note
 		// chart, on every key press.
+		// The spawner window is time based; derive its id bounds for the scan.
+		var winLo = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(spawner.bottomTime));
+		var winHi = File.upperBoundPos(MetaNote.floatToMetaNotePosition(spawner.topTime));
 		var p = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(posWithLatency));
 		// The native search spans the whole chart; clamp it back onto the
-		// spawner window the old search was bounded to.
-		if (p < spawner.bottom)
-			p = spawner.bottom;
-		if (p > spawner.top)
-			p = spawner.top;
+		// spawner window.
+		if (p < winLo)
+			p = winLo;
+		if (p > winHi)
+			p = winHi;
 		// If every note is in the past, anchor the backward scan on the last one.
 		var bi = p;
-		if (bi >= spawner.top)
-			bi = Int64.sub(spawner.top, 1);
+		if (bi >= winHi)
+			bi = Int64.sub(winHi, 1);
 
 		var bestId:Int64 = -1;
 		var found = false;
@@ -737,7 +740,7 @@ class NoteSystem {
 		inline function consider(i:Int64, nPosMs:Float) {
 			if (nPosMs < late || nPosMs > early)
 				return;
-			if (scanCmd.index == index && clampLane(scanCmd.lane, laneCount) == lane && !File.getJudgement(i)) {
+			if (scanCmd.index == index && clampLane(scanCmd.lane, laneCount) == lane && (File.getJudgeState(i) & 1) == 0) {
 				// Among hittable notes keep the earliest (smallest position) so a
 				// jack progresses in order; once `found`, only a smaller index can
 				// replace it.
@@ -750,7 +753,7 @@ class NoteSystem {
 
 		// Backward: notes at or just before the playhead (already somewhat late).
 		var i = bi;
-		while (i >= spawner.bottom) {
+		while (i >= winLo) {
 			File.readCmd(i, scanCmd);
 			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
 			if (nPosMs < late)
@@ -761,7 +764,7 @@ class NoteSystem {
 
 		// Forward: upcoming notes within the hit window.
 		i = Int64.add(p, 1);
-		while (i < spawner.top) {
+		while (i < winHi) {
 			File.readCmd(i, scanCmd);
 			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
 			if (nPosMs > early)
@@ -864,9 +867,10 @@ class NoteSystem {
 		// in the note's OWN shard: an in-RAM array allocated freshly zeroed
 		// when the shard opens and destroyed when it closes (no manual
 		// zero-out passes; a re-opened shard is automatically un-judged).
-		var judged:Bool = File.getJudgement(_id);
-		var isHit:Bool = judged && !File.getHitFlag(_id); // judged + flag=false → hit
-		var isMissed:Bool = judged && File.getHitFlag(_id); // judged + flag=true → missed
+		var judgeState = File.getJudgeState(_id);
+		var judged:Bool = (judgeState & 1) != 0;
+		var isHit:Bool = judged && (judgeState & 2) == 0; // judged + flag=false → hit
+		var isMissed:Bool = judged && (judgeState & 2) != 0; // judged + flag=true → missed
 		var isResolved:Bool = receptor.sustainResolved;
 
 		var noteSprX = rec.x;

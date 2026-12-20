@@ -955,9 +955,9 @@ class PlayFieldEditorMode {
 		if (field.noteSystem != null && field.noteSystem.noteSpawner != null) {
 			var spawner = field.noteSystem.noteSpawner;
 			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr'
-				+ ' | bottom: ${spawner.bottom} | top: ${spawner.top}';
+				+ ' | bottomTime: ${spawner.bottomTime} | topTime: ${spawner.topTime}';
 		} else {
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr | bottom: - | top: -';
+			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr | bottomTime: - | topTime: -';
 		}
 
 		// Re-center for the readout's own width (hud.update positioned the

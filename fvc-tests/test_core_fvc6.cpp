@@ -1,1442 +1,903 @@
-// Core API tests for the FVC6 chart format. The core is included directly
-// so the tests exercise the real store, save/load path, AO range scan,
-// bulk edits, undo snapshots and legacy FVC5 reads.
+// FVC6 core tests: new codec, streaming, gap skip, editor operations,
+// judgement state and save/load round trips.
 #define CHART_FILE_TEST
-#define CHART_FILE_NO_TRANSPILER
 #include "../src/underlying/data/chart/chart_file_core.cpp"
 
+#include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <random>
 #include <string>
 #include <vector>
 
-static int gFailures = 0;
 static int gChecks = 0;
+static int gFailures = 0;
+#define CHECK(cond) do { ++gChecks; if (!(cond)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++gFailures; } } while (0)
 
-#define CHECK(cond) do { \
-	++gChecks; \
-	if (!(cond)) { \
-		std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
-		++gFailures; \
-	} \
-} while (0)
-
-struct EnvGuard {
-	std::string name;
-	std::string oldValue;
-	bool hadValue = false;
-	EnvGuard(const char* n, const char* value) : name(n) {
-		const char* old = std::getenv(n);
-		if (old) { hadValue = true; oldValue = old; }
-		set(value);
-	}
-	~EnvGuard() { set(hadValue ? oldValue.c_str() : nullptr); }
-	void set(const char* value) {
-#ifdef _WIN32
-		_putenv_s(name.c_str(), value ? value : "");
-#else
-		if (value) setenv(name.c_str(), value, 1);
-		else unsetenv(name.c_str());
-#endif
-	}
+struct Rec {
+	double pos = 0.0, dur = 0.0;
+	uint32_t idx = 0, type = 0, lane = 0;
 };
 
-static bool readFile(const std::string& path, std::vector<uint8_t>& out) {
-	std::ifstream in(path, std::ios::binary | std::ios::ate);
-	if (!in) return false;
-	const std::streamsize n = in.tellg();
-	if (n < 0) return false;
-	in.seekg(0, std::ios::beg);
-	out.resize((size_t)n);
-	if (n) in.read(reinterpret_cast<char*>(out.data()), n);
-	return in.good() || in.eof();
+static Rec recFromNote(const ChartNote& n) {
+	Rec r;
+	r.pos = n.pos; r.dur = n.dur;
+	r.idx = n.idx; r.type = chart_typeOf(n); r.lane = chart_laneOf(n);
+	return r;
 }
-
-static void writeFile(const std::string& path, const std::vector<uint8_t>& bytes) {
-	std::ofstream out(path, std::ios::binary | std::ios::trunc);
-	out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+static bool recEq(const Rec& a, const Rec& b) {
+	return a.pos == b.pos && a.dur == b.dur && a.idx == b.idx && a.type == b.type && a.lane == b.lane;
 }
-
-static uint64_t kindOf(uint32_t idx, uint32_t type, uint32_t lane) {
-	return ((uint64_t)idx << 32) | ((uint64_t)(type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+static bool recLess(const Rec& a, const Rec& b) {
+	if (a.pos != b.pos) return a.pos < b.pos;
+	if (a.dur != b.dur) return a.dur < b.dur;
+	if (a.idx != b.idx) return a.idx < b.idx;
+	if (a.type != b.type) return a.type < b.type;
+	return a.lane < b.lane;
 }
-
-static void testCreateSaveLoad() {
-	const std::string path = "core_fvc6_test.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	CHECK(core_getLength() == 0);
-
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> notes;
-	for (int i = 0; i < 400; ++i) {
-		N n;
-		n.pos = (double)i * 0.0125;
-		n.dur = (i % 7 == 0) ? 0.25 : 0.0;
-		n.idx = (uint32_t)(i % 4);
-		n.lane = (uint32_t)((i / 4) % 2);
-		n.type = n.lane;
-		notes.push_back(n);
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
-	}
-	// A full-width int32 index, to prove the index plane keeps all 32 bits.
-	CHECK(core_addNote(5.0, 0.0, 0x7FFFFFFF, 0xABCDEF, 1) >= 0);
-	CHECK(core_getLength() == (int64_t)notes.size() + 1);
-	CHECK(core_saveChart());
-
-	std::vector<uint8_t> bytes;
-	CHECK(readFile(path, bytes));
-	CHECK(bytes.size() > 64);
-	CHECK(std::memcmp(bytes.data(), "FVC6", 4) == 0);
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.noteCount == (uint64_t)notes.size() + 1);
-	CHECK(pf.hdr.ver == fvc6::kFileVersion);
-	CHECK(pf.hdr.shardCount > 0);
-	CHECK(!pf.seekOffsets.empty());
-	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 8u);
-	// Adaptive shards may span several seconds; the seek table has one
-	// 64-bit offset per 1 s bucket pointing at the first overlapping shard.
-	for (size_t b = 0; b < pf.seekOffsets.size(); ++b) {
-		uint64_t expect = 0;
-		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			const fvc6::DirEntry& e = pf.dir[i];
-			if (e.basePos() < (double)(b + 1) && e.endPos() > (double)b) {
-				expect = pf.offsets[i];
-				break;
-			}
-		}
-		CHECK(pf.seekOffsets[b] == expect);
-	}
-	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const fvc6::DirEntry& e = pf.dir[i];
-		CHECK(e.spanUnits >= fvc6::kShardUnitsMin
-			&& e.spanUnits <= fvc6::kShardUnitsLongMax);
-		const double grid = e.basePos() * 8.0;
-		CHECK(grid == std::floor(grid));
-		std::vector<fvc6::Note> one;
-		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
-			e.compressedBytes, e, one));
-		CHECK(!one.empty());
-		CHECK(one.size() == e.noteCount);
-		CHECK(one.back().pos >= e.basePos() && one.back().pos < e.endPos());
-		CHECK(one.front().pos >= e.basePos() && one.front().pos < e.endPos());
-		for (const fvc6::Note& note : one)
-			CHECK(note.pos >= e.basePos() && note.pos < e.endPos());
-	}
-
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)notes.size() + 1);
-	for (size_t i = 0; i < notes.size(); ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields((int64_t)i, p, d, k));
-		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[i].pos));
-		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf(notes[i].dur));
-		CHECK(k == kindOf(notes[i].idx, notes[i].type, notes[i].lane));
-	}
+static bool readFields(int64_t id, Rec& out) {
 	double p = 0.0, d = 0.0;
 	uint64_t k = 0;
-	CHECK(core_getNoteFields((int64_t)notes.size(), p, d, k));
-	CHECK(p == 5.0 && d == 0.0);
-	CHECK(k == kindOf(0x7FFFFFFFu, 0xABCDEFu, 1u));
-
-	// Position bounds.
-	CHECK(core_lowerBoundPos(0.0) == 0);
-	CHECK(core_lowerBoundPos(0.0125) == 1);
-	CHECK(core_upperBoundPos(0.0125) == 2);
-	CHECK(core_lowerBoundPos(2.0) == 160);
-	CHECK(core_lowerBoundPos(4.9875) == 399);
-	CHECK(core_upperBoundPos(100.0) == core_getLength());
-	CHECK(core_lowerBoundPos(-1.0) == 0);
-	CHECK(core_upperBoundPos(100.0) == core_getLength());
-
-	// Exact slot and near queries.
-	CHECK(core_findNoteAt(1, 0, 0.0125, 2) == 1);
-	CHECK(core_findNoteAtSlot(1, 0, 0.0125) == 1);
-	CHECK(core_findNoteAt(1, 0, 0.0126, 2) == -1);
-	CHECK(core_findNoteNear(1, 0, 0.0125, 0.001, 2) == 1);
-	CHECK(core_findNotesNear(1, 0, 0.0125, 0.001, 2) == 1);
-	CHECK(core_getRangeNoteAt(0) == 1);
-
-	// Ambient-occlusion range scan: compare against a brute-force walk.
-	for (int lane = 0; lane < 2; ++lane) {
-		for (int idx = 0; idx < 4; ++idx) {
-			const int64_t got = core_getNotesFromRange(2, lane, idx, 0, core_getLength() - 1);
-			std::vector<int64_t> expect;
-			for (int64_t i = 0; i < core_getLength(); ++i) {
-				double pp = 0.0, dd = 0.0;
-				uint64_t kk = 0;
-				CHECK(core_getNoteFields(i, pp, dd, kk));
-				const uint32_t el = (uint32_t)(kk & 0xFFu);
-				const uint32_t ei = (uint32_t)(kk >> 32);
-				if ((int32_t)el == lane && (int32_t)ei == idx) expect.push_back(i);
-			}
-			CHECK(got == (int64_t)expect.size());
-			for (int64_t j = 0; j < got; ++j)
-				CHECK(core_getRangeNoteAt((int32_t)j) == expect[(size_t)j]);
-		}
-	}
-	// strumlineCount == 1 clamps every lane to 0.
-	CHECK(core_getNotesFromRange(1, 0, 0, 0, core_getLength() - 1) > 0);
-	CHECK(core_getNotesFromRange(2, 1, 0, 0, core_getLength() - 1) > 0);
-	CHECK(core_getNotesFromRange(2, -1, 0, 0, core_getLength() - 1) == 0);
-	CHECK(core_getNotesFromRange(2, 0, -1, 0, core_getLength() - 1) == 0);
-	CHECK(core_getNotesFromRange(2, 0, 0, 10, 5) == 0);
-
-	// Warm-then-edit: reading a closed unit must not lose its leaves when
-	// the next edit opens it.
-	const int64_t beforeEdit = core_getLength();
-	CHECK(core_addNote(6.0, 0.0, 0, 0, 0) == beforeEdit);
-	CHECK(core_getLength() == beforeEdit + 1);
-	CHECK(core_getNoteFields(0, p, d, k));
-	CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[0].pos));
-	CHECK(k == kindOf(notes[0].idx, notes[0].type, notes[0].lane));
-	core_removeNote(beforeEdit);
-	CHECK(core_getLength() == beforeEdit);
-
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testEditsAndPersistence() {
-	const std::string path = "core_fvc6_edits.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	for (int i = 0; i < 100; ++i)
-		CHECK(core_addNote((double)i * 0.05, 0.0, i % 4, i % 2, i % 2) >= 0);
-	CHECK(core_saveChart());
-
-	// Bulk add.
-	core_stageNote(10.0, 0.5, 0, 0, 0);
-	core_stageNote(10.0, 0.5, 1, 0, 0);
-	core_stageNote(10.0, 0.5, 2, 0, 0);
-	CHECK(core_addNotes() == 3);
-	CHECK(core_getAddedRangeCount() == 1);
-	CHECK(core_getAddedRangeLo(0) == 100);
-	CHECK(core_getAddedRangeHi(0) == 102);
-
-	// Mirror and shift.
-	core_stageMirrorRange(0, 3);
-	CHECK(core_mirrorNotesFromSelectionRanges(0, 3) == 4);
-	core_stageShiftRange(0, 3);
-	CHECK(core_shiftNotesFromSelectionRanges(1, 1, 4, 2) == 4);
-
-	// Clipboard copy/paste.
-	core_stageClipboardRange(0, 3);
-	CHECK(core_clipboardCopy() == 4);
-	CHECK(core_clipboardHas());
-	CHECK(core_clipboardPaste(20.0, 0, 0, 4, 2) == 4);
-	core_clipboardClear();
-	CHECK(!core_clipboardHas());
-
-	// Removal snapshot + replay.
-	core_stageRemovalRange(0, 2);
-	const int32_t snap = core_captureRemovalSnapshot();
-	CHECK(snap > 0);
-	CHECK(core_removeNotesFromRangeArray() == 3);
-	CHECK(core_replayRemovalSnapshot(snap) == 3);
-	core_dropRemovalSnapshot(snap);
-
-	CHECK(core_saveChart());
-	const int64_t len = core_getLength();
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == len);
-	// The chart is still sorted and every note is readable.
-	for (int64_t i = 0; i < core_getLength(); ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields(i, p, d, k));
-		CHECK(std::isfinite(p) && p >= 0.0);
-		CHECK(std::isfinite(d) && d >= 0.0);
-		if (i) {
-			double pp = 0.0, dd = 0.0;
-			uint64_t kk = 0;
-			CHECK(core_getNoteFields(i - 1, pp, dd, kk));
-			CHECK(pp <= p);
-		}
-	}
-	CHECK(core_getNotesFromRange(2, 0, 0, 0, core_getLength() - 1) >= 0);
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testLegacyFvc5Load() {
-	// Build a small FVC5 file with the legacy encoder still present in the
-	// core, then load it through the normal chart API.
-	const std::string path = "core_fvc5_legacy.fvc";
-	std::remove(path.c_str());
-	const int E = 49;
-	const double scale = std::ldexp(1.0, E);
-	std::vector<Fvc5File::SegIn> segs;
-	Fvc5File::SegIn seg;
-	for (int i = 0; i < 64; ++i) {
-		const double pos = (double)i * 0.125;
-		seg.notes.push_back(packNote(pos, (i % 5 == 0) ? 0.25 : 0.0,
-			(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
-	}
-	seg.startK = fvc5_kof(seg.notes.front().pos, scale);
-	segs.push_back(std::move(seg));
-	uint64_t noteCount = 0;
-	std::vector<uint8_t> bytes = Fvc5File::encode(segs, E, noteCount);
-	CHECK(noteCount == 64);
-	CHECK(bytes.size() > 4 && std::memcmp(bytes.data(), "FVC5", 4) == 0);
-	writeFile(path, bytes);
-
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == 64);
-	for (int i = 0; i < 64; ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields(i, p, d, k));
-		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf((double)i * 0.125));
-		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf((i % 5 == 0) ? 0.25 : 0.0));
-		CHECK(k == kindOf((uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
-	}
-	CHECK(core_getNotesFromRange(2, 0, 0, 0, 63) > 0);
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testDenseProfileStreaming() {
-	const std::string path = "core_fvc6_dense.fvc";
-	std::remove(path.c_str());
-	const int count = 40000;   // spans 3 leaves at HLQT_LEAF_CAP=16384
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> notes;
-	notes.reserve(count);
-	core_createChart(path.c_str());
-	bool added = true;
-	for (int i = 0; i < count; ++i) {
-		const int64_t tick = 250000000000LL + (int64_t)i * 100000000LL;
-		N n;
-		n.pos = fvc6::posOfTick(tick);
-		n.dur = (i >= 15000 && i < 30000) ? (1.0 / 3.0) : 0.0;
-		n.idx = (uint32_t)(i % 4);
-		n.type = 7;
-		n.lane = (uint32_t)(i % 2);
-		notes.push_back(n);
-		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
-		if (id != i) added = false;
-	}
-	CHECK(added);
-	CHECK(core_saveChart());
-	std::vector<uint8_t> bytes;
-	CHECK(readFile(path, bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	// v11 hybrid: one 0.5 s cell holds the whole 0.4 s note span.
-	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.hdr.noteCount == (uint64_t)count);
-	CHECK(pf.dirOwned.size() == pf.hdr.shardCount);
-	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const fvc6::DirEntry& e = pf.dir[i];
-		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
-		CHECK(e.denseCount + e.normalCount == e.noteCount);
-	}
-	// The single cell holds dense taps at both ends and the sustained middle
-	// section (notes 15000..29999) in part 1.
-	CHECK(pf.dir[0].normalCount == 15000);
-	CHECK(pf.dir[0].denseCount == 25000);
-	core_destroyChart();
-
-	// Load prewarms the fused-profile file through decodeFileStream.
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	auto verify = [&]() {
-		bool same = true;
-		for (int i = 0; i < count; ++i) {
-			double p = 0.0, d = 0.0;
-			uint64_t k = 0;
-			if (!core_getNoteFields(i, p, d, k)
-					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
-					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
-					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
-				same = false;
-				break;
-			}
-		}
-		return same;
-	};
-	CHECK(verify());
-	const double p20000 = notes[20000].pos;
-	auto editorQueries = [&]() {
-		CHECK(core_lowerBoundPos(p20000) == 20000);
-		CHECK(core_upperBoundPos(p20000) == 20001);
-		CHECK(core_findNoteAt(20000 % 4, 20000 % 2, p20000, 2) == 20000);
-		CHECK(core_findNoteAtSlot(20000 % 4, 20000 % 2, p20000) == 20000);
-		CHECK(core_findNoteNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 20000);
-		CHECK(core_findNotesNear(20000 % 4, 20000 % 2, p20000, 0.0, 2) == 1);
-		CHECK(core_getRangeNoteAt(0) == 20000);
-		// Lane/index filter edge cases on both dense and lazy leaves.
-		CHECK(core_findNoteAt(0, 0, p20000, 1) == 20000);
-		CHECK(core_findNoteAt(0, 1, p20000, 1) == -1);
-		CHECK(core_findNoteAt(0, 0, p20000, 0) == 20000);
-		CHECK(core_findNoteAt(0, 1, p20000, 0) == -1);
-		CHECK(core_findNoteAt(0, 0, p20000, 300) == 20000);
-		CHECK(core_findNoteAt(0, 299, p20000, 300) == -1);
-		CHECK(core_findNoteAt(0, 300, p20000, 300) == -1);
-		CHECK(core_findNoteAt(0, -1, p20000, 2) == -1);
-		CHECK(core_findNoteAt(-1, 0, p20000, 2) == -1);
-		CHECK(core_findNoteNear(0, 0, p20000, 0.0, 1) == 20000);
-		CHECK(core_findNoteNear(0, 1, p20000, 0.0, 1) == -1);
-		CHECK(core_findNotesNear(0, 0, p20000, 0.0, 1) == 1);
-		CHECK(core_findNotesNear(0, 1, p20000, 0.0, 1) == 0);
-		CHECK(core_findNotesNear(0, 0, p20000, 0.0, 0) == 1);
-		CHECK(core_findNotesNear(0, 1, p20000, 0.0, 0) == 0);
-		CHECK(core_findNotesNear(-1, 0, p20000, 0.0, 2) == 0);
-	};
-	editorQueries();
-	// Drop the streamed warm leaves: reads now use lazy fused leaf-direct decode.
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		CHECK(st->debugUnitDecodeThreads(0) == 1);
-		CHECK(st->debugFlatArrayCount() == 1);
-		// 25000 dense notes at 8 bytes/note, 15000 duration notes at 16 bytes/note.
-		CHECK(st->debugFlatPayloadBytes() == (size_t)(25000 * 8 + 15000 * 16));
-		CHECK(st->debugFlatBytes() == (size_t)(14 + 8 * 2 + 52 + 25000 + 15000 * 2) * 8u);
-		CHECK(st->debugFlatHeaderValid());
-		st->forceCloseAll();
-	}
-	editorQueries();
-	CHECK(verify());
-	if (st) {
-		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatPayloadBytes() == (size_t)(25000 * 8 + 15000 * 16));
-		CHECK(st->debugFlatBytes() == (size_t)(14 + 8 * 2 + 52 + 25000 + 15000 * 2) * 8u);
-		CHECK(st->debugFlatHeaderValid());
-	}
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testHybridFlatConstCompact() {
-	const std::string path = "core_fvc6_flat_compact.fvc";
-	std::remove(path.c_str());
-	const int count = 12000;
-	core_createChart(path.c_str());
-	for (int i = 0; i < count; ++i) {
-		const double pos = fvc6::posOfTick(10000000000000LL + (int64_t)i * 1000000LL);
-		CHECK(core_addNote(pos, 0.0, i % 5, 3, 2) == (int64_t)i);
-	}
-	CHECK(core_saveChart());
-	std::vector<uint8_t> bytes;
-	CHECK(readFile(path, bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
-	CHECK(pf.dir[0].denseCount == (uint64_t)count && pf.dir[0].normalCount == 0);
-	CHECK(pf.dir[0].constMask == 0x0Eu);
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	auto verify = [&](int n) {
-		bool ok = true;
-		for (int i = 0; i < n; ++i) {
-			double p = 0.0, d = 0.0;
-			uint64_t k = 0;
-			const uint32_t idx = (i == count) ? 3u : (uint32_t)(i % 5);
-			const uint32_t ty = (i == count) ? 4u : 3u;
-			const uint32_t lane = (i == count) ? 1u : 2u;
-			const double dur = (i == count) ? 0.25 : 0.0;
-			const double pos = (i == count)
-				? fvc6::posOfTick(10000000000000LL + (int64_t)count * 1000000LL + 500000LL)
-				: fvc6::posOfTick(10000000000000LL + (int64_t)i * 1000000LL);
-			if (!core_getNoteFields(i, p, d, k)
-					|| fvc6::bitsOf(p) != fvc6::bitsOf(pos)
-					|| fvc6::bitsOf(d) != fvc6::bitsOf(dur)
-					|| k != kindOf(idx, ty, lane)) { ok = false; break; }
-		}
-		return ok;
-	};
-	CHECK(verify(count));
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		CHECK(st->debugEnsureOpen(0));
-		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatPayloadBytes() == (size_t)count * 8u);
-		CHECK(st->debugFlatBytes() == (size_t)(14 + 5 * 2 + 43 + count) * 8u);
-		CHECK(st->debugFlatHeaderValid());
-	}
-	const double insertPos = fvc6::posOfTick(10000000000000LL + (int64_t)count * 1000000LL + 500000LL);
-	CHECK(core_addNote(insertPos, 0.25, 3, 4, 1) == (int64_t)count);
-	CHECK(core_getLength() == count + 1);
-	CHECK(verify(count + 1));
-	CHECK(core_saveChart());
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count + 1);
-	CHECK(verify(count + 1));
-	st = core_testStore();
-	if (st) {
-		CHECK(st->debugEnsureOpen(0));
-		CHECK(st->debugFlatArrayCount() == 1);
-		CHECK(st->debugFlatHeaderValid());
-	}
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static bool verifyDenseNotes(const std::vector<fvc6::Note>& notes) {
-	for (size_t i = 0; i < notes.size(); ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		if (!core_getNoteFields((int64_t)i, p, d, k)
-				|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
-				|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
-				|| k != kindOf(notes[i].idx, 7u, (uint32_t)(i % 2))) return false;
-	}
+	if (!core_getNoteFields(id, p, d, k)) return false;
+	out.pos = p; out.dur = d;
+	out.idx = (uint32_t)(k >> 32);
+	out.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
+	out.lane = (uint32_t)(k & 0xFFu);
 	return true;
 }
 
-static void testLargeDenseTargetStreaming() {
-	const std::string path = "core_fvc6_large_target.fvc";
-	std::remove(path.c_str());
-	const size_t count = 300001;
-	std::vector<fvc6::Note> notes;
-	notes.reserve(count);
-	for (size_t i = 0; i < count; ++i) {
-		const double pos = fvc6::posOfTick((int64_t)i * 1600000LL);
-		const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
-		notes.push_back(fvc6::makeNote(pos, dur, (uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
+static std::vector<Rec> readAllFromCore() {
+	std::vector<Rec> out;
+	const int64_t n = core_getLength();
+	out.reserve((size_t)n);
+	for (int64_t i = 0; i < n; ++i) {
+		Rec r;
+		if (!readFields(i, r)) { CHECK(!"readFields failed"); break; }
+		out.push_back(r);
 	}
-	std::vector<uint8_t> bytes;
-	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
-	CHECK(pf.dir[0].normalCount > 0 && pf.dir[0].denseCount > 0);
-	CHECK(pf.dir[0].normalCount + pf.dir[0].denseCount == count);
-	CHECK(pf.dir[0].constMask == 0x0A);
-	writeFile(path, bytes);
-
-	EnvGuard env("FVC6_THREADS", "4");
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)count);
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) CHECK(st->debugUnitDecodeThreads(0) == 1);
-	CHECK(verifyDenseNotes(notes));
-	if (st) {
-		CHECK(st->debugDecodeUnitLeavesNoLazy(0));
-		CHECK(st->debugUnitDecodeThreads(0) == 1);
-	}
-	CHECK(core_getLength() == (int64_t)count);
-	CHECK(verifyDenseNotes(notes));
-	core_destroyChart();
-	std::remove(path.c_str());
+	return out;
 }
 
-static void testLargeLazyStoreStreaming() {
-	const std::string path = "core_fvc6_large_lazy.fvc";
-	std::remove(path.c_str());
-	const size_t count = 600001;
-	std::vector<fvc6::Note> notes;
-	notes.reserve(count);
-	for (size_t i = 0; i < count; ++i) {
-		const double pos = fvc6::posOfTick((int64_t)i * 1600000LL);
-		const double dur = ((i / 32) % 2) ? (1.0 / 3.0) : 0.0;
-		notes.push_back(fvc6::makeNote(pos, dur, (uint32_t)(i % 4), 7u, (uint32_t)(i % 2)));
-	}
-	std::vector<uint8_t> bytes;
-	CHECK(fvc6::encodeFile(notes.data(), notes.size(), bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.shardCount == 1);
-	CHECK(pf.dir[0].spanUnits == fvc6::kHybridShardUnits);
-	CHECK(pf.dir[0].normalCount > 0 && pf.dir[0].denseCount > 0);
-	CHECK(pf.dir[0].constMask == 0x0A);
-	writeFile(path, bytes);
-
-	EnvGuard env("FVC6_THREADS", "4");
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)count);
-	double p = 0.0, d = 0.0;
-	uint64_t k = 0;
-	CHECK(core_getNoteFields(0, p, d, k));
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		CHECK(st->debugEnsureOpen(0));
-		CHECK(st->debugUnitDecodeThreads(0) == 1);
-	}
-	CHECK(verifyDenseNotes(notes));
-	core_destroyChart();
-	std::remove(path.c_str());
+static bool multisetEq(std::vector<Rec> a, std::vector<Rec> b) {
+	if (a.size() != b.size()) return false;
+	std::sort(a.begin(), a.end(), recLess);
+	std::sort(b.begin(), b.end(), recLess);
+	for (size_t i = 0; i < a.size(); ++i) if (!recEq(a[i], b[i])) return false;
+	return true;
 }
 
-static void testLazyFusedConstStore() {
-	// Uniform tick shard with constant index and lane fields: fused decode must
-	// not fail when the lazy fused path declines and the normal path is used.
-	const size_t count = 40000;
-	std::vector<fvc6::Note> notes;
-	notes.reserve(count);
-	for (size_t i = 0; i < count; ++i) {
-		const double pos = fvc6::posOfTick(1000000000000LL + (int64_t)i * 100000000LL);
-		notes.push_back(fvc6::makeNote(pos, 0.0, 3u, 0u, 1u));
+static void testCodecShapes() {
+	// Regular 1/16 grid with a lane cycle: tick delta + varint dictionary/RLE
+	// must round-trip exactly, and the file must be per-second shards.
+	std::vector<ChartNote> notes;
+	for (int i = 0; i < 256; ++i) {
+		const double p = (double)i * 0.0625;
+		const double d = (i % 16 == 3) ? 0.5 : 0.0;
+		notes.push_back(packNote(p, d, (uint32_t)(i % 4), (uint32_t)((i / 4) % 3), (uint32_t)(i % 2)));
 	}
-	std::vector<uint8_t> blob;
-	fvc6::FileShardMeta meta;
-	CHECK(fvc6::encodeFileShard(notes.data(), notes.size(), 0.0, nullptr, 0,
-		blob, meta, 0.5, fvc6::kHybridShardUnits, 1));
-	CHECK(meta.constMask == 0x0Fu);
-	CHECK(meta.idxBytes == 0 && meta.laneBytes == 0
-		&& meta.durBytes == 0 && meta.typeBytes == 0);
-	fvc6::ParsedFileShardRecord rec;
-	CHECK(fvc6::parseFileShardRecord(blob.data(), blob.size(), rec));
-	CHECK(!rec.hybrid && rec.noteCount == count);
-	ShardedNoteStore store;
-	std::vector<fvc6::Note> got;
-	CHECK(store.debugStreamShardRecord(rec, 0.0, got));
-	CHECK(got.size() == notes.size());
-	bool same = got.size() == notes.size();
-	for (size_t i = 0; same && i < notes.size(); ++i) {
-		same = fvc6::bitsOf(got[i].pos) == fvc6::bitsOf(notes[i].pos)
-			&& fvc6::bitsOf(got[i].dur) == fvc6::bitsOf(notes[i].dur)
-			&& got[i].idx == notes[i].idx && got[i].kindLo == notes[i].kindLo;
-	}
-	CHECK(same);
-}
+	std::vector<uint8_t> file = fvc6::encodeFile(notes);
+	const std::vector<uint8_t> fileCopy = file;
+	CHECK(file.size() >= 64);
+	CHECK(std::memcmp(file.data(), "FVC6", 4) == 0);
+	uint32_t sc = 0; uint64_t tn = 0;
+	CHECK(fvc6::parseFile(file.data(), file.size(), sc, tn));
+	CHECK(sc == 16); // 0..15.9375 seconds -> sixteen one-second shards
+	CHECK(tn == notes.size());
 
-static void testLargeShardImageStreaming() {
-	const std::string path = "core_fvc6_large_image.fvc";
-	std::remove(path.c_str());
-	const int count = 66000;
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> notes;
-	notes.reserve(count + 1);
-	core_createChart(path.c_str());
-	bool added = true;
-	for (int i = 0; i < count; ++i) {
-		const int64_t tick = 1000000000000000LL + (int64_t)i * 1000000LL;
-		N n;
-		n.pos = fvc6::posOfTick(tick);
-		n.dur = (i % 997 == 0) ? 0.25 : 0.0;
-		n.idx = (uint32_t)(i % 4);
-		n.type = 3;
-		n.lane = (uint32_t)(i % 2);
-		notes.push_back(n);
-		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
-		if (id != i) added = false;
-	}
-	CHECK(added);
-	N extra;
-	extra.pos = fvc6::posOfTick(1000000000000000LL + (int64_t)count * 1000000LL);
-	extra.dur = 0.0;
-	extra.idx = 0;
-	extra.type = 3;
-	extra.lane = 0;
-	CHECK(core_saveChart());
-	core_destroyChart();
-
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (!st) { core_destroyChart(); std::remove(path.c_str()); return; }
-	st->forceCloseAll();
-	CHECK(core_addNote(extra.pos, extra.dur, (int)extra.idx, (int)extra.type, (int)extra.lane) >= 0);
-	notes.push_back(extra);
-	CHECK(core_getLength() == count + 1);
-	// Closing a 66001-note dirty shard produces an owned FVC6 shard image
-	// (above the standalone 16-bit note-count limit).
-	st->forceCloseShard(0);
-	auto verify = [&]() {
-		bool same = true;
-		for (size_t i = 0; i < notes.size(); ++i) {
-			double p = 0.0, d = 0.0;
-			uint64_t k = 0;
-			if (!core_getNoteFields((int64_t)i, p, d, k)
-					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
-					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
-					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
-				same = false;
+	// Each shard carries its own SOA start values matching its first note.
+	for (uint32_t s = 0; s < sc; ++s) {
+		fvc6::DirEntry d;
+		fvc6::dirEntryAt(file.data(), s, d);
+		std::vector<fvc6::ShardBlockRef> blocks;
+		double fp = 0.0, lp = 0.0;
+		uint32_t sl = 0, st = 0, si = 0, cnt = 0;
+		CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks, &fp, &lp, &sl, &st, &si, &cnt));
+		CHECK(cnt == d.noteCount);
+		CHECK(blocks.size() >= 1);
+		// First note of this shard in the original list.
+		bool found = false;
+		for (const auto& n : notes) {
+			if ((int64_t)std::floor(n.pos) == d.sec) {
+				CHECK(sl == chart_laneOf(n) && st == chart_typeOf(n) && si == n.idx);
+				found = true;
 				break;
 			}
 		}
-		return same;
-	};
-	// First read of the closed owned image decodes straight into leaves through
-	// the shared builder (fused and non-fused).
-	CHECK(verify());
-	// Saving re-encodes through chart_decode_shard_image, which streams with decodeFileStream.
-	CHECK(core_saveChart());
-	core_destroyChart();
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)notes.size());
-	CHECK(verify());
-	core_destroyChart();
-	std::remove(path.c_str());
-}
+		CHECK(found);
+	}
 
-static void testNonFusedOwnedImageStreaming() {
-	const std::string path = "core_fvc6_nonfused_image.fvc";
-	std::remove(path.c_str());
-	const int count = 66000;
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> notes;
-	notes.reserve(count + 1);
-	core_createChart(path.c_str());
-	bool added = true;
-	for (int i = 0; i < count; ++i) {
-		const int64_t tick = 1000000000000000LL + (int64_t)i * 1000000LL;
-		N n;
-		n.pos = fvc6::posOfTick(tick);
-		n.dur = (i % 997 == 0) ? 0.25 : 0.0;
-		n.idx = (uint32_t)(i % 4);
-		n.type = 3u + (uint32_t)(i & 1);   // non-constant type: not the fused profile
-		n.lane = (uint32_t)(i % 2);
-		notes.push_back(n);
-		const int64_t id = core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane);
-		if (id != i) added = false;
-	}
-	CHECK(added);
-	CHECK(core_saveChart());
-	core_destroyChart();
-
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (!st) { core_destroyChart(); std::remove(path.c_str()); return; }
-	st->forceCloseAll();
-	N extra;
-	extra.pos = fvc6::posOfTick(1000000000000000LL + (int64_t)count * 1000000LL);
-	extra.dur = 0.0;
-	extra.idx = 1;
-	extra.type = 4;
-	extra.lane = 1;
-	CHECK(core_addNote(extra.pos, extra.dur, (int)extra.idx, (int)extra.type, (int)extra.lane) >= 0);
-	notes.push_back(extra);
-	CHECK(core_getLength() == count + 1);
-	st->forceCloseShard(0);
-	auto verify = [&]() {
-		bool same = true;
-		for (size_t i = 0; i < notes.size(); ++i) {
-			double p = 0.0, d = 0.0;
-			uint64_t k = 0;
-			if (!core_getNoteFields((int64_t)i, p, d, k)
-					|| fvc6::bitsOf(p) != fvc6::bitsOf(notes[i].pos)
-					|| fvc6::bitsOf(d) != fvc6::bitsOf(notes[i].dur)
-					|| k != kindOf(notes[i].idx, notes[i].type, notes[i].lane)) {
-				same = false;
-				break;
-			}
-		}
-		return same;
-	};
-	// First read decodes the non-fused owned FVC6 shard image straight into
-	// leaves through the shared builder, with no flat shard Note buffer.
-	CHECK(verify());
-	CHECK(core_saveChart());
-	core_destroyChart();
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)notes.size());
-	CHECK(verify());
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testShardNoteCountCapRemoved() {
-	// No 16,777,216-note per-shard ceiling: a record with 16,777,217 notes
-	// parses and streams into a target without a flat Note buffer.
-	const uint32_t n = 16777217u;
-	std::vector<uint8_t> pos;
-	fvc6::putSVar(pos, 0);          // firstTick = 0
-	fvc6::putVar(pos, 1);           // one row
-	pos.push_back(3);               // countMode 3: one repeated row count
-	fvc6::putVar(pos, n);           // row holds every note
-	fvc6::putVar(pos, 0);           // no gap palette
-	fvc6::putVar(pos, 0);           // no lag predictor
-	std::vector<uint8_t> body;
-	fvc6::appendLE32(body, 7);      // const idx
-	fvc6::appendLE24(body, 9);      // const type
-	body.push_back(1);              // const lane
-	fvc6::appendLE64(body, fvc6::bitsOf(0.25));   // const dur
-	body.insert(body.end(), pos.begin(), pos.end());
-	std::vector<uint8_t> rec;
-	rec.push_back(0x0F);            // constMask 0x0F (all non-position fields)
-	rec.push_back(0x40);            // tick position mode, scale 0
-	fvc6::appendLE64(rec, fvc6::bitsOf(0.0)); // v10 shard base
-	rec.push_back((uint8_t)fvc6::kShardUnitsPerSecond); // 1 s span
-	fvc6::putVar(rec, n);
-	fvc6::putVar(rec, pos.size());
-	uint16_t crc = fvc6::crc16Update(0xFFFFu, rec.data(), rec.size());
-	crc = fvc6::crc16Update(crc, body.data(), body.size());
-	fvc6::appendLE16(rec, crc);
-	rec.insert(rec.end(), body.begin(), body.end());
-	fvc6::ParsedFileShardRecord parsed;
-	CHECK(fvc6::parseFileShardRecord(rec.data(), rec.size(), parsed));
-	CHECK(parsed.noteCount == n);
-	CHECK(parsed.meta.recordBytes == rec.size());
-	CHECK(parsed.meta.flags == (fvc6::kFlagPosRow | fvc6::kFlagPosTick));
-	struct CountTarget {
-		size_t n = 0;
-		uint64_t posWrites = 0;
-		bool configure(size_t count, uint8_t, uint32_t, uint32_t, uint32_t, double) {
-			n = count;
-			return true;
-		}
-		fvc6::Note* flatNotePtr() { return nullptr; }
-		void setPos(size_t, double) { ++posWrites; }
-		double getPos(size_t) const { return 0.0; }
-		void setDur(size_t, double) {}
-		void setIdx(size_t, uint32_t) {}
-		void setLane(size_t, uint32_t) {}
-		void setType(size_t, uint32_t) {}
-		void fillConstDur(size_t, double) {}
-		void fillConstIdx(size_t, uint32_t) {}
-		void fillConstLane(size_t, uint32_t) {}
-		void fillConstType(size_t, uint32_t) {}
-	};
-	CountTarget target;
-	CHECK(fvc6::decodeFileShardBodyIntoTarget(parsed, 0.0, nullptr, 0, target));
-	CHECK(target.n == n);
-	CHECK(target.posWrites == n);
-}
-
-static void testDuplicatePositionsAcrossLeaves() {
-	// 17,000 notes at one position split across the 16,384-note leaf
-	// boundary. Bounds and exact/near editor lookups must start at rank 0,
-	// not at the later leaf.
-	const std::string path = "core_fvc6_duplicates.fvc";
-	std::remove(path.c_str());
-	const int count = 17000;
-	core_createChart(path.c_str());
-	bool added = true;
-	for (int i = 0; i < count; ++i) {
-		const int64_t id = core_addNote(1.0, 0.0, i, 0, i % 2);
-		if (id != i) added = false;
-	}
-	CHECK(added);
-	CHECK(core_saveChart());
-	core_destroyChart();
-
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	auto query = [&]() {
-		CHECK(core_lowerBoundPos(1.0) == 0);
-		CHECK(core_upperBoundPos(1.0) == count);
-		CHECK(core_lowerBoundPos(0.5) == 0);
-		CHECK(core_lowerBoundPos(2.0) == count);
-		CHECK(core_findNoteAt(3, 1, 1.0, 2) == 3);
-		CHECK(core_findNoteAt(16384, 0, 1.0, 2) == 16384);
-		CHECK(core_findNoteAt(16999, 1, 1.0, 2) == 16999);
-		CHECK(core_findNoteAtSlot(3, 1, 1.0) == 3);
-		CHECK(core_findNoteAtSlot(16384, 0, 1.0) == 16384);
-		CHECK(core_findNoteAt(3, 0, 1.0, 2) == -1);
-		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 2) == 3);
-		CHECK(core_findNoteNear(3, 1, 0.5, 0.5, 2) == 3);
-		CHECK(core_findNoteNear(3, 1, 1.5, 0.5, 2) == 3);
-		CHECK(core_findNoteNear(3, 0, 1.0, 0.0, 1) == 3);
-		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 1) == -1);
-		CHECK(core_findNoteNear(3, 1, 1.0, 0.0, 0) == 3);
-		CHECK(core_findNoteNear(3, 0, 1.0, 0.0, 0) == -1);
-		CHECK(core_findNoteNear(3, 2, 1.0, 0.0, 1) == -1);
-		CHECK(core_findNotesNear(16384, 0, 1.0, 0.0, 2) == 1);
-		CHECK(core_getRangeNoteAt(0) == 16384);
-	};
-	query();
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		st->forceCloseAll();
-		query();
-	}
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testLiveStoreSoa() {
-	const std::string path = "core_fvc6_soa.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	const std::vector<N> notes = {
-		{ -3.0, 0.5, 0xDEADBEEFu, 0xABCDEFu, 255u },
-		{ -2.0, 0.0, 0xDEADBEEFu, 0xABCDEFu, 255u },
-		{ -1.5, 0.25, 0u, 0u, 0u },
-		{ -1.0, 0.0, 0x80000000u, 0x100000u, 200u },
-		{ -0.5, 0.0, 7u, 2u, 1u },
-		{ 0.0, 0.0, 0u, 0u, 0u },
-		{ 0.5, 0.5, 0u, 0u, 0u },
-		{ 1.0, 0.0, 0xFFFFFFFEu, 0xFFFFFFu, 254u },
-		{ 1.5, 0.0, 7u, 2u, 1u }
-	};
-	for (const N& n : notes)
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
-	auto verifyRange = [&](int64_t start, int64_t count, bool includeDuration) {
-		const int64_t got = core_soaPrepare(start, count, includeDuration);
-		CHECK(got == count);
-		if (got != count) return;
-		const double* flat = core_soaFlat();
-		const uint64_t ecount = core_soaElemCount();
-		CHECK(flat != nullptr && ecount > 0);
-		CHECK(core_soaBlockBytes() == ecount * 8u);
-		if (!flat) return;
-		NoteSoaReader rd;
-		rd.reset(flat, ecount);
-		for (int64_t k = 0; k < count; ++k) {
-			NoteSoaNote q;
-			CHECK(rd.next(q));
-			if (!rd.ok) break;
-			double rp = 0.0, rdur = 0.0;
-			uint64_t kind = 0;
-			CHECK(core_getNoteFields(start + k, rp, rdur, kind));
-			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(rp));
-			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(includeDuration ? rdur : 0.0));
-			CHECK(q.idx == (uint32_t)(kind >> 32));
-			CHECK(q.type == (uint32_t)((kind >> 8) & 0xFFFFFFu));
-			CHECK(q.lane == (uint32_t)(kind & 0xFFu));
-		}
-		CHECK(rd.ok && rd.at == ecount);
-		if (start == 0 && count == (int64_t)notes.size()) {
-			CHECK(rd.commands == 15u);
-			CHECK(rd.masks == 0u);
-			CHECK(ecount == (includeDuration ? 27u : 24u));
-		}
-	};
-	verifyRange(0, 9, true);
-	verifyRange(0, 9, false);
-	verifyRange(1, 4, true);
-	verifyRange(4, 3, false);
-	CHECK(core_soaPrepare(7, 100, true) == 2);
-	CHECK(core_soaPrepare(9, 1, true) == 0);
-	CHECK(core_soaPrepare(-1, 1, true) == 0);
-	CHECK(core_soaPrepare(0, 0, true) == 0);
-	{
-		CHECK(core_soaPrepare(1, 1, true) == 1);
-		const double* flat = core_soaFlat();
-		CHECK(flat != nullptr && core_soaElemCount() == 4u && core_soaBlockBytes() == 32u);
-		if (flat) {
-			CHECK(noteSoaCmdKind(flat[0]) == kNoteSoaCmdLaneInc);
-			CHECK(noteSoaSigned32((uint32_t)noteSoaBits(flat[0])) == 255);
-			CHECK(noteSoaCmdKind(flat[1]) == kNoteSoaCmdTypeInc);
-			CHECK(noteSoaSigned32((uint32_t)noteSoaBits(flat[1])) == 0xABCDEF);
-			CHECK(noteSoaCmdKind(flat[2]) == kNoteSoaCmdIndexInc);
-			CHECK(noteSoaSigned32((uint32_t)noteSoaBits(flat[2])) == (int32_t)0xDEADBEEF);
-			CHECK(fvc6::bitsOf(flat[3]) == fvc6::bitsOf(-2.0));
-		}
-	}
-	core_destroyChart();
-	core_createChart(path.c_str());
-	{
-		std::vector<double> ex;
-		int maskSlot = -1, maskUsed = 16;
-		auto cmd = [&](uint64_t tag, int32_t d) {
-			ex.push_back(noteSoaDouble(noteSoaIncBits(tag, d)));
-			maskSlot = (int)ex.size() - 1;
-			maskUsed = 0;
-		};
-		auto note = [&](double p, double d) {
-			if (d > 0.0 && (maskSlot < 0 || maskUsed >= 16)) {
-				ex.push_back(noteSoaDouble(noteSoaIncBits(kNoteSoaTagDurMask, 0)));
-				maskSlot = (int)ex.size() - 1;
-				maskUsed = 0;
-			}
-			if (d > 0.0) {
-				const uint64_t mb = (uint64_t)1u << (32u + (uint32_t)maskUsed);
-				ex[(size_t)maskSlot] = noteSoaDouble(noteSoaBits(ex[(size_t)maskSlot]) | mb);
-			}
-			ex.push_back(p);
-			if (d > 0.0) ex.push_back(d);
-			if (maskUsed < 16) ++maskUsed;
-		};
-		cmd(kNoteSoaTagLaneInc, 1);
-		cmd(kNoteSoaTagTypeInc, 1);
-		cmd(kNoteSoaTagIndexInc, 1);
-		note(0.0, 0.0);
-		note(1.0, 0.5);
-		note(2.0, 0.0);
-		cmd(kNoteSoaTagIndexInc, 1);
-		note(3.0, 0.0);
-		cmd(kNoteSoaTagIndexInc, 1);
-		cmd(kNoteSoaTagIndexInc, 1);
-		note(4.0, 0.25);
-		note(5.0, 0.0);
-		NoteSoaReader rd;
-		rd.reset(ex.data(), (uint64_t)ex.size());
-		const double wantPos[] = { 0.0, 1.0, 2.0, 3.0, 4.0, 5.0 };
-		const double wantDur[] = { 0.0, 0.5, 0.0, 0.0, 0.25, 0.0 };
-		const uint32_t wantIdx[] = { 1u, 1u, 1u, 2u, 4u, 4u };
-		for (int k = 0; k < 6; ++k) {
-			NoteSoaNote q;
-			CHECK(rd.next(q));
-			CHECK(q.pos == wantPos[k] && q.dur == wantDur[k]);
-			CHECK(q.idx == wantIdx[k] && q.type == 1u && q.lane == 1u);
-		}
-		CHECK(rd.ok && rd.at == ex.size() && rd.commands == 6u && rd.masks == 0u);
-	}
-	core_destroyChart();
-	core_createChart(path.c_str());
-	{
-		CHECK(core_addNote(0.5, 0.0, 0, 0, 0) >= 0);
-		CHECK(core_soaPrepare(0, 1, true) == 1);
-		const double* flat = core_soaFlat();
-		CHECK(flat != nullptr && core_soaElemCount() == 1u && core_soaBlockBytes() == 8u);
-		if (flat) CHECK(fvc6::bitsOf(flat[0]) == fvc6::bitsOf(0.5));
-	}
-	core_destroyChart();
-	core_createChart(path.c_str());
-	CHECK(core_addNote(-0.0, 0.5, 7, 2, 1) >= 0);
-	CHECK(core_soaPrepare(0, 1, true) == 1);
-	{
-		const double* flat = core_soaFlat();
-		CHECK(flat != nullptr && core_soaElemCount() == 5u && core_soaBlockBytes() == 40u);
-		if (flat) {
-			CHECK(noteSoaCmdKind(flat[0]) == kNoteSoaCmdLaneInc);
-			CHECK(noteSoaCmdKind(flat[1]) == kNoteSoaCmdTypeInc);
-			CHECK(noteSoaCmdKind(flat[2]) == kNoteSoaCmdIndexInc);
-			CHECK(fvc6::bitsOf(flat[3]) == fvc6::bitsOf(-0.0));
-			CHECK(fvc6::bitsOf(flat[4]) == fvc6::bitsOf(0.5));
-			NoteSoaReader rd;
-			rd.reset(flat, core_soaElemCount());
-			NoteSoaNote q;
-			CHECK(rd.next(q));
-			CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(-0.0));
-			CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(0.5));
-			CHECK(q.idx == 7u && q.type == 2u && q.lane == 1u);
-		}
-	}
-	core_destroyChart();
-	core_createChart(path.c_str());
-	{
-		const int tieSizes[] = { 2, 3, 5, 9 };
-		for (int ts = 0; ts < 4; ++ts) {
-			core_destroyChart();
-			core_createChart(path.c_str());
-			const int n = tieSizes[ts];
-			for (int i = 0; i < n; ++i) {
-				const double pos = (i & 1) ? 0.0 : -0.0;
-				CHECK(core_addNote(pos, (i % 3 == 0) ? 0.25 : 0.0,
-					(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 3)) >= 0);
-			}
-			CHECK(core_soaPrepare(0, n, true) == n);
-			const double* flat = core_soaFlat();
-			const uint64_t ecount = core_soaElemCount();
-			CHECK(flat != nullptr && ecount > 0);
-			NoteSoaReader rd;
-			rd.reset(flat, ecount);
-			for (int i = 0; i < n; ++i) {
-				NoteSoaNote q;
-				CHECK(rd.next(q));
-				if (!rd.ok) break;
-				double rp = 0.0, rdur = 0.0;
-				uint64_t kind = 0;
-				CHECK(core_getNoteFields((int64_t)i, rp, rdur, kind));
-				CHECK(fvc6::bitsOf(q.pos) == fvc6::bitsOf(rp));
-				CHECK(fvc6::bitsOf(q.dur) == fvc6::bitsOf(rdur));
-				CHECK(q.idx == (uint32_t)(kind >> 32));
-				CHECK(q.type == (uint32_t)((kind >> 8) & 0xFFFFFFu));
-				CHECK(q.lane == (uint32_t)(kind & 0xFFu));
-			}
-			CHECK(rd.ok && rd.at == ecount);
-		}
-	}
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testNoteSpawnerSoaLoop() {
-	const std::string path = "core_fvc6_spawner_soa.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	const N arr[] = {
-		{ -2.0, 0.0, 0u, 0u, 0u },
-		{ -0.5, 0.0, 1u, 0u, 0u },
-		{ -0.0, 0.5, 7u, 2u, 1u },
-		{ -0.0, 0.0, 0xDEADBEEFu, 0xABCDEFu, 255u },
-		{ 0.0, 0.0, 2u, 0u, 0u },
-		{ 0.0, 0.25, 3u, 1u, 1u },
-		{ 0.5, 0.0, 0u, 0u, 0u },
-		{ 0.5, 0.5, 1u, 1u, 0u },
-		{ 1.0, 0.5, 2u, 0u, 0u },
-		{ 1.0, 0.0, 3u, 2u, 1u },
-		{ 1.5, 0.0, 0u, 0u, 0u },
-		{ 1.5, 0.0, 1u, 0u, 0u },
-		{ 2.0, 0.0, 2u, 0u, 0u },
-		{ 2.5, 0.0, 3u, 0u, 1u },
-		{ 3.0, 0.0, 3u, 0u, 0u }
-	};
-	for (const N& n : arr)
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) >= 0);
-	const int64_t total = core_getLength();
-	CHECK(total == (int64_t)(sizeof(arr) / sizeof(arr[0])));
-	std::vector<N> expected((size_t)total);
-	for (int64_t k = 0; k < total; ++k) {
-		double p = 0.0, d = 0.0;
-		uint64_t kind = 0;
-		CHECK(core_getNoteFields(k, p, d, kind));
-		expected[(size_t)k] = { p, d, (uint32_t)(kind >> 32), (uint32_t)((kind >> 8) & 0xFFFFFFu), (uint32_t)(kind & 0xFFu) };
-	}
-	std::vector<bool> bound((size_t)total, false);
-	for (int64_t k = 0; k < total; ++k)
-		bound[(size_t)k] = (k == 1 || k == 3 || k == 4 || k == 7 || k == 9 || k == 13);
-	const int chunkPlan[] = { 4, 2, 3, 5, 4 };
-	int chunkPlanIdx = 0;
-	int64_t i = 0;
-	int boundHits = 0, unboundHits = 0;
-	bool sawWideIdx = false, sawWideType = false, sawWideLane = false;
-	bool sawNegPos = false, sawNegZero = false, sawSustain = false;
-	bool sawNegDelta = false, sawLargeDelta = false;
-	while (i < total) {
-		int64_t req = chunkPlan[chunkPlanIdx % 5];
-		++chunkPlanIdx;
-		if (req > total - i) req = total - i;
-		const int64_t got = core_soaPrepare(i, req, true);
-		CHECK(got == req);
-		if (got != req) break;
-		const double* flat = core_soaFlat();
-		const uint64_t ecount = core_soaElemCount();
-		CHECK(flat != nullptr && ecount > 0);
-		CHECK(core_soaBlockBytes() == ecount * 8u);
-		if (!flat) break;
-		for (uint64_t e = 0; e < ecount; ++e) {
-			const uint32_t ck = noteSoaCmdKind(flat[e]);
-			if (ck == kNoteSoaCmdRange) {
-				const uint64_t slots = noteSoaRangeSlotsBits(noteSoaBits(flat[e]));
-				CHECK(e + slots < ecount);
-				e += slots;
-				continue;
-			}
-			if (ck == kNoteSoaCmdIndexInc) {
-				const int32_t d = noteSoaSigned32((uint32_t)noteSoaBits(flat[e]));
-				if (d < 0) sawNegDelta = true;
-				if (d < -1 || d > 1) sawLargeDelta = true;
-			}
-		}
-		NoteSoaReader rd;
-		rd.reset(flat, ecount);
-		for (int64_t k = 0; k < got; ++k) {
-			NoteSoaNote sn;
-			CHECK(rd.next(sn));
-			if (!rd.ok) break;
-			const int64_t gi = i + k;
-			N gotNote = { sn.pos, sn.dur, sn.idx, sn.type, sn.lane };
-			if (bound[(size_t)gi]) {
-				double bp = 0.0, bd = 0.0;
-				uint64_t bkind = 0;
-				CHECK(core_getNoteFields(gi, bp, bd, bkind));
-				gotNote = { bp, bd, (uint32_t)(bkind >> 32), (uint32_t)((bkind >> 8) & 0xFFFFFFu), (uint32_t)(bkind & 0xFFu) };
-				++boundHits;
-			} else {
-				++unboundHits;
-			}
-			const N& want = expected[(size_t)gi];
-			CHECK(fvc6::bitsOf(gotNote.pos) == fvc6::bitsOf(want.pos));
-			CHECK(fvc6::bitsOf(gotNote.dur) == fvc6::bitsOf(want.dur));
-			CHECK(gotNote.idx == want.idx && gotNote.type == want.type && gotNote.lane == want.lane);
-			if (sn.idx >= 0x80000000u) sawWideIdx = true;
-			if (sn.type >= 0x100000u) sawWideType = true;
-			if (sn.lane >= 200u) sawWideLane = true;
-			if (noteSoaIsNeg(sn.pos)) sawNegPos = true;
-			if (sn.pos == 0.0 && noteSoaIsNeg(sn.pos)) sawNegZero = true;
-			if (sn.dur > 0.0) sawSustain = true;
-		}
-		CHECK(rd.ok && rd.at == ecount);
-		i += got;
-	}
-	CHECK(i == total);
-	CHECK(boundHits == 6 && unboundHits == (int)total - 6);
-	CHECK(sawWideIdx && sawWideType && sawWideLane);
-	CHECK(sawNegDelta && sawLargeDelta);
-	CHECK(sawNegPos && sawNegZero && sawSustain);
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testEmptyChart() {
-	const std::string path = "core_fvc6_empty.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	CHECK(core_saveChart());
-	std::vector<uint8_t> bytes;
-	CHECK(readFile(path, bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.noteCount == 0 && pf.hdr.shardCount == 0);
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == 0);
-	CHECK(core_getNotesFromRange(2, 0, 0, 0, 0) == 0);
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testStreamingSnapshotSave() {
-	EnvGuard env("FVC6_STREAM_SNAPSHOT_MIN", "1");
-	const std::string path = "core_fvc6_stream_snapshot.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> notes;
-	const int count = 1200;
-	for (int i = 0; i < count; ++i) {
-		N n;
-		// Start off the 0.5 s grid, then leave a gap over one cell.
-		n.pos = (i < 1000) ? (1.13 + (double)i * 0.00390625)
-			: (6.13 + (double)(i - 1000) * 0.00390625);
-		n.dur = (i % 13 == 0) ? 0.0 : 0.01 * (double)((i % 100) + 1);
-		n.idx = (uint32_t)(i % 4);
-		n.lane = (uint32_t)((i / 4) % 3);
-		n.type = (uint32_t)((i / 7) % 5);
-		notes.push_back(n);
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) == (int64_t)i);
-	}
-	CHECK(core_saveChart());
-	std::vector<uint8_t> bytes;
-	CHECK(readFile(path, bytes));
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.noteCount == (uint64_t)count);
-	CHECK(pf.hdr.shardCount == 11);
-	bool haveGapBase = false;
-	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const fvc6::DirEntry& e = pf.dir[i];
-		CHECK(e.spanUnits == fvc6::kHybridShardUnits);
-		const double grid = e.basePos() * 2.0;
-		CHECK(grid == std::floor(grid));
-		if (i == 0) CHECK(e.basePos() == 1.0);
-		if (i) CHECK(pf.dir[i - 1].endPos() <= e.basePos());
-		if (e.basePos() == 6.0) haveGapBase = true;
-	}
-	CHECK(haveGapBase);
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == (int64_t)notes.size());
+	// Round-trip through the store (cold raw shards, block cache reads).
+	fvc6::ShardedNoteStore st;
+	CHECK(st.adoptFvc6(std::move(file)));
+	CHECK(st.size() == (int64_t)notes.size());
+	bool allEq = true;
 	for (size_t i = 0; i < notes.size(); ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields((int64_t)i, p, d, k));
-		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(notes[i].pos));
-		CHECK(fvc6::bitsOf(d) == fvc6::bitsOf(notes[i].dur));
-		CHECK(k == kindOf(notes[i].idx, notes[i].type, notes[i].lane));
+		double p = 0.0, dd = 0.0; uint64_t k = 0;
+		if (!st.getNoteFields((int64_t)i, p, dd, k)) { allEq = false; break; }
+		if (p != notes[i].pos || dd != notes[i].dur || k != chart_kindOf(notes[i])) { allEq = false; break; }
 	}
+	CHECK(allEq);
+	// Blocks stay cold (no shard was opened).
+	CHECK(st.debugOpenUnitCount() == 0);
+	// Bounds.
+	CHECK(st.lowerBoundPos(0.0625) == 1);
+	CHECK(st.upperBoundPos(0.0625) == 2);
+	CHECK(st.lowerBoundPos(1.0) == 16);
+	CHECK(st.upperBoundPos(1.0) == 17); // 1.0 is missing on the 1/16 grid
+	CHECK(st.lowerBoundPos(-5.0) == 0);
+	CHECK(st.lowerBoundPos(100.0) == (int64_t)notes.size());
+	// Save snapshot of a cold store copies the raw shards.
+	std::vector<uint8_t> snap;
+	CHECK(st.snapshotTo(snap));
+	CHECK(snap == fileCopy);
 
-	// A dirty reader must auto-save before the same path is loaded again.
-	CHECK(core_addNote(20.0, 0.0, 2, 3, 1) == (int64_t)count);
-	const int64_t dirtyLen = core_getLength();
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == dirtyLen);
-	double p = 0.0, d = 0.0;
-	uint64_t k = 0;
-	CHECK(core_getNoteFields(dirtyLen - 1, p, d, k));
-	CHECK(p == 20.0 && d == 0.0 && k == kindOf(2, 3, 1));
+	// Negative positions, chords, wide lane/type/index fields, durations.
+	std::vector<ChartNote> wide;
+	const double pos[] = { -1.5, -1.5, -0.25, 0.0, 0.0, 0.125, 0.25, 0.5 };
+	for (int i = 0; i < 8; ++i) {
+		uint32_t idx = (i == 7) ? 0xFFFFFFFFu : (uint32_t)(3 - (i % 4));
+		uint32_t type = (i == 6) ? 0xFFFFFFu : (uint32_t)(i * 7);
+		uint32_t lane = (i == 5) ? 255u : (uint32_t)(i % 3);
+		double dur = (i == 2) ? 0.75 : ((i == 4) ? 0.125 : 0.0);
+		wide.push_back(packNote(pos[i], dur, idx, type, lane));
+	}
+	std::vector<uint8_t> wf = fvc6::encodeFile(wide);
+	fvc6::ShardedNoteStore ws;
+	CHECK(ws.adoptFvc6(std::move(wf)));
+	bool wideOk = ws.size() == (int64_t)wide.size();
+	for (size_t i = 0; i < wide.size() && wideOk; ++i) {
+		double p = 0.0, d = 0.0; uint64_t k = 0;
+		if (!ws.getNoteFields((int64_t)i, p, d, k)) { wideOk = false; break; }
+		// bit-exact including -0.0
+		if (std::memcmp(&p, &wide[i].pos, 8) != 0 || std::memcmp(&d, &wide[i].dur, 8) != 0 || k != chart_kindOf(wide[i])) wideOk = false;
+	}
+	CHECK(wideOk);
 
-	// An out-of-order insert falls back to the full sort path for small charts.
-	CHECK(core_insertNoteAtId(0, 99.0, 0.0, 0, 0, 0) == 0);
-	CHECK(core_saveChart());
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == dirtyLen + 1);
-	CHECK(core_getNoteFields(dirtyLen, p, d, k));
-	CHECK(p == 99.0 && d == 0.0 && k == kindOf(0, 0, 0));
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testFlatNegZeroDuration() {
-	const std::string path = "core_fvc6_negzero.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) CHECK(st->debugFlatNegZeroDuration());
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testHybridConstQuerySkip() {
-	const std::string path = "core_fvc6_const_skip.fvc";
-	std::remove(path.c_str());
-	core_createChart(path.c_str());
-	const int count = 40;
-	for (int i = 0; i < count; ++i) {
-		const double pos = 1.0 + (double)i * 0.01;
-		CHECK(core_addNote(pos, 0.0, 5, 3, 2) == (int64_t)i);
+	// Small jittered gaps: residual is small, so the XOR+shuffle+zstd path
+	// is allowed; it must round-trip exactly.
+	std::vector<ChartNote> jitter;
+	double t = 0.0;
+	for (int i = 0; i < 512; ++i) {
+		jitter.push_back(packNote(t, 0.0, (uint32_t)(i % 4), 1, 0));
+		t += 0.01 + ((i % 2 == 0) ? 0.00002 : -0.00002);
 	}
-	CHECK(core_saveChart());
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		const size_t ui = st->unitIdOf(0);
-		CHECK(ui == 0 && st->unitIdOf(count - 1) == ui);
-		st->debugForgetWarm(ui);
-		CHECK(!st->debugUnitWarm(ui));
-		CHECK(core_getNotesFromRange(4, 1, 5, 0, count - 1) == 0);
-		CHECK(!st->debugUnitWarm(ui));
-		CHECK(core_getNotesFromRange(4, 2, 4, 0, count - 1) == 0);
-		CHECK(!st->debugUnitWarm(ui));
-		CHECK(core_getNotesFromRange(2, 2, 5, 0, count - 1) == 0);
-		CHECK(!st->debugUnitWarm(ui));
-		st->debugForgetWarm(ui);
-		CHECK(core_getNotesFromRange(1, 1, 5, 0, count - 1) == 0);
-		st->debugForgetWarm(ui);
-		st->debugForgetWarm(ui);
-		CHECK(!st->debugUnitWarm(ui));
-		CHECK(core_getNotesFromRange(1, 0, 5, 0, count - 1) == count);
-		CHECK(st->debugUnitWarm(ui));
-		CHECK(core_getRangeNoteAt(0) == 0);
-		CHECK(core_getRangeNoteAt(count - 1) == count - 1);
+	std::vector<uint8_t> jf = fvc6::encodeFile(jitter);
+	fvc6::ShardedNoteStore js;
+	CHECK(js.adoptFvc6(std::move(jf)));
+	bool jOk = js.size() == (int64_t)jitter.size();
+	for (size_t i = 0; i < jitter.size() && jOk; ++i) {
+		double p = 0.0, d = 0.0; uint64_t k = 0;
+		if (!js.getNoteFields((int64_t)i, p, d, k)) { jOk = false; break; }
+		if (std::memcmp(&p, &jitter[i].pos, 8) != 0 || d != 0.0 || k != chart_kindOf(jitter[i])) jOk = false;
 	}
-	core_destroyChart();
-	std::remove(path.c_str());
-}
-
-static void testHybridFlatScanTies() {
-	const std::string path = "core_fvc6_flat_ties.fvc";
-	std::remove(path.c_str());
-	const int count = 1200;
-	struct N { double pos, dur; uint32_t idx, type, lane; };
-	std::vector<N> added;
-	added.reserve(count);
-	core_createChart(path.c_str());
-	for (int i = 0; i < count; ++i) {
-		N n;
-		n.pos = fvc6::posOfTick(10000000000000LL + (int64_t)(i / 20) * 1000000LL);
-		n.dur = (i % 3 == 0) ? 0.25 : 0.0;
-		n.idx = (uint32_t)(i % 4);
-		n.type = (uint32_t)((i / 2) % 2);
-		n.lane = (uint32_t)((i / 4) % 4);
-		added.push_back(n);
-		CHECK(core_addNote(n.pos, n.dur, (int)n.idx, (int)n.type, (int)n.lane) == (int64_t)i);
-	}
-	CHECK(core_saveChart());
-	core_loadChart(path.c_str());
-	CHECK(core_getLength() == count);
-	ShardedNoteStore* st = core_testStore();
-	CHECK(st != nullptr);
-	if (st) {
-		CHECK(st->debugFlatArrayCount() >= 1);
-		CHECK(st->debugFlatHeaderValid());
-	}
-	std::vector<N> notes;
-	notes.reserve(count);
-	for (int i = 0; i < count; ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields(i, p, d, k));
-		N n;
-		n.pos = p; n.dur = d;
-		n.idx = (uint32_t)(k >> 32);
-		n.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
-		n.lane = (uint32_t)(k & 0xFFu);
-		notes.push_back(n);
-		CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(added[(size_t)i].pos));
-	}
-	auto matchesIn = [&](int strum, int lane, int idx, int64_t from, int64_t to) {
-		std::vector<int64_t> out;
-		for (int64_t i = from; i <= to && i < count; ++i) {
-			if (i < 0) continue;
-			const uint32_t el = chart_effective_lane(notes[(size_t)i].lane, strum);
-			if ((int32_t)el == lane && (int32_t)notes[(size_t)i].idx == idx)
-				out.push_back(i);
-		}
-		return out;
-	};
-	auto checkRange = [&](int strum, int lane, int idx, int64_t from, int64_t to) {
-		const std::vector<int64_t> want = matchesIn(strum, lane, idx, from, to);
-		const int64_t got = core_getNotesFromRange(strum, lane, idx, from, to);
-		CHECK(got == (int64_t)want.size());
-		if (got != (int64_t)want.size()) return;
-		for (int64_t j = 0; j < got; ++j)
-			CHECK(core_getRangeNoteAt((int32_t)j) == want[(size_t)j]);
-	};
-	for (int strum = 1; strum <= 4; ++strum) {
-		for (int lane = 0; lane < 4; ++lane) {
-			for (int idx = 0; idx < 4; ++idx) {
-				checkRange(strum, lane, idx, 0, count - 1);
-				checkRange(strum, lane, idx, 250, 900);
-				checkRange(strum, lane, idx, 500, 520);
-			}
-		}
-	}
-	const int posGroups[] = { 0, 1, 25, 59 };
-	for (int gi = 0; gi < 4; ++gi) {
-		const double p = notes[(size_t)(posGroups[gi] * 20)].pos;
-		for (int strum = 1; strum <= 4; ++strum) {
-			for (int lane = 0; lane < 4; ++lane) {
-				for (int idx = 0; idx < 4; ++idx) {
-					const double tols[] = { 0.0, 1.5e-6 };
-					for (int ti = 0; ti < 2; ++ti) {
-						const double tol = tols[ti];
-						const int64_t loId = core_lowerBoundPos(p - tol);
-						const int64_t hiId = core_upperBoundPos(p + tol);
-						const std::vector<int64_t> want = loId < hiId
-							? matchesIn(strum, lane, idx, loId, hiId - 1) : std::vector<int64_t>();
-						const int64_t got = core_findNotesNear(idx, lane, p, tol, strum);
-						CHECK(got == (int64_t)want.size());
-						if (got != (int64_t)want.size()) continue;
-						for (int64_t j = 0; j < got; ++j)
-							CHECK(core_getRangeNoteAt((int32_t)j) == want[(size_t)j]);
-					}
-				}
-			}
-		}
-	}
+	CHECK(jOk);
+	// The chosen position mode is recorded; the jittered block must contain
+	// a zstd frame somewhere (mode 2) or a smaller valid mode.
 	{
-		const double p = notes[500].pos;
-		const double dp = notes[520].pos - p;
-		const int64_t loId = core_lowerBoundPos(p);
-		const int64_t hiId = core_upperBoundPos(p);
-		for (int strum = 1; strum <= 4; ++strum) {
-			for (int lane = 0; lane < 4; ++lane) {
-				for (int idx = 0; idx < 4; ++idx) {
-					const std::vector<int64_t> want = matchesIn(strum, lane, idx, loId, hiId - 1);
-					const int64_t expect = want.empty() ? -1 : want.front();
-					CHECK(core_findNoteNear(idx, lane, p, 0.0, strum) == expect);
-					const int64_t expectRev = want.empty() ? -1 : want.front();
-					CHECK(core_findNoteNear(idx, lane, p + dp * 0.25, dp * 0.4, strum) == expectRev);
+		fvc6::DirEntry d;
+		fvc6::dirEntryAt(js.fileBytes.data(), 0, d);
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(js.fileBytes.data() + d.payloadOffset, d.payloadBytes, blocks));
+		bool sawZstdOrSmall = false;
+		for (const auto& b : blocks) {
+			const uint8_t* bp = js.fileBytes.data() + d.payloadOffset + b.offset;
+			const uint8_t mode = bp[8];
+			if (mode == 2) {
+				const size_t posOff = 64 + (size_t)fvc6::u32At(bp + 32) + fvc6::u32At(bp + 36) + fvc6::u32At(bp + 40);
+				const size_t posLen = fvc6::u32At(bp + 44);
+				std::vector<uint8_t> raw;
+				sawZstdOrSmall = fvc6::zstdUnwrap(bp + posOff, posLen, raw);
+			} else sawZstdOrSmall = true;
+		}
+		CHECK(sawZstdOrSmall);
+	}
+
+	// Major gap change splits a shard into blocks with fresh field starts.
+	std::vector<ChartNote> major;
+	for (int i = 0; i < 5; ++i) major.push_back(packNote(0.01 * i, 0.0, 0, i % 2, 0));
+	for (int i = 0; i < 5; ++i) major.push_back(packNote(0.5 + 0.01 * i, 0.0, 2, 3, 1));
+	std::vector<uint8_t> mf = fvc6::encodeFile(major);
+	{
+		fvc6::DirEntry d;
+		fvc6::dirEntryAt(mf.data(), 0, d);
+		std::vector<fvc6::ShardBlockRef> blocks;
+		uint32_t sl = 0, st = 0, si = 0;
+		CHECK(fvc6::parseShardBlocks(mf.data() + d.payloadOffset, d.payloadBytes, blocks, nullptr, nullptr, &sl, &st, &si));
+		CHECK(blocks.size() == 2);
+		CHECK(sl == 0 && si == 0);
+		// second block starts at index 2, type 3, lane 1
+		const uint8_t* b1 = mf.data() + d.payloadOffset + blocks[1].offset;
+		CHECK(fvc6::u32At(b1 + 12) == 1 && fvc6::u32At(b1 + 16) == 3 && fvc6::u32At(b1 + 20) == 2);
+	}
+	fvc6::ShardedNoteStore ms;
+	CHECK(ms.adoptFvc6(std::move(mf)));
+	CHECK(ms.size() == 10);
+	for (int i = 0; i < 10; ++i) CHECK(ms.getNote_pos(i) == major[i].pos);
+
+	// Empty chart encodes and loads.
+	std::vector<uint8_t> ef = fvc6::encodeFile(std::vector<ChartNote>());
+	fvc6::ShardedNoteStore es;
+	CHECK(es.adoptFvc6(std::move(ef)));
+	CHECK(es.size() == 0);
+	CHECK(es.lowerBoundPos(0.0) == 0);
+}
+
+static void testBlockLimit() {
+	const size_t N = (size_t)fvc6::kMaxBlockNotes + 16;
+	std::vector<ChartNote> notes;
+	notes.reserve(N);
+	// Exact power-of-two spacing keeps every tick delta identical; total span
+	// stays under one second so the shard needs two blocks.
+	const double step = std::ldexp(1.0, -22);
+	for (size_t i = 0; i < N; ++i) {
+		const double p = (double)i * step;
+		notes.push_back(packNote(p, 0.0, (uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
+	}
+	std::vector<uint8_t> file = fvc6::encodeFile(notes);
+	fvc6::DirEntry d;
+	fvc6::dirEntryAt(file.data(), 0, d);
+	std::vector<fvc6::ShardBlockRef> blocks;
+	CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks));
+	CHECK(blocks.size() == 2);
+	CHECK(blocks[0].noteCount == fvc6::kMaxBlockNotes);
+	CHECK(blocks[1].noteCount == 16);
+	std::vector<ChartNote> back;
+	CHECK(fvc6::decodeShard(file.data() + d.payloadOffset, d.payloadBytes, back));
+	CHECK(back.size() == N);
+	bool ok = true;
+	for (size_t i = 0; i < N && ok; ++i) {
+		if (std::memcmp(&back[i].pos, &notes[i].pos, 8) != 0 || back[i].dur != notes[i].dur
+			|| back[i].idx != notes[i].idx || back[i].kindLo != notes[i].kindLo) ok = false;
+	}
+	CHECK(ok);
+	// Regular grid + cycling fields should compress very well.
+	CHECK(file.size() < 4096);
+}
+
+static void testCoreSaveLoadAndStream() {
+	const char* path = "core_fvc6_roundtrip.fvc";
+	std::remove(path);
+	core_createChart(path);
+	std::vector<Rec> ref;
+	Rec r;
+	r.pos = -1.25; r.dur = 0.0; r.idx = 1; r.type = 2; r.lane = 1; ref.push_back(r); core_addNote(r.pos, r.dur, r.idx, r.type, r.lane);
+	r.pos = -1.25; r.dur = 0.5; r.idx = 3; r.type = 0; r.lane = 0; ref.push_back(r); core_addNote(r.pos, r.dur, r.idx, r.type, r.lane);
+	for (int i = 0; i < 120; ++i) {
+		r.pos = (double)i * 0.0075;
+		r.dur = (i % 11 == 2) ? 0.375 : 0.0;
+		r.idx = (uint32_t)(i % 4);
+		r.type = (uint32_t)((i / 8) % 2);
+		r.lane = (uint32_t)(i % 2);
+		ref.push_back(r);
+		core_addNote(r.pos, r.dur, r.idx, r.type, r.lane);
+	}
+	CHECK(core_getLength() == (int64_t)ref.size());
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path);
+	CHECK(core_getLength() == (int64_t)ref.size());
+	auto got = readAllFromCore();
+	CHECK(multisetEq(got, ref));
+	// Verify sortedness and exact bit patterns.
+	CHECK(core_testStore() != nullptr && core_testStore()->isSorted());
+	for (int64_t i = 0; i < core_getLength(); ++i) {
+		Rec a, b;
+		CHECK(readFields(i, a));
+		for (const auto& rr : ref) if (recEq(a, rr)) { b = rr; break; }
+		if (!recEq(a, b)) { CHECK(false); break; }
+	}
+
+	// Bounds.
+	CHECK(core_lowerBoundPos(-10.0) == 0);
+	CHECK(core_upperBoundPos(-1.25) == 2);
+	CHECK(core_lowerBoundPos(-1.25) == 0);
+	CHECK(core_lowerBoundPos(0.015) == 4); // 0.015 = note index 2 (pos 0.015) -> ref id 4
+	CHECK(core_upperBoundPos(0.015) == 5);
+	CHECK(core_lowerBoundPos(100.0) == core_getLength());
+
+	// Stream a time window (seconds) with no skip.
+	int64_t expectStart = core_lowerBoundPos(0.01);
+	int64_t expectEnd = core_upperBoundPos(0.2);
+	CHECK(core_timePrepare(0.01, 0.2000001, 0.0) == 1);
+	int64_t cnt = 0;
+	int64_t lastId = -1;
+	while (core_timeNext()) {
+		const int64_t id = core_timeId();
+		CHECK(id >= 0 && id < core_getLength());
+		CHECK(id > lastId);
+		CHECK(id >= expectStart && id < expectEnd);
+		Rec a, b;
+		CHECK(readFields(id, a));
+		b.pos = (double)core_timePos();
+		b.dur = core_timeDur();
+		const uint64_t k = (uint64_t)core_timeKind();
+		b.idx = (uint32_t)(k >> 32);
+		b.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
+		b.lane = (uint32_t)(k & 0xFFu);
+		CHECK(recEq(a, b));
+		lastId = id;
+		++cnt;
+	}
+	CHECK(cnt == expectEnd - expectStart);
+	core_destroyChart();
+	std::remove(path);
+}
+
+static void testGapSkipStream() {
+	const char* path = "core_fvc6_skip.fvc";
+	std::remove(path);
+	core_createChart(path);
+	std::vector<Rec> ref;
+	auto add = [&](double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
+		Rec r; r.pos = pos; r.dur = dur; r.idx = idx; r.type = type; r.lane = lane;
+		ref.push_back(r);
+		core_addNote(pos, dur, idx, type, lane);
+	};
+	for (int i = 0; i <= 20; ++i) add(i * 0.001, 0.0, 0, 0, 0); // 1 ms apart
+	// Dense run: 1 microsecond = 0.001 ms gaps (below 0.005 ms).
+	for (int k = 0; k < 10; ++k) add(0.1 + (double)k * 1e-6, 0.0, 1, 1, 1);
+	// Chord at the same position: both must stay.
+	add(0.2, 0.125, 0, 0, 0);
+	add(0.2, 0.0, 2, 0, 0);
+	const int64_t total = core_getLength();
+
+	// No skip: every note in [0, 1) is emitted.
+	CHECK(core_timePrepare(0.0, 1.0, 0.0) == 1);
+	int64_t all = 0;
+	while (core_timeNext()) ++all;
+	CHECK(all == total);
+
+	// Skip 0.005 ms (5e-6 s): from the 10-note dense run the first note and
+	// the first note at >= +5e-6 survive; the second chord note survives.
+	const double skip = 0.000005;
+	CHECK(core_timePrepare(0.0, 1.0, skip) == 1);
+	std::vector<double> gotPos;
+	std::vector<int64_t> gotIds;
+	while (core_timeNext()) { gotPos.push_back(core_timePos()); gotIds.push_back(core_timeId()); }
+	bool denseOk = false;
+	int denseCount = 0;
+	int chordCount = 0;
+	for (size_t i = 0; i < gotPos.size(); ++i) {
+		const double p = gotPos[i];
+		if (p >= 0.1 && p < 0.2) {
+			denseOk = true;
+			++denseCount;
+			// the two kept dense notes are 0.1 and 0.100005
+			if (!(p == 0.1 || p == 0.1 + 5e-6)) denseOk = false;
+		}
+		if (p == 0.2) ++chordCount;
+		if (i > 0) CHECK(gotPos[i] >= gotPos[i - 1]);
+	}
+	CHECK(denseOk && denseCount == 2);
+	CHECK(chordCount == 2);
+	// Regular 1 ms notes all pass the 0.005 ms skip.
+	for (int i = 0; i <= 20; ++i) {
+		bool found = false;
+		for (double p : gotPos) if (p == i * 0.001) { found = true; break; }
+		CHECK(found);
+	}
+	// Window is [from, to): a note exactly at `to` is not emitted.
+	CHECK(core_timePrepare(0.0, 0.001, skip) == 1);
+	int64_t firstOnly = 0;
+	while (core_timeNext()) { ++firstOnly; CHECK(core_timePos() == 0.0); }
+	CHECK(firstOnly == 1);
+	// Empty window.
+	CHECK(core_timePrepare(0.5, 0.6, skip) == 0);
+	CHECK(!core_timeNext());
+	// Stream on a saved file (cold FVC6 shard path).
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path);
+	CHECK(core_timePrepare(0.0, 1.0, skip) == 1);
+	std::vector<double> coldPos;
+	while (core_timeNext()) coldPos.push_back(core_timePos());
+	CHECK(coldPos == gotPos);
+	// Window starting inside the dense run: compare with the reference rule.
+	{
+		std::vector<double> refPos;
+		for (const auto& rr : ref) refPos.push_back(rr.pos);
+		std::sort(refPos.begin(), refPos.end());
+		const double from = 0.100002;
+		const double to = 0.2;
+		std::vector<double> expect;
+		size_t idx = (size_t)(std::lower_bound(refPos.begin(), refPos.end(), from) - refPos.begin());
+		if (idx < refPos.size() && refPos[idx] < to) {
+			expect.push_back(refPos[idx]);
+			double last = refPos[idx];
+			++idx;
+			while (idx < refPos.size()) {
+				const double np = refPos[idx];
+				if (np <= last) {
+					if (!(np < to)) break;
+					expect.push_back(np);
+					++idx;
+					continue;
 				}
+				if (np - last < skip) {
+					const double target = last + skip;
+					idx = (size_t)(std::lower_bound(refPos.begin() + (long)idx, refPos.end(), target) - refPos.begin());
+					continue;
+				}
+				if (!(np < to)) break;
+				expect.push_back(np);
+				last = np;
+				++idx;
+			}
+		}
+		CHECK(core_timePrepare(from, to, skip) == (expect.empty() ? 0 : 1));
+		std::vector<double> got;
+		while (core_timeNext()) got.push_back(core_timePos());
+		CHECK(got == expect);
+	}
+	core_destroyChart();
+	std::remove(path);
+}
+
+static void testJudgeState() {
+	const char* path = "core_fvc6_judge.fvc";
+	std::remove(path);
+	core_createChart(path);
+	for (int i = 0; i < 20; ++i) core_addNote(0.01 * i, 0.0, (uint32_t)(i % 4), 0, 0);
+	// untested states
+	for (int i = 0; i < 20; ++i) CHECK(core_getJudgeState(i) == 0);
+	core_setJudgement(5, true);
+	CHECK(core_getJudgeState(5) == 1);
+	core_setHitFlag(5, true);
+	CHECK(core_getJudgeState(5) == 3);
+	core_setHitFlag(5, false);
+	CHECK(core_getJudgeState(5) == 1);
+	CHECK(core_getHitFlag(5) == false);
+	CHECK(core_getJudgement(5) == true);
+	core_setJudgement(5, false);
+	core_setHitFlag(5, true);
+	CHECK(core_getJudgeState(5) == 2);
+	CHECK(core_getJudgement(5) == false && core_getHitFlag(5) == true);
+	// Out of range.
+	CHECK(core_getJudgeState(-1) == 0);
+	CHECK(core_getJudgeState(20) == 0);
+
+	// Bits stay attached to their notes across an insert below them.
+	core_setJudgement(10, true);
+	core_setHitFlag(10, true);
+	core_insertNoteAtId(3, 0.025, 0.0, 0, 0, 0);
+	CHECK(core_getLength() == 21);
+	CHECK(core_getJudgeState(11) == 3);
+	CHECK(core_getJudgeState(10) == 0);
+	core_removeNote(0);
+	CHECK(core_getLength() == 20);
+	CHECK(core_getJudgeState(10) == 3);
+
+	// New inserted notes start unjudged; the judged note shifts up again.
+	core_insertNoteAtId(4, 0.045, 0.0, 0, 0, 0);
+	CHECK(core_getJudgeState(4) == 0);
+	CHECK(core_getJudgeState(11) == 3);
+
+	// Clear zeroes only active/open units.
+	core_clearJudgements();
+	CHECK(core_getJudgeState(11) == 0);
+	CHECK(core_getJudgeState(4) == 0);
+
+	// Persistence is not part of judgement state: reload starts clean.
+	core_setJudgement(2, true);
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path);
+	CHECK(core_getLength() == 21);
+	CHECK(core_getJudgeState(2) == 0);
+	core_destroyChart();
+	std::remove(path);
+}
+
+static void testEditorOps() {
+	const char* path = "core_fvc6_editor.fvc";
+	std::remove(path);
+	core_createChart(path);
+	std::vector<Rec> ref;
+	auto add = [&](double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
+		Rec r; r.pos = pos; r.dur = dur; r.idx = idx; r.type = type; r.lane = lane;
+		ref.push_back(r);
+		return core_addNote(pos, dur, idx, type, lane);
+	};
+	int64_t id0 = add(0.0, 0.0, 0, 0, 0);
+	CHECK(id0 == 0);
+	int64_t id1 = add(0.25, 0.125, 1, 1, 1);
+	int64_t id2 = add(0.5, 0.0, 2, 0, 0);
+	int64_t id3 = add(1.25, 0.5, 3, 2, 1);
+	int64_t id4 = add(2.0, 0.0, 0, 1, 0);
+	CHECK(core_getLength() == 5);
+	CHECK(core_testStore()->shardCount() == 3); // seconds 0, 1, 2
+	CHECK(core_testStore()->debugUnitSec(0) == 0 && core_testStore()->debugUnitSec(1) == 1 && core_testStore()->debugUnitSec(2) == 2);
+
+	// Single remove / insertAtId replace (undo of a replace).
+	core_removeNote(id1);
+	CHECK(core_getLength() == 4);
+	Rec r1; r1.pos = 0.25; r1.dur = 0.125; r1.idx = 1; r1.type = 1; r1.lane = 1;
+	int64_t back = core_insertNoteAtId(id1, r1.pos, r1.dur, r1.idx, r1.type, r1.lane);
+	CHECK(back == id1);
+	CHECK(core_getLength() == 5);
+	CHECK(core_getNote_pos(id1) == 0.25);
+	CHECK(core_getNote_pos(id2) == 0.5);
+	// insert at the end (id == length) appends on its second.
+	int64_t endId = core_insertNoteAtId(core_getLength(), 7.5, 0.0, 1, 0, 0);
+	CHECK(endId == 5);
+	CHECK(core_getNote_pos(5) == 7.5);
+	core_removeNote(5);
+	CHECK(core_getLength() == 5);
+
+	// ---- Bulk addNotes: exact final ids + ranges ----
+	core_stageNote(5.25, 0.0, 2, 0, 1);
+	core_stageNote(-2.5, 0.0, 1, 1, 0);
+	core_stageNote(0.25, 0.0, 3, 2, 1); // duplicate position with id1, sorts after existing ties
+	core_stageNote(5.25, 0.25, 0, 0, 0);
+	int64_t added = core_addNotes();
+	CHECK(added == 4);
+	CHECK(core_getLength() == 9);
+	int32_t rc = core_getAddedRangeCount();
+	CHECK(rc >= 1);
+	int64_t rangeTotal = 0;
+	for (int32_t k = 0; k < rc; ++k) {
+		const int64_t lo = core_getAddedRangeLo(k);
+		const int64_t hi = core_getAddedRangeHi(k);
+		CHECK(lo >= 0 && hi >= lo && hi < core_getLength());
+		rangeTotal += hi - lo + 1;
+	}
+	CHECK(rangeTotal == 4);
+	// Read back what landed at those ids and compare multiset with staged.
+	std::vector<Rec> staged = {
+		{5.25, 0.0, 2, 0, 1}, {-2.5, 0.0, 1, 1, 0}, {0.25, 0.0, 3, 2, 1}, {5.25, 0.25, 0, 0, 0}
+	};
+	std::vector<Rec> addedBack;
+	for (int32_t k = 0; k < rc; ++k) {
+		for (int64_t id = core_getAddedRangeLo(k); id <= core_getAddedRangeHi(k); ++id) {
+			Rec r;
+			CHECK(readFields(id, r));
+			addedBack.push_back(r);
+		}
+	}
+	CHECK(multisetEq(addedBack, staged));
+	CHECK(core_testStore()->isSorted());
+	// New seconds were inserted in sorted unit order.
+	CHECK(core_testStore()->debugUnitSec(0) == -3); // floor(-2.5) = -3
+	CHECK(core_testStore()->debugUnitSec(core_testStore()->shardCount() - 1) == 5);
+
+	// ---- Removal snapshot + undo ----
+	// Stage a normalized-looking messy range set around ids 1..3.
+	core_stageRemovalRange(3, 3);
+	core_stageRemovalRange(1, 2);
+	int32_t snap = core_captureRemovalSnapshot();
+	CHECK(snap >= 0);
+	int64_t removed = core_removeNotesFromRangeArray();
+	CHECK(removed == 3);
+	CHECK(core_getLength() == 6);
+	int64_t reAdded = core_replayRemovalSnapshot(snap);
+	CHECK(reAdded == 3);
+	CHECK(core_getLength() == 9);
+	CHECK(core_testStore()->isSorted());
+	core_dropRemovalSnapshot(snap);
+
+	// ---- Mirror (in place, involution) ----
+	std::vector<Rec> beforeMirror = readAllFromCore();
+	core_stageMirrorRange(0, core_getLength() - 1);
+	int64_t flipped = core_mirrorNotesFromSelectionRanges(0, 3);
+	CHECK(flipped == core_getLength());
+	for (int64_t i = 0; i < core_getLength(); ++i) {
+		Rec a;
+		CHECK(readFields(i, a));
+		CHECK(a.pos == beforeMirror[(size_t)i].pos && a.dur == beforeMirror[(size_t)i].dur);
+		CHECK(a.idx == (uint32_t)(3 - beforeMirror[(size_t)i].idx));
+	}
+	core_stageMirrorRange(0, core_getLength() - 1);
+	CHECK(core_mirrorNotesFromSelectionRanges(0, 3) == core_getLength());
+	CHECK(multisetEq(readAllFromCore(), beforeMirror));
+
+	// ---- Shift (in place, wrap, inverse delta) ----
+	std::vector<Rec> beforeShift = readAllFromCore();
+	core_stageShiftRange(0, core_getLength() - 1);
+	CHECK(core_shiftNotesFromSelectionRanges(1, 1, 4, 2) == core_getLength());
+	for (int64_t i = 0; i < core_getLength(); ++i) {
+		Rec a;
+		CHECK(readFields(i, a));
+		const Rec& b = beforeShift[(size_t)i];
+		CHECK(a.pos == b.pos && a.dur == b.dur && a.type == b.type);
+		CHECK(a.idx == (b.idx + 1) % 4);
+		CHECK(a.lane == (b.lane + 1) % 2);
+	}
+	core_stageShiftRange(0, core_getLength() - 1);
+	CHECK(core_shiftNotesFromSelectionRanges(3, 1, 4, 2) == core_getLength());
+	CHECK(multisetEq(readAllFromCore(), beforeShift));
+
+	// ---- Clipboard copy/paste ----
+	Rec src0, src1;
+	CHECK(readFields(0, src0));
+	CHECK(readFields(1, src1));
+	core_stageClipboardRange(0, 1);
+	CHECK(core_clipboardCopy() == 2);
+	CHECK(core_clipboardCount() == 2);
+	CHECK(core_clipboardHas());
+	const int64_t lenBeforePaste = core_getLength();
+	const double anchor = 20.0;
+	const double clipBase = src0.pos < src1.pos ? src0.pos : src1.pos;
+	const Rec& clipAnchor = src0.pos < src1.pos ? src0 : src1;
+	const Rec& clipOther = src0.pos < src1.pos ? src1 : src0;
+	int64_t pasted = core_clipboardPaste(anchor, 1, 1, 4, 2);
+	CHECK(pasted == 2);
+	CHECK(core_getLength() == lenBeforePaste + 2);
+	CHECK(core_getAddedRangeCount() >= 1);
+	// The copied notes land at anchorPos + (copiedPos - earliestCopiedPos).
+	{
+		Rec a, b;
+		CHECK(readFields(lenBeforePaste, a));
+		CHECK(readFields(lenBeforePaste + 1, b));
+		CHECK(a.pos == anchor); // earliest copied note lands on the anchor
+		CHECK(b.pos == anchor + (clipOther.pos - clipBase));
+		CHECK(a.dur == clipAnchor.dur && b.dur == clipOther.dur);
+		// Index/lane wrap from the anchor slot (originIndex 1, originLane 1).
+		const uint32_t expIdx = (uint32_t)(((1 + (int)clipAnchor.idx - (int)clipAnchor.idx) % 4 + 4) % 4);
+		const uint32_t expLane = (uint32_t)(((1 + (int)clipAnchor.lane - (int)clipAnchor.lane) % 2 + 2) % 2);
+		CHECK(a.idx == expIdx && a.lane == expLane);
+		const uint32_t expIdx2 = (uint32_t)(((1 + (int)clipOther.idx - (int)clipAnchor.idx) % 4 + 4) % 4);
+		const uint32_t expLane2 = (uint32_t)(((1 + (int)clipOther.lane - (int)clipAnchor.lane) % 2 + 2) % 2);
+		CHECK(b.idx == expIdx2 && b.lane == expLane2);
+	}
+	// Pasting again at the same anchor skips occupied slots: no duplicates.
+	int64_t pastedAgain = core_clipboardPaste(anchor, 1, 1, 4, 2);
+	CHECK(pastedAgain == 0);
+	core_clipboardClear();
+	CHECK(!core_clipboardHas());
+	CHECK(core_clipboardCount() == 0);
+
+	// ---- Slot queries ----
+	core_stageClipboardRange(0, 0);
+	CHECK(core_clipboardCopy() == 1);
+	core_clipboardClear();
+	{
+		Rec a;
+		CHECK(readFields(2, a)); // note at pos 0.5
+		CHECK(core_findNoteAt((int)a.idx, (int)a.lane, a.pos, 0) == 2);
+		CHECK(core_findNoteAtSlot((int)a.idx, (int)a.lane, a.pos) == 2);
+		CHECK(core_findNoteAt((int)a.idx, (int)(a.lane ^ 1), a.pos, 0) == -1);
+		// findNoteNear around this note's position finds the note itself (distance 0).
+		CHECK(core_findNoteNear((int)a.idx, (int)a.lane, a.pos, 0.2, 2) == 2);
+		const int64_t nearCount = core_findNotesNear((int)a.idx, (int)a.lane, a.pos, 0.001, 0);
+		CHECK(nearCount >= 1);
+		bool foundSelf = false;
+		for (int64_t k = 0; k < nearCount; ++k) if (core_getRangeNoteAt((int32_t)k) == 2) foundSelf = true;
+		CHECK(foundSelf);
+	}
+	// getNotesFromRange: every note of (lane 0, index 0) in the full chart.
+	{
+		const int64_t cnt2 = core_getNotesFromRange(2, 0, 0, 0, core_getLength() - 1);
+		std::vector<int64_t> ids;
+		for (int64_t k = 0; k < cnt2; ++k) ids.push_back(core_getRangeNoteAt((int32_t)k));
+		CHECK(cnt2 >= 2);
+		for (int64_t id : ids) {
+			Rec a;
+			CHECK(readFields(id, a));
+			CHECK(a.idx == 0 && a.lane == 0);
+		}
+		for (int64_t id : ids) {
+			bool has = false;
+			for (int64_t k = 0; k < cnt2; ++k) if (ids[(size_t)k] == id) has = true;
+			CHECK(has);
+		}
+	}
+
+	// ---- Save / load after edits ----
+	std::vector<Rec> finalRef = readAllFromCore();
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path);
+	CHECK(core_getLength() == (int64_t)finalRef.size());
+	CHECK(multisetEq(readAllFromCore(), finalRef));
+	// Streaming works on the reloaded (raw, cold) chart too.
+	CHECK(core_timePrepare(0.0, 1.0, 0.0) == 1);
+	int64_t streamCount = 0;
+	while (core_timeNext()) ++streamCount;
+	int64_t expectedCount = 0;
+	for (const auto& rr : finalRef) if (rr.pos >= 0.0 && rr.pos < 1.0) ++expectedCount;
+	CHECK(streamCount == expectedCount);
+	core_destroyChart();
+	std::remove(path);
+}
+
+static void testRandomEditorStress() {
+	const char* path = "core_fvc6_stress.fvc";
+	std::remove(path);
+	core_createChart(path);
+	std::mt19937 rng(12345);
+	std::vector<Rec> ref;
+	auto pickPos = [&]() -> double {
+		// Unique positions on a 0.002 s grid across seconds 0..3.
+		for (int tries = 0; tries < 10000; ++tries) {
+			const double p = (double)(rng() % 1500) * 0.002;
+			bool clash = false;
+			for (const auto& r : ref) if (r.pos == p) { clash = true; break; }
+			if (!clash) return p;
+		}
+		return 0.0;
+	};
+	auto sortRef = [&]() { std::sort(ref.begin(), ref.end(), [](const Rec& a, const Rec& b) { return a.pos < b.pos; }); };
+	auto addRec = [&](const Rec& r) -> int64_t {
+		const int64_t id = core_addNote(r.pos, r.dur, r.idx, r.type, r.lane);
+		ref.push_back(r);
+		sortRef();
+		return id;
+	};
+	// Initial 30 notes.
+	for (int i = 0; i < 30; ++i) {
+		Rec r;
+		const int k = (int)ref.size();
+		r.pos = (double)k * 0.01;
+		r.dur = (i % 6 == 0) ? 0.2 : 0.0;
+		r.idx = (uint32_t)(i % 4);
+		r.type = (uint32_t)(i % 3);
+		r.lane = (uint32_t)(i % 2);
+		addRec(r);
+	}
+	auto verify = [&]() {
+		CHECK(core_getLength() == (int64_t)ref.size());
+		CHECK(core_testStore()->isSorted());
+		// Compare exact order (unique positions).
+		for (int64_t i = 0; i < core_getLength(); ++i) {
+			Rec a;
+			if (!readFields(i, a) || !recEq(a, ref[(size_t)i])) {
+				std::printf("  mismatch at id %lld\n", (long long)i);
+				CHECK(false);
+				return;
+			}
+		}
+	};
+	verify();
+	for (int step = 0; step < 4000; ++step) {
+		const int op = rng() % 100;
+		if (op < 30) { // addNote
+			Rec r;
+			r.pos = pickPos();
+			r.dur = (rng() % 5 == 0) ? 0.125 : 0.0;
+			r.idx = (uint32_t)(rng() % 8);
+			r.type = (uint32_t)(rng() % 5);
+			r.lane = (uint32_t)(rng() % 3);
+			const int64_t got = addRec(r);
+			// Expected id: lower_bound position.
+			int64_t expect = 0;
+			while (expect < (int64_t)ref.size() && ref[(size_t)expect].pos < r.pos) ++expect;
+			CHECK(got == expect);
+		} else if (op < 50 && !ref.empty()) { // removeNote
+			const int64_t id = (int64_t)(rng() % (uint32_t)ref.size());
+			core_removeNote(id);
+			ref.erase(ref.begin() + (long)id);
+		} else if (op < 62 && ref.size() < 140) { // bulk addNotes
+			const int cnt = 1 + (int)(rng() % 4);
+			std::vector<Rec> staged;
+			for (int k = 0; k < cnt; ++k) {
+				Rec r;
+				bool used = false;
+				for (int tries = 0; tries < 50 && !used; ++tries) {
+					r.pos = pickPos();
+					used = true;
+					for (const auto& s : staged) if (s.pos == r.pos) { used = false; break; }
+				}
+				if (!used) continue;
+				r.dur = (rng() % 4 == 0) ? 0.25 : 0.0;
+				r.idx = (uint32_t)(rng() % 4);
+				r.type = (uint32_t)(rng() % 4);
+				r.lane = (uint32_t)(rng() % 2);
+				staged.push_back(r);
+				core_stageNote(r.pos, r.dur, r.idx, r.type, r.lane);
+			}
+			const int64_t gotAdded = core_addNotes();
+			CHECK(gotAdded == (int64_t)staged.size());
+			// Verify added ranges cover exactly staged notes.
+			std::vector<Rec> back;
+			for (int32_t k = 0; k < core_getAddedRangeCount(); ++k)
+				for (int64_t id = core_getAddedRangeLo(k); id <= core_getAddedRangeHi(k); ++id) {
+					Rec a;
+					CHECK(readFields(id, a));
+					back.push_back(a);
+				}
+			CHECK(multisetEq(back, staged));
+			for (const auto& s : staged) ref.push_back(s);
+			sortRef();
+		} else if (op < 72 && ref.size() > 4) { // bulk remove range(s)
+			const int64_t len = (int64_t)ref.size();
+			int64_t a = (int64_t)(rng() % (uint32_t)len);
+			int64_t b = a + (int64_t)(rng() % 3);
+			if (b >= len) b = len - 1;
+			int64_t c = (int64_t)(rng() % (uint32_t)len);
+			int64_t d = c + (int64_t)(rng() % 3);
+			if (d >= len) d = len - 1;
+			core_stageRemovalRange(a, b);
+			core_stageRemovalRange(c, d);
+			std::vector<bool> kill((size_t)len, false);
+			for (int64_t i = a; i <= b; ++i) kill[(size_t)i] = true;
+			for (int64_t i = c; i <= d; ++i) kill[(size_t)i] = true;
+			int64_t killCount = 0;
+			for (bool k : kill) if (k) ++killCount;
+			const int64_t got = core_removeNotesFromRangeArray();
+			CHECK(got == killCount);
+			std::vector<Rec> next;
+			for (size_t i = 0; i < ref.size(); ++i) if (!kill[i]) next.push_back(ref[i]);
+			ref.swap(next);
+			CHECK(core_getLength() == (int64_t)ref.size());
+		} else if (op < 82 && !ref.empty()) { // mirror
+			const int64_t len = (int64_t)ref.size();
+			const int64_t a = (int64_t)(rng() % (uint32_t)len);
+			const int64_t b = a + (int64_t)(rng() % (uint32_t)(len - a));
+			const int32_t lo = (int32_t)(rng() % 8);
+			const int32_t hi = lo + (int32_t)(rng() % 8);
+			core_stageMirrorRange(a, b);
+			CHECK(core_mirrorNotesFromSelectionRanges(lo, hi) == b - a + 1);
+			for (int64_t i = a; i <= b; ++i)
+				ref[(size_t)i].idx = (uint32_t)((int64_t)lo + hi - (int64_t)ref[(size_t)i].idx);
+		} else if (op < 90 && !ref.empty()) { // shift
+			const int64_t len = (int64_t)ref.size();
+			const int64_t a = (int64_t)(rng() % (uint32_t)len);
+			const int64_t b = a + (int64_t)(rng() % (uint32_t)(len - a));
+			const int32_t di = (int32_t)(rng() % 7) - 3;
+			const int32_t dl = (int32_t)(rng() % 5) - 2;
+			const int32_t mania = 1 + (int32_t)(rng() % 6);
+			const int32_t lanes = 1 + (int32_t)(rng() % 4);
+			core_stageShiftRange(a, b);
+			CHECK(core_shiftNotesFromSelectionRanges(di, dl, mania, lanes) == b - a + 1);
+			for (int64_t i = a; i <= b; ++i) {
+				int64_t idx = ((int64_t)ref[(size_t)i].idx + di) % mania;
+				if (idx < 0) idx += mania;
+				int64_t lane = ((int64_t)ref[(size_t)i].lane + dl) % lanes;
+				if (lane < 0) lane += lanes;
+				ref[(size_t)i].idx = (uint32_t)idx;
+				ref[(size_t)i].lane = (uint32_t)lane;
+			}
+		} else { // bounds query check
+			if (!ref.empty()) {
+				const double t = ((double)(rng() % 3000) * 0.001);
+				int64_t lb = 0;
+				while (lb < (int64_t)ref.size() && ref[(size_t)lb].pos < t) ++lb;
+				int64_t ub = lb;
+				while (ub < (int64_t)ref.size() && ref[(size_t)ub].pos == t) ++ub;
+				CHECK(core_lowerBoundPos(t) == lb);
+				CHECK(core_upperBoundPos(t) == ub);
+			}
+		}
+		if ((step % 100) == 99) {
+			verify();
+			if (gFailures) break;
+			// Save/reload at the halfway mark and continue on raw shards.
+			if (step == 1999) {
+				CHECK(core_saveChart());
+				core_destroyChart();
+				core_loadChart(path);
+				verify();
 			}
 		}
 	}
-	{
-		const double lastP = notes[(size_t)(count - 1)].pos;
-		const double target = lastP + 2e-7;
-		const double tol = 1.0e-5;
-		const int64_t loId = core_lowerBoundPos(target - tol);
-		const int64_t hiId = core_upperBoundPos(target + tol);
-		const int64_t groupStart = core_lowerBoundPos(lastP);
-		const int lane = (int)notes[(size_t)(count - 1)].lane;
-		const int idx = (int)notes[(size_t)(count - 1)].idx;
-		const std::vector<int64_t> want = matchesIn(4, lane, idx, groupStart, count - 1);
-		const int64_t expect = want.empty() ? -1 : want.front();
-		CHECK(hiId - loId > 512);
-		CHECK(core_findNoteNear(idx, lane, target, tol, 4) == expect);
+	verify();
+	if (!gFailures) {
+		CHECK(core_saveChart());
+		core_destroyChart();
+		core_loadChart(path);
+		verify();
+		// time streaming still agrees with the reference after all edits
+		CHECK(core_timePrepare(0.0, 3.0, 0.0) == 1);
+		int64_t n = 0;
+		while (core_timeNext()) ++n;
+		int64_t expected = 0;
+		for (const auto& r : ref) if (r.pos >= 0.0 && r.pos < 3.0) ++expected;
+		CHECK(n == expected);
 	}
 	core_destroyChart();
-	std::remove(path.c_str());
+	std::remove(path);
 }
 
 int main() {
-	testCreateSaveLoad();
-	testEditsAndPersistence();
-	testStreamingSnapshotSave();
-	testLegacyFvc5Load();
-	testDenseProfileStreaming();
-	testHybridFlatConstCompact();
-	testFlatNegZeroDuration();
-	testHybridFlatScanTies();
-	testHybridConstQuerySkip();
-	testLargeDenseTargetStreaming();
-	testLargeLazyStoreStreaming();
-	testLazyFusedConstStore();
-	testLargeShardImageStreaming();
-	testNonFusedOwnedImageStreaming();
-	testShardNoteCountCapRemoved();
-	testDuplicatePositionsAcrossLeaves();
-	testLiveStoreSoa();
-	testNoteSpawnerSoaLoop();
-	testEmptyChart();
-	if (gFailures) {
-		std::printf("%d/%d checks failed\n", gFailures, gChecks);
-		return 1;
-	}
-	std::printf("all %d checks passed\n", gChecks);
-	return 0;
+	testCodecShapes();
+	testBlockLimit();
+	testCoreSaveLoadAndStream();
+	testGapSkipStream();
+	testJudgeState();
+	testEditorOps();
+	testRandomEditorStress();
+	std::printf("core_fvc6 tests: %d checks, %d failures\n", gChecks, gFailures);
+	return gFailures ? 1 : 0;
 }

@@ -1,33 +1,42 @@
 package underlying.rhythm;
 
 /**
- * This is where notes behave when interconnected to the note system.
- * The behavior pass COUNTS EVERY NOTE: processNotes draws — and therefore
- * judges — each note in the window on its own real timing. Notes within
- * 0.1 ms on the same lane/type/duration are fed the head note's RENDER
- * row only; the ambient note occlusion that folds those pixels lives in
- * the render block (NoteSystem.renderVirtualNotes / renderVirtualSustains),
- * decoupled from this pass, so combo counting stays 100% accurate.
+ * Note spawning window driven by song time instead of global note indexes.
+ *
+ * The live window is [bottomTime, topTime) in milliseconds, the same unit
+ * as the playhead position. The native core streams the notes in that time
+ * range (File.timePrepare / timeNext / timePos / timeDur / timeKind /
+ * timeId), decoding one-second shards block by block. When the gap from the
+ * last emitted note to the next one is below 0.005 ms (SKIP_GAP_SECONDS),
+ * the core skips the dense run by binary search; notes at the same position
+ * (chords) are always kept.
+ *
+ * Global note ids are still carried through the stream (timeId) so the
+ * note pool keeps its sparse slot bindings.
  * @since Development
  */
 @:publicFields
 class NoteSpawner {
-	var bottom:Int64;
-	var top:Int64;
+	// Window edges in song-position milliseconds:
+	//   bottomTime = pos - despawnDist  (older notes leave the window)
+	//   topTime    = pos + spawnDist    (notes before this are admitted)
+	var bottomTime:Float;
+	var topTime:Float;
 
-	// F12: minBottom is per-session state (the lowest note index whose miss
-	// side effects have already run), so it is an INSTANCE field — as a
-	// static it survived any dispose that was skipped (crash paths) and a
-	// new session inherited a stale value from a previous chart, silently
-	// censoring its window (invisible, un-judged notes until the playhead
-	// passed the stale index). Initialized per instance below.
-	var minBottom:Int64 = -1;
+	// Gameplay censor cursor in milliseconds: notes before this time have
+	// already run their miss side effects (after a forward jump) and are
+	// not streamed again until the next reset.
+	var minBottomTime:Float = -1e18;
 
-	var _lastbottom:Int64;
-	var _lasttop:Int64;
+	// Global id bounds matching [bottomTime, topTime), kept for the note
+	// pool (slot compaction / window recycling).
+	var windowLoId:Int64 = 0;
+	var windowHiId:Int64 = 0;
 
-	// ms domain (songPosition's unit): the note-reading paths convert
-	// the note's seconds-position through metaNotePositionToSongTime.
+	var _lastBottomTime:Float = 0;
+	var _lastTopTime:Float = 0;
+
+	// ms domain (songPosition's unit).
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
@@ -38,72 +47,53 @@ class NoteSpawner {
 
 	function new(parent:NoteSystem) {
 		this.parent = parent;
-
-		bottom = 0;
-		top = 0;
-		minBottom = -1; // F12: fresh session, fresh censor guard
+		bottomTime = 0;
+		topTime = 0;
+		minBottomTime = -1e18;
 	}
 
 	var timeSpentOnIt:Float = 0;
 	var timeSpentOnItIncrement:Float = 0;
 
-	// ONE flat feed record for the whole loop. File.readCmd refills it
-	// per note; NotePool copies it into the stable per-slot MetaNote.
+	// ONE flat feed record for the whole stream loop.
 	var cmd = new MetaNoteCmd();
-	// One ghost head per lane, reset each frame. A separate cmd for the
-	// cull probes so they do not allocate a MetaNote per note.
-	var cullCmd = new MetaNoteCmd();
 	var ghostHeadPos:Array<Float> = [];
 	var ghostHeadType:Array<Int> = [];
 	var ghostHeadDur:Array<Float> = [];
 
 	// Notes tighter than 0.1 ms on the SAME lane/type/duration draw on the
-	// head note's row, so the render-side ambient-occlusion fold can merge
-	// their sprites. Every note still draws and judges on its own index;
-	// same-position notes (a stack or chord) are never dropped.
+	// head note's row. Same-position notes (a stack or chord) are never
+	// dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
 
+	// 0.005 ms in seconds: dense runs below this positive gap are skipped
+	// by the core's binary search for the Haxe spawner.
+	static var SKIP_GAP_SECONDS:Float = 0.000005;
+
 	// Index distance above which an editor position move is a JUMP, not a
-	// scroll. Below it the incremental cull walk is the cheaper path;
-	// above it the window is re-derived from the native bound queries.
+	// scroll.
 	static var FAST_WINDOW_WALK:Int = 1024;
 
 	// Set by the light reset (onChartMutated) so the binary-search edge
-	// recycle runs exactly once per mutation — after the new window is
-	// derived, before the edges take effect (v3.8.7).
+	// recycle runs exactly once per mutation.
 	var notePoolNeedsEdgeRecycle:Bool = false;
 
-	function update(pos:Float) {
-		_lastbottom = bottom;
-		_lasttop = top;
+	inline function toSec(ms:Float):Float {
+		return ms / MetaNote.MS_PER_SECOND;
+	}
 
-		// EDITOR MODE: the render path is pure (no judgement writes, no
-		// miss/hit side effects), so the gameplay-only minBottom guard —
-		// which exists to stop processNotes re-running miss side effects
-		// on already-judged notes after a forward jump — must not censor
-		// the window there. Clamp it to 0 per pass: every note between
-		// bottom and top must draw, including ones behind the frozen
-		// playhead (same as the un-paused editor at position 0 on entry).
-		// Gameplay keeps its stored value untouched.
+	function update(pos:Float) {
+		_lastBottomTime = bottomTime;
+		_lastTopTime = topTime;
+
 		var editorMode = parent.parent.playfieldEditorMode;
 		if (editorMode)
-			minBottom = 0;
+			minBottomTime = -1e18;
 
-		// A big position move (editor wheel notch, Ctrl+seek, pan, fling)
-		// would make the incremental cull walk EVERY note in between, one
-		// chart read — three FFI crossings — at a time: tens of thousands
-		// on a dense chart, which is the editor scroll freeze. Above the
-		// walk threshold the window is re-derived by native bound query
-		// and the old strip is recycled in one pass instead.
-		//
-		// Editor only: gameplay's window moves with the playhead (a few
-		// notes per frame), and a jump there must not skip a miss.
 		if (editorMode)
 			syncEditorWindow(pos);
-		else {
-			cullTop(pos);
-			cullBottom(pos);
-		}
+		else
+			cullTimes(pos);
 
 		if (parent.movingBackward) {
 			for (i in 0...parent.strumlines.length) {
@@ -120,24 +110,11 @@ class NoteSpawner {
 	}
 
 	function processNotes(pos:Float) {
-		// pos is already latency-corrected noteTime as Int64 from PlayField
-		// No conductor.offset adjustment needed
-
-		// === COUNT EVERY NOTE ===
-		// Every note in the window is drawn — and therefore judged — on its
-		// own timing here. The ambient-occlusion overlap folding no longer
-		// happens in this behavior pass: it moved to the render block
-		// (NoteSystem.renderVirtualNotes / renderVirtualSustains), which is
-		// decoupled from note behavior. Each note is counted, judged and
-		// scored individually (100% accurate combo counting); only the
-		// PIXELS fold, purely visually, at render time.
-
-		var i = (minBottom != -1 && bottom < minBottom) ? minBottom : bottom;
-		var scrollSpeed = parent.parent.scrollSpeed;
-		// 0.1 ms ghost overlap chain, reset every frame. A note tighter
-		// than the window on the same lane/type/duration takes the head's
-		// row; it is still drawn and judged, so no note is lost.
 		var lanes = parent.strumlines.length;
+		if (lanes == 0)
+			return;
+
+		var scrollSpeed = parent.parent.scrollSpeed;
 		while (ghostHeadPos.length < lanes) {
 			ghostHeadPos.push(-1e9);
 			ghostHeadType.push(-1);
@@ -149,22 +126,22 @@ class NoteSpawner {
 			ghostHeadDur[l] = -1;
 		}
 
-		while (i < top) {
-			if (lanes == 0)
-				break; // no receptors available; nothing can be drawn
-			// Flat feed: no MetaNote allocation in the hot loop.
-			//
-			// REUSE OVER RE-READ: a note that kept its pooled binding from
-			// the previous frame is not read from the chart again — the
-			// binding proves the note at this index is unchanged, and a
-			// scroll keeps almost every visible note. That removes three
-			// FFI crossings per unchanged note per frame; only the notes
-			// that scrolled INTO the window are read.
-			var bound = parent.notePool.peekNote(i);
-			if (bound != null)
-				cmd.setFields(bound.position, bound.duration, bound.kindWord);
-			else
-				File.readCmd(i, cmd);
+		var fromMs = bottomTime;
+		if (minBottomTime > fromMs)
+			fromMs = minBottomTime;
+		var toMs = topTime;
+		if (!(toMs > fromMs))
+			return;
+
+		// Stream the window from the core. The core decodes shards/blocks
+		// lazily and skips < 0.005 ms dense runs by binary search.
+		File.timePrepare(toSec(fromMs), toSec(toMs), SKIP_GAP_SECONDS);
+		while (File.timeNext()) {
+			var p = File.timePos();
+			var d = File.timeDur();
+			var k = File.timeKind();
+			var id = File.timeId();
+			cmd.setFields(p, d, k);
 			var lane = cmd.lane;
 			if (lane < 0)
 				lane = 0;
@@ -174,9 +151,6 @@ class NoteSpawner {
 			if (cmd.position > hp
 				&& cmd.position - hp <= GHOST_WINDOW_SECONDS
 				&& cmd.type == ghostHeadType[lane] && cmd.duration == ghostHeadDur[lane]) {
-				// Same lane/type/duration and within 0.1 ms of the head:
-				// render on the head's row. Do NOT move the head, or the
-				// rest of the chain drifts off the head row.
 				cmd.renderPosition = hp;
 			} else {
 				ghostHeadPos[lane] = cmd.position;
@@ -184,179 +158,98 @@ class NoteSpawner {
 				ghostHeadDur[lane] = cmd.duration;
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
-			parent.drawNote(pos, cmd, diff, i);
-			++i;
+			parent.drawNote(pos, cmd, diff, id);
 		}
-
 	}
 
 	/**
-	 * Editor window sync: slide the window with the incremental cull when
-	 * the move is short, jump it when the move is long. The two native
-	 * bound queries that make the decision are segment-directed (at most
-	 * one unit decodes) and cost the same as a single note read.
-	 *
-	 * The jump bounds mirror NoteSpawner.resetNotes — the window re-derive
-	 * the editor already uses for seeks and chart edits — so the value
-	 * semantics are unchanged; only the WAY the edges are reached is.
+	 * Slides the time window with the playhead and recycles the pool
+	 * bindings that scrolled out on either side.
+	 */
+	function cullTimes(pos:Float) {
+		var newBottom = pos - despawnDist;
+		var newTop = pos + spawnDist;
+		if (newBottom == bottomTime && newTop == topTime)
+			return;
+		var oldLo = windowLoId;
+		var oldHi = windowHiId;
+		bottomTime = newBottom;
+		topTime = newTop;
+		var newLo = File.lowerBoundPos(toSec(newBottom));
+		var newHi = File.upperBoundPos(toSec(newTop));
+		if (newLo > oldLo && oldHi > oldLo) {
+			var rHi = newLo < oldHi ? newLo : oldHi;
+			if (rHi > oldLo)
+				parent.notePool.recycleWindowRange(oldLo, rHi);
+		}
+		if (newHi < oldHi && oldHi > oldLo) {
+			var rLo = newHi > oldLo ? newHi : oldLo;
+			if (oldHi > rLo)
+				parent.notePool.recycleWindowRange(rLo, oldHi);
+		}
+		windowLoId = newLo;
+		windowHiId = newHi;
+		parent.notePool.compactSlots(newLo, newHi);
+	}
+
+	/**
+	 * Editor window sync: move the time edges with the incremental cull;
+	 * on a long jump recycle the whole old strip in one pass.
 	**/
 	function syncEditorWindow(pos:Float) {
-		var probeBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(pos - despawnDist));
-		var probeTop = File.upperBoundPos(MetaNote.floatToMetaNotePosition(pos + spawnDist));
-		var db = Int64.toInt(probeBottom) - Int64.toInt(bottom);
-		var dt = Int64.toInt(probeTop) - Int64.toInt(top);
-		if (db < 0)
-			db = -db;
-		if (dt < 0)
-			dt = -dt;
-		if (db + dt <= FAST_WINDOW_WALK) {
-			cullTop(pos);
-			cullBottom(pos);
+		var newBottom = pos - despawnDist;
+		var newTop = pos + spawnDist;
+		if (newBottom == bottomTime && newTop == topTime)
+			return;
+		var probeBottom = File.lowerBoundPos(toSec(newBottom));
+		var probeTop = File.upperBoundPos(toSec(newTop));
+		var db = Int64.toInt(probeBottom) - Int64.toInt(windowLoId);
+		var dt = Int64.toInt(probeTop) - Int64.toInt(windowHiId);
+		if (db < 0) db = -db;
+		if (dt < 0) dt = -dt;
+		if (db + dt > FAST_WINDOW_WALK) {
+			jumpWindow(newBottom, newTop, probeBottom, probeTop);
 		} else {
-			jumpWindow(probeBottom, probeTop);
+			bottomTime = newBottom;
+			topTime = newTop;
+			// Recycle only the strips that left the window.
+			var oldLo = windowLoId;
+			var oldHi = windowHiId;
+			if (probeBottom > oldLo && oldHi > oldLo) {
+				var rHi = probeBottom < oldHi ? probeBottom : oldHi;
+				if (rHi > oldLo) parent.notePool.recycleWindowRange(oldLo, rHi);
+			}
+			if (probeTop < oldHi && oldHi > oldLo) {
+				var rLo = probeTop > oldLo ? probeTop : oldLo;
+				if (oldHi > rLo) parent.notePool.recycleWindowRange(rLo, oldHi);
+			}
+			windowLoId = probeBottom;
+			windowHiId = probeTop;
+			parent.notePool.compactSlots(probeBottom, probeTop);
 		}
-		// Pre-size the sprite buffers for this window: a dense section
-		// otherwise grows them 256 sprites at a time, and every growth
-		// rebuilds the GL buffer (see NotePool.reserveWindow).
-		parent.notePool.reserveWindow(bottom, top);
+		parent.notePool.reserveWindow(windowLoId, windowHiId);
 	}
 
-	/**
-	 * Moves the window edges onto freshly queried bounds in ONE step. The
-	 * jump skips the per-index despawn that recycles a binding as its note
-	 * leaves the window, so the WHOLE old strip is recycled here instead —
-	 * O(window), the same order as one frame's render pass. This frame's
-	 * processNotes then re-binds the new window from the free stacks, so
-	 * nothing is allocated.
-	**/
-	function jumpWindow(newBottom:Int64, newTop:Int64) {
-		parent.notePool.recycleWindowRange(bottom, top);
-		bottom = newBottom;
-		top = newTop;
-		parent.notePool.compactSlots(bottom, top);
-		var len = File.getLength();
-		curBottomNote = bottom < len ? File.getNote(bottom) : null;
-		curTopNote = top < len ? File.getNote(top) : null;
+	function jumpWindow(newBottom:Float, newTop:Float, probeBottom:Int64, probeTop:Int64) {
+		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
+		bottomTime = newBottom;
+		topTime = newTop;
+		windowLoId = probeBottom;
+		windowHiId = probeTop;
+		parent.notePool.compactSlots(probeBottom, probeTop);
+		curBottomNote = null;
+		curTopNote = null;
 	}
 
-	function cullTop(pos:Float) {
-		var len = File.getLength();
-
-		// === FORWARD: Include notes now within spawn range ===
-		while (top < len) {
-			File.readCmd(top, cullCmd);
-			if (MetaNote.metaNotePositionToSongTime(cullCmd.position) - pos >= spawnDist)
-				break;
-			++top;
-		}
-
-		// === BACKWARD: Exclude notes now too far ahead ===
-		// No `top > bottom` cross-guard: on a backward seek out of an
-		// empty section, `top` must be allowed to walk BELOW the stale
-		// `bottom` (the window is transiently inverted) so it can reach
-		// the first note within spawn range of the new position. The
-		// range condition alone is the correct bound — and since
-		// despawnDist < spawnDist, `bottom <= top` re-establishes itself
-		// as an invariant once both culls have run. The old guard is what
-		// wedged the renderer in empty sections (top == bottom could
-		// never move backward).
-		while (top > 0) {
-			File.readCmd(top - 1, cullCmd);
-			if (MetaNote.metaNotePositionToSongTime(cullCmd.position) - pos < spawnDist)
-				break;
-			--top;
-		}
-
-		if (top < len)
-			curTopNote = File.getNote(top);
-	}
-
-	function cullBottom(pos:Float) {
-		var len = File.getLength();
-
-		// === FORWARD: Exclude notes that have despawned ===
-		while (bottom < len) {
-			File.readCmd(bottom, cullCmd);
-			var despawnCheck = pos - cullCmd.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(cullCmd.position);
-			if (despawnCheck <= despawnDist)
-				break;
-			var notePool = parent.notePool;
-			notePool.putNote(cullCmd, bottom);
-			notePool.putSustain(cullCmd, bottom);
-			++bottom;
-		}
-
-		// === BACKWARD: Include notes now back in range ===
-		// No `bottom < top` cross-guard, same reasoning as cullTop's
-		// backward loop: a backward seek can transiently invert the window
-		// (bottom must walk DOWN from a stale-high value while top has
-		// already moved). The despawn range condition alone bounds the
-		// loop; `bottom <= top` re-establishes itself because despawnDist
-		// < spawnDist. The old guard is the other half of the empty-window
-		// wedge (an empty section scrolled INTO could never reopen
-		// backward either).
-		while (bottom > 0) {
-			File.readCmd(bottom - 1, cullCmd);
-			var despawnCheck = pos - cullCmd.duration * MetaNote.MS_PER_SECOND - MetaNote.metaNotePositionToSongTime(cullCmd.position);
-			if (despawnCheck > despawnDist)
-				break;
-			--bottom;
-		}
-
-		// F7: reclaim the dead slot prefix once it dwarfs the live window
-		// — a long forward scroll otherwise leaves one dead (null) entry
-		// per chart note in the global-indexed slot arrays forever.
-		parent.notePool.compactSlots(bottom, top);
-
-		if (bottom < len)
-			curBottomNote = File.getNote(bottom);
-	}
-
-	// v3.8.7 + F4: full-strip recycle for structural edits detected at
-	// recycle time (NotePool.putNote/putSustain identity mismatch). The
-	// light-reset strip is measured from the window edges; this variant
-	// covers the UNION of the window and the minBottom cursor — every
-	// slot key a shifted binding can be parked in — because processNotes
-	// starts iterating at max(minBottom, bottom) and bindings between
-	// minBottom and bottom were never recycled by the measured strip.
 	function recycleWindowForEdit() {
-		var lo = bottom;
-		var hi = top;
-		if (minBottom != -1 && minBottom < lo)
-			lo = minBottom;
-		parent.notePool.recycleWindowRange(lo, hi);
+		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
 	}
 
-	// resetStrumlinesAfter: the per-edit path (NoteSystem.onSongPositionJump)
-	// already ran resetStrumlines() itself before calling in, so it passes
-	// false and the duplicate rebuild (movement LUTs over every lane x 4097,
-	// receptor repositions, notesBuf GPU flush) is skipped. Every other
-	// caller keeps the default true and resets exactly once, here at the
-	// end, as before.
-	//
-	// lightReset: the chart-mutation path (NoteSystem.onChartMutated —
-	// every editor add/remove/replace/undo/paste). A chart edit does not
-	// move the playhead, reposition receptors, or touch scroll
-	// direction/speed/formula — the inputs of all the heavyweight reset
-	// work are UNCHANGED, so none of it applies. What an edit does
-	// invalidate is the window's global indexes (the store re-sorted):
-	// those are re-derived below by binary search, O(log n). Skipped in
-	// light mode: notePool.reset() (notesBuf clear + receptor re-add +
-	// next-frame re-acquire and full re-upload of every visible note)
-	// and the tail resetStrumlines() (per-lane 4097-entry LUT rebuild +
-	// per-strumline notesBuf.update() GPU flush + per-receptor
-	// ReceptorTimer allocation). The render pool reconciles itself on
-	// the next frame via beginFrame/endFrame — the exact mechanism the
-	// frozen seek relies on, where notes slide in and out of the window
-	// with no reset at all (PlayFieldEditorMode.seekTo, frozen branch).
-	//
-	// v3.8.7: the binary search JUMPS the window edges, so slot
-	// bindings that fell outside the new window would never be recycled
-	// by the cull loops the search replaced (the leak: free stacks
-	// deplete one binding per edit while the slots hold refs into a
-	// store the edit may have erased). recycleWindowEdges recycles
-	// exactly the two edge strips the window no longer covers — O(shift)
-	// — before the new edges take effect.
+	inline function windowNoteCount():Int {
+		var v = Int64.toInt(Int64.sub(windowHiId, windowLoId));
+		return v > 0 ? v : 0;
+	}
+
 	function resetNotes(songPosition:Float, pushToOffset:Float = 0, resetStrumlinesAfter:Bool = true, lightReset:Bool = false) {
 		var pf = parent.parent;
 		if (pf.disposed || pf.died)
@@ -368,65 +261,39 @@ class NoteSpawner {
 			notePoolNeedsEdgeRecycle = true;
 
 		var len = File.getLength();
-		if (len <= 0)
-			return;
-
 		var songPos = songPosition;   // ms
-		// Window mirrors the cull semantics exactly:
-		//   bottom = first note NOT yet despawned (pos - duration - notePos
-		//            <= despawnDist  <=>  notePos >= songPos - despawnDist)
-		//   top    = first note OUTSIDE spawn range (notePos - songPos
-		//            >= spawnDist  <=>  notePos > songPos + spawnDist)
-		// The old `songPos - spawnDist` top bound was an INVERTED offset
-		// that made top <= bottom on every reset, leaving the window
-		// empty until the next update's cull loops healed it.
-		var minPos:Float = songPos - despawnDist;
-		var maxPos:Float = songPos + spawnDist;
-
-		// SEGMENT-DIRECTED BOUNDS (seconds), not a global id search: the
-		// old lowerBound/upperBound here probed GLOBAL ids, so each of
-		// the ~2 x log2(n) probes could decode a whole cold FVC5 segment.
-		// That was the 220-310 ms editor add/remove hitch on the
-		// 2.36M-note chart: the edit itself is O(1)-ish, but its window
-		// reset decoded segments scattered across the whole file. The
-		// native bounds route through the unit directory first, so at
-		// most ONE unit decodes (the playhead's, already warm).
-		var newBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(minPos));
-		var newTop = File.upperBoundPos(MetaNote.floatToMetaNotePosition(maxPos));
-
-		// v3.8.7: recycle the old window's slot bindings (see
-		// NotePool.recycleWindowRange). Must run BEFORE the window edges
-		// take their new values — the strip is measured from the OLD
-		// window, and a structural edit inside the window shifts
-		// in-window indexes without moving the edges at all.
-		if (notePoolNeedsEdgeRecycle) {
-			notePoolNeedsEdgeRecycle = false;
-			// F4: recycle the UNION of the old window and the minBottom
-			// cursor — bindings parked between minBottom and bottom (the
-			// processNotes iteration start) were missed by the plain
-			// [bottom, top) strip and stayed rooting stale MetaNotes.
-			var lo = bottom;
-			var hi = top;
-			if (minBottom != -1 && minBottom < lo)
-				lo = minBottom;
-			parent.notePool.recycleWindowRange(lo, hi);
+		if (len <= 0) {
+			bottomTime = songPos - despawnDist;
+			topTime = songPos + spawnDist;
+			windowLoId = 0;
+			windowHiId = 0;
+			minBottomTime = songPos + pushToOffset;
+			return;
 		}
 
-		minBottom = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(songPos + pushToOffset));
+		// Time window mirrors the cull semantics:
+		//   bottom = first note not yet despawned  (notePos >= songPos - despawnDist)
+		//   top    = first note outside spawn range (notePos < songPos + spawnDist)
+		var newBottomTime = songPos - despawnDist;
+		var newTopTime = songPos + spawnDist;
 
-		bottom = newBottom;
-		top = newTop;
+		if (notePoolNeedsEdgeRecycle) {
+			notePoolNeedsEdgeRecycle = false;
+			parent.notePool.recycleWindowRange(windowLoId, windowHiId);
+		}
 
-		// bottom/top are EXCLUSIVE window ends — both can legitimately be
-		// == len (playhead past the last note). File.getNote(len) would
-		// read out of bounds, so null them there instead.
-		curBottomNote = bottom < len ? File.getNote(bottom) : null;
-		curTopNote = top < len ? File.getNote(top) : null;
+		bottomTime = newBottomTime;
+		topTime = newTopTime;
+		windowLoId = File.lowerBoundPos(toSec(newBottomTime));
+		windowHiId = File.upperBoundPos(toSec(newTopTime));
+		minBottomTime = songPos + pushToOffset;
+
+		// curBottomNote/curTopNote are not materialized here: building a
+		// MetaNote is not needed by the streamed render loop.
+		curBottomNote = null;
+		curTopNote = null;
 
 		if (resetStrumlinesAfter && !lightReset)
 			parent.resetStrumlines();
-
-		// (F7 compaction note: reset() above already emptied and re-based
-		// the slot arrays at 0, so there is nothing left to compact here.)
 	}
 }

@@ -171,6 +171,29 @@ HL_PRIM int64_t HL_NAME(upperBoundPos)(double position) {
     return core_upperBoundPos(position);
 }
 
+HL_PRIM int HL_NAME(getJudgeState)(int64_t globalIndex) {
+    return core_getJudgeState(globalIndex);
+}
+
+HL_PRIM int64_t HL_NAME(timePrepare)(double fromSec, double toSec, double skipGapSec) {
+    return core_timePrepare(fromSec, toSec, skipGapSec);
+}
+HL_PRIM bool HL_NAME(timeNext)(_NO_ARG) {
+    return core_timeNext();
+}
+HL_PRIM double HL_NAME(timePos)(_NO_ARG) {
+    return core_timePos();
+}
+HL_PRIM double HL_NAME(timeDur)(_NO_ARG) {
+    return core_timeDur();
+}
+HL_PRIM int64_t HL_NAME(timeKind)(_NO_ARG) {
+    return core_timeKind();
+}
+HL_PRIM int64_t HL_NAME(timeId)(_NO_ARG) {
+    return core_timeId();
+}
+
 // ============================================================================
 // Haxe bindings
 // ============================================================================
@@ -206,3 +229,10 @@ DEFINE_PRIM(_VOID, stageMirrorRange, _I64 _I64)
 DEFINE_PRIM(_I64,  mirrorNotesFromSelectionRanges, _I32 _I32)
 DEFINE_PRIM(_VOID, stageShiftRange, _I64 _I64)
 DEFINE_PRIM(_I64,  shiftNotesFromSelectionRanges, _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_I32,  getJudgeState, _I64)
+DEFINE_PRIM(_I64,  timePrepare, _F64 _F64 _F64)
+DEFINE_PRIM(_BOOL, timeNext, _NO_ARG)
+DEFINE_PRIM(_F64,  timePos, _NO_ARG)
+DEFINE_PRIM(_F64,  timeDur, _NO_ARG)
+DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
+DEFINE_PRIM(_I64,  timeId, _NO_ARG)

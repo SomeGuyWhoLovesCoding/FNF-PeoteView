@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -28,6 +29,26 @@ static bool readFile(const std::string& path, std::vector<uint8_t>& out) {
 	return in.good() || in.eof();
 }
 
+struct NoteFields { double pos, dur; uint32_t idx, type, lane; };
+
+static std::vector<NoteFields> readAllNotes() {
+	std::vector<NoteFields> out;
+	const int64_t n = core_getLength();
+	out.reserve((size_t)(n > 0 ? n : 0));
+	for (int64_t i = 0; i < n; ++i) {
+		double p = 0.0, d = 0.0;
+		uint64_t k = 0;
+		if (!core_getNoteFields(i, p, d, k)) break;
+		NoteFields f;
+		f.pos = p; f.dur = d;
+		f.idx = (uint32_t)(k >> 32);
+		f.type = (uint32_t)((k >> 8) & 0xFFFFFFull);
+		f.lane = (uint32_t)(k & 0xFFull);
+		out.push_back(f);
+	}
+	return out;
+}
+
 int main() {
 	namespace fs = std::filesystem;
 	const fs::path src = "../assets/songs/ao-test/chart.json";
@@ -40,63 +61,82 @@ int main() {
 	CHECK(!ec);
 
 	const std::string jsonPath = (dir / "chart.json").string();
+	const std::string fvcPath = (dir / "chart.fvc").string();
 	core_loadChart(jsonPath.c_str());
 	const int64_t n = core_getLength();
 	CHECK(n > 0);
 	CHECK(fs::exists(dir / "chart.fvc"));
 	std::vector<uint8_t> bytes;
-	CHECK(readFile((dir / "chart.fvc").string(), bytes));
+	CHECK(readFile(fvcPath, bytes));
 	CHECK(bytes.size() > 64);
 	CHECK(std::memcmp(bytes.data(), "FVC6", 4) == 0);
-	fvc6::ParsedFile pf;
-	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), pf));
-	CHECK(pf.hdr.noteCount == (uint64_t)n);
-	CHECK(pf.hdr.ver == fvc6::kFileVersion);
-	CHECK(pf.hdr.shardCount > 0);
-	CHECK(!pf.seekOffsets.empty());
-	CHECK(pf.hdr.dataOffset == sizeof(fvc6::FileHeader) + pf.seekOffsets.size() * 8u);
-	for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-		const fvc6::DirEntry& e = pf.dir[i];
-		CHECK(e.spanUnits >= fvc6::kShardUnitsMin
-			&& e.spanUnits <= fvc6::kShardUnitsLongMax);
-		const double grid = e.basePos() * 8.0;
-		CHECK(grid == std::floor(grid));
-		std::vector<fvc6::Note> one;
-		CHECK(fvc6::decodeFileShard(bytes.data() + pf.offsets[i],
-			e.compressedBytes, e, one));
-		CHECK(one.size() == e.noteCount);
-	}
-	for (size_t b = 0; b < pf.seekOffsets.size(); ++b) {
-		uint64_t expect = 0;
-		for (uint32_t i = 0; i < pf.hdr.shardCount; ++i) {
-			const fvc6::DirEntry& e = pf.dir[i];
-			if (e.basePos() < (double)(b + 1) && e.endPos() > (double)b) {
-				expect = pf.offsets[i];
-				break;
-			}
+	CHECK(fvc6::u16At(bytes.data() + 4) == fvc6::kFileVersion);
+	CHECK(fvc6::u16At(bytes.data() + 6) == fvc6::kFileHeaderBytes);
+	uint32_t shardCount = 0; uint64_t totalNotes = 0;
+	CHECK(fvc6::parseFile(bytes.data(), bytes.size(), shardCount, totalNotes));
+	CHECK(totalNotes == (uint64_t)n);
+	CHECK(shardCount > 0);
+	// Per-second shards: each directory entry is one second and the decoded
+	// shard matches its count and its position range.
+	uint64_t decoded = 0;
+	int64_t prevSec = INT64_MIN;
+	std::vector<NoteFields> fromCache;
+	for (uint32_t s = 0; s < shardCount; ++s) {
+		fvc6::DirEntry e;
+		fvc6::dirEntryAt(bytes.data(), s, e);
+		CHECK(e.sec > prevSec);
+		prevSec = e.sec;
+		CHECK(e.noteCount > 0);
+		CHECK(std::floor(e.firstPos) == (double)e.sec);
+		CHECK(std::floor(e.lastPos) == (double)e.sec);
+		CHECK(e.firstPos <= e.lastPos);
+		CHECK(e.payloadBytes >= fvc6::kShardHeaderBytes);
+		std::vector<ChartNote> shard;
+		CHECK(fvc6::decodeShard(bytes.data() + e.payloadOffset, e.payloadBytes, shard));
+		CHECK(shard.size() == e.noteCount);
+		for (const auto& cn : shard) {
+			CHECK(std::floor(cn.pos) == (double)e.sec);
+			NoteFields f;
+			f.pos = cn.pos; f.dur = cn.dur; f.idx = cn.idx;
+			f.type = chart_typeOf(cn); f.lane = chart_laneOf(cn);
+			fromCache.push_back(f);
 		}
-		CHECK(pf.seekOffsets[b] == expect);
+		decoded += e.noteCount;
 	}
+	CHECK(decoded == totalNotes);
+	const std::vector<NoteFields> fromJson = readAllNotes();
+	CHECK(fromCache.size() == fromJson.size());
+	if (fromCache.size() == fromJson.size()) {
+		for (size_t i = 0; i < fromCache.size(); ++i) {
+			CHECK(fvc6::dbits(fromCache[i].pos) == fvc6::dbits(fromJson[i].pos));
+			CHECK(fvc6::dbits(fromCache[i].dur) == fvc6::dbits(fromJson[i].dur));
+			CHECK(fromCache[i].idx == fromJson[i].idx);
+			CHECK(fromCache[i].type == fromJson[i].type);
+			CHECK(fromCache[i].lane == fromJson[i].lane);
+		}
+	}
+	// ao-test has lane 0 notes and mustHitSection=false AFTER sectionNotes:
+	// they belong to strumline 0, not the default side.
+	for (const auto& f : fromJson) {
+		CHECK(f.pos >= 0.0 && std::isfinite(f.pos));
+		CHECK(f.dur >= 0.0 && std::isfinite(f.dur));
+		CHECK(f.idx == 0 && f.type == 0 && f.lane == 0);
+	}
+	for (size_t i = 1; i < fromJson.size(); ++i) CHECK(fromJson[i - 1].pos <= fromJson[i].pos);
+	core_destroyChart();
 
-	// Reload the generated .fvc directly.
-	core_loadChart((dir / "chart.fvc").string().c_str());
+	// Reload the generated .fvc directly without the JSON.
+	core_loadChart(fvcPath.c_str());
 	CHECK(core_getLength() == n);
-	for (int64_t i = 0; i < n; ++i) {
-		double p = 0.0, d = 0.0;
-		uint64_t k = 0;
-		CHECK(core_getNoteFields(i, p, d, k));
-		CHECK(std::isfinite(p) && p >= 0.0);
-		CHECK(std::isfinite(d) && d >= 0.0);
-		// ao-test has lane 0 notes and mustHitSection=false AFTER
-		// sectionNotes: they belong to strumline 0, not the default side.
-		CHECK(((k >> 32) & 0xFFFFFFFFull) == 0);
-		CHECK(((k >> 8) & 0xFFFFFFull) == 0);
-		CHECK((k & 0xFFull) == 0);
-		if (i) {
-			double pp = 0.0, dd = 0.0;
-			uint64_t kk = 0;
-			CHECK(core_getNoteFields(i - 1, pp, dd, kk));
-			CHECK(pp <= p);
+	const std::vector<NoteFields> reloaded = readAllNotes();
+	CHECK(reloaded.size() == fromJson.size());
+	if (reloaded.size() == fromJson.size()) {
+		for (size_t i = 0; i < reloaded.size(); ++i) {
+			CHECK(fvc6::dbits(reloaded[i].pos) == fvc6::dbits(fromJson[i].pos));
+			CHECK(fvc6::dbits(reloaded[i].dur) == fvc6::dbits(fromJson[i].dur));
+			CHECK(reloaded[i].idx == fromJson[i].idx);
+			CHECK(reloaded[i].type == fromJson[i].type);
+			CHECK(reloaded[i].lane == fromJson[i].lane);
 		}
 	}
 	core_destroyChart();
@@ -111,39 +151,36 @@ int main() {
 		   << "{\"mustHitSection\":false,\"sectionNotes\":[[2000,0,0],[2500,4,0,9],[3000,1,0,3],[3500,6,0,4]]}]}}";
 		cf.close();
 		core_loadChart(custom.string().c_str());
-		CHECK(core_getLength() == 8);
+		// 11 notes: negative-time notes are kept and sorted first. Both the
+		// type and lane fields hold the strumline (0/1).
+		CHECK(core_getLength() == 11);
 		struct Expect { double pos, dur; uint32_t idx, type, lane; };
 		const Expect ex[] = {
-			{ 0.0, 0.0, 0, 5, 1 }, { 0.5, 0.0, 2, 0, 1 },
-			{ 1.0, 0.0, 0, 2, 0 }, { 1.5, 0.25, 3, 7, 0 },
-			{ 2.0, 0.0, 0, 0, 0 }, { 2.5, 0.0, 0, 9, 1 },
-			{ 3.0, 0.0, 1, 3, 0 }, { 3.5, 0.0, 2, 4, 1 },
+			{ -1.0, 0.1, 3, 1, 1 }, { -0.5, 0.0, 2, 1, 1 },
+			{ 0.0, 0.0, 0, 1, 1 }, { 0.5, 0.0, 2, 1, 1 },
+			{ 1.0, 0.0, 0, 0, 0 }, { 1.5, 0.25, 3, 0, 0 },
+			{ 1.75, 0.0, 1, 1, 1 }, { 2.0, 0.0, 0, 0, 0 },
+			{ 2.5, 0.0, 0, 1, 1 }, { 3.0, 0.0, 1, 0, 0 },
+			{ 3.5, 0.0, 2, 1, 1 },
 		};
-		for (int64_t i = 0; i < 8; ++i) {
-			double p = 0.0, d = 0.0;
-			uint64_t k = 0;
-			CHECK(core_getNoteFields(i, p, d, k));
-			const uint32_t idx = (uint32_t)(k >> 32);
-			const uint32_t type = (uint32_t)((k >> 8) & 0xFFFFFFull);
-			const uint32_t lane = (uint32_t)(k & 0xFFull);
-			CHECK(fvc6::bitsOf(p) == fvc6::bitsOf(ex[i].pos));
-			CHECK(fvc6::bitsOf(d) == fvc6::bitsOf(ex[i].dur));
-			CHECK(idx == ex[i].idx);
-			CHECK(type == ex[i].type);
-			CHECK(lane == ex[i].lane);
+		const std::vector<NoteFields> got = readAllNotes();
+		CHECK(got.size() == 11);
+		if (got.size() == 11) {
+			for (int i = 0; i < 11; ++i) {
+				CHECK(fvc6::dbits(got[i].pos) == fvc6::dbits(ex[i].pos));
+				CHECK(fvc6::dbits(got[i].dur) == fvc6::dbits(ex[i].dur));
+				CHECK(got[i].idx == ex[i].idx);
+				CHECK(got[i].type == ex[i].type);
+				CHECK(got[i].lane == ex[i].lane);
+			}
 		}
 		core_destroyChart();
 		std::vector<uint8_t> customBytes;
 		CHECK(readFile((dir / "custom.fvc").string(), customBytes));
-		fvc6::ParsedFile cpf;
-		CHECK(fvc6::parseFile(customBytes.data(), customBytes.size(), cpf));
-		CHECK(!cpf.seekOffsets.empty());
-		CHECK(cpf.hdr.noteCount == 8);
-		CHECK(cpf.hdr.shardCount >= 1 && cpf.hdr.shardCount <= 8);
-		for (uint32_t i = 0; i < cpf.hdr.shardCount; ++i) {
-			CHECK(cpf.dir[i].spanUnits >= fvc6::kShardUnitsMin
-				&& cpf.dir[i].spanUnits <= fvc6::kShardUnitsLongMax);
-		}
+		uint32_t csc = 0; uint64_t ctn = 0;
+		CHECK(fvc6::parseFile(customBytes.data(), customBytes.size(), csc, ctn));
+		CHECK(ctn == 11);
+		CHECK(csc == 5); // seconds -1, 0, 1, 2, 3
 	}
 	// An old FVC5 cache or stale FVC6 v7 cache beside its JSON must be
 	// retranspiled to the current FVC6 version.
@@ -155,10 +192,10 @@ int main() {
 			jf << "{\"song\":{\"song\":\"Stale\",\"bpm\":120,\"speed\":1,\"mania\":4,\"notes\":["
 			   << "{\"sectionNotes\":[[0,0,0],[500,1,0]],\"mustHitSection\":true}]}}";
 		}
-		auto writeFakeFvc5 = [&]() {
+		auto writeFake = [&](const char* magic, uint8_t ver) {
 			std::vector<uint8_t> oldBytes(80, 0);
-			std::memcpy(oldBytes.data(), "FVC5", 4);
-			oldBytes[4] = 3;
+			std::memcpy(oldBytes.data(), magic, 4);
+			oldBytes[4] = ver;
 			std::ofstream of(staleFvc, std::ios::binary | std::ios::trunc);
 			of.write(reinterpret_cast<const char*>(oldBytes.data()), (std::streamsize)oldBytes.size());
 		};
@@ -167,35 +204,30 @@ int main() {
 			CHECK(readFile(staleFvc.string(), out));
 			CHECK(out.size() > 64);
 			CHECK(std::memcmp(out.data(), "FVC6", 4) == 0);
-			fvc6::ParsedFile sp;
-			CHECK(fvc6::parseFile(out.data(), out.size(), sp));
-			CHECK(sp.hdr.ver == fvc6::kFileVersion);
-			CHECK(sp.hdr.noteCount == 2);
+			CHECK(fvc6::u16At(out.data() + 4) == fvc6::kFileVersion);
+			uint32_t sc = 0; uint64_t tn = 0;
+			CHECK(fvc6::parseFile(out.data(), out.size(), sc, tn));
+			CHECK(tn == 2);
+			CHECK(sc == 1);
 		};
-		writeFakeFvc5();
+		// FVC5 cache loaded through the .fvc path and the .json path.
+		writeFake("FVC5", 3);
 		core_loadChart(staleFvc.string().c_str());
 		CHECK(core_getLength() == 2);
 		core_destroyChart();
 		checkRetranspiled();
-		writeFakeFvc5();
+		writeFake("FVC5", 3);
 		core_loadChart(staleJson.string().c_str());
 		CHECK(core_getLength() == 2);
 		core_destroyChart();
 		checkRetranspiled();
-		auto writeFakeFvc6V7 = [&]() {
-			std::vector<uint8_t> oldBytes(80, 0);
-			std::memcpy(oldBytes.data(), "FVC6", 4);
-			oldBytes[4] = 7;
-			oldBytes[5] = 0;
-			std::ofstream of(staleFvc, std::ios::binary | std::ios::trunc);
-			of.write(reinterpret_cast<const char*>(oldBytes.data()), (std::streamsize)oldBytes.size());
-		};
-		writeFakeFvc6V7();
+		// FVC6 with an outdated version is stale.
+		writeFake("FVC6", 7);
 		core_loadChart(staleFvc.string().c_str());
 		CHECK(core_getLength() == 2);
 		core_destroyChart();
 		checkRetranspiled();
-		writeFakeFvc6V7();
+		writeFake("FVC6", 7);
 		core_loadChart(staleJson.string().c_str());
 		CHECK(core_getLength() == 2);
 		core_destroyChart();

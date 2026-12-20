@@ -75,7 +75,22 @@ extern class File {
 	@:native("setJudgement") static function setJudgement(globalIndex:Int64, value:Bool):Void;
 	@:native("getHitFlag") static function getHitFlag(globalIndex:Int64):Bool;
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
+	/** bit 0 = judged, bit 1 = hit flag (missed when set together with judged). */
+	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
+
+	// === Streaming time window for the note spawner ===
+	// Positions are seconds. timePrepare selects [fromSec, toSec); timeNext
+	// streams the notes (fills the scratch fields below) and returns true
+	// while a note remains. A positive skipGap skips notes whose gap from the
+	// last emitted note is below skipGap (0.005 ms = 0.000005 s), by binary
+	// search, keeping same-position chords.
+	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
+	@:native("timeNext") static function timeNext():Bool;
+	@:native("timePos") static function timePos():Float;
+	@:native("timeDur") static function timeDur():Float;
+	@:native("timeKind") static function timeKind():Int64;
+	@:native("timeId") static function timeId():Int64;
 
 	// === Judgement state (per-shard, in-RAM, flat) ===
 	// Every chart shard owns its own flat judgement bit array inside the
@@ -355,6 +370,41 @@ class File {
 
 	@:hlNative("chart_file", "setEditorMode")
 	public static function setEditorMode(value:Bool):Void {};
+
+	@:hlNative("chart_file", "getJudgeState")
+	public static function getJudgeState(globalIndex:hl.I64):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timePrepare")
+	public static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeNext")
+	public static function timeNext():Bool {
+		return false;
+	}
+
+	@:hlNative("chart_file", "timePos")
+	public static function timePos():Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "timeDur")
+	public static function timeDur():Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "timeKind")
+	public static function timeKind():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeId")
+	public static function timeId():hl.I64 {
+		return -1;
+	}
 
 	// === Judgement state (per-shard, in-RAM, flat) +
 	// getNotesFromRange (persistent block, custom length).

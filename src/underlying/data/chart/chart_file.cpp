@@ -234,3 +234,33 @@ int64_t lowerBoundPos(double position) {
 int64_t upperBoundPos(double position) {
     return core_upperBoundPos(position);
 }
+
+// === Judgement state word ===
+int getJudgeState(int64_t globalIndex) {
+    return core_getJudgeState(globalIndex);
+}
+
+// === Streaming time window ===
+int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
+    return core_timePrepare(fromSec, toSec, skipGapSec);
+}
+
+bool timeNext(void) {
+    return core_timeNext();
+}
+
+double timePos(void) {
+    return core_timePos();
+}
+
+double timeDur(void) {
+    return core_timeDur();
+}
+
+int64_t timeKind(void) {
+    return core_timeKind();
+}
+
+int64_t timeId(void) {
+    return core_timeId();
+}

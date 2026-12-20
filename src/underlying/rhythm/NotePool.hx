@@ -160,7 +160,7 @@ class NotePool {
 		// pooled object takes a slot, then refill in place. The spawner's
 		// one MetaNoteCmd is a flat feed, not a retained reference.
 		if (obj.ref == null)
-			obj.ref = File.getNote(index);
+			obj.ref = new MetaNote(cmd.position, cmd.duration, cmd.index, cmd.type, cmd.lane);
 		obj.ref.setFields(cmd.position, cmd.duration, cmd.kind);
 		obj.renderPos = cmd.renderPosition;
 		return obj;
@@ -495,7 +495,7 @@ class NotePool {
 		// current spawn window plus a small reuse cache.
 		var windowNow = 0;
 		if (parent.noteSpawner != null)
-			windowNow = Int64.toInt(Int64.sub(parent.noteSpawner.top, parent.noteSpawner.bottom));
+			windowNow = parent.noteSpawner.windowNoteCount();
 		if (windowNow < 0)
 			windowNow = 0;
 		var keepVirtual = windowNow + 1024;

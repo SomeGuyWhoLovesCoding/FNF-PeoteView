@@ -204,4 +204,22 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 // Both return getLength() when no note qualifies.
 int64_t lowerBoundPos(double position);
 int64_t upperBoundPos(double position);
+
+// === Judgement state word ===
+// bit 0 = judged, bit 1 = hit flag (missed when set with judged).
+// One FFI crossing instead of separate getJudgement/getHitFlag calls.
+int getJudgeState(int64_t globalIndex);
+
+// === Streaming time window (for the Haxe spawner) ===
+// All positions are seconds. timePrepare selects notes with
+// fromSec <= position < toSec. timeNext streams them one by one: each
+// call fills the scratch note and returns true while a note remains.
+// skipGapSec > 0 skips notes whose positive gap from the last emitted note
+// is below skipGapSec by binary search; same-position chords are kept.
+int64_t timePrepare(double fromSec, double toSec, double skipGapSec);
+bool timeNext(void);
+double timePos(void);
+double timeDur(void);
+int64_t timeKind(void);
+int64_t timeId(void);
 #endif /* CHART_FILE_H */
