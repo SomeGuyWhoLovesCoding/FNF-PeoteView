@@ -28,6 +28,19 @@
 #include <unistd.h>
 #endif
 
+// Single-file zstd 1.5.7 library (BSD/GPLv2, see zstd/LICENSE). It is
+// compiled inside this translation unit so every target gets real zstd
+// blocks without a separate build dependency.
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
+extern "C" {
+#include "zstd/zstd.c"
+}
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
+
 #ifndef CHART_FILE_NO_TRANSPILER
 #include "./include/rapidjson/document.h"
 #include "./include/rapidjson/istreamwrapper.h"
@@ -1923,6 +1936,8 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 //                shuffle + zstd level-1 frame (used only when the gap
 //                residual is small)
 //     posMode 3: raw 64-bit stored position doubles
+//     posMode 4: zstd level-1 frame of the posMode-0 payload
+//     posMode 5: zstd level-1 frame of the posMode-1 payload
 //   In the double modes (2/3) the stored position double has its sign bit
 //   set to 1 when a duration follows (the duration value is the next entry
 //   of the duration stream); a clear sign bit means a tap. The original
@@ -1930,10 +1945,8 @@ static bool fvc5_decodeAll(const uint8_t* data, size_t size, std::vector<ChartNo
 //   signed tick already carries the sign and the has-duration bit plane
 //   marks sustains.
 //
-// Zstd frames written here use valid RFC 8878 frames with Raw and RLE blocks
-// (no dictionary, single segment, no checksum). That is enough for the
-// shuffled planes, which are mostly zero bytes, and needs no external
-// library.
+// Zstd frames use the vendored real zstd 1.5.7 library at level 1
+// (src/underlying/data/chart/zstd).
 // ============================================================================
 
 #include <array>
@@ -2036,131 +2049,41 @@ struct ByteReader {
 };
 
 // ---------------------------------------------------------------------------
-// Zstd-level-1-style frame: valid zstd frames using Raw and RLE blocks.
+// Real zstd level-1 frame (vendored zstd 1.5.7).
 // ---------------------------------------------------------------------------
 static std::vector<uint8_t> zstdWrap(const std::vector<uint8_t>& in) {
-	std::vector<uint8_t> out;
-	out.reserve(in.size() + 32);
-	// Magic.
-	out.push_back(0x28); out.push_back(0xB5); out.push_back(0x2F); out.push_back(0xFD);
-	const size_t n = in.size();
-	if (n < 256) {
-		out.push_back(0x20);            // single segment, FCS flag 0
-		out.push_back((uint8_t)n);
-	} else if (n < 65536 + 256) {
-		out.push_back(0x60);            // single segment, FCS flag 1 (2 bytes, n-256)
-		uint16_t f = (uint16_t)(n - 256);
-		out.push_back((uint8_t)(f & 0xFF)); out.push_back((uint8_t)(f >> 8));
-	} else {
-		out.push_back(0xA0);            // single segment, FCS flag 2 (4 bytes)
-		uint32_t f = (uint32_t)n;
-		for (int i = 0; i < 4; ++i) out.push_back((uint8_t)((f >> (8 * i)) & 0xFF));
-	}
-	const size_t kMaxBlock = 128 * 1024;
-	size_t pos = 0;
-	if (n == 0) {
-		// One empty raw last block.
-		out.push_back(0x01); out.push_back(0x00); out.push_back(0x00);
+	std::vector<uint8_t> out(ZSTD_compressBound(in.size()));
+	const size_t n = ZSTD_compress(out.data(), out.size(),
+		in.empty() ? (const void*)"" : (const void*)in.data(), in.size(), 1);
+	if (ZSTD_isError(n)) {
+		out.clear();
 		return out;
 	}
-	while (pos < n) {
-		// Find a long single-byte run to emit as an RLE block.
-		size_t run = 1;
-		while (pos + run < n && run < kMaxBlock && in[pos + run] == in[pos]) ++run;
-		if (run >= 16) {
-			size_t chunk = run;
-			if (chunk > kMaxBlock) chunk = kMaxBlock;
-			const bool last = (pos + chunk >= n);
-			uint32_t hdr = (uint32_t)((chunk << 3) | (1u << 1) | (last ? 1u : 0u));
-			out.push_back((uint8_t)(hdr & 0xFF));
-			out.push_back((uint8_t)((hdr >> 8) & 0xFF));
-			out.push_back((uint8_t)((hdr >> 16) & 0xFF));
-			out.push_back(in[pos]);
-			pos += chunk;
-			continue;
-		}
-		// Accumulate raw bytes until the next long run or the block limit.
-		size_t start = pos;
-		size_t r = pos + 1;
-		while (r < n && r - start < kMaxBlock) {
-			if (in[r] == in[r - 1]) {
-				size_t k = 1;
-				while (r + k < n && k < 64 && in[r + k] == in[r]) ++k;
-				if (k >= 16) break;
-				r += k;
-			} else {
-				++r;
-			}
-		}
-		size_t chunk = r - start;
-		if (chunk > kMaxBlock) chunk = kMaxBlock;
-		const bool last = (start + chunk >= n);
-		uint32_t hdr = (uint32_t)((chunk << 3) | (last ? 1u : 0u));
-		out.push_back((uint8_t)(hdr & 0xFF));
-		out.push_back((uint8_t)((hdr >> 8) & 0xFF));
-		out.push_back((uint8_t)((hdr >> 16) & 0xFF));
-		out.insert(out.end(), in.begin() + (long)start, in.begin() + (long)(start + chunk));
-		pos = start + chunk;
-	}
+	out.resize(n);
 	return out;
 }
 
-static bool zstdUnwrap(const uint8_t* data, size_t n, std::vector<uint8_t>& out) {
+static bool zstdUnwrap(const uint8_t* data, size_t n, std::vector<uint8_t>& out,
+	size_t maxOut = ((size_t)1 << 30)) {
 	out.clear();
-	if (n < 5) return false;
-	if (!(data[0] == 0x28 && data[1] == 0xB5 && data[2] == 0x2F && data[3] == 0xFD)) return false;
-	size_t p = 4;
-	const uint8_t fhd = data[p++];
-	const int fcsFlag = (fhd >> 6) & 3;
-	const bool singleSegment = ((fhd >> 5) & 1) != 0;
-	const bool checksum = ((fhd >> 2) & 1) != 0;
-	const int dictFlag = fhd & 3;
-	if ((fhd & 0x08) != 0) return false; // reserved bit
-	if (!singleSegment) {
-		if (p >= n) return false;
-		++p; // window descriptor
+	if (!data || n < 4) return false;
+	const size_t frameSize = ZSTD_findFrameCompressedSize(data, n);
+	if (ZSTD_isError(frameSize) || frameSize != n) return false;
+	const unsigned long long fcs = ZSTD_getFrameContentSize(data, n);
+	if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN) return false;
+	// Check the caller's bound before allocating, so a small malformed frame
+	// that claims a huge output cannot force a large allocation.
+	if (fcs > (unsigned long long)maxOut) return false;
+	if (fcs > (1ull << 31)) return false;
+	out.resize((size_t)fcs);
+	uint8_t dummy = 0;
+	const size_t r = ZSTD_decompress(out.empty() ? &dummy : out.data(),
+		out.size(), data, n);
+	if (ZSTD_isError(r) || r != fcs) {
+		out.clear();
+		return false;
 	}
-	size_t dictBytes = dictFlag == 0 ? 0 : (dictFlag == 1 ? 1 : (dictFlag == 2 ? 2 : 4));
-	if (p + dictBytes > n) return false;
-	p += dictBytes;
-	size_t fcsBytes = 0;
-	if (singleSegment) fcsBytes = fcsFlag == 0 ? 1 : (fcsFlag == 1 ? 2 : (fcsFlag == 2 ? 4 : 8));
-	else fcsBytes = fcsFlag == 0 ? 0 : (fcsFlag == 1 ? 2 : (fcsFlag == 2 ? 4 : 8));
-	if (p + fcsBytes > n) return false;
-	uint64_t fcs = 0;
-	if (fcsBytes == 1) fcs = data[p];
-	else if (fcsBytes == 2) { fcs = u16At(data + p); if (singleSegment) fcs += 256; }
-	else if (fcsBytes == 4) fcs = u32At(data + p);
-	else if (fcsBytes == 8) fcs = u64At(data + p);
-	p += fcsBytes;
-	if (fcs > (uint64_t)1 << 31) return false;
-	out.reserve((size_t)fcs);
-	bool last = false;
-	while (!last) {
-		if (p + 3 > n) return false;
-		uint32_t hdr = (uint32_t)data[p] | ((uint32_t)data[p + 1] << 8) | ((uint32_t)data[p + 2] << 16);
-		p += 3;
-		last = (hdr & 1u) != 0;
-		uint32_t type = (hdr >> 1) & 3u;
-		size_t size = hdr >> 3;
-		if (type == 0) { // Raw
-			if (p + size > n) return false;
-			out.insert(out.end(), data + p, data + p + size);
-			p += size;
-		} else if (type == 1) { // RLE
-			if (p + 1 > n) return false;
-			out.insert(out.end(), size, data[p]);
-			++p;
-		} else {
-			return false; // compressed blocks are not produced by this encoder
-		}
-		if (out.size() > (uint64_t)1 << 31) return false;
-	}
-	if (checksum) {
-		if (p + 4 > n) return false;
-		p += 4;
-	}
-	return out.size() == fcs;
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2461,6 +2384,10 @@ static bool decodeFieldStream(const uint8_t* p, size_t len, size_t n, uint32_t s
 // ---------------------------------------------------------------------------
 // Block encoding.
 // ---------------------------------------------------------------------------
+static inline bool isTickPosMode(uint8_t m) {
+	return m == 0 || m == 1 || m == 4 || m == 5;
+}
+
 static bool calcScaleExp(const ChartNote* notes, size_t n, int& outE, std::vector<int64_t>& ticks) {
 	double maxAbs = 0.0;
 	for (size_t i = 0; i < n; ++i) {
@@ -2627,9 +2554,11 @@ static std::vector<uint8_t> encodePositionXorZstd(const std::vector<uint64_t>& s
 }
 
 static bool decodePositionXorZstd(const uint8_t* p, size_t len, size_t n, std::vector<uint64_t>& storedBits) {
+	if (n > ((size_t)-1) / 8) return false;
+	const size_t expected = n * 8;
 	std::vector<uint8_t> planes;
-	if (!zstdUnwrap(p, len, planes)) return false;
-	if (planes.size() != n * 8) return false;
+	if (!zstdUnwrap(p, len, planes, expected)) return false;
+	if (planes.size() != expected) return false;
 	storedBits.resize(n);
 	uint64_t prev = 0;
 	for (size_t i = 0; i < n; ++i) {
@@ -2677,15 +2606,34 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 			gaps.push_back((uint64_t)ticks[i] - (uint64_t)ticks[i - 1]);
 		}
 		if (mono) {
-			// (gaps built above)
-			std::vector<uint8_t> a0;
-			encodeGapDictRle(gaps, a0);
-			ByteWriter raw1;
-			for (uint64_t g : gaps) raw1.putVarint(g);
-			std::vector<uint8_t>& bestTick = raw1.b.size() < a0.size() ? raw1.b : a0;
-			uint8_t bestMode = raw1.b.size() < a0.size() ? 1 : 0;
-			if (bestTick.size() < 8 * n || n == 0) {
-				posStream = bestTick; posMode = bestMode;
+			if (gaps.empty()) {
+				posStream.clear(); posMode = 1;
+			} else {
+				std::vector<uint8_t> a0;
+				encodeGapDictRle(gaps, a0);
+				ByteWriter raw1;
+				for (uint64_t g : gaps) raw1.putVarint(g);
+				// Real zstd level 1 on the two tick-delta encodings. Tiny streams
+				// cannot beat their zstd frame overhead, so skip them.
+				std::vector<uint8_t> zdict, zraw;
+				if (a0.size() >= 64) zdict = zstdWrap(a0);
+				if (raw1.b.size() >= 64) zraw = zstdWrap(raw1.b);
+				std::vector<uint8_t> bestTick;
+				uint8_t bestMode = 1;
+				auto consider = [&](std::vector<uint8_t>&& cand, uint8_t mode) {
+					if (cand.empty()) return;
+					if (bestTick.empty() || cand.size() < bestTick.size()) {
+						bestTick = std::move(cand);
+						bestMode = mode;
+					}
+				};
+				consider(std::move(raw1.b), 1);
+				consider(std::move(a0), 0);
+				consider(std::move(zdict), 4);
+				consider(std::move(zraw), 5);
+				if (bestTick.size() < 8 * n) {
+					posStream = std::move(bestTick); posMode = bestMode;
+				}
 			}
 		}
 	}
@@ -2706,13 +2654,11 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 	}
 	if (xorAllowed) {
 		std::vector<uint8_t> x = encodePositionXorZstd(storedBits);
-		if (posStream.empty() || x.size() < posStream.size()) {
-			// Keep tick varint mode when the gap stream is a single RLE run that
-			// is smaller; otherwise take the smaller encoding.
-			if (posStream.empty() || x.size() < posStream.size()) {
-				posStream = std::move(x);
-				posMode = 2;
-			}
+		// Keep tick varint mode when the gap stream is smaller; otherwise take
+		// the smaller encoding. An empty result means zstd failed.
+		if (!x.empty() && (posStream.empty() || x.size() < posStream.size())) {
+			posStream = std::move(x);
+			posMode = 2;
 		}
 	}
 	if (posStream.empty()) {
@@ -2732,8 +2678,8 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 	// Double position modes carry the duration flag in the stored position
 	// sign bit (the decoder reads it back); tick modes carry the position
 	// sign in the tick, so the duration flag rides a compressed bit plane.
-	if (anyDur && posMode < 2) encodeBitPlane(hasDur, hasDurPlane);
-	if (anyNeg && posMode >= 2) encodeBitPlane(neg, negPlane);
+	if (anyDur && isTickPosMode(posMode)) encodeBitPlane(hasDur, hasDurPlane);
+	if (anyNeg && !isTickPosMode(posMode)) encodeBitPlane(neg, negPlane);
 
 	ByteWriter w;
 	w.put32((uint32_t)'F' | ((uint32_t)'6' << 8) | ((uint32_t)'B' << 16) | ((uint32_t)'2' << 24));
@@ -2744,7 +2690,7 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n) {
 	w.put32(startLane);
 	w.put32(startType);
 	w.put32(startIndex);
-	w.put64(exactTicks && posMode < 2 ? (uint64_t)ticks[0] : 0ull);
+	w.put64(exactTicks && isTickPosMode(posMode) ? (uint64_t)ticks[0] : 0ull);
 	w.put32((uint32_t)laneStream.size());
 	w.put32((uint32_t)typeStream.size());
 	w.put32((uint32_t)indexStream.size());
@@ -2785,7 +2731,7 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 	const int64_t firstTick = (int64_t)u64At(p + 24);
 	size_t off = kBlockHeaderBytes;
 	const uint32_t lens[7] = { u32At(p + 32), u32At(p + 36), u32At(p + 40), u32At(p + 44), u32At(p + 48), u32At(p + 52), u32At(p + 56) };
-	if (n == 0 || n > kMaxBlockNotes || posMode > 3 || E > 62) return false;
+	if (n == 0 || n > kMaxBlockNotes || posMode > 5 || E > 62) return false;
 	size_t total = off;
 	for (int i = 0; i < 7; ++i) total += lens[i];
 	if (total != len) return false;
@@ -2806,7 +2752,7 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 	const bool anyNeg = (flags & 2u) != 0;
 	std::vector<uint8_t> hasDurBits, negBits;
 	std::vector<double> pos(n, 0.0);
-	if (posMode < 2) {
+	if (isTickPosMode(posMode)) {
 		// Tick modes carry the position sign in the tick itself (no neg
 		// plane) and the duration flag in a compressed bit plane.
 		if (lens[6] != 0) return false;
@@ -2817,8 +2763,19 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 			hasDurBits.assign(n, 0);
 		}
 		negBits.assign(n, 0);
-		if (posMode == 1) {
-			ByteReader r(posP, lens[3]);
+		const uint8_t* gp = posP;
+		size_t glen = lens[3];
+		std::vector<uint8_t> unwrapped;
+		uint8_t innerMode = posMode;
+		if (posMode == 4 || posMode == 5) {
+			const size_t maxUnwrapped = (size_t)n * 12u + (1u << 20);
+			if (!zstdUnwrap(posP, lens[3], unwrapped, maxUnwrapped)) return false;
+			gp = unwrapped.data();
+			glen = unwrapped.size();
+			innerMode = posMode == 4 ? 0 : 1;
+		}
+		if (innerMode == 1) {
+			ByteReader r(gp, glen);
 			int64_t tick = firstTick;
 			for (size_t i = 0; i < n; ++i) {
 				if (i > 0) {
@@ -2833,7 +2790,7 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 			if (!r.ok || r.left() != 0) return false;
 		} else {
 			std::vector<uint64_t> gaps;
-			if (!decodeGapDictRle(posP, lens[3], n > 0 ? n - 1 : 0, gaps)) return false;
+			if (!decodeGapDictRle(gp, glen, n > 0 ? n - 1 : 0, gaps)) return false;
 			int64_t tick = firstTick;
 			pos[0] = std::ldexp((double)tick, -(int)E);
 			for (size_t i = 0; i + 1 < n; ++i) {

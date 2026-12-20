@@ -299,6 +299,22 @@ static void testZstdWrap() {
 	x = 5;
 	for (int i = 0; i < 500; ++i) { x = x * 1664525u + 1013904223u; mixed.push_back((uint8_t)(x >> 24)); }
 	roundtrip(mixed);
+	// Real zstd entropy coding: four-symbol pseudo-random bytes have no long
+	// runs, so a Raw/RLE-only frame could not shrink them; real zstd does.
+	{
+		std::vector<uint8_t> symbols(200000);
+		x = 7;
+		for (auto& b : symbols) { x = x * 1664525u + 1013904223u; b = (uint8_t)((x >> 24) & 3u); }
+		const std::vector<uint8_t> f = fvc6::zstdWrap(symbols);
+		CHECK(f.size() < symbols.size() / 2);
+		CHECK(f[0] == 0x28 && f[1] == 0xB5 && f[2] == 0x2F && f[3] == 0xFD);
+		std::vector<uint8_t> out;
+		CHECK(fvc6::zstdUnwrap(f.data(), f.size(), out));
+		CHECK(out == symbols);
+		std::vector<uint8_t> trailing = f;
+		trailing.push_back(0);
+		CHECK(!fvc6::zstdUnwrap(trailing.data(), trailing.size(), out));
+	}
 
 	// Corruption rejection.
 	{
@@ -314,6 +330,12 @@ static void testZstdWrap() {
 		std::vector<uint8_t> truncFcs;
 		for (int i = 0; i < 6; ++i) truncFcs.push_back(f[(size_t)i]);
 		CHECK(!fvc6::zstdUnwrap(truncFcs.data(), truncFcs.size(), out));
+		// Caller bound: exact limit passes, a smaller limit rejects before allocation.
+		CHECK(fvc6::zstdUnwrap(f.data(), f.size(), out, in.size()));
+		CHECK(!fvc6::zstdUnwrap(f.data(), f.size(), out, in.size() - 1));
+		// Malformed header claiming 1,000,000 output bytes with a tiny payload.
+		const std::vector<uint8_t> bomb = { 0x28, 0xB5, 0x2F, 0xFD, 0xA0, 0x40, 0x42, 0x0F, 0x00, 0x01, 0x00, 0x00 };
+		CHECK(!fvc6::zstdUnwrap(bomb.data(), bomb.size(), out, 1024));
 	}
 }
 
@@ -328,8 +350,8 @@ static void testPositionXorZstd() {
 	const std::vector<uint8_t> enc = fvc6::encodePositionXorZstd(bits);
 	CHECK(enc.size() >= 8);
 	CHECK(enc[0] == 0x28 && enc[1] == 0xB5 && enc[2] == 0x2F && enc[3] == 0xFD);
-	// 8-byte planes, byte-shuffled: smaller than the raw 8*n bytes (the
-	// Raw/RLE-only zstd frame cannot entropy-code noisy low bytes).
+	// 8-byte planes, byte-shuffled, real zstd level 1: smaller than raw 8*n
+	// bytes and smaller than a raw-only frame without entropy coding.
 	CHECK(enc.size() < bits.size() * 8);
 	std::vector<uint64_t> dec;
 	CHECK(fvc6::decodePositionXorZstd(enc.data(), enc.size(), bits.size(), dec));
@@ -477,7 +499,7 @@ static void testRegularChart() {
 		CHECK(blocks.size() == 1 && blocks[0].noteCount == d.noteCount);
 		const uint8_t* bp = sp + blocks[0].offset;
 		CHECK(fvc6::u32At(bp) == 0x32423646u); // "F6B2"
-		CHECK(bp[8] == 0 || bp[8] == 1);       // tick varint position modes
+		CHECK(bp[8] == 0 || bp[8] == 1 || bp[8] == 4 || bp[8] == 5); // tick varint position modes
 		// The position stream is tiny: constant tick gap.
 		CHECK(fvc6::u32At(bp + 44) < 32);
 		seen += d.noteCount;
@@ -513,6 +535,77 @@ static void testPositionModes() {
 			if (!bitsEq(dec[i].pos, notes[i].pos) || dec[i].idx != notes[i].idx || dec[i].kindLo != notes[i].kindLo) { same = false; break; }
 		}
 		CHECK(same);
+	}
+
+	// Repeated chord-gap pattern: zstd on the tick-delta stream beats RLE
+	// (posMode 4/5), and corrupt zstd payloads are rejected.
+	{
+		std::vector<ChartNote> notes;
+		const int64_t gapTicks = (int64_t)1 << 22; // in 2^-60 s units
+		int64_t tick = 0;
+		for (int g = 0; g < 100; ++g) {
+			for (int j = 0; j < 768; ++j) {
+				tick += gapTicks + ((j % 3) == 0 ? 1 : 0);
+				const double pos = -2.0 + std::ldexp((double)tick, -60);
+				for (int c = 0; c < 3; ++c) {
+					const double dur = ((notes.size() % 11u) == 3u) ? 0.125 : 0.0;
+					notes.push_back(packNote(pos, dur, (uint32_t)c, 0, (uint32_t)(j % 2)));
+				}
+			}
+		}
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks));
+		CHECK(blocks.size() == 1);
+		const uint8_t* bp = file.data() + d.payloadOffset + blocks[0].offset;
+		CHECK(bp[8] == 4 || bp[8] == 5);
+		CHECK((fvc6::u16At(bp + 10) & 3u) == 3u); // has duration + any negative
+		CHECK((int64_t)fvc6::u64At(bp + 24) < 0); // negative first tick
+		CHECK(fvc6::u32At(bp + 44) < notes.size() / 20);
+		CHECK(fvc6::u32At(bp + 52) > 0 && fvc6::u32At(bp + 52) <= 16); // hasDur plane
+		CHECK(fvc6::u32At(bp + 56) == 0); // tick zstd mode has no neg plane
+		const size_t posOff = 64 + fvc6::u32At(bp + 32) + fvc6::u32At(bp + 36) + fvc6::u32At(bp + 40);
+		std::vector<uint8_t> blk(bp, bp + blocks[0].bytes);
+		std::vector<ChartNote> dec;
+		CHECK(fvc6::decodeBlock(blk.data(), blk.size(), dec));
+		CHECK(dec.size() == notes.size());
+		for (size_t i = 0; i < notes.size(); ++i) {
+			CHECK(bitsEq(dec[i].pos, notes[i].pos));
+			CHECK(bitsEq(dec[i].dur, notes[i].dur));
+		}
+		if (posOff < blk.size()) blk[posOff] = 0xAA; // break zstd magic
+		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), dec));
+	}
+	// Small pseudo-random tick gaps: raw varints beat dictionary RLE, and zstd
+	// on the raw varints selects posMode 5 with durations.
+	{
+		std::vector<ChartNote> notes;
+		int64_t tick = (int64_t)1 << 20;
+		uint32_t x = 123456789u;
+		for (int i = 0; i < 60000; ++i) {
+			x = x * 1664525u + 1013904223u;
+			tick += 1 + (int64_t)((x >> 28) & 3u);
+			const double pos = std::ldexp((double)tick, -60);
+			const double dur = ((i % 13) == 4) ? 0.0625 : 0.0;
+			notes.push_back(packNote(pos, dur, (uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
+		}
+		const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+		fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+		std::vector<fvc6::ShardBlockRef> blocks;
+		CHECK(fvc6::parseShardBlocks(file.data() + d.payloadOffset, d.payloadBytes, blocks));
+		CHECK(blocks.size() == 1);
+		const uint8_t* bp = file.data() + d.payloadOffset + blocks[0].offset;
+		CHECK(bp[8] == 5);
+		CHECK((fvc6::u16At(bp + 10) & 1u) != 0);
+		CHECK(fvc6::u32At(bp + 52) > 0 && fvc6::u32At(bp + 52) <= 16);
+		std::vector<ChartNote> dec;
+		CHECK(decodeFileAll(file, dec));
+		CHECK(dec.size() == notes.size());
+		for (size_t i = 0; i < notes.size(); ++i) {
+			CHECK(bitsEq(dec[i].pos, notes[i].pos));
+			CHECK(bitsEq(dec[i].dur, notes[i].dur));
+		}
 	}
 
 	// Negative dyadic positions: tick mode carries the sign in the tick, no
@@ -869,7 +962,7 @@ static void testFileErrors() {
 		std::vector<uint8_t> c = blk;
 		c[0] = 'X';
 		CHECK(!fvc6::decodeBlock(c.data(), c.size(), bout));
-		c = blk; c[8] = 4; // posMode
+		c = blk; c[8] = 6; // invalid posMode (4/5 are tick zstd modes)
 		CHECK(!fvc6::decodeBlock(c.data(), c.size(), bout));
 		c = blk; c[9] = 63; // scale exponent too large
 		CHECK(!fvc6::decodeBlock(c.data(), c.size(), bout));
