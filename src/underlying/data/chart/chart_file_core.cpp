@@ -2855,6 +2855,9 @@ struct SeekCheckpointHints {
 	uint32_t durTotal = 0;
 };
 static bool appendSeekCheckpoints(std::vector<uint8_t>& block, const SeekCheckpointHints* hints = nullptr);
+#ifdef CHART_FILE_TEST
+static std::atomic<uint64_t> g_testDurHintFastCount{ 0 };
+#endif
 
 static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int innerThreads = 1) {
 	const uint32_t startLane = chart_laneOf(notes[0]);
@@ -2936,10 +2939,11 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 			break;
 		case 3: encodeDurStream(durs, durStream); break;
 		case 4:
-			if (haveTickCand && tickA0.size() >= 64) zdict = n > kSeekStride ? zstdWrapChunked(tickA0) : zstdWrap(tickA0);
-			break;
-		case 5:
+			// Keep the dictionary stream and raw-tick decision in one job so
+			// innerThreads > 1 never reads zdict while another job writes it.
 			if (haveTickCand) {
+				if (tickA0.size() >= 64)
+					zdict = n > kSeekStride ? zstdWrapChunked(tickA0) : zstdWrap(tickA0);
 				bool skipRaw = false;
 				// Each gap needs at least one varint byte, so the raw tick
 				// candidate is at least n-1 bytes. Use the same policy for every
@@ -2954,6 +2958,8 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 						zraw = n > kSeekStride ? zstdWrapChunked(tickRaw) : zstdWrap(tickRaw);
 				}
 			}
+			break;
+		case 5:
 			break;
 		case 6:
 			if (xorAllowed) {
@@ -4539,6 +4545,9 @@ static bool appendSeekCheckpoints(std::vector<uint8_t>& block, const SeekCheckpo
 	if (fastMode) {
 		size_t cpi = 0;
 		if (haveHint && (!anyDur || haveDurHint)) {
+#ifdef CHART_FILE_TEST
+			if (anyDur) g_testDurHintFastCount.fetch_add(1, std::memory_order_relaxed);
+#endif
 			RleDictCursor durCur;
 			BitPlaneReader durR;
 			if (anyDur) {

@@ -1947,6 +1947,29 @@ static void testInnerThreadsAndDurationHints() {
 				(uint32_t)(x >> 16) & 0xFFFFu, (uint32_t)x & 7u));
 		}
 		const std::vector<uint8_t> fused = fvc6::encodeBlock(notes.data(), notes.size(), 1);
+		CHECK(!fused.empty());
+		fvc6::BlockView v;
+		CHECK(v.parse(fused.data(), fused.size()));
+		CHECK(v.typeP[0] == 0 && v.indexP[0] == 0); // raw fused field mode
+		for (int rep = 0; rep < 4; ++rep)
+			CHECK(fvc6::encodeBlock(notes.data(), notes.size(), 4) == fused);
+		std::vector<ChartNote> dec;
+		CHECK(fvc6::decodeBlock(fused.data(), fused.size(), dec));
+		CHECK(notesEqualRange(dec, notes, 0, notes.size()));
+	}
+
+	// Non-tick positions with random fields also use the fused field path.
+	{
+		std::vector<ChartNote> notes;
+		notes.reserve(5000);
+		uint64_t x = 42;
+		for (int i = 0; i < 5000; ++i) {
+			x = x * 2862933555777941757ull + 3037000493ull;
+			const double pos = 1e-20 * (double)(i + 1) + 1e-24 * (double)((x >> 8) & 255);
+			const double dur = (i % 7 == 2) ? 0.5 : 0.0;
+			notes.push_back(packNote(pos, dur, (uint32_t)x, (uint32_t)(x >> 24), (uint32_t)(x >> 40) & 15u));
+		}
+		const std::vector<uint8_t> fused = fvc6::encodeBlock(notes.data(), notes.size(), 1);
 		const std::vector<uint8_t> arrays = fvc6::encodeBlock(notes.data(), notes.size(), 4);
 		CHECK(!fused.empty());
 		CHECK(fused == arrays);
@@ -1955,11 +1978,13 @@ static void testInnerThreadsAndDurationHints() {
 		CHECK(notesEqualRange(dec, notes, 0, notes.size()));
 	}
 
-	// A block with duration checkpoints: inner=1 and inner=4 must give the same
-	// bytes, every checkpoint must seek correctly across duration runs, and the
-	// duration-hint fast path must match the generic fallback seek table.
+	// A block with two duration checkpoints: inner=1 and inner=4 must give the
+	// same bytes, checkpoints must seek across duration runs, and the duration
+	// hint fast path must run and match the generic fallback seek table.
 	{
-		const uint32_t n = 300000;
+		const uint32_t n = 2u * fvc6::kSeekStride + 137u;
+		const uint32_t cp1 = fvc6::kSeekStride;
+		const uint32_t cp2 = 2u * fvc6::kSeekStride;
 		std::vector<ChartNote> notes;
 		notes.reserve(n);
 		int64_t tick = 0;
@@ -1967,31 +1992,37 @@ static void testInnerThreadsAndDurationHints() {
 			if (i > 0) tick += 1 + (int64_t)((i * 7u + (i / 97u) * 13u) % 97u);
 			const double pos = std::ldexp((double)tick, -20);
 			const bool hasD = (i % 1000u) < 5u
-				|| (i >= 262130u && i < 262170u) || (i % 50000u) == 49999u;
+				|| (i + 30u >= cp1 && i < cp1 + 30u)
+				|| (i + 20u >= cp2 && i < cp2 + 20u) || (i % 50000u) == 49999u;
 			const double dur = hasD ? (0.0625 + (double)(i % 17u) * 0.03) : 0.0;
 			notes.push_back(packNote(pos, dur, i % 7u, (i / 3u) % 5u, i % 3u));
 		}
+		const uint64_t hintBefore = fvc6::g_testDurHintFastCount.load();
 		const std::vector<uint8_t> fused = fvc6::encodeBlock(notes.data(), n, 1);
+		const uint64_t hintAfterFused = fvc6::g_testDurHintFastCount.load();
 		const std::vector<uint8_t> arrays = fvc6::encodeBlock(notes.data(), n, 4);
+		const uint64_t hintAfterArrays = fvc6::g_testDurHintFastCount.load();
 		CHECK(!fused.empty());
 		CHECK(fused == arrays);
+		CHECK(hintAfterFused == hintBefore + 1);
+		CHECK(hintAfterArrays == hintAfterFused + 1);
 		fvc6::BlockView v;
 		CHECK(v.parse(fused.data(), fused.size()));
 		CHECK(v.posMode == 0 || v.posMode == 4);
 		CHECK((v.flags & 1u) != 0 && v.seekLen > 0);
 		fvc6::SeekTable st;
 		CHECK(fvc6::loadSeekTable(v, st));
-		CHECK(st.present && st.stride == fvc6::kSeekStride && st.count == 1);
+		CHECK(st.present && st.stride == fvc6::kSeekStride && st.count == 2);
 
 		std::vector<ChartNote> dec;
 		CHECK(fvc6::decodeBlock(fused.data(), fused.size(), dec));
 		CHECK(notesEqualRange(dec, notes, 0, n));
 		std::vector<ChartNote> win;
-		CHECK(sliceBlockWindow(fused, notes[262100].pos, notes[262200].pos, win));
-		CHECK(notesEqualRange(win, notes, 262100, 100));
+		CHECK(sliceBlockWindow(fused, notes[cp2 - 50].pos, notes[cp2 + 50].pos, win));
+		CHECK(notesEqualRange(win, notes, cp2 - 50, 100));
 		ChartNote rn;
-		CHECK(fvc6::decodeBlockRank(fused.data(), fused.size(), 262145, rn));
-		CHECK(noteBitsEq(rn, notes[262145]));
+		CHECK(fvc6::decodeBlockRank(fused.data(), fused.size(), cp2 + 1, rn));
+		CHECK(noteBitsEq(rn, notes[cp2 + 1]));
 
 		// Remove the hint-built seek table and rebuild it through the generic
 		// duration decode path. The result must be identical.
@@ -2000,7 +2031,9 @@ static void testInnerThreadsAndDurationHints() {
 		fvc6::BlockView fv;
 		CHECK(fv.parse(fallback.data(), fallback.size()));
 		CHECK(fv.seekLen == 0);
+		const uint64_t hintBeforeFallback = fvc6::g_testDurHintFastCount.load();
 		CHECK(fvc6::appendSeekCheckpoints(fallback, nullptr));
+		CHECK(fvc6::g_testDurHintFastCount.load() == hintBeforeFallback);
 		CHECK(fallback == fused);
 	}
 }
