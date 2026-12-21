@@ -1983,6 +1983,12 @@ static constexpr uint32_t kXorLegacyMax = 1047576u; // pre-adaptive blocks
 static constexpr uint32_t kSeekStride = kXorChunkNotes * 4u;
 static constexpr uint32_t kSeekRecordBytes = 136;
 static constexpr size_t kBlockHeaderBytes = 64;
+// Lane-mode block (F6L2): one global lane-order stream plus one normal F6B2
+// stream set per present lane. The order stream restores the exact note order.
+static constexpr uint32_t kLaneBlockMagic = ((uint32_t)'F' | ((uint32_t)'6' << 8)
+	| ((uint32_t)'L' << 16) | ((uint32_t)'2' << 24));
+static constexpr size_t kLaneBlockHeaderBytes = 64;
+static constexpr size_t kLaneBlockEntryBytes = 16;
 static constexpr size_t kShardHeaderBytes = 48;
 static constexpr size_t kShardDirEntryBytes = 24;
 static constexpr size_t kFileHeaderBytes = 64;
@@ -2859,7 +2865,7 @@ static bool appendSeekCheckpoints(std::vector<uint8_t>& block, const SeekCheckpo
 static std::atomic<uint64_t> g_testDurHintFastCount{ 0 };
 #endif
 
-static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int innerThreads = 1) {
+static std::vector<uint8_t> encodeBlockFlat(const ChartNote* notes, size_t n, int innerThreads) {
 	const uint32_t startLane = chart_laneOf(notes[0]);
 	const uint32_t startType = chart_typeOf(notes[0]);
 	const uint32_t startIndex = notes[0].idx;
@@ -3102,6 +3108,80 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	return w.b;
 }
 
+// Minimal lane-based block candidate: global lane order stays in one stream,
+// and each present lane gets its own F6B2 stream set. This isolates a sparse
+// real lane from a dense spam lane. Used only for blocks where the flat
+// encoding is large and one lane dominates; the smaller encoding wins.
+static std::vector<uint8_t> encodeLaneBlockCandidate(const ChartNote* notes, size_t n,
+		int innerThreads, const uint32_t* laneCounts, uint32_t present) {
+	if (present < 2) return {};
+	std::vector<uint32_t> laneIds;
+	int laneIndex[256];
+	for (int l = 0; l < 256; ++l) laneIndex[l] = -1;
+	for (int l = 0; l < 256; ++l) {
+		if (laneCounts[l] != 0) {
+			laneIndex[l] = (int)laneIds.size();
+			laneIds.push_back((uint32_t)l);
+		}
+	}
+	std::vector<std::vector<ChartNote>> laneNotes(laneIds.size());
+	std::vector<uint32_t> laneSeq(n);
+	try {
+		for (size_t k = 0; k < laneIds.size(); ++k)
+			laneNotes[k].reserve(laneCounts[laneIds[k]]);
+		for (size_t i = 0; i < n; ++i) {
+			const uint32_t l = chart_laneOf(notes[i]);
+			laneSeq[i] = l;
+			laneNotes[(size_t)laneIndex[l]].push_back(notes[i]);
+		}
+	} catch (...) {
+		return {};
+	}
+	const uint8_t startLane = (uint8_t)chart_laneOf(notes[0]);
+	std::vector<uint8_t> order = encodeFieldStream(laneSeq, startLane, kLaneTag);
+	if (order.empty() || order.size() > UINT32_MAX) return {};
+	std::vector<std::vector<uint8_t>> laneBlocks(laneIds.size());
+	for (size_t k = 0; k < laneIds.size(); ++k) {
+		laneBlocks[k] = encodeBlockFlat(laneNotes[k].data(), laneNotes[k].size(), innerThreads);
+		if (laneBlocks[k].empty() || laneBlocks[k].size() > UINT32_MAX) return {};
+	}
+	ByteWriter w;
+	w.put32(kLaneBlockMagic);
+	w.put32((uint32_t)n);
+	w.put32((uint32_t)laneIds.size());
+	w.put32((uint32_t)order.size());
+	w.put32((uint32_t)startLane);
+	w.put32(0);
+	for (int i = 0; i < 10; ++i) w.put32(0); // pad header to 64 bytes
+	for (size_t k = 0; k < laneIds.size(); ++k) {
+		w.put32(laneIds[k]);
+		w.put32((uint32_t)laneNotes[k].size());
+		w.put32((uint32_t)laneBlocks[k].size());
+		w.put32(0);
+	}
+	w.putBytes(order.data(), order.size());
+	for (size_t k = 0; k < laneBlocks.size(); ++k)
+		w.putBytes(laneBlocks[k].data(), laneBlocks[k].size());
+	return w.b;
+}
+
+static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int innerThreads = 1) {
+	std::vector<uint8_t> flat = encodeBlockFlat(notes, n, innerThreads);
+	if (flat.empty() || n < 2) return flat;
+	if ((uint64_t)flat.size() * 4ull < (uint64_t)n) return flat; // only large flat blocks
+	uint32_t laneCounts[256] = { 0 };
+	uint32_t present = 0, maxCount = 0;
+	for (size_t i = 0; i < n; ++i) {
+		const uint32_t c = ++laneCounts[chart_laneOf(notes[i])];
+		if (c > maxCount) maxCount = c;
+	}
+	for (int l = 0; l < 256; ++l) if (laneCounts[l] != 0) ++present;
+	if (present < 2 || (uint64_t)maxCount * 4ull < (uint64_t)n * 3ull) return flat;
+	std::vector<uint8_t> laneBlock = encodeLaneBlockCandidate(notes, n, innerThreads, laneCounts, present);
+	if (!laneBlock.empty() && laneBlock.size() < flat.size()) return laneBlock;
+	return flat;
+}
+
 static inline bool addTickGap(int64_t cur, uint64_t gap, int64_t& out) {
 	if (gap > (uint64_t)INT64_MAX) return false;
 	const int64_t g = (int64_t)gap;
@@ -3121,6 +3201,58 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 // external scratch vector. Scratch capacity grows by powers of two. Field
 // streams and duration streams decode on two threads.
 // ---------------------------------------------------------------------------
+struct LaneBlockView {
+	struct Lane {
+		uint32_t laneId = 0, noteCount = 0, blockBytes = 0;
+		const uint8_t* block = nullptr;
+	};
+	uint32_t n = 0, laneCount = 0, orderLen = 0, startLane = 0;
+	const uint8_t* orderP = nullptr;
+	std::array<Lane, 256> lanes{};
+
+	bool parse(const uint8_t* data, size_t size) {
+		if (!data || size < kLaneBlockHeaderBytes) return false;
+		if (u32At(data) != kLaneBlockMagic) return false;
+		const uint32_t nn = u32At(data + 4);
+		const uint32_t lc = u32At(data + 8);
+		const uint32_t ol = u32At(data + 12);
+		const uint32_t sl = u32At(data + 16);
+		if (nn == 0 || nn > kMaxBlockNotes || lc == 0 || lc > 256 || ol == 0 || sl > 255) return false;
+		for (size_t i = 20; i < kLaneBlockHeaderBytes; ++i)
+			if (data[i] != 0) return false;
+		const uint64_t tableEnd = (uint64_t)kLaneBlockHeaderBytes + (uint64_t)lc * kLaneBlockEntryBytes;
+		if (tableEnd > (uint64_t)size) return false;
+		if ((uint64_t)ol > (uint64_t)size - tableEnd) return false;
+		uint64_t off = tableEnd + (uint64_t)ol;
+		uint64_t sumNotes = 0;
+		uint32_t prevLane = 0;
+		bool haveStart = false;
+		for (uint32_t i = 0; i < lc; ++i) {
+			const uint8_t* e = data + kLaneBlockHeaderBytes + (size_t)i * kLaneBlockEntryBytes;
+			const uint32_t id = u32At(e);
+			const uint32_t cnt = u32At(e + 4);
+			const uint32_t bytes = u32At(e + 8);
+			if (u32At(e + 12) != 0) return false;
+			if (id > 255 || cnt == 0 || cnt > nn || bytes < kBlockHeaderBytes) return false;
+			if (i > 0 && id <= prevLane) return false;
+			prevLane = id;
+			if (id == sl) haveStart = true;
+			if (sumNotes > (uint64_t)nn - cnt) return false;
+			sumNotes += cnt;
+			if (off > (uint64_t)size || bytes > (uint64_t)size - off) return false;
+			if (u32At(data + off) != ((uint32_t)'F' | ((uint32_t)'6' << 8)
+					| ((uint32_t)'B' << 16) | ((uint32_t)'2' << 24))) return false;
+			Lane& l = lanes[i];
+			l.laneId = id; l.noteCount = cnt; l.blockBytes = bytes; l.block = data + off;
+			off += bytes;
+		}
+		if (!haveStart || sumNotes != nn || off != (uint64_t)size) return false;
+		n = nn; laneCount = lc; orderLen = ol; startLane = sl;
+		orderP = data + tableEnd;
+		return true;
+	}
+};
+
 struct BlockView {
 	const uint8_t* p = nullptr;
 	size_t len = 0;
@@ -4828,6 +4960,11 @@ static bool appendScratchId(std::vector<int64_t>& v, int64_t id) {
 	return true;
 }
 
+static bool decodeLaneBlockPartialImpl(const uint8_t* p, size_t len,
+		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
+		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
+		bool allowDual, ChartNote* fixedOut);
+
 // Core partial block decode. rankMode selects [r0, r1); otherwise the
 // shared WindowFilter selects every note in [from, to) with skip-gap rules.
 // Matching notes go to `scratch` (and ids when requested) or, for a rank
@@ -4840,6 +4977,9 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
 		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
 		bool allowDual = true, ChartNote* fixedOut = nullptr) {
+	if (p && len >= 4 && u32At(p) == kLaneBlockMagic)
+		return decodeLaneBlockPartialImpl(p, len, rankMode, r0, r1, wf,
+			scratch, ids, idBase, allowDual, fixedOut);
 	BlockView v;
 	if (!v.parse(p, len)) return false;
 	if (rankMode && (r0 > r1 || r1 > v.n)) return false;
@@ -5128,27 +5268,122 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	return fieldsOk && dursOk;
 }
 
+static bool decodeLaneBlockPartialImpl(const uint8_t* p, size_t len,
+		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
+		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
+		bool allowDual, ChartNote* fixedOut) {
+	(void)allowDual;
+	LaneBlockView lb;
+	if (!lb.parse(p, len)) return false;
+	if (rankMode && (r0 > r1 || r1 > lb.n)) return false;
+	if (fixedOut && !rankMode) return false;
+	if (!rankMode && !wf) return false;
+	if (rankMode && r0 == r1) return true;
+	int laneMap[256];
+	for (int i = 0; i < 256; ++i) laneMap[i] = -1;
+	for (uint32_t i = 0; i < lb.laneCount; ++i) laneMap[lb.lanes[i].laneId] = (int)i;
+	std::vector<std::vector<ChartNote>> laneNotes(lb.laneCount);
+	try {
+		for (uint32_t k = 0; k < lb.laneCount; ++k) laneNotes[k].resize(lb.lanes[k].noteCount);
+	} catch (...) {
+		return false;
+	}
+	for (uint32_t k = 0; k < lb.laneCount; ++k) {
+		const LaneBlockView::Lane& le = lb.lanes[k];
+		BlockView sv;
+		if (!sv.parse(le.block, le.blockBytes) || sv.n != le.noteCount) return false;
+		if (!decodeBlockPartialImpl(le.block, le.blockBytes, true, 0, le.noteCount, nullptr,
+				laneNotes[k], nullptr, 0, false, laneNotes[k].data())) return false;
+		for (const ChartNote& cn : laneNotes[k])
+			if (chart_laneOf(cn) != le.laneId) return false;
+	}
+	FieldCursor oc;
+	if (!oc.init(lb.orderP, lb.orderLen, lb.n, lb.startLane, kLaneTag)) return false;
+	std::vector<uint32_t> nextIdx(lb.laneCount, 0);
+	const size_t outBase = scratch.size();
+	if (rankMode && !fixedOut) {
+		const size_t outCount = (size_t)(r1 - r0);
+		if (outBase > (size_t)-1 - outCount) return false;
+		try { scratch.reserve(outBase + outCount); } catch (...) { return false; }
+	}
+	bool stopped = false;
+	uint32_t written = 0;
+	for (uint32_t i = 0; i < lb.n; ++i) {
+		uint32_t laneVal = 0;
+		if (!oc.next(laneVal)) return false;
+		if (laneVal > 255u) return false;
+		if (i == 0 && laneVal != lb.startLane) return false;
+		const int liSide = laneMap[laneVal];
+		if (liSide < 0) return false;
+		const uint32_t li = (uint32_t)liSide;
+		if (nextIdx[li] >= (uint32_t)laneNotes[li].size()) return false;
+		if (stopped || (rankMode && (i < r0 || i >= r1))) {
+			++nextIdx[li];
+			if (rankMode && i >= r1) stopped = true;
+			continue;
+		}
+		const ChartNote& cn = laneNotes[li][nextIdx[li]++];
+		bool accept = false;
+		if (rankMode) {
+			accept = true;
+		} else {
+			const WindowFilter::Result res = wf->feed(cn.pos);
+			if (res == WindowFilter::Stop) { stopped = true; continue; }
+			accept = res == WindowFilter::Accept;
+		}
+		if (!accept) continue;
+		if (rankMode) {
+			if (fixedOut) fixedOut[(size_t)(i - r0)] = cn;
+			else {
+				try { scratch.push_back(cn); } catch (...) { return false; }
+			}
+			if (ids && !appendScratchId(*ids, idBase + (int64_t)i)) return false;
+			++written;
+		} else {
+			if (!appendScratchNote(scratch, cn)) return false;
+			if (ids && !appendScratchId(*ids, idBase + (int64_t)i)) return false;
+		}
+	}
+	if (rankMode && written != r1 - r0) return false;
+	if (!oc.finish()) return false;
+	for (uint32_t k = 0; k < lb.laneCount; ++k)
+		if (nextIdx[k] != (uint32_t)laneNotes[k].size()) return false;
+	return true;
+}
+
+static bool blockNoteCount(const uint8_t* p, size_t len, uint32_t& n) {
+	if (!p || len < kBlockHeaderBytes) return false;
+	if (u32At(p) == kLaneBlockMagic) {
+		n = u32At(p + 4);
+		return n > 0 && n <= kMaxBlockNotes;
+	}
+	BlockView v;
+	if (!v.parse(p, len)) return false;
+	n = v.n;
+	return true;
+}
+
 // One full-block decoder: it is the same streaming path as window/rank reads,
 // with the full block range selected and every stream validated to its end.
 static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out) {
 	out.clear();
-	BlockView v;
-	if (!v.parse(p, len)) return false;
-	if (!decodeBlockPartialImpl(p, len, true, 0, v.n, nullptr, out, nullptr, 0)) {
+	uint32_t bn = 0;
+	if (!blockNoteCount(p, len, bn)) return false;
+	if (!decodeBlockPartialImpl(p, len, true, 0, bn, nullptr, out, nullptr, 0)) {
 		out.clear();
 		return false;
 	}
-	if (out.size() != (size_t)v.n) { out.clear(); return false; }
+	if (out.size() != (size_t)bn) { out.clear(); return false; }
 	return true;
 }
 
 // Full block into a caller-owned slice (no temporary output vector).
 static bool decodeBlockToPointer(const uint8_t* p, size_t len, ChartNote* dst,
 		uint32_t expectedCount, bool allowDual) {
-	BlockView v;
-	if (!v.parse(p, len) || v.n != expectedCount || !dst) return false;
+	uint32_t bn = 0;
+	if (!blockNoteCount(p, len, bn) || bn != expectedCount || !dst) return false;
 	std::vector<ChartNote> dummy;
-	return decodeBlockPartialImpl(p, len, true, 0, v.n, nullptr, dummy, nullptr, 0,
+	return decodeBlockPartialImpl(p, len, true, 0, bn, nullptr, dummy, nullptr, 0,
 		allowDual, dst);
 }
 
@@ -5229,8 +5464,8 @@ static bool decodeShardWindow(const uint8_t* p, size_t len, double fromSec, doub
 
 // Decode one note by its rank inside a block (used for cold point reads).
 static bool decodeBlockRank(const uint8_t* p, size_t len, uint32_t rank, ChartNote& out) {
-	BlockView v;
-	if (!v.parse(p, len) || rank >= v.n) return false;
+	uint32_t bn = 0;
+	if (!blockNoteCount(p, len, bn) || rank >= bn) return false;
 	std::vector<ChartNote> tmp;
 	if (!decodeBlockPartialImpl(p, len, true, rank, rank + 1, nullptr, tmp, nullptr, 0)) return false;
 	if (tmp.size() != 1) return false;
@@ -5243,6 +5478,16 @@ static bool decodeBlockRank(const uint8_t* p, size_t len, uint32_t rank, ChartNo
 static bool blockRankAtOrAfter(const uint8_t* p, size_t len, double target, bool strict,
 		uint32_t& rankOut, bool& found) {
 	found = false;
+	if (p && len >= 4 && u32At(p) == kLaneBlockMagic) {
+		std::vector<ChartNote> all;
+		if (!decodeBlock(p, len, all)) return false;
+		for (uint32_t i = 0; i < (uint32_t)all.size(); ++i) {
+			if (strict ? (all[i].pos > target) : (all[i].pos >= target)) {
+				rankOut = i; found = true; return true;
+			}
+		}
+		return true;
+	}
 	BlockView v;
 	if (!v.parse(p, len)) return false;
 	SeekTable st;

@@ -2038,6 +2038,140 @@ static void testInnerThreadsAndDurationHints() {
 	}
 }
 
+static void testLaneBlockMode() {
+	// Dense lane-0 spam pattern plus one sparse lane-1 real note. The flat
+	// encoding loses its field period after the insert; the lane block must
+	// isolate lane 0 so its nested block matches the spam-only block exactly.
+	const uint32_t spamCount = 4096;
+	static const uint32_t spamCols[16] = {
+		0, 1, 2, 3, 2, 1, 0, 3, 1, 0, 3, 2, 2, 3, 0, 1 };
+	static const uint32_t spamTypes[16] = {
+		0, 0, 1, 0, 2, 0, 1, 0, 0, 1, 0, 2, 1, 0, 0, 1 };
+	std::vector<ChartNote> spamOnly;
+	spamOnly.reserve(spamCount);
+	for (uint32_t i = 0; i < spamCount; ++i) {
+		const double pos = std::ldexp((double)((int64_t)i * 16), -24);
+		spamOnly.push_back(packNote(pos, 0.0, spamCols[i % 16], spamTypes[i % 16], 0));
+	}
+	std::vector<ChartNote> mixed;
+	mixed.reserve(spamCount + 1);
+	for (uint32_t i = 0; i < spamCount; ++i) {
+		mixed.push_back(spamOnly[i]);
+		if (i == 3000) {
+			const double rp = std::ldexp((double)((int64_t)i * 16 + 7), -24);
+			mixed.push_back(packNote(rp, 0.25, 2, 3, 1));
+		}
+	}
+
+	const std::vector<uint8_t> spamFile = fvc6::encodeFile(spamOnly);
+	fvc6::DirEntry sd;
+	fvc6::dirEntryAt(spamFile.data(), 0, sd);
+	std::vector<fvc6::ShardBlockRef> sblocks;
+	CHECK(fvc6::parseShardBlocks(spamFile.data() + sd.payloadOffset, sd.payloadBytes, sblocks));
+	CHECK(sblocks.size() == 1);
+	const uint8_t* sbp = spamFile.data() + sd.payloadOffset + sblocks[0].offset;
+	CHECK(fvc6::u32At(sbp) == 0x32423646u); // F6B2: spam-only stays flat
+
+	const std::vector<uint8_t> mixedFile = fvc6::encodeFile(mixed);
+	fvc6::DirEntry md;
+	fvc6::dirEntryAt(mixedFile.data(), 0, md);
+	std::vector<fvc6::ShardBlockRef> blocks;
+	CHECK(fvc6::parseShardBlocks(mixedFile.data() + md.payloadOffset, md.payloadBytes, blocks));
+	CHECK(blocks.size() == 1);
+	const uint8_t* bp = mixedFile.data() + md.payloadOffset + blocks[0].offset;
+	CHECK(fvc6::u32At(bp) == fvc6::kLaneBlockMagic);
+	fvc6::LaneBlockView lb;
+	CHECK(lb.parse(bp, blocks[0].bytes));
+	CHECK(lb.n == mixed.size() && lb.laneCount == 2 && lb.orderLen > 0);
+	CHECK(lb.lanes[0].laneId == 0 && lb.lanes[0].noteCount == spamCount);
+	CHECK(lb.lanes[1].laneId == 1 && lb.lanes[1].noteCount == 1);
+	CHECK(lb.lanes[0].blockBytes == sblocks[0].bytes);
+	CHECK(std::memcmp(lb.lanes[0].block, sbp, sblocks[0].bytes) == 0);
+
+	std::vector<ChartNote> dec;
+	CHECK(decodeFileAll(mixedFile, dec));
+	CHECK(notesEqualRange(dec, mixed, 0, mixed.size()));
+	CHECK(fvc6::decodeBlock(bp, blocks[0].bytes, dec));
+	CHECK(notesEqualRange(dec, mixed, 0, mixed.size()));
+	std::vector<ChartNote> dst(mixed.size());
+	CHECK(fvc6::decodeBlockToPointer(bp, blocks[0].bytes, dst.data(), (uint32_t)mixed.size(), false));
+	CHECK(notesEqualRange(dst, mixed, 0, mixed.size()));
+
+	ChartNote rn;
+	CHECK(fvc6::decodeBlockRank(bp, blocks[0].bytes, 0, rn));
+	CHECK(noteBitsEq(rn, mixed[0]));
+	CHECK(fvc6::decodeBlockRank(bp, blocks[0].bytes, 3001, rn));
+	CHECK(noteBitsEq(rn, mixed[3001]));
+	std::vector<ChartNote> range;
+	CHECK(fvc6::decodeBlockPartialImpl(bp, blocks[0].bytes, true, 3000, 3003,
+		nullptr, range, nullptr, 0));
+	CHECK(notesEqualRange(range, mixed, 3000, 3));
+	std::vector<ChartNote> win;
+	const double wf = mixed[3000].pos;
+	const double wt = mixed[3002].pos + 1.0e-12;
+	CHECK(fvc6::decodeShardWindow(mixedFile.data() + md.payloadOffset, md.payloadBytes, wf, wt, 0.0, win));
+	CHECK(notesEqualRange(win, mixed, 3000, 3));
+	uint32_t rank = 0;
+	bool found = false;
+	CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, mixed[3001].pos, false, rank, found));
+	CHECK(found && rank == 3001);
+	CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, mixed[3001].pos, true, rank, found));
+	CHECK(found && rank == 3002);
+
+	// Lane partial reads keep caller scratch contents and append ids at idBase+rank.
+	{
+		std::vector<ChartNote> prefill(2);
+		prefill[0] = mixed[0];
+		prefill[1] = mixed[3005];
+		std::vector<int64_t> wids;
+		fvc6::WindowFilter wf2(wf, wt, 0.0);
+		CHECK(fvc6::decodeBlockPartialImpl(bp, blocks[0].bytes, false, 0, 0, &wf2,
+			prefill, &wids, 100));
+		CHECK(prefill.size() == 5);
+		CHECK(noteBitsEq(prefill[0], mixed[0]) && noteBitsEq(prefill[1], mixed[3005]));
+		bool preOk = true;
+		for (size_t k = 0; k < 3; ++k)
+			if (!noteBitsEq(prefill[2 + k], mixed[3000 + k])) preOk = false;
+		CHECK(preOk);
+		CHECK(wids.size() == 3 && wids[0] == 3100 && wids[1] == 3101 && wids[2] == 3102);
+
+		std::vector<ChartNote> fixed(3);
+		std::vector<ChartNote> dummyScratch;
+		std::vector<int64_t> rids;
+		CHECK(fvc6::decodeBlockPartialImpl(bp, blocks[0].bytes, true, 3000, 3003,
+			nullptr, dummyScratch, &rids, 7, true, fixed.data()));
+		CHECK(notesEqualRange(fixed, mixed, 3000, 3));
+		CHECK(rids.size() == 3 && rids[0] == 3007 && rids[1] == 3008 && rids[2] == 3009);
+	}
+
+	const std::vector<uint8_t> b1 = fvc6::encodeBlock(mixed.data(), mixed.size(), 1);
+	const std::vector<uint8_t> b4 = fvc6::encodeBlock(mixed.data(), mixed.size(), 4);
+	CHECK(fvc6::u32At(b1.data()) == fvc6::kLaneBlockMagic);
+	CHECK(b1 == b4);
+
+	// Outer header/table/order errors and a corrupt nested lane block reject.
+	std::vector<uint8_t> bad(bp, bp + blocks[0].bytes);
+	CHECK(fvc6::decodeBlock(bad.data(), bad.size() - 1, dec) == false);
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	bad[0] = 'X';
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	fvc6::w32At(bad.data() + 64 + 4, spamCount + 1);
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	bad[24] = 1; // outer header padding must be zero
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	fvc6::w32At(bad.data() + 16, 5); // startLane must exist in the table
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	bad[(size_t)(lb.orderP - bp)] ^= 0xFF;
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+	bad = std::vector<uint8_t>(bp, bp + blocks[0].bytes);
+	bad[(size_t)(lb.lanes[0].block - bp)] = 'X';
+	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
+}
+
 int main() {
 	testVarint();
 	testFieldCommands();
@@ -2056,6 +2190,7 @@ int main() {
 	testMajorGapFinalize();
 	testFileErrors();
 	testInnerThreadsAndDurationHints();
+	testLaneBlockMode();
 	if (gFailures) {
 		std::printf("test_fvc6_codec: %d/%d checks failed\n", gFailures, gChecks);
 		return 1;
