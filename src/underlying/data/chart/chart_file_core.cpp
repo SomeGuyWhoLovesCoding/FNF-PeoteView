@@ -2205,6 +2205,63 @@ static std::vector<uint8_t> zstdWrap(const std::vector<uint8_t>& in) {
 	return out;
 }
 
+// Tick zstd streams in large (checkpointed) blocks are split into independent
+// zstd frames over fixed decompressed chunks. Checkpoints store a decompressed
+// byte offset; seeking jumps straight to the frame that contains it instead
+// of decompressing the whole prefix. Old single-frame tick blocks still decode.
+static constexpr uint32_t kTickZstdChunkMagic = 0x435A3646u; // "F6ZC"
+static constexpr uint32_t kTickZstdChunkBytes = 1u << 16;
+
+static std::vector<uint8_t> zstdWrapChunked(const std::vector<uint8_t>& in) {
+	if (in.empty() || kTickZstdChunkBytes == 0) return {};
+	const size_t chunks = (in.size() + kTickZstdChunkBytes - 1) / kTickZstdChunkBytes;
+	if (chunks == 0 || chunks > UINT32_MAX) return {};
+	struct Part { std::vector<uint8_t> frame; uint32_t raw = 0; };
+	std::vector<Part> parts;
+	parts.reserve(chunks);
+	for (size_t off = 0; off < in.size(); off += kTickZstdChunkBytes) {
+		const size_t len = std::min<size_t>(kTickZstdChunkBytes, in.size() - off);
+		std::vector<uint8_t> sub(in.begin() + (long)off, in.begin() + (long)(off + len));
+		std::vector<uint8_t> frame = zstdWrap(sub);
+		if (frame.empty() || frame.size() > UINT32_MAX || len > UINT32_MAX) return {};
+		Part p; p.frame = std::move(frame); p.raw = (uint32_t)len;
+		parts.push_back(std::move(p));
+	}
+	uint64_t total = 8ull + (uint64_t)chunks * 8ull;
+	for (const auto& p : parts) total += p.frame.size();
+	if (total > UINT32_MAX) return {};
+	ByteWriter w;
+	w.put32(kTickZstdChunkMagic);
+	w.put32((uint32_t)chunks);
+	for (const auto& p : parts) {
+		w.put32((uint32_t)p.frame.size());
+		w.put32(p.raw);
+	}
+	for (const auto& p : parts) w.putBytes(p.frame.data(), p.frame.size());
+	return w.b;
+}
+
+// Checkpoint tables get a zstd content checksum so damaged records are
+// rejected before any cursor state is restored.
+static std::vector<uint8_t> zstdWrapChecksum(const std::vector<uint8_t>& in) {
+	ZSTD_CCtx* c = ZSTD_createCCtx();
+	if (!c) return {};
+	std::vector<uint8_t> out(ZSTD_compressBound(in.size()));
+	bool ok = true;
+	if (ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_compressionLevel, 1))) ok = false;
+	if (ok && ZSTD_isError(ZSTD_CCtx_setParameter(c, ZSTD_c_checksumFlag, 1))) ok = false;
+	size_t n = 0;
+	if (ok) {
+		n = ZSTD_compress2(c, out.data(), out.size(),
+			in.empty() ? (const void*)"" : (const void*)in.data(), in.size());
+		if (ZSTD_isError(n)) ok = false;
+	}
+	ZSTD_freeCCtx(c);
+	if (!ok) { out.clear(); return out; }
+	out.resize(n);
+	return out;
+}
+
 static bool zstdUnwrap(const uint8_t* data, size_t n, std::vector<uint8_t>& out,
 	size_t maxOut = ((size_t)1 << 30)) {
 	out.clear();
@@ -2664,10 +2721,10 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 		case 2: indexStream = encodeFieldStream(idxs, startIndex, kIndexTag); break;
 		case 3: encodeDurStream(durs, durStream); break;
 		case 4:
-			if (haveTickCand && tickA0.size() >= 64) zdict = zstdWrap(tickA0);
+			if (haveTickCand && tickA0.size() >= 64) zdict = n > kSeekStride ? zstdWrapChunked(tickA0) : zstdWrap(tickA0);
 			break;
 		case 5:
-			if (haveTickCand && tickRaw.size() >= 64) zraw = zstdWrap(tickRaw);
+			if (haveTickCand && tickRaw.size() >= 64) zraw = n > kSeekStride ? zstdWrapChunked(tickRaw) : zstdWrap(tickRaw);
 			break;
 		case 6:
 			if (xorAllowed) {
@@ -2775,14 +2832,13 @@ static inline bool addTickGap(int64_t cur, uint64_t gap, int64_t& out) {
 static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out);
 
 // ---------------------------------------------------------------------------
-// Streaming window decode (F6B2 block views).
+// Streaming block decode (F6B2 block views).
 //
-// Full decodeBlock() above materializes every note field stream before it
-// builds a block. That is fine for small blocks, but an adaptive block can
-// hold up to 2^28 notes. The readers below walk the same streams from the
-// start, skip whatever is before the requested window, and write only the
-// matching notes into an external scratch vector. Scratch capacity grows by
-// powers of two. Field streams and duration streams decode on two threads.
+// Full decodeBlock() and window/rank reads use the same streaming cursors
+// below. An adaptive block can hold up to 2^28 notes; checkpoints let the
+// readers skip whole prefixes, and matching notes are written into an
+// external scratch vector. Scratch capacity grows by powers of two. Field
+// streams and duration streams decode on two threads.
 // ---------------------------------------------------------------------------
 struct BlockView {
 	const uint8_t* p = nullptr;
@@ -2855,14 +2911,52 @@ public:
 	bool initialized = false;
 	uint64_t contentSize = 0;
 	uint64_t outPos = 0; // decompressed bytes consumed by the caller
+	// Chunked tick stream (large checkpointed blocks): independent zstd
+	// frames over fixed decompressed chunks. Seeks jump to the target chunk.
+	bool chunked = false;
+	const uint8_t* chunkSrc = nullptr;
+	uint32_t chunkCount = 0, curChunk = 0;
+	std::vector<size_t> chunkSrcOff;
+	std::vector<uint32_t> chunkCompSize, chunkRawSize;
+	std::vector<uint64_t> chunkRawBase;
+	uint64_t chunkOutBase = 0;
+	bool chunkLoaded = false;
 	~ZstdByteStream() { if (ds) ZSTD_freeDStream(ds); }
 
 	bool init(const uint8_t* data, size_t n, uint64_t maxOut) {
 		if (ds) { ZSTD_freeDStream(ds); ds = nullptr; }
 		initialized = false; bad = false; done = false; frameEnded = false;
+		chunked = false; chunkSrc = nullptr; chunkCount = curChunk = 0;
+		chunkSrcOff.clear(); chunkCompSize.clear(); chunkRawSize.clear(); chunkRawBase.clear();
+		chunkOutBase = 0; chunkLoaded = false;
 		bufLen = bufPos = 0;
 		outPos = 0;
 		if (!data || n < 4) return false;
+		if (u32At(data) == kTickZstdChunkMagic) {
+			if (n < 8) return false;
+			const uint32_t cc = u32At(data + 4);
+			if (cc == 0) return false;
+			const uint64_t table = 8ull + (uint64_t)cc * 8ull;
+			if (table > n) return false;
+			chunkSrcOff.resize(cc); chunkCompSize.resize(cc); chunkRawSize.resize(cc); chunkRawBase.resize(cc);
+			uint64_t dataOff = table, rawOff = 0;
+			for (uint32_t c = 0; c < cc; ++c) {
+				const uint32_t cs = u32At(data + 8 + (size_t)c * 8);
+				const uint32_t rs = u32At(data + 12 + (size_t)c * 8);
+				if (cs == 0 || rs == 0) return false;
+				if (cs > n - dataOff) return false;
+				if (rs > maxOut - rawOff) return false;
+				chunkSrcOff[c] = (size_t)dataOff; chunkCompSize[c] = cs; chunkRawSize[c] = rs;
+				chunkRawBase[c] = rawOff;
+				dataOff += cs; rawOff += rs;
+			}
+			if (dataOff != n || rawOff == 0 || rawOff > maxOut) return false;
+			chunked = true; chunkSrc = data; chunkCount = cc; curChunk = 0;
+			contentSize = rawOff; chunkLoaded = false; chunkOutBase = 0;
+			buf.resize(65536);
+			initialized = true;
+			return true;
+		}
 		const size_t frameSize = ZSTD_findFrameCompressedSize(data, n);
 		if (ZSTD_isError(frameSize) || frameSize != n) return false;
 		const unsigned long long fcs = ZSTD_getFrameContentSize(data, n);
@@ -2880,11 +2974,61 @@ public:
 		return true;
 	}
 
+	bool loadChunk(uint32_t c) {
+		if (c >= chunkCount) { bad = true; return false; }
+		if (ds) { ZSTD_freeDStream(ds); ds = nullptr; }
+		const uint8_t* p = chunkSrc + chunkSrcOff[c];
+		const size_t cn = chunkCompSize[c];
+		const size_t fs = ZSTD_findFrameCompressedSize(p, cn);
+		if (ZSTD_isError(fs) || fs != cn) { bad = true; return false; }
+		const unsigned long long fcs = ZSTD_getFrameContentSize(p, cn);
+		if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN
+				|| (uint64_t)fcs != chunkRawSize[c]) { bad = true; return false; }
+		ds = ZSTD_createDStream();
+		if (!ds) { bad = true; return false; }
+		if (ZSTD_isError(ZSTD_initDStream(ds))) {
+			ZSTD_freeDStream(ds); ds = nullptr; bad = true; return false;
+		}
+		in.src = p; in.size = cn; in.pos = 0;
+		buf.resize(65536); bufPos = bufLen = 0;
+		frameEnded = false; done = false;
+		curChunk = c; chunkOutBase = chunkRawBase[c]; chunkLoaded = true;
+		return true;
+	}
+
 	// Returns true only when new decompressed bytes were placed in `buf`.
 	// Returns false at end of frame (or on error); callers must not read
 	// `buf` after a false return.
 	bool fill() {
 		if (!initialized || bad) return false;
+		if (chunked) {
+			for (;;) {
+				if (done) return false;
+				if (!chunkLoaded) {
+					if (!loadChunk(curChunk)) return false;
+				}
+				if (frameEnded && bufPos >= bufLen) {
+					if (in.pos != in.size || outPos != chunkOutBase + (uint64_t)chunkRawSize[curChunk]) {
+						bad = true; return false;
+					}
+					if ((uint64_t)curChunk + 1 >= chunkCount) { done = true; return false; }
+					if (!loadChunk(curChunk + 1)) return false;
+				}
+				ZSTD_outBuffer out{ buf.data(), buf.size(), 0 };
+				const size_t r = ZSTD_decompressStream(ds, &out, &in);
+				if (ZSTD_isError(r)) { bad = true; return false; }
+				if (r == 0) frameEnded = true;
+				if (out.pos > 0) {
+					bufPos = 0; bufLen = out.pos;
+					return true;
+				}
+				if (frameEnded) {
+					if (in.pos != in.size) { bad = true; return false; }
+					continue;
+				}
+				if (in.pos == in.size) { bad = true; return false; }
+			}
+		}
 		if (frameEnded || done) { done = true; return false; }
 		for (;;) {
 			ZSTD_outBuffer out{ buf.data(), buf.size(), 0 };
@@ -2915,6 +3059,34 @@ public:
 
 	bool seekOutput(uint64_t target) {
 		if (!initialized || bad || target < outPos || target > contentSize) return false;
+		if (chunked) {
+			if (target == outPos) return true;
+			if (target == contentSize) {
+				outPos = contentSize; bufPos = bufLen = 0;
+				frameEnded = true; done = true; chunkLoaded = true; curChunk = chunkCount;
+				return true;
+			}
+			auto it = std::upper_bound(chunkRawBase.begin(), chunkRawBase.end(), target);
+			if (it == chunkRawBase.begin()) return false;
+			const size_t ci = (size_t)(it - chunkRawBase.begin() - 1);
+			if (ci >= chunkCount) return false;
+			if (!chunkLoaded || curChunk != (uint32_t)ci || outPos < chunkOutBase
+					|| outPos > chunkOutBase + (uint64_t)chunkRawSize[ci]) {
+				if (!loadChunk((uint32_t)ci)) return false;
+				outPos = chunkOutBase;
+			}
+			while (outPos < target) {
+				if (bufPos < bufLen) {
+					const uint64_t take = std::min<uint64_t>(target - outPos, (uint64_t)(bufLen - bufPos));
+					bufPos += (size_t)take;
+					outPos += take;
+				} else if (!fill()) {
+					bad = true;
+					return false;
+				}
+			}
+			return true;
+		}
 		while (outPos < target) {
 			if (bufPos < bufLen) {
 				const uint64_t take = std::min<uint64_t>(target - outPos, (uint64_t)(bufLen - bufPos));
@@ -2942,6 +3114,14 @@ public:
 
 	bool atEnd() {
 		if (!initialized || bad) return false;
+		if (chunked) {
+			if (bufPos < bufLen) return false;
+			if (outPos != contentSize) return false;
+			if (done) return true;
+			if (fill()) return false;
+			if (bad || !done) return false;
+			return outPos == contentSize;
+		}
 		if (bufPos < bufLen) return false;
 		if (done) return in.pos == in.size;
 		if (frameEnded) { done = true; return in.pos == in.size; }
@@ -3198,7 +3378,7 @@ struct RleDictCursor {
 		}
 		if (st.runsLoaded > runCount) return false;
 		if (st.runRemaining > limit - producedTarget) return false;
-		if (st.runRemaining > 0 && (uint64_t)st.runId >= dict.size()) return false;
+		if (st.runRemaining > 0 && (st.runsLoaded == 0 || (uint64_t)st.runId >= dict.size())) return false;
 		if (!in.seekTo(st.byteOffset)) return false;
 		runsLoaded = st.runsLoaded;
 		runRemaining = st.runRemaining;
@@ -3324,6 +3504,7 @@ struct BitPlaneReader {
 			if (st.runsLoaded > runCount) return false;
 			if (st.runRemaining > n - targetPos) return false;
 			if (st.runBit > 1) return false;
+			if (st.runRemaining > 0 && st.runsLoaded == 0) return false;
 			if (!in.seekTo(st.byteOffset)) return false;
 			runsLoaded = st.runsLoaded;
 			runRemaining = st.runRemaining;
@@ -3506,7 +3687,7 @@ struct FieldCursor {
 		case 1: {
 			if (st.runsLoaded > runCount) return false;
 			if ((uint64_t)st.runRemaining > cc - cd) return false;
-			if (st.runRemaining > 0 && (size_t)st.runId >= dict.size()) return false;
+			if (st.runRemaining > 0 && (st.runsLoaded == 0 || (size_t)st.runId >= dict.size())) return false;
 			if ((size_t)st.byteOffset > (size_t)(end - start)) return false;
 			p = start + st.byteOffset;
 			runsLoaded = st.runsLoaded;
@@ -3872,7 +4053,7 @@ static bool appendSeekCheckpoints(std::vector<uint8_t>& block) {
 		return false;
 	}
 
-	const std::vector<uint8_t> frame = zstdWrap(raw);
+	const std::vector<uint8_t> frame = zstdWrapChecksum(raw);
 	if (frame.empty()) return false;
 	if (4ull + frame.size() > UINT32_MAX) return false;
 	ByteWriter sw;
@@ -4002,6 +4183,7 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	if (rankMode && (r0 > r1 || r1 > v.n)) return false;
 	SeekTable st;
 	if (!loadSeekTable(v, st)) return false;
+	if (rankMode && r0 == r1) return true;
 
 	uint32_t startRank = 0;
 	bool seekApplied = false;
