@@ -1929,6 +1929,82 @@ static void testParallelFullDecode() {
 	_putenv_s("FVC6_THREADS", "");
 }
 
+static void testInnerThreadsAndDurationHints() {
+	// Raw, varying fields plus durations and negative positions exercise the
+	// fused inner=1 field stream. It must match the inner=4 array path byte
+	// for byte.
+	{
+		std::vector<ChartNote> notes;
+		notes.reserve(5000);
+		uint64_t x = 1234567;
+		int64_t tick = -1000;
+		for (int i = 0; i < 5000; ++i) {
+			x = x * 6364136223846793005ull + 1442695040888963407ull;
+			tick += 1 + (int64_t)((x >> 40) % 100);
+			const double pos = std::ldexp((double)tick, -20);
+			const double dur = ((x >> 33) & 7ull) == 3 ? 0.125 : 0.0;
+			notes.push_back(packNote(pos, dur, (uint32_t)(x >> 32),
+				(uint32_t)(x >> 16) & 0xFFFFu, (uint32_t)x & 7u));
+		}
+		const std::vector<uint8_t> fused = fvc6::encodeBlock(notes.data(), notes.size(), 1);
+		const std::vector<uint8_t> arrays = fvc6::encodeBlock(notes.data(), notes.size(), 4);
+		CHECK(!fused.empty());
+		CHECK(fused == arrays);
+		std::vector<ChartNote> dec;
+		CHECK(fvc6::decodeBlock(fused.data(), fused.size(), dec));
+		CHECK(notesEqualRange(dec, notes, 0, notes.size()));
+	}
+
+	// A block with duration checkpoints: inner=1 and inner=4 must give the same
+	// bytes, every checkpoint must seek correctly across duration runs, and the
+	// duration-hint fast path must match the generic fallback seek table.
+	{
+		const uint32_t n = 300000;
+		std::vector<ChartNote> notes;
+		notes.reserve(n);
+		int64_t tick = 0;
+		for (uint32_t i = 0; i < n; ++i) {
+			if (i > 0) tick += 1 + (int64_t)((i * 7u + (i / 97u) * 13u) % 97u);
+			const double pos = std::ldexp((double)tick, -20);
+			const bool hasD = (i % 1000u) < 5u
+				|| (i >= 262130u && i < 262170u) || (i % 50000u) == 49999u;
+			const double dur = hasD ? (0.0625 + (double)(i % 17u) * 0.03) : 0.0;
+			notes.push_back(packNote(pos, dur, i % 7u, (i / 3u) % 5u, i % 3u));
+		}
+		const std::vector<uint8_t> fused = fvc6::encodeBlock(notes.data(), n, 1);
+		const std::vector<uint8_t> arrays = fvc6::encodeBlock(notes.data(), n, 4);
+		CHECK(!fused.empty());
+		CHECK(fused == arrays);
+		fvc6::BlockView v;
+		CHECK(v.parse(fused.data(), fused.size()));
+		CHECK(v.posMode == 0 || v.posMode == 4);
+		CHECK((v.flags & 1u) != 0 && v.seekLen > 0);
+		fvc6::SeekTable st;
+		CHECK(fvc6::loadSeekTable(v, st));
+		CHECK(st.present && st.stride == fvc6::kSeekStride && st.count == 1);
+
+		std::vector<ChartNote> dec;
+		CHECK(fvc6::decodeBlock(fused.data(), fused.size(), dec));
+		CHECK(notesEqualRange(dec, notes, 0, n));
+		std::vector<ChartNote> win;
+		CHECK(sliceBlockWindow(fused, notes[262100].pos, notes[262200].pos, win));
+		CHECK(notesEqualRange(win, notes, 262100, 100));
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(fused.data(), fused.size(), 262145, rn));
+		CHECK(noteBitsEq(rn, notes[262145]));
+
+		// Remove the hint-built seek table and rebuild it through the generic
+		// duration decode path. The result must be identical.
+		std::vector<uint8_t> fallback(fused.begin(), fused.begin() + (v.seekP - fused.data()));
+		fvc6::w32At(fallback.data() + 60, 0);
+		fvc6::BlockView fv;
+		CHECK(fv.parse(fallback.data(), fallback.size()));
+		CHECK(fv.seekLen == 0);
+		CHECK(fvc6::appendSeekCheckpoints(fallback, nullptr));
+		CHECK(fallback == fused);
+	}
+}
+
 int main() {
 	testVarint();
 	testFieldCommands();
@@ -1946,6 +2022,7 @@ int main() {
 	testXorZstdFallback();
 	testMajorGapFinalize();
 	testFileErrors();
+	testInnerThreadsAndDurationHints();
 	if (gFailures) {
 		std::printf("test_fvc6_codec: %d/%d checks failed\n", gFailures, gChecks);
 		return 1;

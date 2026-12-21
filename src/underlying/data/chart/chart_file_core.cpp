@@ -2218,7 +2218,7 @@ static std::vector<uint8_t> zstdWrap(const std::vector<uint8_t>& in) {
 // of decompressing the whole prefix. Old single-frame tick blocks still decode.
 static constexpr uint32_t kTickZstdChunkMagic = 0x435A3646u; // "F6ZC"
 static constexpr uint32_t kTickZstdChunkBytes = 1u << 17;
-static constexpr int kTickZstdLevel = 9;
+static constexpr int kTickZstdLevel = 5;
 
 static std::vector<uint8_t> zstdWrapChunked(const std::vector<uint8_t>& in) {
 	if (in.empty() || kTickZstdChunkBytes == 0) return {};
@@ -2984,8 +2984,9 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	}
 
 	if (haveTickCand) {
-		// Real zstd level 1 on the two tick-delta encodings. Tiny streams
-		// cannot beat their zstd frame overhead, so they have no frame.
+		// zstd on the two tick-delta encodings (chunked streams use
+		// kTickZstdLevel). Tiny streams cannot beat their zstd frame
+		// overhead, so they have no frame.
 		std::vector<uint8_t> bestTick;
 		uint8_t bestMode = 1;
 		auto consider = [&](std::vector<uint8_t>&& cand, uint8_t mode) {
