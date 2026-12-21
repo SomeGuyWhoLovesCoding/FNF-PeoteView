@@ -12,6 +12,7 @@
 #include <thread>
 #include <condition_variable>
 #include <memory>
+#include <limits>
 
 // chart_file_core.cpp ships with no third-party ordered container: the
 // shard store is fully self-contained (see the F18 quad-tree below).
@@ -2005,6 +2006,75 @@ static constexpr size_t kShardDirEntryBytes = 24;
 static constexpr size_t kFileHeaderBytes = 64;
 static constexpr size_t kFileDirEntryBytes = 48;
 
+// Read-only memory mapping for the .fvc file. The loader parses and streams
+// directly from these mapped bytes, so the file is never copied into a
+// heap buffer.
+class MappedFile {
+public:
+	MappedFile() = default;
+	~MappedFile() { close(); }
+	MappedFile(const MappedFile&) = delete;
+	MappedFile& operator=(const MappedFile&) = delete;
+
+	bool open(const char* path) {
+		close();
+		if (!path) return false;
+#ifdef _WIN32
+		HANDLE f = CreateFileA(path, GENERIC_READ,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (f == INVALID_HANDLE_VALUE) return false;
+		LARGE_INTEGER sz;
+		if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0) { CloseHandle(f); return false; }
+		size_ = (size_t)sz.QuadPart;
+		if (size_ == 0) { CloseHandle(f); return true; }
+		HANDLE m = CreateFileMappingA(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
+		if (!m) { CloseHandle(f); size_ = 0; return false; }
+		void* p = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+		if (!p) { CloseHandle(m); CloseHandle(f); size_ = 0; return false; }
+		file_ = f; map_ = m; data_ = (const uint8_t*)p;
+#else
+		const int fd = ::open(path, O_RDONLY);
+		if (fd < 0) return false;
+		struct stat st;
+		if (fstat(fd, &st) != 0 || st.st_size < 0) { ::close(fd); return false; }
+		size_ = (size_t)st.st_size;
+		if (size_ == 0) { ::close(fd); return true; }
+		void* p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd, 0);
+		if (p == MAP_FAILED) { ::close(fd); size_ = 0; return false; }
+		fd_ = fd; data_ = (const uint8_t*)p;
+#endif
+		return true;
+	}
+
+	void close() {
+#ifdef _WIN32
+		if (data_) UnmapViewOfFile(data_);
+		if (map_) CloseHandle(map_);
+		if (file_) CloseHandle(file_);
+		data_ = nullptr; map_ = nullptr; file_ = nullptr;
+#else
+		if (data_ && size_) munmap((void*)data_, size_);
+		if (fd_ >= 0) ::close(fd_);
+		data_ = nullptr; fd_ = -1;
+#endif
+		size_ = 0;
+	}
+
+	const uint8_t* data() const { return data_; }
+	size_t size() const { return size_; }
+
+private:
+	const uint8_t* data_ = nullptr;
+	size_t size_ = 0;
+#ifdef _WIN32
+	HANDLE file_ = nullptr;
+	HANDLE map_ = nullptr;
+#else
+	int fd_ = -1;
+#endif
+};
+
 static constexpr uint64_t kPosInf = 0x7FF0000000000000ull;
 static constexpr uint64_t kLaneTag = 0x7FF9000000000000ull;
 static constexpr uint64_t kTypeTag = 0x7FFA000000000000ull;
@@ -3876,6 +3946,93 @@ struct RleDictCursor {
 		return true;
 	}
 
+	// Consume gap values while their cumulative sum stays below `need`. The
+	// first value that reaches `need` is left for the next next() call.
+	// maxSteps bounds the number of values inspected. reached is false when
+	// all maxSteps values were consumed without reaching need.
+	bool skipToReachSum(uint64_t need, uint64_t maxSteps, uint64_t& consumed,
+			uint64_t& sum, bool& reached) {
+		consumed = 0; sum = 0; reached = false;
+		if (!initialized || bad) return false;
+		if (maxSteps > limit - produced) maxSteps = limit - produced;
+		if (maxSteps == 0) return true;
+		if (need == 0) { reached = true; return true; }
+		uint64_t rem = need;
+		if (sub == 1) {
+			uint64_t stepsLeft = maxSteps;
+			while (stepsLeft > 0 && produced < prefixCount) {
+				const uint64_t v = prefixVals[(size_t)produced];
+				if (v >= rem) { reached = true; break; }
+				if (v > UINT64_MAX - sum) return false;
+				sum += v; rem -= v; ++produced; ++consumed; --stepsLeft;
+			}
+			if (!reached && stepsLeft > 0 && period > 0) {
+				uint64_t perSum = 0;
+				for (uint64_t v : periodVals) {
+					if (v > UINT64_MAX - perSum) return false;
+					perSum += v;
+				}
+				uint64_t off = produced >= prefixCount
+					? (produced - prefixCount) % period : 0;
+				while (off != 0 && stepsLeft > 0) {
+					const uint64_t v = periodVals[(size_t)off];
+					if (v >= rem) { reached = true; break; }
+					if (v > UINT64_MAX - sum) return false;
+					sum += v; rem -= v; ++produced; ++consumed; --stepsLeft;
+					if (++off >= period) off = 0;
+				}
+				if (!reached && stepsLeft > 0) {
+					if (perSum == 0) {
+						produced += stepsLeft; consumed += stepsLeft; stepsLeft = 0;
+					} else {
+						if (perSum < rem) {
+							const uint64_t byRem = (rem - 1) / perSum;
+							const uint64_t bySteps = stepsLeft / period;
+							const uint64_t full = std::min(byRem, bySteps);
+							if (full > 0) {
+								const uint64_t add = perSum * full;
+								sum += add; rem -= add;
+								const uint64_t cnt = full * period;
+								produced += cnt; consumed += cnt; stepsLeft -= cnt;
+							}
+						}
+						uint64_t idx = (produced >= prefixCount)
+							? (produced - prefixCount) % period : 0;
+						while (stepsLeft > 0) {
+							const uint64_t v = periodVals[(size_t)idx];
+							if (v >= rem) { reached = true; break; }
+							if (v > UINT64_MAX - sum) return false;
+							sum += v; rem -= v; ++produced; ++consumed; --stepsLeft;
+							if (++idx >= period) idx = 0;
+						}
+					}
+				}
+			}
+			return true;
+		}
+		uint64_t stepsLeft = maxSteps;
+		while (stepsLeft > 0) {
+			if (runRemaining == 0) {
+				if (!loadRun()) return false;
+			}
+			const uint64_t v = runValue;
+			if (v == 0) {
+				const uint64_t take = std::min(runRemaining, stepsLeft);
+				runRemaining -= take; produced += take; consumed += take; stepsLeft -= take;
+				continue;
+			}
+			if (v >= rem) { reached = true; break; }
+			const uint64_t affordable = (rem - 1) / v;
+			const uint64_t take = std::min(affordable, std::min(runRemaining, stepsLeft));
+			if (take > 0) {
+				const uint64_t add = v * take;
+				sum += add; rem -= add;
+				runRemaining -= take; produced += take; consumed += take; stepsLeft -= take;
+			}
+		}
+		return true;
+	}
+
 	bool skipSum(uint64_t k, uint64_t& sum) {
 		sum = 0;
 		if (!initialized || bad || k > limit - produced) return false;
@@ -4076,6 +4233,71 @@ struct BitPlaneReader {
 			if (runRemaining == 0) runBit ^= 1;
 		}
 		return true;
+	}
+
+	// Advance k bits and count the ones skipped.
+	bool skipAndCount(size_t k, uint64_t& ones) {
+		ones = 0;
+		if (!initialized || bad || k > n - pos) return false;
+		if (k == 0) return true;
+		if (kind == kNone) { pos += k; return true; }
+		if (kind == kRaw) {
+			size_t p = pos;
+			const size_t end = pos + k;
+			while (p < end) {
+				const uint8_t b = raw[p >> 3];
+				if ((p & 7u) == 0 && p + 8 <= end) {
+					uint64_t v = b;
+					v = v - ((v >> 1) & 0x55u);
+					v = (v & 0x33u) + ((v >> 2) & 0x33u);
+					ones += (v + (v >> 4)) & 0x0Fu;
+					p += 8;
+				} else {
+					if ((b >> (p & 7u)) & 1u) ++ones;
+					++p;
+				}
+			}
+			pos = end;
+			return true;
+		}
+		if (kind == kPeriod) {
+			size_t rem = k;
+			size_t off = pos % period;
+			if (off != 0 && rem > 0) {
+				size_t take = period - off;
+				if (take > rem) take = rem;
+				for (size_t i = 0; i < take; ++i)
+					if ((pattern >> ((off + i) % period)) & 1ull) ++ones;
+				pos += take; rem -= take;
+			}
+			const uint64_t mask = period >= 64 ? ~0ull : ((1ull << period) - 1ull);
+			uint64_t perOnes = 0;
+			for (uint64_t bits = pattern & mask; bits; bits &= bits - 1) ++perOnes;
+			if (rem >= period) {
+				const size_t cycles = rem / period;
+				ones += (uint64_t)cycles * perOnes;
+				pos += cycles * period; rem %= period;
+			}
+			for (size_t i = 0; i < rem; ++i)
+				if ((pattern >> i) & 1ull) ++ones;
+			pos += rem;
+			return true;
+		}
+		if (kind == kRuns) {
+			size_t rem = k;
+			while (rem > 0) {
+				if (runRemaining == 0) {
+					if (!loadRun()) return false;
+				}
+				size_t take = (size_t)std::min<uint64_t>(runRemaining, (uint64_t)rem);
+				if (runBit) ones += take;
+				runRemaining -= take; pos += take; rem -= take;
+				if (runRemaining == 0) runBit ^= 1;
+			}
+			return true;
+		}
+		bad = true;
+		return false;
 	}
 
 	bool seekState(BitSeekState& st) const {
@@ -4347,6 +4569,93 @@ struct FieldCursor {
 		return true;
 	}
 
+	// Advance k notes without producing values. The next next() call returns
+	// the value at rank notesEmitted + k. Command dictionaries and repeating
+	// periods are skipped as whole commands.
+	bool skipNotes(size_t k) {
+		if (bad || k > n - notesEmitted) return false;
+		if (k == 0) return true;
+		if (haveCmd && pendingElem < 4) {
+			const size_t avail = 4 - (size_t)pendingElem;
+			const size_t take = std::min(k, avail);
+			for (size_t i = 0; i < take; ++i)
+				prev = (uint32_t)(prev + (uint32_t)pending[pendingElem++]);
+			notesEmitted += take;
+			k -= take;
+			if (pendingElem >= 4) { pendingElem = 0; haveCmd = false; }
+			if (k == 0) return true;
+		}
+		if (haveCmd && pendingElem < 4) return false;
+		haveCmd = false; pendingElem = 0;
+		const size_t full = k / 4;
+		const size_t extra = k % 4;
+		if (full > 0) {
+			if (mode == 0) {
+				size_t left = full;
+				while (left > 0) {
+					if ((size_t)(end - p) < 32) { bad = true; return false; }
+					for (int e = 0; e < 4; ++e) {
+						const uint64_t w = u64At(p); p += 8;
+						int32_t d = 0;
+						if (!fieldDelta(w, tag, d)) { bad = true; return false; }
+						prev = (uint32_t)(prev + (uint32_t)d);
+					}
+					++commandsLoaded; --left;
+				}
+			} else if (mode == 1) {
+				size_t left = full;
+				while (left > 0) {
+					if (runRemaining == 0) {
+						if (runsLoaded >= runCount) { bad = true; return false; }
+						uint64_t idx = 0, lenMinus = 0;
+						if (!getVarint(idx) || !getVarint(lenMinus) || idx >= dict.size()) return false;
+						if (lenMinus >= (uint64_t)INT64_MAX) { bad = true; return false; }
+						const uint64_t len = lenMinus + 1;
+						if (len > cc - commandsLoaded) { bad = true; return false; }
+						runId = (uint32_t)idx; runRemaining = len; ++runsLoaded;
+					}
+					const size_t take = (size_t)std::min<uint64_t>((uint64_t)left, runRemaining);
+					prev = (uint32_t)(prev + cmdDeltaSum(dict[runId]) * (uint32_t)take);
+					runRemaining -= take; commandsLoaded += take; left -= take;
+				}
+			} else if (mode == 2) {
+				size_t left = full;
+				while (left > 0) {
+					if ((uint64_t)commandsLoaded < prefixCount) {
+						const uint32_t sel = pre[commandsLoaded];
+						prev = (uint32_t)(prev + cmdDeltaSum(dict[sel]));
+						++commandsLoaded; --left; continue;
+					}
+					const size_t cyc = (size_t)(((uint64_t)commandsLoaded - prefixCount) % period);
+					if (cyc == 0 && (uint64_t)left >= period) {
+						uint32_t psum = 0;
+						for (uint64_t i = 0; i < period; ++i)
+							psum += cmdDeltaSum(dict[pat[(size_t)i]]);
+						const uint64_t cnt = (uint64_t)left / period;
+						prev = (uint32_t)(prev + psum * (uint32_t)cnt);
+						commandsLoaded += (size_t)(cnt * period);
+						left -= (size_t)(cnt * period);
+						continue;
+					}
+					prev = (uint32_t)(prev + cmdDeltaSum(dict[pat[cyc]]));
+					++commandsLoaded; --left;
+				}
+				cyclePos = (uint64_t)commandsLoaded >= prefixCount
+					? (size_t)(((uint64_t)commandsLoaded - prefixCount) % period) : 0;
+			} else {
+				return false;
+			}
+			notesEmitted += full * 4;
+		}
+		if (extra > 0) {
+			if (!loadCommand()) return false;
+			for (size_t i = 0; i < extra; ++i)
+				prev = (uint32_t)(prev + (uint32_t)pending[pendingElem++]);
+			notesEmitted += extra;
+		}
+		return true;
+	}
+
 	bool seekState(FieldSeekState& st) const {
 		st = FieldSeekState();
 		if (bad) return false;
@@ -4535,6 +4844,11 @@ struct PositionReader {
 	uint32_t chunkCount = 0;
 	BitPlaneReader negR;
 	bool initialized = false, bad = false;
+	// One pushed-back position lets the sequential skip fallback inspect the
+	// next position without consuming it.
+	bool hasPending = false;
+	double pendingPos = 0.0;
+	bool pendingHasDur = false;
 
 	bool loadChunk(size_t c) {
 		if (c >= chunkCount) { bad = true; return false; }
@@ -4553,6 +4867,7 @@ struct PositionReader {
 		anyDur = (v.flags & 1u) != 0;
 		anyNeg = (v.flags & 2u) != 0;
 		initialized = false; bad = false;
+		hasPending = false; pendingPos = 0.0; pendingHasDur = false;
 		if (tickMode) {
 			if (v.lens[6] != 0) return false;
 			if (anyDur) {
@@ -4625,6 +4940,7 @@ struct PositionReader {
 
 	bool seekToRank(uint32_t rank, const SeekRecord& rec) {
 		if (!initialized || bad || rank >= v.n) return false;
+		hasPending = false;
 		if (rank == 0) return true;
 		if (tickMode) {
 			tick = (int64_t)rec.posOrTick;
@@ -4672,6 +4988,10 @@ struct PositionReader {
 
 	FVC_HOT_INLINE bool next(double& pos, bool& hasDur) {
 		if (!initialized || bad) return false;
+		if (hasPending) {
+			pos = pendingPos; hasDur = pendingHasDur; hasPending = false;
+			return true;
+		}
 		if (tickMode) return nextTick(pos, hasDur);
 		if (dblIndex >= v.n) return false;
 		uint64_t sb = 0;
@@ -4703,6 +5023,125 @@ struct PositionReader {
 		}
 		pos = neg ? -mag : mag;
 		++dblIndex;
+		return true;
+	}
+
+	static bool addTickChecked(int64_t cur, uint64_t add, int64_t& out) {
+		if (cur >= 0) {
+			if (add > (uint64_t)(INT64_MAX - cur)) return false;
+			out = cur + (int64_t)add;
+			return true;
+		}
+		const uint64_t mag = (uint64_t)(-(cur + 1)) + 1ull;
+		if (add < mag) {
+			out = -(int64_t)(mag - add);
+			return true;
+		}
+		const uint64_t positive = add - mag;
+		if (positive > (uint64_t)INT64_MAX) return false;
+		out = (int64_t)positive;
+		return true;
+	}
+
+	// Advance the position stream until the next position is >= target (or the
+	// stream ends). skipped counts positions below target; skippedDur counts
+	// the ones that had a duration. Tick-RLE mode jumps with arithmetic on the
+	// gap dictionary/period; other modes walk sequentially without allocating.
+	bool skipToAtLeast(double target, uint32_t& skipped, uint64_t& skippedDur) {
+		skipped = 0; skippedDur = 0;
+		if (!initialized || bad) return false;
+		if (!(target == target)) return false;
+		if (!tickMode || innerMode != 0) {
+			for (;;) {
+				double p = 0.0; bool hd = false;
+				if (hasPending) { p = pendingPos; hd = pendingHasDur; }
+				else if (!next(p, hd)) break;
+				if (p >= target) {
+					if (!hasPending) {
+						hasPending = true; pendingPos = p; pendingHasDur = hd;
+					}
+					break;
+				}
+				if (hasPending) hasPending = false;
+				++skipped;
+				if (hd) ++skippedDur;
+			}
+			return !bad;
+		}
+		if (hasPending) {
+			if (pendingPos >= target) return true;
+			++skipped;
+			if (pendingHasDur) ++skippedDur;
+			hasPending = false;
+			for (;;) {
+				double p = 0.0; bool hd = false;
+				if (!next(p, hd)) break;
+				if (p >= target) {
+					hasPending = true; pendingPos = p; pendingHasDur = hd;
+					break;
+				}
+				++skipped;
+				if (hd) ++skippedDur;
+			}
+			return !bad;
+		}
+		if (tickIndex >= v.n) return true;
+		if (tickIndex == 0) {
+			const double p0 = (double)tick * tickScale;
+			if (p0 >= target) return true;
+			++skipped;
+			if (anyDur) {
+				uint8_t b = 0;
+				if (!durR.next(b)) { bad = true; return false; }
+				if (b) ++skippedDur;
+			}
+			tickIndex = 1; // tick stays firstTick; gapCur.produced stays 0
+		}
+		if (tickIndex >= v.n) return true;
+		const double scaled = target * std::ldexp(1.0, (int)v.E);
+		int64_t targetTick = INT64_MIN;
+		if (scaled >= (double)INT64_MAX) {
+			targetTick = INT64_MAX;
+		} else if (scaled > (double)INT64_MIN) {
+			const double c = std::ceil(scaled);
+			if (c <= (double)INT64_MIN) targetTick = INT64_MIN;
+			else if (c >= (double)INT64_MAX) targetTick = INT64_MAX;
+			else targetTick = (int64_t)c;
+		}
+		for (int it = 0; it < 4; ++it) {
+			const double pp = (double)targetTick * tickScale;
+			if (pp < target) {
+				if (targetTick == INT64_MAX) break;
+				++targetTick;
+			} else if (targetTick > INT64_MIN
+					&& (double)(targetTick - 1) * tickScale >= target) {
+				--targetTick;
+			} else {
+				break;
+			}
+		}
+		if (targetTick <= tick) return true;
+		const uint64_t need = (uint64_t)targetTick - (uint64_t)tick;
+		const uint64_t maxSteps = (uint64_t)v.n - tickIndex;
+		if (maxSteps == 0) return true;
+		uint64_t consumed = 0, sum = 0;
+		bool reached = false;
+		if (!gapCur.skipToReachSum(need, maxSteps, consumed, sum, reached)) {
+			bad = true; return false;
+		}
+		(void)reached;
+		if (consumed > 0) {
+			int64_t newTick = 0;
+			if (!addTickChecked(tick, sum, newTick)) { bad = true; return false; }
+			tick = newTick;
+			tickIndex += (size_t)consumed;
+			skipped += (uint32_t)consumed;
+			if (anyDur) {
+				uint64_t ones = 0;
+				if (!durR.skipAndCount((size_t)consumed, ones)) { bad = true; return false; }
+				skippedDur += ones;
+			}
+		}
 		return true;
 	}
 
@@ -4850,7 +5289,7 @@ struct SeekTable {
 };
 
 static bool loadSeekTable(const BlockView& v, SeekTable& out) {
-	out = SeekTable();
+	out.present = false; out.stride = 0; out.count = 0; out.raw.clear();
 	if (v.seekLen == 0) return true; // pre-checkpoint block: scan from rank 0
 	out.present = true;
 	if (v.seekLen < 8 || !v.seekP) return false;
@@ -5204,8 +5643,7 @@ struct LaneSeekTable {
 static void laneOrderSeekState(const uint8_t* rec, FieldSeekState& fs);
 
 static bool loadLaneSeekTable(const LaneBlockView& lb, LaneSeekTable& out) {
-	out = LaneSeekTable();
-	out.laneCount = lb.laneCount;
+	out.present = false; out.stride = 0; out.count = 0; out.laneCount = lb.laneCount; out.raw.clear();
 	if (lb.seekLen == 0) return true; // small lane block: scan from rank 0
 	out.present = true;
 	if (lb.seekLen < 8 || !lb.seekP) return false;
@@ -5222,7 +5660,8 @@ static bool loadLaneSeekTable(const LaneBlockView& lb, LaneSeekTable& out) {
 	out.count = (uint32_t)cnt;
 	const uint8_t orderMode = (lb.orderLen > 0 && lb.orderP) ? lb.orderP[0] : 0xFF;
 	if (orderMode > 2) return false;
-	std::vector<uint32_t> prevCounts((size_t)lb.laneCount, 0);
+	uint32_t prevCounts[256] = { 0 };
+	if (lb.laneCount > 256) return false;
 	double prevPos = 0.0;
 	bool havePrevPos = false;
 	for (size_t i = 0; i < (size_t)out.count; ++i) {
@@ -5287,7 +5726,7 @@ struct PartSeekTable {
 };
 
 static bool loadPartSeekTable(const PartBlockView& pb, PartSeekTable& out) {
-	out = PartSeekTable();
+	out.present = false; out.stride = 0; out.count = 0; out.raw.clear();
 	if (pb.seekLen == 0) return true;
 	out.present = true;
 	if (pb.seekLen < 8 || !pb.seekP) return false;
@@ -6357,6 +6796,689 @@ static bool blockRankAtOrAfter(const uint8_t* p, size_t len, double target, bool
 }
 
 // ---------------------------------------------------------------------------
+// Lazy pull cursors over the block formats. Each cursor exposes one next
+// candidate note position; fields and durations are decoded only when a note
+// is actually emitted. Skip-gap advances use PositionReader's RLE jump, so
+// dense spam runs do not need a per-note loop. All scratch vectors belong to
+// the cursor and are reused across blocks and timePrepare() calls.
+// ---------------------------------------------------------------------------
+struct FlatBlockCursor {
+	BlockView v;
+	SeekTable st;
+	PositionReader pr;
+	FieldCursor lc, tc, ic;
+	RleDictCursor dc;
+	bool durReady = false;
+	uint64_t durProduced = 0;
+	uint64_t durBeforeCur = 0;
+	uint32_t fieldRank = 0;
+	uint32_t nextRank = 0;
+	uint32_t curRank = 0;
+	bool haveCur = false;
+	double curPos = 0.0;
+	bool curHasDur = false;
+	bool seekApplied = false;
+	SeekRecord seekRec{};
+	bool bad = false;
+
+	FlatBlockCursor() = default;
+	FlatBlockCursor(const FlatBlockCursor&) = delete;
+	FlatBlockCursor& operator=(const FlatBlockCursor&) = delete;
+
+	bool initBase(const uint8_t* p, size_t len) {
+		bad = false; haveCur = false; curPos = 0.0; curHasDur = false;
+		curRank = 0; fieldRank = 0; nextRank = 0; durBeforeCur = 0;
+		durReady = false; durProduced = 0; seekApplied = false; seekRec = SeekRecord();
+		if (!v.parse(p, len)) return false;
+		if (!loadSeekTable(v, st)) return false;
+		if (!pr.init(v)) return false;
+		if (!lc.init(v.laneP, v.lens[0], v.n, v.startLane, kLaneTag)) return false;
+		if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
+		if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
+		if ((v.flags & 1u) && v.lens[4] != 0) {
+			ByteInput din;
+			din.initMem(v.durP, v.lens[4]);
+			if (!dc.init(din, (uint64_t)v.n, false, (uint64_t)v.n)) return false;
+			durReady = true; durProduced = 0;
+		}
+		return true;
+	}
+
+	bool applySeek(uint32_t rank, const SeekRecord& rec) {
+		if (rank >= v.n || (rank & 3u) != 0) return false;
+		if (!pr.seekToRank(rank, rec)) return false;
+		if (!lc.seekToRank(rank, rec.field[0])
+				|| !tc.seekToRank(rank, rec.field[1])
+				|| !ic.seekToRank(rank, rec.field[2])) return false;
+		if (durReady) {
+			if (!dc.restore(rec.durBefore, rec.dur)) return false;
+			durProduced = rec.durBefore;
+		}
+		fieldRank = rank; nextRank = rank; durBeforeCur = rec.durBefore;
+		seekApplied = true; seekRec = rec;
+		return true;
+	}
+
+	bool initAtRank(const uint8_t* p, size_t len, uint32_t targetRank) {
+		if (!initBase(p, len)) return false;
+		if (targetRank >= v.n) return false;
+		if (st.present && targetRank >= st.stride) {
+			const uint32_t cp = (targetRank / st.stride) * st.stride;
+			if (cp >= v.n || (cp & 3u) != 0) return false;
+			const size_t ci = (size_t)(cp / st.stride - 1);
+			if (ci >= st.count) return false;
+			SeekRecord rec{};
+			readSeekRecord(st.record(ci), rec);
+			if (!applySeek(cp, rec)) return false;
+		}
+		while (nextRank < targetRank) {
+			double pos = 0.0; bool hd = false;
+			if (!pr.next(pos, hd)) return false;
+			if (hd) ++durBeforeCur;
+			++nextRank;
+		}
+		return true;
+	}
+
+	bool initFromPos(const uint8_t* p, size_t len, double from, bool useFrom) {
+		if (!initBase(p, len)) return false;
+		if (!useFrom || !st.present) return true;
+		size_t lo = 0, hi = st.count;
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (seekPosBefore(v, st.record(mid)) < from) lo = mid + 1; else hi = mid;
+		}
+		if (lo > 0) {
+			const size_t ci = lo - 1;
+			const uint64_t sr = (uint64_t)lo * st.stride;
+			if (sr >= v.n) return false;
+			SeekRecord rec{};
+			readSeekRecord(st.record(ci), rec);
+			if (!applySeek((uint32_t)sr, rec)) return false;
+		}
+		return true;
+	}
+
+	bool ensureCandidate() {
+		if (bad) return false;
+		if (haveCur) return true;
+		if (nextRank >= v.n) return false;
+		double pos = 0.0; bool hd = false;
+		if (!pr.next(pos, hd)) {
+			if (pr.bad) bad = true;
+			return false;
+		}
+		curRank = nextRank++;
+		curPos = pos; curHasDur = hd; haveCur = true;
+		return true;
+	}
+
+	bool fillCurrent(ChartNote& out) {
+		if (bad || !haveCur) return false;
+		if (curRank < fieldRank) return false;
+		if (curRank > fieldRank) {
+			const size_t skip = (size_t)(curRank - fieldRank);
+			if (!lc.skipNotes(skip) || !tc.skipNotes(skip) || !ic.skipNotes(skip)) {
+				bad = true; return false;
+			}
+			fieldRank = curRank;
+		}
+		uint32_t lane = 0, type = 0, idx = 0;
+		if (!lc.next(lane) || !tc.next(type) || !ic.next(idx)) { bad = true; return false; }
+		++fieldRank;
+		out.pos = curPos; out.dur = 0.0; out.idx = idx;
+		out.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+		if (curHasDur) {
+			if (!durReady || durBeforeCur < durProduced) { bad = true; return false; }
+			if (!dc.skip(durBeforeCur - durProduced)) { bad = true; return false; }
+			uint64_t bits = 0;
+			if (!dc.next(bits)) { bad = true; return false; }
+			durProduced = durBeforeCur + 1;
+			out.dur = bitsToDouble(bits);
+		}
+		return true;
+	}
+
+	bool advanceCurrent() {
+		if (!haveCur) return false;
+		if (curHasDur) ++durBeforeCur;
+		haveCur = false;
+		return true;
+	}
+
+	// Skip all candidates with pos < target using PositionReader's fast jump.
+	// Returns false only on a malformed stream; after success haveCur tells
+	// whether a candidate >= target exists.
+	bool skipBelow(double target, uint32_t& skipped, uint64_t& skippedDurs) {
+		skipped = 0; skippedDurs = 0;
+		if (bad) return false;
+		if (!ensureCandidate()) return !bad;
+		while (haveCur && curPos < target) {
+			++skipped;
+			if (curHasDur) { ++skippedDurs; ++durBeforeCur; }
+			haveCur = false;
+			uint32_t k = 0; uint64_t kd = 0;
+			if (!pr.skipToAtLeast(target, k, kd)) { bad = true; return false; }
+			if ((uint64_t)k > (uint64_t)v.n - nextRank) { bad = true; return false; }
+			nextRank += k;
+			skipped += k; skippedDurs += kd; durBeforeCur += kd;
+			if (!ensureCandidate()) break;
+		}
+		return !bad;
+	}
+};
+
+struct PartPullCursor {
+	PartBlockView pb;
+	PartSeekTable st;
+	FlatBlockCursor part[2];
+	bool active[2] = { false, false };
+	bool haveCur = false;
+	double curPos = 0.0;
+	bool chosenValid = false;
+	uint32_t chosenPart = 0;
+	uint32_t passed = 0;
+	uint32_t tiePos = 0;
+	bool seekApplied = false;
+	bool bad = false;
+
+	PartPullCursor() = default;
+	PartPullCursor(const PartPullCursor&) = delete;
+	PartPullCursor& operator=(const PartPullCursor&) = delete;
+
+	bool startAt(uint32_t startRank, const uint8_t* recP) {
+		uint32_t c1 = 0, c2 = 0, tie = 0;
+		if (startRank > 0) {
+			if (!recP || startRank >= pb.n || st.stride == 0
+					|| (startRank % st.stride) != 0) return false;
+			c1 = u32At(recP + 8);
+			tie = u32At(recP + 12);
+			if (c1 > startRank || c1 > pb.part1N) return false;
+			c2 = startRank - c1;
+			if (c2 > pb.part2N || tie > pb.tieBits || tie > startRank) return false;
+			tiePos = tie;
+			seekApplied = true;
+		}
+		passed = startRank;
+		active[0] = c1 < pb.part1N;
+		active[1] = c2 < pb.part2N;
+		if (active[0]) {
+			if (!part[0].initAtRank(pb.part1P, pb.part1Bytes, c1)) return false;
+		} else {
+			part[0].haveCur = false;
+		}
+		if (active[1]) {
+			if (!part[1].initAtRank(pb.part2P, pb.part2Bytes, c2)) return false;
+		} else {
+			part[1].haveCur = false;
+		}
+		return true;
+	}
+
+	bool init(const uint8_t* p, size_t len, double from, bool useFrom) {
+		bad = false; haveCur = false; chosenValid = false; passed = 0; tiePos = 0;
+		seekApplied = false; active[0] = active[1] = false;
+		if (!pb.parse(p, len)) return false;
+		if (!loadPartSeekTable(pb, st)) return false;
+		uint32_t startRank = 0;
+		const uint8_t* recP = nullptr;
+		if (useFrom && st.present) {
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				if (bitsToDouble(u64At(st.record(mid))) < from) lo = mid + 1; else hi = mid;
+			}
+			if (lo > 0) {
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= pb.n) return false;
+				startRank = (uint32_t)sr;
+				recP = st.record(lo - 1);
+			}
+		}
+		return startAt(startRank, recP);
+	}
+
+	bool initRank(const uint8_t* p, size_t len, uint32_t targetRank) {
+		bad = false; haveCur = false; chosenValid = false; passed = 0; tiePos = 0;
+		seekApplied = false; active[0] = active[1] = false;
+		if (!pb.parse(p, len)) return false;
+		if (targetRank >= pb.n) return false;
+		if (!loadPartSeekTable(pb, st)) return false;
+		uint32_t startRank = 0;
+		const uint8_t* recP = nullptr;
+		if (st.present && targetRank >= st.stride) {
+			const uint32_t cp = (targetRank / st.stride) * st.stride;
+			if (cp >= pb.n) return false;
+			const size_t ci = (size_t)(cp / st.stride - 1);
+			if (ci >= st.count) return false;
+			startRank = cp;
+			recP = st.record(ci);
+		}
+		if (!startAt(startRank, recP)) return false;
+		while (passed < targetRank) {
+			if (!resolveChoice()) return false;
+			const uint32_t p = chosenPart;
+			if (!part[p].advanceCurrent()) { bad = true; return false; }
+			if (part[p].bad) { bad = true; return false; }
+			chosenValid = false; haveCur = false; ++passed;
+		}
+		return true;
+	}
+
+	bool ensure() {
+		if (bad) return false;
+		if (chosenValid) return true;
+		for (int p = 0; p < 2; ++p) {
+			if (!active[p]) continue;
+			if (!part[p].haveCur) {
+				if (!part[p].ensureCandidate()) {
+					if (part[p].bad) { bad = true; return false; }
+					active[p] = false;
+				}
+			}
+		}
+		const bool h0 = active[0] && part[0].haveCur;
+		const bool h1 = active[1] && part[1].haveCur;
+		if (!h0 && !h1) { haveCur = false; return false; }
+		curPos = !h0 ? part[1].curPos : (!h1 ? part[0].curPos
+			: std::min(part[0].curPos, part[1].curPos));
+		haveCur = true;
+		return true;
+	}
+
+	bool resolveChoice() {
+		if (bad) return false;
+		if (chosenValid) return true;
+		if (!ensure()) return false;
+		const bool h0 = active[0] && part[0].haveCur;
+		const bool h1 = active[1] && part[1].haveCur;
+		if (h0 && (!h1 || part[0].curPos < part[1].curPos)) chosenPart = 0;
+		else if (h1 && (!h0 || part[1].curPos < part[0].curPos)) chosenPart = 1;
+		else {
+			if (tiePos >= pb.tieBits || !pb.tieP) { bad = true; return false; }
+			const bool bit = ((pb.tieP[tiePos >> 3] >> (tiePos & 7u)) & 1u) != 0;
+			++tiePos;
+			chosenPart = bit ? 1u : 0u;
+		}
+		curPos = part[chosenPart].curPos;
+		chosenValid = true; haveCur = true;
+		return true;
+	}
+
+	bool ensureCandidate() { return ensure(); }
+
+	bool fillCurrent(ChartNote& out) {
+		if (!resolveChoice()) return false;
+		if (!part[chosenPart].fillCurrent(out)) { bad = true; return false; }
+		return true;
+	}
+
+	bool advanceCurrent() {
+		if (!resolveChoice()) return false;
+		const uint32_t p = chosenPart;
+		if (!part[p].advanceCurrent()) { bad = true; return false; }
+		if (part[p].bad) { bad = true; return false; }
+		chosenValid = false; haveCur = false; ++passed;
+		return true;
+	}
+
+	bool skipBelow(double target, uint32_t& skipped) {
+		skipped = 0;
+		if (bad) return false;
+		for (;;) {
+			if (!ensure()) { if (bad) return false; break; }
+			if (!haveCur) break;
+			if (!(curPos < target)) break;
+			const bool h0 = active[0] && part[0].haveCur;
+			const bool h1 = active[1] && part[1].haveCur;
+			const double p0 = h0 ? part[0].curPos : 0.0;
+			const double p1 = h1 ? part[1].curPos : 0.0;
+			if (h0 && h1 && p0 == p1) {
+				if (!resolveChoice()) return false;
+				const uint32_t p = chosenPart;
+				if (!part[p].advanceCurrent()) { bad = true; return false; }
+				if (part[p].bad) { bad = true; return false; }
+				chosenValid = false; haveCur = false;
+				++passed; ++skipped;
+				continue;
+			}
+			if (h0 && (!h1 || p0 < p1)) {
+				const double stop = (h1 && p1 < target) ? p1 : target;
+				uint32_t k = 0; uint64_t kd = 0;
+				if (!part[0].skipBelow(stop, k, kd)) { bad = true; return false; }
+				if (k == 0) {
+					if (!part[0].advanceCurrent()) { bad = true; return false; }
+					if (part[0].bad) { bad = true; return false; }
+					k = 1;
+				}
+				passed += k; skipped += k;
+				continue;
+			}
+			if (h1 && (!h0 || p1 < p0)) {
+				const double stop = (h0 && p0 < target) ? p0 : target;
+				uint32_t k = 0; uint64_t kd = 0;
+				if (!part[1].skipBelow(stop, k, kd)) { bad = true; return false; }
+				if (k == 0) {
+					if (!part[1].advanceCurrent()) { bad = true; return false; }
+					if (part[1].bad) { bad = true; return false; }
+					k = 1;
+				}
+				passed += k; skipped += k;
+				continue;
+			}
+			bad = true; return false;
+		}
+		return !bad;
+	}
+};
+
+struct LanePullCursor {
+	LaneBlockView lb;
+	LaneSeekTable st;
+	FieldCursor oc;
+	int laneMap[256];
+	uint32_t counts[256];
+	uint8_t started[256];
+	std::vector<std::unique_ptr<FlatBlockCursor>> laneCur;
+	uint32_t passed = 0;
+	uint32_t curLi = 0;
+	uint32_t curLocalRank = 0;
+	double curPos = 0.0;
+	bool haveCur = false;
+	bool seekApplied = false;
+	bool bad = false;
+
+	LanePullCursor() = default;
+	LanePullCursor(const LanePullCursor&) = delete;
+	LanePullCursor& operator=(const LanePullCursor&) = delete;
+
+	bool startAt(uint32_t startRank, const uint8_t* recP) {
+		if (startRank > 0) {
+			if (!recP || !st.present || startRank >= lb.n || st.stride == 0
+					|| (startRank % st.stride) != 0) return false;
+			FieldSeekState fs;
+			laneOrderSeekState(recP, fs);
+			uint64_t sum = 0;
+			for (uint32_t li = 0; li < lb.laneCount; ++li) {
+				const uint32_t c = u32At(recP + 28 + (size_t)li * 4);
+				if (c > lb.lanes[li].noteCount) return false;
+				counts[li] = c; sum += c;
+			}
+			if (sum != startRank || fs.prev > 255u) return false;
+			const int pl = laneMap[fs.prev];
+			if (pl < 0 || counts[(size_t)pl] == 0) return false;
+			if (!oc.seekToRank(startRank, fs)) return false;
+			seekApplied = true;
+		}
+		passed = startRank;
+		return true;
+	}
+
+	bool initBase(const uint8_t* p, size_t len) {
+		bad = false; haveCur = false; passed = 0; curLi = 0; curLocalRank = 0;
+		curPos = 0.0; seekApplied = false;
+		if (!lb.parse(p, len)) return false;
+		if (!loadLaneSeekTable(lb, st)) return false;
+		for (int i = 0; i < 256; ++i) {
+			laneMap[i] = -1; counts[i] = 0; started[i] = 0;
+		}
+		for (uint32_t i = 0; i < lb.laneCount; ++i) laneMap[lb.lanes[i].laneId] = (int)i;
+		try { laneCur.resize((size_t)lb.laneCount); } catch (...) { return false; }
+		if (!oc.init(lb.orderP, lb.orderLen, lb.n, lb.startLane, kLaneTag)) return false;
+		return true;
+	}
+
+	bool init(const uint8_t* p, size_t len, double from, bool useFrom) {
+		if (!initBase(p, len)) return false;
+		if (!useFrom || !st.present) return true;
+		size_t lo = 0, hi = st.count;
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (bitsToDouble(u64At(st.record(mid))) < from) lo = mid + 1; else hi = mid;
+		}
+		if (lo > 0) {
+			const uint64_t sr = (uint64_t)lo * st.stride;
+			if (sr >= lb.n) return false;
+			return startAt((uint32_t)sr, st.record(lo - 1));
+		}
+		return true;
+	}
+
+	bool initRank(const uint8_t* p, size_t len, uint32_t targetRank) {
+		if (!initBase(p, len)) return false;
+		if (targetRank >= lb.n) return false;
+		uint32_t startRank = 0;
+		const uint8_t* recP = nullptr;
+		if (st.present && targetRank >= st.stride) {
+			const uint32_t cp = (targetRank / st.stride) * st.stride;
+			if (cp >= lb.n) return false;
+			const size_t ci = (size_t)(cp / st.stride - 1);
+			if (ci >= st.count) return false;
+			startRank = cp;
+			recP = st.record(ci);
+		}
+		if (!startAt(startRank, recP)) return false;
+		while (passed < targetRank) {
+			if (!ensure()) return false;
+			if (!advanceCurrent()) return false;
+		}
+		return true;
+	}
+
+	bool ensure() {
+		if (bad) return false;
+		if (haveCur) return true;
+		if (passed >= lb.n) return false;
+		uint32_t laneVal = 0;
+		if (!oc.next(laneVal)) { bad = true; return false; }
+		if (laneVal > 255u) { bad = true; return false; }
+		if (!seekApplied && passed == 0 && laneVal != lb.startLane) { bad = true; return false; }
+		const int liSide = laneMap[laneVal];
+		if (liSide < 0) { bad = true; return false; }
+		const uint32_t li = (uint32_t)liSide;
+		const uint32_t c = counts[li];
+		if (c >= lb.lanes[li].noteCount) { bad = true; return false; }
+		if (!laneCur[li]) {
+			try { laneCur[li].reset(new FlatBlockCursor()); } catch (...) { bad = true; return false; }
+		}
+		FlatBlockCursor& child = *laneCur[li];
+		if (!started[li]) {
+			if (!child.initAtRank(lb.lanes[li].block, lb.lanes[li].blockBytes, c)) {
+				bad = true; return false;
+			}
+			started[li] = 1;
+		}
+		if (!child.ensureCandidate()) {
+			if (child.bad) bad = true;
+			else bad = true;
+			return false;
+		}
+		if (child.curRank != c) { bad = true; return false; }
+		curLi = li; curLocalRank = c; curPos = child.curPos; haveCur = true;
+		return true;
+	}
+
+	bool ensureCandidate() { return ensure(); }
+
+	bool fillCurrent(ChartNote& out) {
+		if (!ensure()) return false;
+		FlatBlockCursor& child = *laneCur[curLi];
+		if (!child.fillCurrent(out)) { bad = true; return false; }
+		return true;
+	}
+
+	bool advanceCurrent() {
+		if (!ensure()) return false;
+		FlatBlockCursor& child = *laneCur[curLi];
+		if (!child.advanceCurrent()) { bad = true; return false; }
+		if (child.bad) { bad = true; return false; }
+		counts[curLi] = curLocalRank + 1;
+		++passed;
+		haveCur = false;
+		return true;
+	}
+
+	bool skipBelow(double target, uint32_t& skipped) {
+		skipped = 0;
+		if (bad) return false;
+		while (ensure()) {
+			if (!(curPos < target)) break;
+			FlatBlockCursor& child = *laneCur[curLi];
+			if (!child.advanceCurrent()) { bad = true; return false; }
+			if (child.bad) { bad = true; return false; }
+			counts[curLi] = curLocalRank + 1;
+			++passed; ++skipped;
+			haveCur = false;
+		}
+		return !bad;
+	}
+};
+
+struct BlockPullCursor {
+	enum Kind { None, Flat, Part, Lane } kind = None;
+	FlatBlockCursor flat;
+	PartPullCursor part;
+	LanePullCursor lane;
+	bool bad = false;
+
+	BlockPullCursor() = default;
+	BlockPullCursor(const BlockPullCursor&) = delete;
+	BlockPullCursor& operator=(const BlockPullCursor&) = delete;
+
+	bool initFromPos(const uint8_t* p, size_t len, double from, bool useFrom) {
+		bad = false; kind = None;
+		if (!p || len < 4) return false;
+		const uint32_t magic = u32At(p);
+		if (magic == kPartBlockMagic) {
+			if (!part.init(p, len, from, useFrom)) return false;
+			kind = Part; return true;
+		}
+		if (magic == kLaneBlockMagic) {
+			if (!lane.init(p, len, from, useFrom)) return false;
+			kind = Lane; return true;
+		}
+		if (!flat.initFromPos(p, len, from, useFrom)) return false;
+		kind = Flat; return true;
+	}
+
+	bool initFromRank(const uint8_t* p, size_t len, uint32_t rank) {
+		bad = false; kind = None;
+		if (!p || len < 4) return false;
+		const uint32_t magic = u32At(p);
+		if (magic == kPartBlockMagic) {
+			if (!part.initRank(p, len, rank)) return false;
+			kind = Part; return true;
+		}
+		if (magic == kLaneBlockMagic) {
+			if (!lane.initRank(p, len, rank)) return false;
+			kind = Lane; return true;
+		}
+		if (!flat.initAtRank(p, len, rank)) return false;
+		kind = Flat; return true;
+	}
+
+	bool ensureCandidate() {
+		switch (kind) {
+		case Flat: return flat.ensureCandidate();
+		case Part: return part.ensureCandidate();
+		case Lane: return lane.ensureCandidate();
+		default: return false;
+		}
+	}
+
+	bool peekPos(double& pos) {
+		if (!ensureCandidate()) return false;
+		switch (kind) {
+		case Flat: pos = flat.curPos; return true;
+		case Part: pos = part.curPos; return true;
+		case Lane: pos = lane.curPos; return true;
+		default: return false;
+		}
+	}
+
+	bool fillCurrent(ChartNote& out) {
+		if (!ensureCandidate()) return false;
+		switch (kind) {
+		case Flat: return flat.fillCurrent(out);
+		case Part: return part.fillCurrent(out);
+		case Lane: return lane.fillCurrent(out);
+		default: return false;
+		}
+	}
+
+	bool advanceCurrent() {
+		switch (kind) {
+		case Flat: return flat.advanceCurrent();
+		case Part: return part.advanceCurrent();
+		case Lane: return lane.advanceCurrent();
+		default: return false;
+		}
+	}
+
+	bool skipBelow(double target, uint32_t& skipped) {
+		skipped = 0;
+		switch (kind) {
+		case Flat: {
+			uint64_t kd = 0;
+			return flat.skipBelow(target, skipped, kd);
+		}
+		case Part: return part.skipBelow(target, skipped);
+		case Lane: return lane.skipBelow(target, skipped);
+		default: return false;
+		}
+	}
+
+	uint32_t currentLocalRank() const {
+		switch (kind) {
+		case Flat: return flat.curRank;
+		case Part: return part.passed;
+		case Lane: return lane.passed;
+		default: return 0;
+		}
+	}
+
+	bool hasError() const {
+		switch (kind) {
+		case Flat: return flat.bad;
+		case Part: return part.bad;
+		case Lane: return lane.bad;
+		default: return bad;
+		}
+	}
+};
+
+static BlockPullCursor& pointReadWorkspace() {
+	static thread_local BlockPullCursor ws;
+	return ws;
+}
+
+// Rank of the first note >= target (or > target when strict) using the
+// reusable pull cursor workspace, so repeated Haxe point/bound queries do
+// not allocate seek tables or decoded block note vectors.
+static bool blockRankAtOrAfterReuse(const uint8_t* p, size_t len, double target,
+		bool strict, uint32_t& rankOut, bool& found) {
+	found = false;
+	BlockPullCursor& ws = pointReadWorkspace();
+	if (!ws.initFromPos(p, len, target, true)) return false;
+	uint32_t skipped = 0;
+	if (!ws.skipBelow(target, skipped)) return false;
+	if (!ws.ensureCandidate()) return !ws.hasError();
+	if (strict) {
+		double pos = 0.0;
+		if (!ws.peekPos(pos)) return !ws.hasError();
+		if (pos == target) {
+			const double bound = std::nextafter(target,
+				std::numeric_limits<double>::infinity());
+			if (!ws.skipBelow(bound, skipped)) return false;
+			if (!ws.ensureCandidate()) return !ws.hasError();
+		}
+	}
+	rankOut = ws.currentLocalRank();
+	found = true;
+	return true;
+}
+
+// ---------------------------------------------------------------------------
 // Shard encoding / directory parsing.
 // ---------------------------------------------------------------------------
 static inline bool majorGapChange(double g, double pg) {
@@ -6906,7 +8028,10 @@ public:
 	};
 
 	std::vector<Unit> units;
-	std::vector<uint8_t> fileBytes;
+	std::vector<uint8_t> fileBytes; // owned bytes only for adoptFvc6 (tests/legacy)
+	std::unique_ptr<MappedFile> mappedFile;
+	const uint8_t* rawData = nullptr;
+	size_t rawSize = 0;
 	uint64_t fileGen = 1;
 	int64_t totalNotes = 0;
 	mutable size_t lastUnit = 0;
@@ -6914,18 +8039,33 @@ public:
 	std::vector<size_t> lru;
 
 	struct TimeCursor {
+		enum Source { SrcNone, SrcOpen, SrcBlock };
+		Source src = SrcNone;
 		bool active = false;
-		bool hasCurrent = false;
+		bool prepared = false;
 		double from = 0.0, to = 0.0, skipGap = 0.0;
-		size_t i = 0;
-		int64_t curId = -1;
-		ChartNote cur{};
+		size_t unitIndex = 0;
+		size_t blockIndex = 0;
+		size_t openIndex = 0;
+		int64_t blockBaseId = 0;
+		int64_t pendingId = -1;
+		double pendingPos = 0.0;
+		double lastPos = 0.0;
+		bool haveLast = false;
 		ChartNote out{};
 		int64_t outId = -1;
-		// Decompressed window scratch: written by the partial decoder with
-		// power-of-two capacity growth and reused across timePrepare() calls.
-		std::vector<ChartNote> scratch;
-		std::vector<int64_t> ids;
+		BlockPullCursor cur;
+
+		void reset() {
+			src = SrcNone; active = false; prepared = false;
+			from = to = skipGap = 0.0;
+			unitIndex = blockIndex = openIndex = 0;
+			blockBaseId = 0; pendingId = -1; pendingPos = 0.0;
+			lastPos = 0.0; haveLast = false;
+			out = ChartNote(); outId = -1;
+			cur.kind = BlockPullCursor::None;
+			cur.bad = false;
+		}
 	};
 	TimeCursor tc;
 
@@ -6994,16 +8134,16 @@ public:
 
 	bool parseBlocks(Unit& u) {
 		if (u.blocksParsed) return true;
-		if (!u.hasRaw || u.rawOffset + u.rawBytes > fileBytes.size()) return false;
-		if (!parseShardBlocks(fileBytes.data() + u.rawOffset, u.rawBytes, u.blocks,
+		if (!u.hasRaw || !rawData || u.rawOffset + u.rawBytes > rawSize) return false;
+		if (!parseShardBlocks(rawData + u.rawOffset, u.rawBytes, u.blocks,
 			&u.firstPos, &u.lastPos, nullptr, nullptr, nullptr, nullptr)) return false;
 		u.blocksParsed = true;
 		return true;
 	}
 
 	const uint8_t* rawShardData(const Unit& u) const {
-		if (!u.hasRaw || u.rawOffset + u.rawBytes > fileBytes.size()) return nullptr;
-		return fileBytes.data() + u.rawOffset;
+		if (!u.hasRaw || !rawData || u.rawOffset + u.rawBytes > rawSize) return nullptr;
+		return rawData + u.rawOffset;
 	}
 
 	// ---- LRU closing of clean units (drops decoded notes and judgement bits) ----
@@ -7096,27 +8236,28 @@ public:
 	void clear() {
 		units.clear();
 		fileBytes.clear();
+		rawData = nullptr;
+		rawSize = 0;
+		mappedFile.reset();
 		totalNotes = 0;
 		lru.clear();
 		lastUnit = 0;
 		++fileGen;
-		tc = TimeCursor();
+		tc.reset();
 	}
 
-	bool adoptFvc6(std::vector<uint8_t>&& bytes) {
-		clear();
-		fileBytes = std::move(bytes);
+	bool finishAdopt() {
 		++fileGen;
 		uint32_t sc = 0;
 		uint64_t tn = 0;
-		if (!parseFile(fileBytes.data(), fileBytes.size(), sc, tn)) {
-			fileBytes.clear();
+		if (!rawData || !parseFile(rawData, rawSize, sc, tn)) {
+			clear();
 			return false;
 		}
 		units.reserve(sc);
 		for (uint32_t s = 0; s < sc; ++s) {
 			DirEntry d;
-			dirEntryAt(fileBytes.data(), s, d);
+			dirEntryAt(rawData, s, d);
 			Unit u;
 			u.sec = d.sec;
 			u.noteCount = d.noteCount;
@@ -7128,7 +8269,25 @@ public:
 			units.push_back(std::move(u));
 		}
 		rebuildTotals();
-		return totalNotes == (int64_t)tn;
+		if (totalNotes != (int64_t)tn) { clear(); return false; }
+		return true;
+	}
+
+	bool adoptFvc6(std::vector<uint8_t>&& bytes) {
+		clear();
+		fileBytes = std::move(bytes);
+		rawData = fileBytes.data();
+		rawSize = fileBytes.size();
+		return finishAdopt();
+	}
+
+	bool adoptFvc6Mapped(std::unique_ptr<MappedFile> map) {
+		clear();
+		if (!map) return false;
+		mappedFile = std::move(map);
+		rawData = mappedFile->data();
+		rawSize = mappedFile->size();
+		return finishAdopt();
 	}
 
 	bool adoptDecoded(std::vector<ChartNote>&& all) {
@@ -7190,8 +8349,10 @@ public:
 		if (!p) return false;
 		const uint64_t inBlock = local - br.rankBase;
 		if (br.noteCount > kDeltaLimitStart) {
+			BlockPullCursor& ws = pointReadWorkspace();
+			if (!ws.initFromRank(p + br.offset, br.bytes, (uint32_t)inBlock)) return false;
 			ChartNote n;
-			if (!decodeBlockRank(p + br.offset, br.bytes, (uint32_t)inBlock, n)) return false;
+			if (!ws.fillCurrent(n)) return false;
 			pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
 			return true;
 		}
@@ -7239,7 +8400,7 @@ public:
 			if (!p) continue;
 			if (br.noteCount > kDeltaLimitStart) {
 				uint32_t rank = 0; bool found = false;
-				if (!blockRankAtOrAfter(p + br.offset, br.bytes, target, false, rank, found)) continue;
+				if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, false, rank, found)) continue;
 				if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 				continue;
 			}
@@ -7282,7 +8443,7 @@ public:
 					if (!p) break;
 					if (br.noteCount > kDeltaLimitStart) {
 						uint32_t rank = 0; bool found = false;
-						if (!blockRankAtOrAfter(p + br.offset, br.bytes, target, true, rank, found)) break;
+						if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, true, rank, found)) break;
 						if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 						break;
 					}
@@ -7618,45 +8779,159 @@ public:
 	}
 
 	// ---- streaming time cursor (for the Haxe spawner) ----
+	bool timeOpenNextSource() {
+		tc.src = TimeCursor::SrcNone;
+		while (tc.unitIndex < units.size()) {
+			Unit& u = units[tc.unitIndex];
+			if (unitLastPos(tc.unitIndex) < tc.from) { ++tc.unitIndex; continue; }
+			if (unitFirstPos(tc.unitIndex) >= tc.to) return false;
+			if (u.open) {
+				const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), tc.from, posLess);
+				tc.openIndex = (size_t)(it - u.notes.begin());
+				if (tc.openIndex < u.notes.size()) {
+					tc.src = TimeCursor::SrcOpen;
+					return true;
+				}
+				++tc.unitIndex;
+				continue;
+			}
+			if (!u.hasRaw || !parseBlocks(u)) return false;
+			const uint8_t* p = rawShardData(u);
+			if (!p) return false;
+			while (tc.blockIndex < u.blocks.size()) {
+				const ShardBlockRef& br = u.blocks[tc.blockIndex++];
+				if (br.lastPos < tc.from) continue;
+				if (br.firstPos >= tc.to) return false;
+				if (!tc.cur.initFromPos(p + br.offset, br.bytes, tc.from, true)) return false;
+				tc.blockBaseId = u.baseId + (int64_t)br.rankBase;
+				uint32_t skipped = 0;
+				if (!tc.cur.skipBelow(tc.from, skipped)) return false;
+				if (!tc.cur.ensureCandidate()) {
+					if (tc.cur.hasError()) return false;
+					continue;
+				}
+				tc.src = TimeCursor::SrcBlock;
+				return true;
+			}
+			++tc.unitIndex;
+			tc.blockIndex = 0;
+		}
+		return false;
+	}
+
+	bool timePrepareNextAccepted() {
+		for (;;) {
+			if (tc.src == TimeCursor::SrcNone) {
+				if (!timeOpenNextSource()) return false;
+			}
+			double pos = 0.0;
+			int64_t id = -1;
+			if (tc.src == TimeCursor::SrcOpen) {
+				const Unit& u = units[tc.unitIndex];
+				if (tc.openIndex >= u.notes.size()) {
+					++tc.unitIndex;
+					tc.src = TimeCursor::SrcNone;
+					continue;
+				}
+				pos = u.notes[tc.openIndex].pos;
+				id = u.baseId + (int64_t)tc.openIndex;
+			} else if (tc.src == TimeCursor::SrcBlock) {
+				if (!tc.cur.peekPos(pos)) {
+					if (tc.cur.hasError()) return false;
+					tc.src = TimeCursor::SrcNone;
+					continue;
+				}
+				id = tc.blockBaseId + (int64_t)tc.cur.currentLocalRank();
+			} else {
+				return false;
+			}
+			if (!(pos >= tc.from)) {
+				if (tc.src == TimeCursor::SrcOpen) { ++tc.openIndex; continue; }
+				uint32_t sk = 0;
+				if (!tc.cur.skipBelow(tc.from, sk)) return false;
+				continue;
+			}
+			if (pos >= tc.to) {
+				tc.src = TimeCursor::SrcNone;
+				tc.unitIndex = units.size();
+				tc.blockIndex = 0;
+				return false;
+			}
+			if (tc.haveLast && pos > tc.lastPos && tc.skipGap > 0.0
+					&& pos - tc.lastPos < tc.skipGap) {
+				const double target = tc.lastPos + tc.skipGap;
+				if (tc.src == TimeCursor::SrcOpen) {
+					const Unit& u = units[tc.unitIndex];
+					auto it = std::lower_bound(u.notes.begin() + (long)tc.openIndex,
+						u.notes.end(), target, posLess);
+					tc.openIndex = (size_t)(it - u.notes.begin());
+				} else {
+					uint32_t sk = 0;
+					if (!tc.cur.skipBelow(target, sk)) return false;
+				}
+				continue;
+			}
+			tc.pendingId = id;
+			tc.pendingPos = pos;
+			tc.prepared = true;
+			return true;
+		}
+	}
+
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
-		std::vector<ChartNote> oldScratch = std::move(tc.scratch);
-		std::vector<int64_t> oldIds = std::move(tc.ids);
-		tc = TimeCursor();
-		tc.scratch = std::move(oldScratch);
-		tc.ids = std::move(oldIds);
-		tc.scratch.clear();
-		tc.ids.clear();
+		tc.reset();
 		if (units.empty() || !(toSec > fromSec)) return 0;
 		tc.from = fromSec;
 		tc.to = toSec;
 		tc.skipGap = skipGapSec > 0.0 ? skipGapSec : 0.0;
-		if (!readTimeWindow(fromSec, toSec, tc.skipGap, tc.scratch, &tc.ids)) return 0;
-		if (tc.scratch.empty() || tc.ids.size() != tc.scratch.size()) return 0;
-		tc.i = 0;
-		tc.cur = tc.scratch[0];
-		tc.curId = tc.ids[0];
-		tc.hasCurrent = true;
 		tc.active = true;
+		tc.prepared = false;
+		if (!timePrepareNextAccepted()) {
+			tc.active = false;
+			return 0;
+		}
 		return 1;
 	}
 
 	bool timeNext() {
-		if (!tc.active || !tc.hasCurrent || tc.i >= tc.scratch.size()) {
+		if (!tc.active || !tc.prepared) {
 			tc.active = false;
-			tc.hasCurrent = false;
+			tc.prepared = false;
 			return false;
 		}
-		tc.out = tc.scratch[tc.i];
-		tc.outId = tc.ids[tc.i];
-		++tc.i;
-		if (tc.i < tc.scratch.size()) {
-			tc.cur = tc.scratch[tc.i];
-			tc.curId = tc.ids[tc.i];
-			tc.hasCurrent = true;
+		ChartNote out;
+		if (tc.src == TimeCursor::SrcOpen) {
+			const Unit& u = units[tc.unitIndex];
+			if (tc.openIndex >= u.notes.size()) {
+				tc.active = false; tc.prepared = false;
+				return false;
+			}
+			out = u.notes[tc.openIndex];
+		} else if (tc.src == TimeCursor::SrcBlock) {
+			if (!tc.cur.fillCurrent(out)) {
+				tc.active = false; tc.prepared = false;
+				return false;
+			}
 		} else {
-			tc.hasCurrent = false;
-			tc.active = false;
+			tc.active = false; tc.prepared = false;
+			return false;
 		}
+		tc.out = out;
+		tc.outId = tc.pendingId;
+		const double emittedPos = out.pos;
+		if (tc.src == TimeCursor::SrcOpen) {
+			++tc.openIndex;
+		} else {
+			if (!tc.cur.advanceCurrent()) {
+				tc.active = false; tc.prepared = false;
+				return false;
+			}
+		}
+		tc.haveLast = true;
+		tc.lastPos = emittedPos;
+		tc.prepared = false;
+		tc.prepared = timePrepareNextAccepted();
+		if (!tc.prepared) tc.active = false;
 		return true;
 	}
 
@@ -7677,8 +8952,8 @@ public:
 	uint64_t debugRawShardBytes(size_t ui) const { return ui < units.size() && units[ui].hasRaw ? units[ui].rawBytes : 0; }
 	int debugUnitNotes(size_t ui) const { return ui < units.size() ? (int)units[ui].noteCount : 0; }
 	int64_t debugUnitSec(size_t ui) const { return ui < units.size() ? units[ui].sec : 0; }
-	size_t debugTimeScratchSize() const { return tc.scratch.size(); }
-	size_t debugTimeScratchCapacity() const { return tc.scratch.capacity(); }
+	size_t debugTimeScratchSize() const { return 0; }
+	size_t debugTimeScratchCapacity() const { return 0; }
 
 	bool isSorted() {
 		double prev = 0.0; bool have = false;
@@ -8140,25 +9415,23 @@ private:
 #endif // CHART_FILE_NO_TRANSPILER
 
 	bool loadFromFvc(const char* path) {
-		std::ifstream in(path, std::ios::binary | std::ios::ate);
-		if (!in) return false;
-		const std::streamsize fileSize = in.tellg();
-		if (fileSize < 4) return false;
-		in.seekg(0, std::ios::beg);
-		std::vector<uint8_t> bytes((size_t)fileSize);
-		in.read(reinterpret_cast<char*>(bytes.data()), fileSize);
-		if (in.gcount() != fileSize) return false;
-		in.close();
+		auto map = std::make_unique<fvc6::MappedFile>();
+		if (!map->open(path)) return false;
+		const uint8_t* data = map->data();
+		const size_t size = map->size();
+		if (!data || size < 4) return false;
 
-		// FVC6 (current format).
-		if (std::memcmp(bytes.data(), "FVC6", 4) == 0) {
+		// FVC6 (current format): read directly from the mapped file.
+		if (std::memcmp(data, "FVC6", 4) == 0) {
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
-			return store.adoptFvc6(std::move(bytes));
+			return store.adoptFvc6Mapped(std::move(map));
 		}
 
-		// Legacy FVC5 files: decode to memory and adopt as FVC6 in-RAM units
-		// (the next save writes the current format).
-		if (std::memcmp(bytes.data(), "FVC5", 4) == 0) {
+		// Legacy FVC5 files: copy and decode to memory, then adopt as FVC6
+		// in-RAM units (the next save writes the current format).
+		if (std::memcmp(data, "FVC5", 4) == 0) {
+			std::vector<uint8_t> bytes(data, data + size);
+			map.reset();
 			Fvc5Parsed P;
 			if (!fvc5_parse(bytes.data(), bytes.size(), P)) return false;
 			std::vector<ChartNote> notes;
