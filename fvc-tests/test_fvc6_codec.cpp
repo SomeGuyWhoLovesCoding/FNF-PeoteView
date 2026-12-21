@@ -2176,23 +2176,72 @@ static void testLaneBlockMode() {
 	CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), dec));
 }
 
+static void testLaneBlockBalanced() {
+	// A balanced 50/50 two-lane block: lane mode must still be picked by size
+	// when neither lane dominates the block.
+	const uint32_t pairs = 4096;
+	static const uint32_t cols0[16] = {
+		0, 1, 2, 3, 2, 1, 0, 3, 1, 0, 3, 2, 2, 3, 0, 1 };
+	static const uint32_t types0[16] = {
+		0, 0, 1, 0, 2, 0, 1, 0, 0, 1, 0, 2, 1, 0, 0, 1 };
+	static const uint32_t cols1[11] = { 3, 0, 2, 1, 3, 2, 0, 1, 2, 3, 0 };
+	static const uint32_t types1[11] = { 2, 1, 0, 2, 1, 0, 1, 2, 0, 1, 2 };
+	std::vector<ChartNote> notes;
+	notes.reserve((size_t)pairs * 2u);
+	uint64_t state = 0x9E3779B97F4A7C15ull;
+	uint32_t local[2] = { 0, 0 };
+	for (uint32_t p = 0; p < pairs; ++p) {
+		state = state * 6364136223846793005ull + 1442695040888963407ull;
+		const uint32_t first = (uint32_t)(state >> 63);
+		for (uint32_t j = 0; j < 2u; ++j) {
+			const uint32_t lane = j == 0 ? first : (first ^ 1u);
+			const uint32_t i = p * 2u + j;
+			const double pos = std::ldexp((double)((int64_t)i * 16 + (lane ? 7 : 0)), -24);
+			const uint32_t li = local[lane]++;
+			const uint32_t idx = lane == 0 ? cols0[li % 16] : cols1[li % 11];
+			const uint32_t type = lane == 0 ? types0[li % 16] : types1[li % 11];
+			notes.push_back(packNote(pos, 0.0, idx, type, lane));
+		}
+	}
+	CHECK(local[0] == pairs && local[1] == pairs);
+	const std::vector<uint8_t> flat = fvc6::encodeBlockFlat(notes.data(), notes.size(), 1);
+	const std::vector<uint8_t> enc = fvc6::encodeBlock(notes.data(), notes.size(), 1);
+	CHECK(!flat.empty() && !enc.empty());
+	CHECK(fvc6::u32At(enc.data()) == fvc6::kLaneBlockMagic);
+	CHECK(enc.size() < flat.size());
+	fvc6::LaneBlockView lb;
+	CHECK(lb.parse(enc.data(), enc.size()));
+	CHECK(lb.laneCount == 2 && lb.lanes[0].noteCount == pairs
+		&& lb.lanes[1].noteCount == pairs);
+	std::vector<ChartNote> dec;
+	CHECK(fvc6::decodeBlock(enc.data(), enc.size(), dec));
+	CHECK(notesEqualRange(dec, notes, 0, notes.size()));
+	ChartNote rn;
+	CHECK(fvc6::decodeBlockRank(enc.data(), enc.size(), pairs + 3u, rn));
+	CHECK(noteBitsEq(rn, notes[pairs + 3u]));
+}
+
 static void testLaneBlockSeek() {
 	// A lane block larger than two outer seek strides: rank and window reads
 	// must restore the outer order cursor and lazily open only touched lanes.
 	const uint32_t stride = fvc6::kSeekStride;
-	const uint32_t spamCount = 2u * stride + 5000u;
+	const uint32_t spamCount = 2u * stride + 8000u;
 	static const uint32_t spamCols[16] = {
 		0, 1, 2, 3, 2, 1, 0, 3, 1, 0, 3, 2, 2, 3, 0, 1 };
 	static const uint32_t spamTypes[16] = {
 		0, 0, 1, 0, 2, 0, 1, 0, 0, 1, 0, 2, 1, 0, 0, 1 };
 	std::vector<ChartNote> mixed;
-	mixed.reserve((size_t)spamCount + spamCount / 7919u + 2);
+	mixed.reserve((size_t)spamCount + spamCount / 7919u + 514u);
 	for (uint32_t i = 0; i < spamCount; ++i) {
 		const double pos = std::ldexp((double)((int64_t)i * 16), -24);
 		mixed.push_back(packNote(pos, 0.0, spamCols[i % 16], spamTypes[i % 16], 0));
 		if (i > 0 && (i % 7919u) == 0u) {
 			const double rp = std::ldexp((double)((int64_t)i * 16 + 7), -24);
 			mixed.push_back(packNote(rp, 0.25, 2, 3, 1));
+		}
+		if (i >= 200u && i < 712u) {
+			const double sp2 = std::ldexp((double)((int64_t)i * 16 + 3), -24);
+			mixed.push_back(packNote(sp2, 0.0, (i - 200u) % 5u, 4u, 2));
 		}
 	}
 	const uint32_t n = (uint32_t)mixed.size();
@@ -2207,7 +2256,9 @@ static void testLaneBlockSeek() {
 	CHECK(fvc6::u32At(bp) == fvc6::kLaneBlockMagic);
 	fvc6::LaneBlockView lb;
 	CHECK(lb.parse(bp, blocks[0].bytes));
-	CHECK(lb.n == n && lb.laneCount == 2 && lb.seekLen > 0);
+	CHECK(lb.n == n && lb.laneCount == 3 && lb.seekLen > 0);
+	CHECK(lb.lanes[0].laneId == 0 && lb.lanes[1].laneId == 1
+		&& lb.lanes[2].laneId == 2 && lb.lanes[2].noteCount == 512u);
 	fvc6::LaneSeekTable st;
 	CHECK(fvc6::loadLaneSeekTable(lb, st));
 	CHECK(st.present && st.stride == stride && st.count == (n - 1u) / stride);
@@ -2253,6 +2304,36 @@ static void testLaneBlockSeek() {
 	CHECK(fvc6::blockRankAtOrAfter(bp, blocks[0].bytes, mixed[tr].pos, true, rank, found));
 	CHECK(found && rank == tr + 1u);
 
+	// Partial reads after the second checkpoint must include the sparse lane.
+	uint32_t lane1Rank = 2u * stride;
+	while (lane1Rank < n && (mixed[lane1Rank].kindLo & 0xFFu) != 1u) ++lane1Rank;
+	CHECK(lane1Rank >= 2u * stride && lane1Rank + 2u < n);
+	const uint32_t lw0 = lane1Rank - 2u, lw1 = lane1Rank + 2u;
+	std::vector<ChartNote> lwin;
+	CHECK(fvc6::decodeShardWindow(sp, d.payloadBytes, mixed[lw0].pos, mixed[lw1 + 1u].pos,
+		0.0, lwin));
+	CHECK(notesEqualRange(lwin, mixed, lw0, lw1 - lw0 + 1u));
+	std::vector<ChartNote> lrange;
+	const uint32_t lr0 = lane1Rank - 1u, lr1 = lane1Rank + 2u;
+	CHECK(fvc6::decodeBlockPartialImpl(bp, blocks[0].bytes, true, lr0, lr1,
+		nullptr, lrange, nullptr, 0));
+	CHECK(notesEqualRange(lrange, mixed, lr0, lr1 - lr0));
+
+	// Lane 2 is present only before the first checkpoint. A corrupt nested
+	// lane-2 header must fail full decode, but a suffix window that starts at
+	// checkpoint 1 must not open lane 2 and must still succeed.
+	std::vector<uint8_t> badLane(bp, bp + blocks[0].bytes);
+	const size_t lane2Off = (size_t)(lb.lanes[2].block - bp);
+	CHECK(lane2Off + 8u < blocks[0].bytes);
+	badLane[lane2Off + 8u] = 0xFF;
+	CHECK(!fvc6::decodeBlock(badLane.data(), badLane.size(), dec));
+	std::vector<ChartNote> suffix;
+	fvc6::WindowFilter wfSuffix(mixed[stride + 50u].pos, mixed[n - 1u].pos + 1.0, 0.0);
+	CHECK(fvc6::decodeBlockPartialImpl(badLane.data(), badLane.size(), false, 0, 0,
+		&wfSuffix, suffix, nullptr, 0));
+	const uint32_t suffixStart = stride + 50u;
+	CHECK(notesEqualRange(suffix, mixed, suffixStart, n - suffixStart));
+
 	// A corrupt outer seek frame and a wrong seek length reject.
 	std::vector<uint8_t> bad(bp, bp + blocks[0].bytes);
 	bad[(size_t)(lb.seekP - bp)] ^= 1u;
@@ -2281,6 +2362,7 @@ int main() {
 	testFileErrors();
 	testInnerThreadsAndDurationHints();
 	testLaneBlockMode();
+	testLaneBlockBalanced();
 	testLaneBlockSeek();
 	if (gFailures) {
 		std::printf("test_fvc6_codec: %d/%d checks failed\n", gFailures, gChecks);

@@ -5017,6 +5017,8 @@ struct LaneSeekTable {
 	}
 };
 
+static void laneOrderSeekState(const uint8_t* rec, FieldSeekState& fs);
+
 static bool loadLaneSeekTable(const LaneBlockView& lb, LaneSeekTable& out) {
 	out = LaneSeekTable();
 	out.laneCount = lb.laneCount;
@@ -5034,7 +5036,11 @@ static bool loadLaneSeekTable(const LaneBlockView& lb, LaneSeekTable& out) {
 	if (!zstdUnwrap(lb.seekP + 4, (size_t)lb.seekLen - 4, out.raw, (size_t)rawBytes)) return false;
 	if (out.raw.size() != (size_t)rawBytes) return false;
 	out.count = (uint32_t)cnt;
+	const uint8_t orderMode = (lb.orderLen > 0 && lb.orderP) ? lb.orderP[0] : 0xFF;
+	if (orderMode > 2) return false;
 	std::vector<uint32_t> prevCounts((size_t)lb.laneCount, 0);
+	double prevPos = 0.0;
+	bool havePrevPos = false;
 	for (size_t i = 0; i < (size_t)out.count; ++i) {
 		const uint8_t* rec = out.record(i);
 		uint64_t sum = 0;
@@ -5046,18 +5052,41 @@ static bool loadLaneSeekTable(const LaneBlockView& lb, LaneSeekTable& out) {
 		}
 		const uint64_t rank = (uint64_t)(i + 1) * (uint64_t)out.stride;
 		if (sum != rank) return false;
+		const double recPos = bitsToDouble(u64At(rec));
+		if (!std::isfinite(recPos) || (havePrevPos && recPos < prevPos)) return false;
+		prevPos = recPos;
+		havePrevPos = true;
+		FieldSeekState fs;
+		laneOrderSeekState(rec, fs);
+		if (fs.prev > 255u) return false;
+		bool foundPrev = false;
+		uint32_t prevCount = 0;
+		for (uint32_t li = 0; li < lb.laneCount; ++li) {
+			if (lb.lanes[li].laneId == fs.prev) {
+				foundPrev = true;
+				prevCount = u32At(rec + 28 + (size_t)li * 4);
+				break;
+			}
+		}
+		if (!foundPrev || prevCount == 0) return false;
+		if (orderMode != 1) {
+			if (fs.byteOffset != 0 || fs.runsLoaded != 0 || fs.runRemaining != 0
+					|| fs.runId != 0) return false;
+		} else {
+			if ((size_t)fs.byteOffset > lb.orderLen) return false;
+			if (fs.runRemaining > 0 && fs.runsLoaded == 0) return false;
+		}
 	}
 	return true;
 }
 
-static bool laneOrderSeekState(const uint8_t* rec, FieldSeekState& fs) {
+static void laneOrderSeekState(const uint8_t* rec, FieldSeekState& fs) {
 	fs = FieldSeekState();
 	fs.prev = u32At(rec + 8);
 	fs.byteOffset = u32At(rec + 12);
 	fs.runsLoaded = u32At(rec + 16);
 	fs.runRemaining = u32At(rec + 20);
 	fs.runId = u32At(rec + 24);
-	return true;
 }
 
 // One lazy cursor over a nested flat F6B2 lane subblock. Positions have their
@@ -5167,6 +5196,8 @@ struct LaneStreamCursor {
 		return true;
 	}
 
+	bool isAtRank(uint32_t rank) const { return openRank == rank; }
+
 	bool finish(bool allAccepted, bool positionsOnly) {
 		if (!pr.finish() || openRank != n) return false;
 		if (positionsOnly || !allAccepted) return true;
@@ -5175,7 +5206,19 @@ struct LaneStreamCursor {
 		if (durBeforePos == 0) return v.lens[4] == 0;
 		if (v.lens[4] == 0 || !durReady || durProduced != durBeforePos) return false;
 		if (dc.bad) return false;
-		if (dc.sub == 0 && (dc.runsLoaded != dc.runCount || dc.runRemaining != 0)) return false;
+		// Match the flat decoder's exact-duration checks against the observed
+		// has-duration count.
+		const uint64_t totalDur = (uint64_t)durBeforePos;
+		if ((uint64_t)dc.dict.size() > totalDur) return false;
+		if (dc.sub == 0) {
+			if (dc.runCount > totalDur) return false;
+			if (dc.runsLoaded != dc.runCount || dc.runRemaining != 0) return false;
+		} else if (dc.sub == 1) {
+			if (dc.prefixCount > totalDur) return false;
+			if (dc.period == 0 || dc.period > totalDur - dc.prefixCount) return false;
+		} else {
+			return false;
+		}
 		return dc.in.atEnd();
 	}
 };
@@ -5186,7 +5229,6 @@ struct LaneStreamCursor {
 // order cursor only; their lane positions, fields, and durations stay unread.
 struct LaneBlockStream {
 	LaneBlockView lb;
-	const LaneSeekTable* stp = nullptr;
 	int laneMap[256];
 	std::vector<uint32_t> counts;
 	std::vector<std::unique_ptr<LaneStreamCursor>> cur;
@@ -5197,7 +5239,6 @@ struct LaneBlockStream {
 	bool init(const LaneBlockView& view, const LaneSeekTable& st, uint32_t startRank,
 			const uint8_t* checkpointRec) {
 		lb = view;
-		stp = &st;
 		for (int i = 0; i < 256; ++i) laneMap[i] = -1;
 		for (uint32_t i = 0; i < lb.laneCount; ++i) laneMap[lb.lanes[i].laneId] = (int)i;
 		try {
@@ -5262,7 +5303,7 @@ struct LaneBlockStream {
 			try { cur[li].reset(new LaneStreamCursor()); } catch (...) { return false; }
 			if (!cur[li]->init(lb.lanes[li], c)) { cur[li].reset(); return false; }
 		}
-		if (cur[li]->openRank != c) return false;
+		if (!cur[li]->isAtRank(c)) return false;
 		if (!cur[li]->nextPos(pos, hasDur, localRank, durOrd)) return false;
 		if (localRank != c) return false;
 		counts[li] = c + 1;
