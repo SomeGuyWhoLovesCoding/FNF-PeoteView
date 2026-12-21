@@ -910,6 +910,19 @@ static void testAdaptiveWindowAndThreads() {
 		if (posLocal + table < blk.size()) blk[posLocal + table] ^= 0xFF;
 		std::vector<ChartNote> out;
 		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), out));
+		// The same corrupted block still serves a window after the first chunk
+		// because checkpoints jump over chunk 0.
+		{
+			fvc6::WindowFilter wf(notes[66000].pos, notes[68000].pos, 0.0);
+			std::vector<ChartNote> skipWin;
+			CHECK(fvc6::decodeBlockPartialImpl(blk.data(), blk.size(), false, 0, 0,
+				&wf, skipWin, nullptr, 0));
+			CHECK(skipWin.size() == 2000);
+			bool skipOk = skipWin.size() == 2000;
+			for (size_t i = 0; i < skipWin.size() && skipOk; ++i)
+				if (!noteBitsEq(skipWin[i], notes[66000 + i])) skipOk = false;
+			CHECK(skipOk);
+		}
 		blk.assign(bp, bp + blocks[0].bytes);
 		blk[posLocal + 4] = 3;
 		CHECK(!fvc6::decodeBlock(blk.data(), blk.size(), out));
@@ -1310,6 +1323,235 @@ static void testLargeDictionary() {
 	CHECK(ok);
 }
 
+static bool sliceBlockWindow(const std::vector<uint8_t>& blk, double from, double to,
+		std::vector<ChartNote>& out) {
+	out.clear();
+	fvc6::WindowFilter wf(from, to, 0.0);
+	return fvc6::decodeBlockPartialImpl(blk.data(), blk.size(), false, 0, 0, &wf, out, nullptr, 0);
+}
+
+static bool notesEqualRange(const std::vector<ChartNote>& got, const std::vector<ChartNote>& all,
+		size_t start, size_t count) {
+	if (got.size() != count) return false;
+	for (size_t i = 0; i < got.size(); ++i)
+		if (!noteBitsEq(got[i], all[start + i])) return false;
+	return true;
+}
+
+static void testSeekCheckpoints() {
+	// Tick RLE gaps (sub-mode 0 runs), field RLE runs, duration RLE runs and a
+	// duration bit plane with long runs: 700k notes gives two checkpoints.
+	{
+		const uint32_t n = 700000;
+		std::vector<ChartNote> notes;
+		notes.reserve(n);
+		int64_t curTick = 0;
+		uint32_t durSeq = 0;
+		for (uint32_t i = 0; i < n; ++i) {
+			if (i > 0) curTick += 1 + (int64_t)((i / 1000) % 20);
+			const double pos = std::ldexp((double)curTick, -24);
+			const bool hasD = (i >= 100000 && i < 101000)
+				|| (i >= 350000 && i < 350400) || (i >= 600000 && i < 600700);
+			const double dur = hasD ? (0.0625 + (double)(durSeq++ % 8192) * 1e-5) : 0.0;
+			const uint32_t type = (i / 1000) % 500;
+			const uint32_t idx = i % 5;
+			const uint32_t lane = i % 3;
+			notes.push_back(packNote(pos, dur, idx, type, lane));
+		}
+		const std::vector<uint8_t> blk = fvc6::encodeBlock(notes.data(), n, 4);
+		CHECK(!blk.empty());
+		fvc6::BlockView v;
+		CHECK(v.parse(blk.data(), blk.size()));
+		CHECK(fvc6::isTickPosMode(v.posMode));
+		CHECK(v.typeP[0] == 1); // field RLE runs are checked by seeking
+		CHECK(v.seekLen > 0);
+		fvc6::SeekTable st;
+		CHECK(fvc6::loadSeekTable(v, st));
+		CHECK(st.present && st.stride == fvc6::kSeekStride && st.count == 2);
+
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeBlock(blk.data(), blk.size(), full));
+		CHECK((size_t)full.size() == n);
+		bool allOk = full.size() == n;
+		for (size_t i = 0; i < full.size() && allOk; ++i)
+			if (!noteBitsEq(full[i], notes[i])) allOk = false;
+		CHECK(allOk);
+
+		std::vector<ChartNote> win;
+		CHECK(sliceBlockWindow(blk, notes[600200].pos, notes[600500].pos, win));
+		CHECK(win.size() == 300);
+		{ bool ok = true; for (size_t i = 0; i < win.size() && ok; ++i) if (!noteBitsEq(win[i], notes[600200 + i])) ok = false; CHECK(ok); }
+		CHECK(sliceBlockWindow(blk, notes[n - 500].pos, notes[n - 1].pos + 1.0, win));
+		CHECK(notesEqualRange(win, notes, n - 500, 500));
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(blk.data(), blk.size(), n - 123, rn));
+		CHECK(noteBitsEq(rn, notes[n - 123]));
+		uint32_t rank = 0; bool found = false;
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[600250].pos, false, rank, found));
+		CHECK(found && rank == 600250);
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[600250].pos, true, rank, found));
+		CHECK(found && rank == 600251);
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[n - 500].pos, false, rank, found));
+		CHECK(found && rank == n - 500);
+
+		// Corrupt checkpoint frame and header length are rejected.
+		std::vector<uint8_t> bad = blk;
+		bad[(size_t)(v.seekP - blk.data()) + 4] ^= 0xAA;
+		CHECK(!fvc6::decodeBlockRank(bad.data(), bad.size(), 100, rn));
+		CHECK(!fvc6::blockRankAtOrAfter(bad.data(), bad.size(), notes[600250].pos, false, rank, found));
+		CHECK(sliceBlockWindow(bad, notes[600200].pos, notes[600500].pos, win) == false);
+		std::vector<ChartNote> out;
+		CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), out));
+		bad = blk;
+		fvc6::w32At(bad.data() + 60, v.seekLen + 1);
+		CHECK(!fvc6::decodeBlock(bad.data(), bad.size(), out));
+	}
+
+	// Mode 6 with negative-position bit plane runs, distinct duration RLE
+	// (sub-mode 0), and field runs. Checkpoints are chunk aligned.
+	{
+		const uint32_t n = 300000;
+		std::vector<ChartNote> notes;
+		notes.reserve(n);
+		uint32_t durSeq = 0;
+		for (uint32_t i = 0; i < n; ++i) {
+			const double pos = -1.0e-4 + (double)i * 1.0e-9 + (double)(i % 7) * 1.0e-13;
+			const bool hasD = (i % 13 == 4) || (i >= 200000 && ((i / 500) % 2) == 0);
+			const double dur = hasD ? (0.0625 + (double)((durSeq++ % 40000)) * 1e-6) : 0.0;
+			notes.push_back(packNote(pos, dur, i % 7, (i / 2000) % 1000, i % 4));
+		}
+		const std::vector<uint8_t> blk = fvc6::encodeBlock(notes.data(), n, 4);
+		CHECK(!blk.empty());
+		fvc6::BlockView v;
+		CHECK(v.parse(blk.data(), blk.size()));
+		CHECK(v.posMode == 6);
+		CHECK(v.seekLen > 0);
+		fvc6::SeekTable st;
+		CHECK(fvc6::loadSeekTable(v, st));
+		CHECK(st.present && st.stride == fvc6::kXorChunkNotes && st.count == 4);
+
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeBlock(blk.data(), blk.size(), full));
+		CHECK((size_t)full.size() == n);
+		bool allOk = full.size() == n;
+		for (size_t i = 0; i < full.size() && allOk; ++i)
+			if (!noteBitsEq(full[i], notes[i])) allOk = false;
+		CHECK(allOk);
+
+		// The same block with the appended checkpoint table removed is a valid
+		// old block and still decodes (sequentially loading mode-6 chunks).
+		{
+			std::vector<uint8_t> oldBlk(blk.begin(), blk.begin() + (v.seekP - blk.data()));
+			fvc6::w32At(oldBlk.data() + 60, 0);
+			fvc6::BlockView ov;
+			CHECK(ov.parse(oldBlk.data(), oldBlk.size()));
+			CHECK(ov.seekLen == 0);
+			std::vector<ChartNote> oldFull;
+			CHECK(fvc6::decodeBlock(oldBlk.data(), oldBlk.size(), oldFull));
+			CHECK(oldFull.size() == n);
+			bool oldAllOk = oldFull.size() == n;
+			for (size_t i = 0; i < oldFull.size() && oldAllOk; ++i)
+				if (!noteBitsEq(oldFull[i], notes[i])) oldAllOk = false;
+			CHECK(oldAllOk);
+			std::vector<ChartNote> oldWin;
+			CHECK(sliceBlockWindow(oldBlk, notes[295000].pos, notes[297000].pos, oldWin));
+			CHECK(notesEqualRange(oldWin, notes, 295000, 2000));
+			ChartNote orn;
+			CHECK(fvc6::decodeBlockRank(oldBlk.data(), oldBlk.size(), 295123, orn));
+			CHECK(noteBitsEq(orn, notes[295123]));
+		}
+
+		std::vector<ChartNote> win;
+		CHECK(sliceBlockWindow(blk, notes[295000].pos, notes[297000].pos, win));
+		CHECK(notesEqualRange(win, notes, 295000, 2000));
+		// Starts at the 65536 checkpoint inside the negative-prefix run and
+		// crosses into positive notes.
+		CHECK(sliceBlockWindow(blk, notes[80000].pos, notes[100500].pos, win));
+		CHECK(notesEqualRange(win, notes, 80000, 20500));
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(blk.data(), blk.size(), 70001, rn));
+		CHECK(noteBitsEq(rn, notes[70001]));
+		CHECK(std::signbit(rn.pos));
+		CHECK(fvc6::decodeBlockRank(blk.data(), blk.size(), 295123, rn));
+		CHECK(noteBitsEq(rn, notes[295123]));
+		uint32_t rank = 0; bool found = false;
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[70001].pos, false, rank, found));
+		CHECK(found && rank == 70001);
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[70001].pos, true, rank, found));
+		CHECK(found && rank == 70002);
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[295000].pos, false, rank, found));
+		CHECK(found && rank == 295000);
+	}
+
+	// Raw field streams (mode 0) and tick varint/zstd position (inner mode 1)
+	// with one checkpoint just above the general stride.
+	{
+		const uint32_t n = 262200;
+		std::vector<ChartNote> notes;
+		notes.reserve(n);
+		int64_t curTick = 0;
+		uint64_t rs = 0x123456789ABCDEF0ull;
+		auto nextRand = [&]() {
+			rs += 0x9E3779B97F4A7C15ull;
+			uint64_t z = rs;
+			z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+			z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+			z ^= z >> 31;
+			return (uint32_t)(z >> 32);
+		};
+		for (uint32_t i = 0; i < n; ++i) {
+			if (i > 0) curTick += 1 + (int64_t)(nextRand() & 0xFFFFFu);
+			const double pos = std::ldexp((double)curTick, -50);
+			notes.push_back(packNote(pos, 0.0, nextRand(), nextRand() & 0xFFFFFFu, nextRand() & 0xFFu));
+		}
+		const std::vector<uint8_t> blk = fvc6::encodeBlock(notes.data(), n, 4);
+		CHECK(!blk.empty());
+		fvc6::BlockView v;
+		CHECK(v.parse(blk.data(), blk.size()));
+		CHECK(v.posMode == 1 || v.posMode == 5);
+		CHECK(v.lens[3] > 0);
+		CHECK(v.laneP[0] == 0 && v.typeP[0] == 0 && v.indexP[0] == 0);
+		CHECK(v.seekLen > 0);
+		fvc6::SeekTable st;
+		CHECK(fvc6::loadSeekTable(v, st));
+		CHECK(st.present && st.stride == fvc6::kSeekStride && st.count == 1);
+
+		std::vector<ChartNote> full;
+		CHECK(fvc6::decodeBlock(blk.data(), blk.size(), full));
+		CHECK((size_t)full.size() == n);
+		bool allOk = full.size() == n;
+		for (size_t i = 0; i < full.size() && allOk; ++i)
+			if (!noteBitsEq(full[i], notes[i])) allOk = false;
+		CHECK(allOk);
+		{
+			std::vector<uint8_t> oldBlk(blk.begin(), blk.begin() + (v.seekP - blk.data()));
+			fvc6::w32At(oldBlk.data() + 60, 0);
+			fvc6::BlockView ov;
+			CHECK(ov.parse(oldBlk.data(), oldBlk.size()));
+			CHECK(ov.seekLen == 0);
+			std::vector<ChartNote> oldFull;
+			CHECK(fvc6::decodeBlock(oldBlk.data(), oldBlk.size(), oldFull));
+			CHECK(oldFull.size() == n);
+			bool oldAllOk = oldFull.size() == n;
+			for (size_t i = 0; i < oldFull.size() && oldAllOk; ++i)
+				if (!noteBitsEq(oldFull[i], notes[i])) oldAllOk = false;
+			CHECK(oldAllOk);
+			std::vector<ChartNote> oldWin;
+			CHECK(sliceBlockWindow(oldBlk, notes[262150].pos, notes[n - 1].pos + 1.0, oldWin));
+			CHECK(notesEqualRange(oldWin, notes, 262150, n - 262150));
+		}
+		std::vector<ChartNote> win;
+		CHECK(sliceBlockWindow(blk, notes[262150].pos, notes[n - 1].pos + 1.0, win));
+		CHECK(notesEqualRange(win, notes, 262150, n - 262150));
+		ChartNote rn;
+		CHECK(fvc6::decodeBlockRank(blk.data(), blk.size(), n - 1, rn));
+		CHECK(noteBitsEq(rn, notes[n - 1]));
+		uint32_t rank = 0; bool found = false;
+		CHECK(fvc6::blockRankAtOrAfter(blk.data(), blk.size(), notes[262150].pos, false, rank, found));
+		CHECK(found && rank == 262150);
+	}
+}
+
 int main() {
 	testVarint();
 	testFieldCommands();
@@ -1320,6 +1562,7 @@ int main() {
 	testRegularChart();
 	testPositionModes();
 	testAdaptiveWindowAndThreads();
+	testSeekCheckpoints();
 	testLargeDictionary();
 	testTickDurationPlane();
 	testXorZstdFallback();

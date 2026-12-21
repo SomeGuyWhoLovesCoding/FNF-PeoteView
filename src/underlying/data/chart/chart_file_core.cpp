@@ -1969,6 +1969,12 @@ static constexpr uint32_t kMaxBlockNotes = kDeltaLimitMax;
 static constexpr uint32_t kXorDirectMax = 1u << 16;
 static constexpr uint32_t kXorChunkNotes = 1u << 16;
 static constexpr uint32_t kXorLegacyMax = 1047576u; // pre-adaptive blocks
+// Seek checkpoints: fixed-rank snapshots of every stream cursor. The first
+// stride keeps mode-6 chunks aligned; the general stride is four chunks.
+// Checkpoints are zstd-compressed and appended after the seven streams; the
+// reserved header word at offset 60 stores their byte length (0 = old block).
+static constexpr uint32_t kSeekStride = kXorChunkNotes * 4u;
+static constexpr uint32_t kSeekRecordBytes = 136;
 static constexpr size_t kBlockHeaderBytes = 64;
 static constexpr size_t kShardHeaderBytes = 48;
 static constexpr size_t kShardDirEntryBytes = 24;
@@ -2005,6 +2011,78 @@ static inline uint64_t u64At(const uint8_t* p) {
 }
 static inline double f64At(const uint8_t* p) {
 	return bitsToDouble(u64At(p));
+}
+static inline void w32At(uint8_t* p, uint32_t v) {
+	p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)((v >> 8) & 0xFF);
+	p[2] = (uint8_t)((v >> 16) & 0xFF); p[3] = (uint8_t)(v >> 24);
+}
+static inline void w64At(uint8_t* p, uint64_t v) {
+	std::memcpy(p, &v, 8);
+}
+
+static inline uint32_t seekStrideForMode(uint8_t posMode) {
+	return posMode == 6 ? kXorChunkNotes : kSeekStride;
+}
+
+// One compact fixed-size seek checkpoint. Offsets are relative to the start of
+// the stream that owns the cursor. Fields unused by a mode stay zero.
+struct RleSeekState {
+	uint32_t byteOffset = 0, runsLoaded = 0, runRemaining = 0, runId = 0;
+};
+struct BitSeekState {
+	uint32_t byteOffset = 0, runsLoaded = 0, runRemaining = 0;
+	uint8_t runBit = 0;
+};
+struct FieldSeekState {
+	uint32_t prev = 0, byteOffset = 0, runsLoaded = 0, runRemaining = 0, runId = 0;
+};
+struct SeekRecord {
+	uint64_t posOrTick = 0; // tick[R-1] for tick modes, double bits of pos[R-1] otherwise
+	RleSeekState gap;
+	uint32_t durBefore = 0;
+	RleSeekState dur;
+	FieldSeekState field[3];
+	BitSeekState hasDur;
+	BitSeekState neg;
+};
+
+static void writeSeekRecord(uint8_t* d, const SeekRecord& r) {
+	std::memset(d, 0, kSeekRecordBytes);
+	w64At(d, r.posOrTick);
+	w32At(d + 8, r.gap.byteOffset); w32At(d + 12, r.gap.runsLoaded);
+	w32At(d + 16, r.gap.runRemaining); w32At(d + 20, r.gap.runId);
+	w32At(d + 24, r.durBefore);
+	w32At(d + 28, r.dur.byteOffset); w32At(d + 32, r.dur.runsLoaded);
+	w32At(d + 36, r.dur.runRemaining); w32At(d + 40, r.dur.runId);
+	for (int i = 0; i < 3; ++i) {
+		const FieldSeekState& f = r.field[i];
+		uint8_t* fp = d + 44 + (size_t)i * 20;
+		w32At(fp, f.prev); w32At(fp + 4, f.byteOffset);
+		w32At(fp + 8, f.runsLoaded); w32At(fp + 12, f.runRemaining); w32At(fp + 16, f.runId);
+	}
+	w32At(d + 104, r.hasDur.byteOffset); w32At(d + 108, r.hasDur.runsLoaded);
+	w32At(d + 112, r.hasDur.runRemaining); d[116] = r.hasDur.runBit;
+	w32At(d + 120, r.neg.byteOffset); w32At(d + 124, r.neg.runsLoaded);
+	w32At(d + 128, r.neg.runRemaining); d[132] = r.neg.runBit;
+}
+
+static void readSeekRecord(const uint8_t* d, SeekRecord& r) {
+	r.posOrTick = u64At(d);
+	r.gap.byteOffset = u32At(d + 8); r.gap.runsLoaded = u32At(d + 12);
+	r.gap.runRemaining = u32At(d + 16); r.gap.runId = u32At(d + 20);
+	r.durBefore = u32At(d + 24);
+	r.dur.byteOffset = u32At(d + 28); r.dur.runsLoaded = u32At(d + 32);
+	r.dur.runRemaining = u32At(d + 36); r.dur.runId = u32At(d + 40);
+	for (int i = 0; i < 3; ++i) {
+		const uint8_t* fp = d + 44 + (size_t)i * 20;
+		FieldSeekState& f = r.field[i];
+		f.prev = u32At(fp); f.byteOffset = u32At(fp + 4);
+		f.runsLoaded = u32At(fp + 8); f.runRemaining = u32At(fp + 12); f.runId = u32At(fp + 16);
+	}
+	r.hasDur.byteOffset = u32At(d + 104); r.hasDur.runsLoaded = u32At(d + 108);
+	r.hasDur.runRemaining = u32At(d + 112); r.hasDur.runBit = d[116];
+	r.neg.byteOffset = u32At(d + 120); r.neg.runsLoaded = u32At(d + 124);
+	r.neg.runRemaining = u32At(d + 128); r.neg.runBit = d[132];
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,13 +2238,6 @@ static std::vector<uint8_t> packBits(const std::vector<uint8_t>& bits) {
 		if (bits[i]) out[i >> 3] |= (uint8_t)(1u << (i & 7));
 	return out;
 }
-static bool unpackBits(const uint8_t* p, size_t bytes, size_t n, std::vector<uint8_t>& out) {
-	if (bytes != (n + 7) / 8) return false;
-	out.assign(n, 0);
-	for (size_t i = 0; i < n; ++i)
-		out[i] = (uint8_t)((p[i >> 3] >> (i & 7)) & 1u);
-	return true;
-}
 
 // Bit planes are stored raw (ceil(n/8) bytes) or compressed when that is
 // strictly smaller: tag 0 = a repeating bit period (<= 64 bits), tag 1 =
@@ -2222,43 +2293,7 @@ static bool encodeBitPlane(const std::vector<uint8_t>& bits, std::vector<uint8_t
 	return true;
 }
 
-static bool decodeBitPlane(const uint8_t* p, size_t len, size_t n, std::vector<uint8_t>& out) {
-	out.assign(n, 0);
-	if (n == 0) return len == 0;
-	const size_t rawBytes = (n + 7) / 8;
-	if (len == rawBytes) return unpackBits(p, len, n, out);
-	if (len > rawBytes) return false;
-	ByteReader r(p, len);
-	const uint8_t tag = r.get8();
-	if (!r.ok) return false;
-	if (tag == 0) {
-		const uint64_t period = r.get8();
-		if (!r.ok || period == 0 || period > 64 || period > n) return false;
-		const size_t patBytes = (size_t)(period + 7) / 8;
-		if (r.left() != patBytes) return false;
-		for (size_t i = 0; i < n; ++i) {
-			const size_t k = i % (size_t)period;
-			out[i] = (uint8_t)((p[2 + (k >> 3)] >> (k & 7)) & 1u);
-		}
-		return true;
-	}
-	if (tag == 1) {
-		const uint8_t first = r.get8();
-		if (!r.ok || first > 1) return false;
-		const uint64_t runCount = r.getVarint();
-		if (!r.ok || runCount == 0 || runCount > n) return false;
-		size_t at = 0;
-		uint8_t bit = first;
-		for (uint64_t ri = 0; ri < runCount; ++ri) {
-			const uint64_t runLen = r.getVarint();
-			if (!r.ok || runLen == 0 || runLen > n - at) return false;
-			for (uint64_t k = 0; k < runLen; ++k) out[at++] = bit;
-			bit ^= 1;
-		}
-		return r.ok && r.left() == 0 && at == n;
-	}
-	return false;
-}
+static bool decodeBitPlane(const uint8_t* p, size_t len, size_t n, std::vector<uint8_t>& out);
 
 // ---------------------------------------------------------------------------
 // 4-element field command streams (lane / type / index increments).
@@ -2371,80 +2406,7 @@ static std::vector<uint8_t> encodeFieldStream(const std::vector<uint32_t>& vals,
 }
 
 static bool decodeFieldStream(const uint8_t* p, size_t len, size_t n, uint32_t startVal,
-	uint64_t tag, std::vector<uint32_t>& out) {
-	out.assign(n, 0);
-	if (n == 0) return len == 0;
-	const size_t cc = (n + 3) / 4;
-	ByteReader r(p, len);
-	const uint8_t mode = r.get8();
-	if (!r.ok) return false;
-	uint32_t cur = startVal;
-	auto applyCmd = [&](const uint64_t w[4], size_t c) {
-		for (int e = 0; e < 4; ++e) {
-			const size_t j = c * 4 + (size_t)e;
-			if (j >= n) break;
-			int32_t d = 0;
-			if (!fieldDelta(w[e], tag, d)) return false;
-			cur = (uint32_t)(cur + (uint32_t)d);
-			out[j] = cur;
-		}
-		return true;
-	};
-	if (mode == 0) {
-		if (r.left() != cc * 32) return false;
-		for (size_t c = 0; c < cc; ++c) {
-			uint64_t w[4];
-			for (int e = 0; e < 4; ++e) w[e] = r.get64();
-			if (!applyCmd(w, c)) return false;
-		}
-		return true;
-	}
-	if (mode == 1 || mode == 2) {
-		const uint64_t dictCount = r.getVarint();
-		if (!r.ok || dictCount > cc) return false;
-		if (dictCount > (uint64_t)r.left() / 32) return false; // 32 bytes per entry
-		std::vector<std::array<uint64_t, 4>> dict((size_t)dictCount);
-		for (size_t i = 0; i < dict.size(); ++i)
-			for (int e = 0; e < 4; ++e) dict[i][e] = r.get64();
-		if (mode == 1) {
-			const uint64_t runCount = r.getVarint();
-			if (!r.ok || runCount > cc) return false;
-			size_t c = 0;
-			for (uint64_t ri = 0; ri < runCount; ++ri) {
-				const uint64_t idx = r.getVarint();
-				const uint64_t runLen = r.getVarint() + 1;
-				if (!r.ok || idx >= dictCount || runLen > cc - c) return false;
-				for (uint64_t k = 0; k < runLen; ++k) {
-					if (!applyCmd(dict[(size_t)idx].data(), c)) return false;
-					++c;
-				}
-			}
-			return r.ok && c == cc;
-		}
-		const uint64_t prefix = r.getVarint();
-		if (!r.ok || prefix > cc) return false;
-		std::vector<uint32_t> pre((size_t)prefix);
-		for (size_t i = 0; i < pre.size(); ++i) {
-			const uint64_t idx = r.getVarint();
-			if (!r.ok || idx >= dictCount) return false;
-			pre[i] = (uint32_t)idx;
-		}
-		const uint64_t period = r.getVarint();
-		if (!r.ok || period == 0 || period > cc - prefix) return false;
-		std::vector<uint32_t> pat((size_t)period);
-		for (size_t i = 0; i < pat.size(); ++i) {
-			const uint64_t idx = r.getVarint();
-			if (!r.ok || idx >= dictCount) return false;
-			pat[i] = (uint32_t)idx;
-		}
-		for (size_t c = 0; c < cc; ++c) {
-			const uint32_t sel = c < prefix ? pre[c] : pat[(c - (size_t)prefix) % pat.size()];
-			if (!applyCmd(dict[sel].data(), c)) return false;
-		}
-		return r.ok;
-	}
-	return false;
-}
+	uint64_t tag, std::vector<uint32_t>& out);
 
 // ---------------------------------------------------------------------------
 // Block encoding.
@@ -2548,46 +2510,7 @@ static bool encodeGapDictRle(const std::vector<uint64_t>& gaps, std::vector<uint
 	return true;
 }
 
-static bool decodeGapDictRle(const uint8_t* p, size_t len, size_t count, std::vector<uint64_t>& out) {
-	out.clear();
-	ByteReader r(p, len);
-	const uint64_t dictCount = r.getVarint();
-	if (!r.ok || dictCount > count) return false;
-	if (dictCount > (uint64_t)r.left()) return false; // each entry needs >= 1 byte
-	std::vector<uint64_t> dict((size_t)dictCount);
-	for (size_t i = 0; i < dict.size(); ++i) dict[i] = r.getVarint();
-	if (!r.ok) return false;
-	const uint64_t sub = r.getVarint();
-	out.reserve(count);
-	if (sub == 0) {
-		const uint64_t runCount = r.getVarint();
-		if (!r.ok || runCount > count) return false;
-		for (uint64_t ri = 0; ri < runCount; ++ri) {
-			const uint64_t idx = r.getVarint();
-			const uint64_t runLen = r.getVarint() + 1;
-			if (!r.ok || idx >= dictCount || runLen > count - out.size()) return false;
-			for (uint64_t k = 0; k < runLen; ++k) out.push_back(dict[(size_t)idx]);
-		}
-	} else if (sub == 1) {
-		const uint64_t prefix = r.getVarint();
-		if (!r.ok || prefix > count) return false;
-		for (uint64_t i = 0; i < prefix; ++i) {
-			const uint64_t idx = r.getVarint();
-			if (!r.ok || idx >= dictCount) return false;
-			out.push_back(dict[(size_t)idx]);
-		}
-		const uint64_t period = r.getVarint();
-		if (!r.ok || period == 0 || period > count - prefix) return false;
-		std::vector<uint64_t> pat((size_t)period);
-		for (size_t i = 0; i < pat.size(); ++i) {
-			const uint64_t idx = r.getVarint();
-			if (!r.ok || idx >= dictCount) return false;
-			pat[i] = dict[(size_t)idx];
-		}
-		for (size_t i = (size_t)prefix; i < count; ++i) out.push_back(pat[(i - (size_t)prefix) % pat.size()]);
-	} else return false;
-	return r.ok && r.left() == 0 && out.size() == count;
-}
+static bool decodeGapDictRle(const uint8_t* p, size_t len, size_t count, std::vector<uint64_t>& out);
 
 static bool encodeDurStream(const std::vector<double>& durs, std::vector<uint8_t>& out) {
 	// durs contains only notes that have a duration (> 0).
@@ -2597,15 +2520,6 @@ static bool encodeDurStream(const std::vector<double>& durs, std::vector<uint8_t
 	return encodeGapDictRle(bits, out);
 }
 
-static bool decodeDurStream(const uint8_t* p, size_t len, size_t count, std::vector<double>& out) {
-	out.clear();
-	if (count == 0) return len == 0;
-	std::vector<uint64_t> bits;
-	if (!decodeGapDictRle(p, len, count, bits)) return false;
-	out.reserve(count);
-	for (uint64_t b : bits) out.push_back(bitsToDouble(b));
-	return true;
-}
 
 static std::vector<uint8_t> encodePositionXorZstdRange(const uint64_t* storedBits, size_t n) {
 	std::vector<uint8_t> planes(n * 8, 0);
@@ -2673,29 +2587,7 @@ static std::vector<uint8_t> encodePositionXorZstdChunked(const std::vector<uint6
 	return w.b;
 }
 
-static bool decodePositionXorZstdChunked(const uint8_t* p, size_t len, size_t n, std::vector<uint64_t>& storedBits) {
-	storedBits.clear();
-	if (n == 0 || len < 8) return false;
-	if (u32At(p) != kXorChunkNotes) return false;
-	const uint32_t chunkCount = u32At(p + 4);
-	const uint64_t expectedCount = ((uint64_t)n + kXorChunkNotes - 1) / kXorChunkNotes;
-	if (chunkCount == 0 || (uint64_t)chunkCount != expectedCount) return false;
-	const uint64_t tableBytes = 8ull + (uint64_t)chunkCount * 4ull;
-	if (tableBytes > len) return false;
-	storedBits.resize(n);
-	uint64_t off = tableBytes;
-	for (uint32_t c = 0; c < chunkCount; ++c) {
-		const uint32_t frameBytes = u32At(p + 8 + (size_t)c * 4);
-		if (frameBytes == 0 || frameBytes > len - off) return false;
-		const size_t base = (size_t)c * (size_t)kXorChunkNotes;
-		const size_t chunkLen = std::min<size_t>((size_t)kXorChunkNotes, n - base);
-		std::vector<uint64_t> chunkBits;
-		if (!decodePositionXorZstd(p + off, frameBytes, chunkLen, chunkBits)) return false;
-		std::memcpy(storedBits.data() + base, chunkBits.data(), chunkLen * sizeof(uint64_t));
-		off += frameBytes;
-	}
-	return off == len;
-}
+static bool appendSeekCheckpoints(std::vector<uint8_t>& block);
 
 static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int innerThreads = 1) {
 	const uint32_t startLane = chart_laneOf(notes[0]);
@@ -2868,6 +2760,7 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	w.putBytes(durStream.data(), durStream.size());
 	w.putBytes(hasDurPlane.data(), hasDurPlane.size());
 	w.putBytes(negPlane.data(), negPlane.size());
+	if (!appendSeekCheckpoints(w.b)) return {};
 	return w.b;
 }
 
@@ -2879,136 +2772,7 @@ static inline bool addTickGap(int64_t cur, uint64_t gap, int64_t& out) {
 	return true;
 }
 
-static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out) {
-	out.clear();
-	if (len < kBlockHeaderBytes) return false;
-	if (u32At(p) != ((uint32_t)'F' | ((uint32_t)'6' << 8) | ((uint32_t)'B' << 16) | ((uint32_t)'2' << 24))) return false;
-	const uint32_t n = u32At(p + 4);
-	const uint8_t posMode = p[8];
-	const uint8_t E = p[9];
-	const uint16_t flags = u16At(p + 10);
-	const uint32_t startLane = u32At(p + 12);
-	const uint32_t startType = u32At(p + 16);
-	const uint32_t startIndex = u32At(p + 20);
-	const int64_t firstTick = (int64_t)u64At(p + 24);
-	size_t off = kBlockHeaderBytes;
-	const uint32_t lens[7] = { u32At(p + 32), u32At(p + 36), u32At(p + 40), u32At(p + 44), u32At(p + 48), u32At(p + 52), u32At(p + 56) };
-	if (n == 0 || n > kMaxBlockNotes || posMode > 6 || E > 62) return false;
-	size_t total = off;
-	for (int i = 0; i < 7; ++i) total += lens[i];
-	if (total != len) return false;
-	const uint8_t* laneP = p + off; off += lens[0];
-	const uint8_t* typeP = p + off; off += lens[1];
-	const uint8_t* indexP = p + off; off += lens[2];
-	const uint8_t* posP = p + off; off += lens[3];
-	const uint8_t* durP = p + off; off += lens[4];
-	const uint8_t* hasDurP = p + off; off += lens[5];
-	const uint8_t* negP = p + off; off += lens[6];
-
-	std::vector<uint32_t> lanes, types, idxs;
-	if (!decodeFieldStream(laneP, lens[0], n, startLane, kLaneTag, lanes)) return false;
-	if (!decodeFieldStream(typeP, lens[1], n, startType, kTypeTag, types)) return false;
-	if (!decodeFieldStream(indexP, lens[2], n, startIndex, kIndexTag, idxs)) return false;
-
-	const bool anyDur = (flags & 1u) != 0;
-	const bool anyNeg = (flags & 2u) != 0;
-	std::vector<uint8_t> hasDurBits, negBits;
-	std::vector<double> pos(n, 0.0);
-	if (isTickPosMode(posMode)) {
-		// Tick modes carry the position sign in the tick itself (no neg
-		// plane) and the duration flag in a compressed bit plane.
-		if (lens[6] != 0) return false;
-		if (anyDur) {
-			if (!decodeBitPlane(hasDurP, lens[5], n, hasDurBits)) return false;
-		} else {
-			if (lens[5] != 0) return false;
-			hasDurBits.assign(n, 0);
-		}
-		negBits.assign(n, 0);
-		const uint8_t* gp = posP;
-		size_t glen = lens[3];
-		std::vector<uint8_t> unwrapped;
-		uint8_t innerMode = posMode;
-		if (posMode == 4 || posMode == 5) {
-			const size_t maxUnwrapped = (size_t)n * 12u + (1u << 20);
-			if (!zstdUnwrap(posP, lens[3], unwrapped, maxUnwrapped)) return false;
-			gp = unwrapped.data();
-			glen = unwrapped.size();
-			innerMode = posMode == 4 ? 0 : 1;
-		}
-		if (innerMode == 1) {
-			ByteReader r(gp, glen);
-			int64_t tick = firstTick;
-			for (size_t i = 0; i < n; ++i) {
-				if (i > 0) {
-					const uint64_t g = r.getVarint();
-					if (!r.ok) return false;
-					int64_t nt = 0;
-					if (!addTickGap(tick, g, nt)) return false;
-					tick = nt;
-				}
-				pos[i] = std::ldexp((double)tick, -(int)E);
-			}
-			if (!r.ok || r.left() != 0) return false;
-		} else {
-			std::vector<uint64_t> gaps;
-			if (!decodeGapDictRle(gp, glen, n > 0 ? n - 1 : 0, gaps)) return false;
-			int64_t tick = firstTick;
-			pos[0] = std::ldexp((double)tick, -(int)E);
-			for (size_t i = 0; i + 1 < n; ++i) {
-				int64_t nt = 0;
-				if (!addTickGap(tick, gaps[i], nt)) return false;
-				tick = nt;
-				pos[i + 1] = std::ldexp((double)tick, -(int)E);
-			}
-		}
-	} else {
-		// Double position modes: the stored position sign bit is the
-		// has-duration flag; negative positions use the neg plane.
-		if (lens[5] != 0) return false;
-		if (anyNeg) {
-			if (lens[6] == 0) return false;
-			if (!decodeBitPlane(negP, lens[6], n, negBits)) return false;
-		} else {
-			if (lens[6] != 0) return false;
-			negBits.assign(n, 0);
-		}
-		std::vector<uint64_t> stored(n);
-		if (posMode == 2) {
-			if (n > kXorLegacyMax) return false;
-			if (!decodePositionXorZstd(posP, lens[3], n, stored)) return false;
-		} else if (posMode == 6) {
-			if (!decodePositionXorZstdChunked(posP, lens[3], n, stored)) return false;
-		} else {
-			if (lens[3] != n * 8) return false;
-			for (size_t i = 0; i < n; ++i) stored[i] = u64At(posP + i * 8);
-		}
-		hasDurBits.assign(n, 0);
-		for (size_t i = 0; i < n; ++i) {
-			hasDurBits[i] = (stored[i] & kSignBit) ? 1 : 0;
-			const double mag = std::fabs(bitsToDouble(stored[i]));
-			pos[i] = negBits[i] ? -mag : mag;
-		}
-	}
-	size_t durCount = 0;
-	for (size_t i = 0; i < n; ++i) if (hasDurBits[i]) ++durCount;
-	std::vector<double> durs;
-	if (durCount > 0) {
-		if (!decodeDurStream(durP, lens[4], durCount, durs)) return false;
-	} else if (lens[4] != 0) return false;
-
-	out.resize(n);
-	size_t di = 0;
-	for (size_t i = 0; i < n; ++i) {
-		ChartNote cn;
-		cn.pos = pos[i];
-		cn.dur = hasDurBits[i] ? durs[di++] : 0.0;
-		cn.idx = idxs[i];
-		cn.kindLo = ((types[i] & 0xFFFFFFu) << 8) | (lanes[i] & 0xFFu);
-		out[i] = cn;
-	}
-	return true;
-}
+static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out);
 
 // ---------------------------------------------------------------------------
 // Streaming window decode (F6B2 block views).
@@ -3036,7 +2800,9 @@ struct BlockView {
 	const uint8_t* durP = nullptr;
 	const uint8_t* hasDurP = nullptr;
 	const uint8_t* negP = nullptr;
+	const uint8_t* seekP = nullptr;
 	uint32_t lens[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	uint32_t seekLen = 0;
 
 	bool parse(const uint8_t* data, size_t size) {
 		if (!data || size < kBlockHeaderBytes) return false;
@@ -3052,7 +2818,9 @@ struct BlockView {
 			if ((size_t)ls[i] > size - total) return false;
 			total += (size_t)ls[i];
 		}
-		if (total != size) return false;
+		const uint32_t sl = u32At(data + 60);
+		if ((size_t)sl > size - total) return false;
+		if (total + (size_t)sl != size) return false;
 		p = data; len = size; n = nn; posMode = pm; E = ee;
 		flags = u16At(data + 10);
 		startLane = u32At(data + 12);
@@ -3067,7 +2835,9 @@ struct BlockView {
 		posP = data + off; off += ls[3];
 		durP = data + off; off += ls[4];
 		hasDurP = data + off; off += ls[5];
-		negP = data + off;
+		negP = data + off; off += ls[6];
+		seekP = data + off;
+		seekLen = sl;
 		return true;
 	}
 };
@@ -3084,12 +2854,14 @@ public:
 	bool bad = false;
 	bool initialized = false;
 	uint64_t contentSize = 0;
+	uint64_t outPos = 0; // decompressed bytes consumed by the caller
 	~ZstdByteStream() { if (ds) ZSTD_freeDStream(ds); }
 
 	bool init(const uint8_t* data, size_t n, uint64_t maxOut) {
 		if (ds) { ZSTD_freeDStream(ds); ds = nullptr; }
 		initialized = false; bad = false; done = false; frameEnded = false;
 		bufLen = bufPos = 0;
+		outPos = 0;
 		if (!data || n < 4) return false;
 		const size_t frameSize = ZSTD_findFrameCompressedSize(data, n);
 		if (ZSTD_isError(frameSize) || frameSize != n) return false;
@@ -3137,6 +2909,22 @@ public:
 			if (!fill()) return false;
 		}
 		b = buf[bufPos++];
+		++outPos;
+		return true;
+	}
+
+	bool seekOutput(uint64_t target) {
+		if (!initialized || bad || target < outPos || target > contentSize) return false;
+		while (outPos < target) {
+			if (bufPos < bufLen) {
+				const uint64_t take = std::min<uint64_t>(target - outPos, (uint64_t)(bufLen - bufPos));
+				bufPos += (size_t)take;
+				outPos += take;
+			} else if (!fill()) {
+				bad = true;
+				return false;
+			}
+		}
 		return true;
 	}
 
@@ -3174,15 +2962,27 @@ public:
 };
 
 struct ByteInput {
+	const uint8_t* memStart = nullptr;
 	const uint8_t* memP = nullptr;
 	const uint8_t* memEnd = nullptr;
 	ZstdByteStream* zs = nullptr;
 
 	void initMem(const uint8_t* p, size_t n) {
-		memP = p; memEnd = p + n; zs = nullptr;
+		memStart = memP = p; memEnd = p + n; zs = nullptr;
 	}
 	void initZstd(ZstdByteStream* z) {
-		memP = nullptr; memEnd = nullptr; zs = z;
+		memStart = memP = nullptr; memEnd = nullptr; zs = z;
+	}
+	uint64_t consumed() const {
+		if (zs) return zs->outPos;
+		return (uint64_t)(memP - memStart);
+	}
+	bool seekTo(uint64_t target) {
+		if (zs) return zs->seekOutput(target);
+		const uint64_t size = (uint64_t)(memEnd - memStart);
+		if (target > size) return false;
+		memP = memStart + (size_t)target;
+		return true;
 	}
 	uint64_t remainingBound() const {
 		if (zs) return zs->contentSize;
@@ -3217,7 +3017,7 @@ struct RleDictCursor {
 	uint64_t sub = 0;
 	bool exactCount = false;
 	// sub 0: runs
-	uint64_t runCount = 0, runsLoaded = 0, runRemaining = 0, runValue = 0;
+	uint64_t runCount = 0, runsLoaded = 0, runRemaining = 0, runValue = 0, runId = 0;
 	// sub 1: prefix + repeating period
 	std::vector<uint64_t> prefixVals, periodVals;
 	uint64_t prefixCount = 0, period = 0;
@@ -3275,6 +3075,7 @@ struct RleDictCursor {
 		if (lenMinus >= (uint64_t)INT64_MAX) { bad = true; return false; }
 		const uint64_t len = lenMinus + 1;
 		if (produced > limit || len > limit - produced) { bad = true; return false; }
+		runId = idx;
 		runValue = dict[(size_t)idx];
 		runRemaining = len;
 		++runsLoaded;
@@ -3314,6 +3115,96 @@ struct RleDictCursor {
 			produced += take;
 			k -= take;
 		}
+		return true;
+	}
+
+	bool skipSum(uint64_t k, uint64_t& sum) {
+		sum = 0;
+		if (!initialized || bad || k > limit - produced) return false;
+		auto add = [&](uint64_t v) -> bool {
+			if (v > UINT64_MAX - sum) return false;
+			sum += v;
+			return true;
+		};
+		auto addN = [&](uint64_t v, uint64_t n) -> bool {
+			if (n != 0 && v > (UINT64_MAX - sum) / n) return false;
+			sum += v * n;
+			return true;
+		};
+		if (sub == 1) {
+			if (produced < prefixCount) {
+				const uint64_t take = std::min<uint64_t>(k, prefixCount - produced);
+				for (uint64_t i = 0; i < take; ++i)
+					if (!add(prefixVals[(size_t)(produced + i)])) return false;
+				produced += take;
+				k -= take;
+			}
+			const uint64_t cycOff = produced >= prefixCount ? (produced - prefixCount) % period : 0;
+			if (cycOff != 0 && k > 0) {
+				const uint64_t take = std::min<uint64_t>(k, period - cycOff);
+				for (uint64_t i = 0; i < take; ++i)
+					if (!add(periodVals[(size_t)(cycOff + i)])) return false;
+				produced += take;
+				k -= take;
+			}
+			if (k >= period && period > 0) {
+				uint64_t periodSum = 0;
+				for (uint64_t v : periodVals) {
+					if (v > UINT64_MAX - periodSum) return false;
+					periodSum += v;
+				}
+				const uint64_t full = k / period;
+				if (!addN(periodSum, full)) return false;
+				produced += full * period;
+				k -= full * period;
+			}
+			for (uint64_t i = 0; i < k; ++i)
+				if (!add(periodVals[(size_t)((produced + i - prefixCount) % period)])) return false;
+			produced += k;
+			return true;
+		}
+		while (k > 0) {
+			if (runRemaining == 0) {
+				if (!loadRun()) return false;
+			}
+			const uint64_t take = k < runRemaining ? k : runRemaining;
+			if (!addN(runValue, take)) return false;
+			runRemaining -= take;
+			produced += take;
+			k -= take;
+		}
+		return true;
+	}
+
+	bool seekState(RleSeekState& st) const {
+		st = RleSeekState();
+		if (!initialized || bad) return false;
+		if (sub == 1) return true;
+		if (runsLoaded > UINT32_MAX || runRemaining > UINT32_MAX || runId > UINT32_MAX) return false;
+		const uint64_t off = in.consumed();
+		if (off > UINT32_MAX) return false;
+		st.byteOffset = (uint32_t)off;
+		st.runsLoaded = (uint32_t)runsLoaded;
+		st.runRemaining = (uint32_t)runRemaining;
+		st.runId = (uint32_t)runId;
+		return true;
+	}
+
+	bool restore(uint64_t producedTarget, const RleSeekState& st) {
+		if (!initialized || bad || producedTarget > limit) return false;
+		if (sub == 1) {
+			produced = producedTarget;
+			return true;
+		}
+		if (st.runsLoaded > runCount) return false;
+		if (st.runRemaining > limit - producedTarget) return false;
+		if (st.runRemaining > 0 && (uint64_t)st.runId >= dict.size()) return false;
+		if (!in.seekTo(st.byteOffset)) return false;
+		runsLoaded = st.runsLoaded;
+		runRemaining = st.runRemaining;
+		runId = st.runId;
+		runValue = runRemaining > 0 ? dict[(size_t)runId] : 0;
+		produced = producedTarget;
 		return true;
 	}
 
@@ -3413,6 +3304,35 @@ struct BitPlaneReader {
 		return true;
 	}
 
+	bool seekState(BitSeekState& st) const {
+		st = BitSeekState();
+		if (!initialized || bad) return false;
+		if (kind != kRuns) return true;
+		if (runsLoaded > UINT32_MAX || runRemaining > UINT32_MAX) return false;
+		const uint64_t off = in.consumed();
+		if (off > UINT32_MAX) return false;
+		st.byteOffset = (uint32_t)off;
+		st.runsLoaded = (uint32_t)runsLoaded;
+		st.runRemaining = (uint32_t)runRemaining;
+		st.runBit = runBit;
+		return true;
+	}
+
+	bool restore(size_t targetPos, const BitSeekState& st) {
+		if (!initialized || bad || targetPos > n) return false;
+		if (kind == kRuns) {
+			if (st.runsLoaded > runCount) return false;
+			if (st.runRemaining > n - targetPos) return false;
+			if (st.runBit > 1) return false;
+			if (!in.seekTo(st.byteOffset)) return false;
+			runsLoaded = st.runsLoaded;
+			runRemaining = st.runRemaining;
+			runBit = st.runBit;
+		}
+		pos = targetPos;
+		return true;
+	}
+
 	bool finish() {
 		if (!initialized || bad || pos != n) return false;
 		if (kind == kRuns) {
@@ -3425,6 +3345,7 @@ struct BitPlaneReader {
 
 // Sequential reader for one field stream (lane / type / index deltas).
 struct FieldCursor {
+	const uint8_t* start = nullptr;
 	const uint8_t* p = nullptr;
 	const uint8_t* end = nullptr;
 	uint64_t tag = 0;
@@ -3463,7 +3384,7 @@ struct FieldCursor {
 	}
 
 	bool init(const uint8_t* data, size_t len, size_t noteCount, uint32_t startVal, uint64_t tag_) {
-		p = data; end = data + len; tag = tag_; n = noteCount; prev = startVal;
+		start = p = data; end = data + len; tag = tag_; n = noteCount; prev = startVal;
 		cc = (n + 3) / 4;
 		dict.clear(); pre.clear(); pat.clear();
 		commandsLoaded = notesEmitted = 0; pendingElem = 0; haveCmd = false; bad = false;
@@ -3552,6 +3473,60 @@ struct FieldCursor {
 		prev = (uint32_t)(prev + (uint32_t)pending[pendingElem++]);
 		val = prev;
 		++notesEmitted;
+		return true;
+	}
+
+	bool seekState(FieldSeekState& st) const {
+		st = FieldSeekState();
+		if (bad) return false;
+		st.prev = prev;
+		if (mode != 1) return true;
+		if (runsLoaded > UINT32_MAX || runRemaining > UINT32_MAX || runId > UINT32_MAX) return false;
+		const uint64_t off = (uint64_t)(p - start);
+		if (off > UINT32_MAX) return false;
+		st.byteOffset = (uint32_t)off;
+		st.runsLoaded = (uint32_t)runsLoaded;
+		st.runRemaining = (uint32_t)runRemaining;
+		st.runId = runId;
+		return true;
+	}
+
+	bool seekToRank(size_t rank, const FieldSeekState& st) {
+		if (bad || rank > n || (rank & 3u) != 0) return false;
+		const size_t cd = rank / 4;
+		switch (mode) {
+		case 0: {
+			const size_t len = (size_t)(end - start);
+			const uint64_t off = 1ull + (uint64_t)cd * 32ull;
+			if (off > len) return false;
+			p = start + (size_t)off;
+			runsLoaded = runRemaining = 0; runId = 0;
+			break;
+		}
+		case 1: {
+			if (st.runsLoaded > runCount) return false;
+			if ((uint64_t)st.runRemaining > cc - cd) return false;
+			if (st.runRemaining > 0 && (size_t)st.runId >= dict.size()) return false;
+			if ((size_t)st.byteOffset > (size_t)(end - start)) return false;
+			p = start + st.byteOffset;
+			runsLoaded = st.runsLoaded;
+			runRemaining = st.runRemaining;
+			runId = st.runId;
+			break;
+		}
+		case 2:
+			p = end;
+			runsLoaded = runRemaining = 0; runId = 0;
+			break;
+		default:
+			return false;
+		}
+		prev = st.prev;
+		commandsLoaded = cd;
+		notesEmitted = rank;
+		pendingElem = 0;
+		haveCmd = false;
+		bad = false;
 		return true;
 	}
 
@@ -3673,6 +3648,27 @@ struct PositionReader {
 		return true;
 	}
 
+	bool seekToRank(uint32_t rank, const SeekRecord& rec) {
+		if (!initialized || bad || rank >= v.n) return false;
+		if (rank == 0) return true;
+		if (tickMode) {
+			tick = (int64_t)rec.posOrTick;
+			tickIndex = rank;
+			if (innerMode == 1) {
+				if (!tickIn.seekTo(rec.gap.byteOffset)) { bad = true; return false; }
+			} else {
+				if (!gapCur.restore((uint64_t)rank - 1, rec.gap)) { bad = true; return false; }
+			}
+			if (anyDur && !durR.restore(rank, rec.hasDur)) { bad = true; return false; }
+		} else {
+			if (v.posMode == 2) return false; // legacy single-frame XOR cannot jump
+			dblIndex = rank;
+			if (v.posMode == 6) currentChunk = (size_t)-1;
+			if (anyNeg && !negR.restore(rank, rec.neg)) { bad = true; return false; }
+		}
+		return true;
+	}
+
 	bool next(double& pos, bool& hasDur) {
 		if (!initialized || bad) return false;
 		if (tickMode) {
@@ -3752,6 +3748,180 @@ struct PositionReader {
 	}
 };
 
+// Seek checkpoint table loader. The table is a zstd frame of fixed-size
+// records; record 0 is rank stride, record k is rank (k+1)*stride. The first
+// 8 bytes of each record hold the position at rank R-1, so rank and bound
+// reads can binary-search checkpoints before restoring any cursor.
+struct SeekTable {
+	bool present = false;
+	uint32_t stride = 0;
+	uint32_t count = 0;
+	std::vector<uint8_t> raw;
+
+	const uint8_t* record(size_t i) const {
+		return raw.data() + i * (size_t)kSeekRecordBytes;
+	}
+};
+
+static bool loadSeekTable(const BlockView& v, SeekTable& out) {
+	out = SeekTable();
+	if (v.seekLen == 0) return true; // pre-checkpoint block: scan from rank 0
+	out.present = true;
+	if (v.seekLen < 8 || !v.seekP) return false;
+	out.stride = u32At(v.seekP);
+	if (out.stride != seekStrideForMode(v.posMode)) return false;
+	if (v.posMode == 2) return false; // legacy full-frame XOR has no jump state
+	if (v.n <= out.stride) return false;
+	const uint64_t cnt = ((uint64_t)v.n - 1) / out.stride;
+	if (cnt == 0 || cnt > UINT32_MAX) return false;
+	const uint64_t rawBytes = cnt * (uint64_t)kSeekRecordBytes;
+	if (rawBytes > (uint64_t)((size_t)-1) || rawBytes > (1ull << 30)) return false;
+	if (!zstdUnwrap(v.seekP + 4, (size_t)v.seekLen - 4, out.raw, (size_t)rawBytes)) return false;
+	if (out.raw.size() != (size_t)rawBytes) return false;
+	out.count = (uint32_t)cnt;
+	return true;
+}
+
+static double seekPosBefore(const BlockView& v, const uint8_t* rec) {
+	if (isTickPosMode(v.posMode))
+		return std::ldexp((double)(int64_t)u64At(rec), -(int)v.E);
+	return bitsToDouble(u64At(rec));
+}
+
+// Build and append the seek checkpoint table to a freshly encoded block.
+static bool appendSeekCheckpoints(std::vector<uint8_t>& block) {
+	BlockView v;
+	if (!v.parse(block.data(), block.size())) return false;
+	const uint32_t stride = seekStrideForMode(v.posMode);
+	if (v.n <= stride) return true;
+	if (v.posMode == 2) return false;
+	const uint64_t cpCount = ((uint64_t)v.n - 1) / stride;
+	if (cpCount == 0 || cpCount > UINT32_MAX) return false;
+	const uint64_t rawBytes = cpCount * (uint64_t)kSeekRecordBytes;
+	if (rawBytes > (uint64_t)((size_t)-1)) return false;
+	std::vector<uint8_t> raw((size_t)rawBytes, 0);
+
+	const bool tickMode = isTickPosMode(v.posMode);
+	const bool anyDur = (v.flags & 1u) != 0;
+	const bool anyNeg = (v.flags & 2u) != 0;
+	if (anyDur && v.lens[4] == 0) return false;
+
+	PositionReader pr;
+	if (!pr.init(v)) return false;
+	FieldCursor lc, tc, ic;
+	if (!lc.init(v.laneP, v.lens[0], v.n, v.startLane, kLaneTag)) return false;
+	if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
+	if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
+	RleDictCursor durCur;
+	if (anyDur) {
+		ByteInput din;
+		din.initMem(v.durP, v.lens[4]);
+		if (!durCur.init(din, (uint64_t)v.n, false, (uint64_t)v.n)) return false;
+	}
+
+	size_t cpIdx = 0;
+	uint64_t durCount = 0;
+	double lastPos = 0.0;
+	for (uint32_t i = 0; i < v.n; ++i) {
+		if (i > 0 && (uint64_t)i % stride == 0) {
+			if (cpIdx >= cpCount) return false;
+			SeekRecord rec{};
+			if (tickMode) {
+				rec.posOrTick = (uint64_t)pr.tick;
+				if (pr.innerMode == 1) {
+					const uint64_t off = pr.tickIn.consumed();
+					if (off > UINT32_MAX) return false;
+					rec.gap.byteOffset = (uint32_t)off;
+				} else if (!pr.gapCur.seekState(rec.gap)) {
+					return false;
+				}
+			} else {
+				rec.posOrTick = dbits(lastPos);
+			}
+			if (!lc.seekState(rec.field[0]) || !tc.seekState(rec.field[1])
+				|| !ic.seekState(rec.field[2])) return false;
+			if (durCount > UINT32_MAX) return false;
+			rec.durBefore = (uint32_t)durCount;
+			if (anyDur && !durCur.seekState(rec.dur)) return false;
+			if (tickMode) {
+				if (anyDur && !pr.durR.seekState(rec.hasDur)) return false;
+			} else if (anyNeg) {
+				if (!pr.negR.seekState(rec.neg)) return false;
+			}
+			writeSeekRecord(raw.data() + cpIdx * (size_t)kSeekRecordBytes, rec);
+			++cpIdx;
+		}
+		double pos = 0.0;
+		bool hasDur = false;
+		if (!pr.next(pos, hasDur)) return false;
+		lastPos = pos;
+		uint32_t f0 = 0, f1 = 0, f2 = 0;
+		if (!lc.next(f0) || !tc.next(f1) || !ic.next(f2)) return false;
+		if (anyDur && hasDur) {
+			if (!durCur.skip(1)) return false;
+			++durCount;
+		}
+	}
+	if (cpIdx != cpCount) return false;
+	if (!pr.finish() || !lc.finish() || !tc.finish() || !ic.finish()) return false;
+	if (anyDur) {
+		if (durCur.produced != durCount) return false;
+		if (durCur.sub == 0 && (durCur.runsLoaded != durCur.runCount || durCur.runRemaining != 0)) return false;
+		if (!durCur.in.atEnd()) return false;
+	} else if (v.lens[4] != 0) {
+		return false;
+	}
+
+	const std::vector<uint8_t> frame = zstdWrap(raw);
+	if (frame.empty()) return false;
+	if (4ull + frame.size() > UINT32_MAX) return false;
+	ByteWriter sw;
+	sw.put32(stride);
+	sw.putBytes(frame.data(), frame.size());
+	if (sw.b.size() > UINT32_MAX) return false;
+	w32At(block.data() + 60, (uint32_t)sw.b.size());
+	block.insert(block.end(), sw.b.begin(), sw.b.end());
+	return true;
+}
+
+// Compatibility wrappers used by tests and small callers. All decoding goes
+// through the streaming cursors above so there is only one decoder per stream.
+static bool decodeBitPlane(const uint8_t* p, size_t len, size_t n, std::vector<uint8_t>& out) {
+	out.assign(n, 0);
+	if (n == 0) return len == 0;
+	BitPlaneReader r;
+	if (!r.init(p, len, n)) return false;
+	for (size_t i = 0; i < n; ++i)
+		if (!r.next(out[i])) return false;
+	return r.finish();
+}
+
+static bool decodeFieldStream(const uint8_t* p, size_t len, size_t n, uint32_t startVal,
+		uint64_t tag, std::vector<uint32_t>& out) {
+	out.assign(n, 0);
+	if (n == 0) return len == 0;
+	FieldCursor c;
+	if (!c.init(p, len, n, startVal, tag)) return false;
+	for (size_t i = 0; i < n; ++i)
+		if (!c.next(out[i])) return false;
+	return c.finish();
+}
+
+static bool decodeGapDictRle(const uint8_t* p, size_t len, size_t count, std::vector<uint64_t>& out) {
+	out.clear();
+	ByteInput in;
+	in.initMem(p, len);
+	RleDictCursor c;
+	if (!c.init(in, (uint64_t)count, true, (uint64_t)count)) return false;
+	out.reserve(count);
+	for (size_t i = 0; i < count; ++i) {
+		uint64_t v = 0;
+		if (!c.next(v)) return false;
+		out.push_back(v);
+	}
+	return c.finish();
+}
+
 // Window + scratch helpers. The scratch vector is owned by the caller; its
 // capacity always grows in powers of two (starting at 64 notes).
 struct WindowFilter {
@@ -3830,16 +4000,55 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	BlockView v;
 	if (!v.parse(p, len)) return false;
 	if (rankMode && (r0 > r1 || r1 > v.n)) return false;
+	SeekTable st;
+	if (!loadSeekTable(v, st)) return false;
+
+	uint32_t startRank = 0;
+	bool seekApplied = false;
+	SeekRecord seekRec{};
+	if (st.present) {
+		size_t seekIndex = 0;
+		if (rankMode) {
+			if (r0 >= st.stride) {
+				const uint64_t cpRank = ((uint64_t)r0 / st.stride) * (uint64_t)st.stride;
+				if (cpRank >= v.n) return false;
+				seekIndex = (size_t)(cpRank / st.stride - 1);
+				startRank = (uint32_t)cpRank;
+				seekApplied = true;
+			}
+		} else if (wf && wf->from == wf->from) {
+			// Last checkpoint whose note before the boundary is < from.
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				if (seekPosBefore(v, st.record(mid)) < wf->from) lo = mid + 1;
+				else hi = mid;
+			}
+			if (lo > 0) {
+				seekIndex = lo - 1;
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= v.n) return false;
+				startRank = (uint32_t)sr;
+				seekApplied = true;
+			}
+		}
+		if (seekApplied) {
+			if (seekIndex >= st.count) return false;
+			readSeekRecord(st.record(seekIndex), seekRec);
+		}
+	}
+
 	PositionReader pr;
 	if (!pr.init(v)) return false;
+	if (seekApplied && !pr.seekToRank(startRank, seekRec)) return false;
 	const size_t outBase = scratch.size();
 	std::vector<uint32_t> ranks;
 	std::vector<uint32_t> durAt;
 	ranks.reserve(64);
 	durAt.reserve(64);
-	uint64_t durSeen = 0;
+	uint64_t durSeen = seekApplied ? (uint64_t)seekRec.durBefore : 0;
 	bool stopped = false;
-	for (uint32_t i = 0; i < v.n; ++i) {
+	for (uint32_t i = startRank; i < v.n; ++i) {
 		double pos = 0.0;
 		bool hasDur = false;
 		if (!pr.next(pos, hasDur)) return false;
@@ -3867,7 +4076,7 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	}
 	if (!stopped && !pr.finish()) return false;
 	if (ranks.empty()) return true;
-	const bool allAccepted = !stopped && ranks.size() == (size_t)v.n && ranks.back() == v.n - 1;
+	const bool allAccepted = !seekApplied && !stopped && ranks.size() == (size_t)v.n && ranks.back() == v.n - 1;
 
 	auto decodeFields = [&]() -> bool {
 		FieldCursor lc, tc, ic;
@@ -3875,6 +4084,12 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
 		if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
 		uint32_t rankPos = 0;
+		if (seekApplied) {
+			if (!lc.seekToRank(startRank, seekRec.field[0])
+				|| !tc.seekToRank(startRank, seekRec.field[1])
+				|| !ic.seekToRank(startRank, seekRec.field[2])) return false;
+			rankPos = startRank;
+		}
 		for (size_t k = 0; k < ranks.size(); ++k) {
 			const uint32_t target = ranks[k];
 			if (target < rankPos) return false;
@@ -3910,6 +4125,10 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		in.initMem(v.durP, v.lens[4]);
 		if (!dc.init(in, durSeen, allAccepted, upper)) return false;
 		uint64_t produced = 0;
+		if (seekApplied && seekRec.durBefore > 0) {
+			if (!dc.restore(seekRec.durBefore, seekRec.dur)) return false;
+			produced = seekRec.durBefore;
+		}
 		for (size_t k = 0; k < ranks.size(); ++k) {
 			if (durAt[k] == UINT32_MAX) continue;
 			const uint64_t target = durAt[k];
@@ -3932,6 +4151,20 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		dursOk = decodeDurations();
 	}
 	return fieldsOk && dursOk;
+}
+
+// One full-block decoder: it is the same streaming path as window/rank reads,
+// with the full block range selected and every stream validated to its end.
+static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& out) {
+	out.clear();
+	BlockView v;
+	if (!v.parse(p, len)) return false;
+	if (!decodeBlockPartialImpl(p, len, true, 0, v.n, nullptr, out, nullptr, 0)) {
+		out.clear();
+		return false;
+	}
+	if (out.size() != (size_t)v.n) { out.clear(); return false; }
+	return true;
 }
 
 struct ShardBlockRef {
@@ -4027,9 +4260,32 @@ static bool blockRankAtOrAfter(const uint8_t* p, size_t len, double target, bool
 	found = false;
 	BlockView v;
 	if (!v.parse(p, len)) return false;
+	SeekTable st;
+	if (!loadSeekTable(v, st)) return false;
+	uint32_t startRank = 0;
+	bool seekApplied = false;
+	SeekRecord rec{};
+	if (st.present) {
+		size_t lo = 0, hi = st.count;
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			const double p0 = seekPosBefore(v, st.record(mid));
+			const bool pass = strict ? (p0 <= target) : (p0 < target);
+			if (pass) lo = mid + 1; else hi = mid;
+		}
+		if (lo > 0) {
+			const size_t ci = lo - 1;
+			const uint64_t sr = (uint64_t)lo * st.stride;
+			if (sr >= v.n) return false;
+			readSeekRecord(st.record(ci), rec);
+			startRank = (uint32_t)sr;
+			seekApplied = true;
+		}
+	}
 	PositionReader pr;
 	if (!pr.init(v)) return false;
-	for (uint32_t i = 0; i < v.n; ++i) {
+	if (seekApplied && !pr.seekToRank(startRank, rec)) return false;
+	for (uint32_t i = startRank; i < v.n; ++i) {
 		double pos = 0.0;
 		bool hasDur = false;
 		if (!pr.next(pos, hasDur)) return false;
