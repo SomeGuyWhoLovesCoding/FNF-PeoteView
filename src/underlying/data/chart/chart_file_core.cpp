@@ -2217,23 +2217,31 @@ static std::vector<uint8_t> zstdWrap(const std::vector<uint8_t>& in) {
 // byte offset; seeking jumps straight to the frame that contains it instead
 // of decompressing the whole prefix. Old single-frame tick blocks still decode.
 static constexpr uint32_t kTickZstdChunkMagic = 0x435A3646u; // "F6ZC"
-static constexpr uint32_t kTickZstdChunkBytes = 1u << 16;
+static constexpr uint32_t kTickZstdChunkBytes = 1u << 17;
+static constexpr int kTickZstdLevel = 9;
 
 static std::vector<uint8_t> zstdWrapChunked(const std::vector<uint8_t>& in) {
 	if (in.empty() || kTickZstdChunkBytes == 0) return {};
 	const size_t chunks = (in.size() + kTickZstdChunkBytes - 1) / kTickZstdChunkBytes;
 	if (chunks == 0 || chunks > UINT32_MAX) return {};
+	ZSTD_CCtx* cctx = ZSTD_createCCtx();
+	if (!cctx) return {};
 	struct Part { std::vector<uint8_t> frame; uint32_t raw = 0; };
 	std::vector<Part> parts;
 	parts.reserve(chunks);
+	std::vector<uint8_t> buf;
+	bool ok = true;
 	for (size_t off = 0; off < in.size(); off += kTickZstdChunkBytes) {
 		const size_t len = std::min<size_t>(kTickZstdChunkBytes, in.size() - off);
-		std::vector<uint8_t> sub(in.begin() + (long)off, in.begin() + (long)(off + len));
-		std::vector<uint8_t> frame = zstdWrap(sub);
-		if (frame.empty() || frame.size() > UINT32_MAX || len > UINT32_MAX) return {};
-		Part p; p.frame = std::move(frame); p.raw = (uint32_t)len;
+		const size_t cap = ZSTD_compressBound(len);
+		if (buf.size() < cap) buf.resize(cap);
+		const size_t n = ZSTD_compressCCtx(cctx, buf.data(), buf.size(), in.data() + off, len, kTickZstdLevel);
+		if (ZSTD_isError(n) || n > UINT32_MAX || len > UINT32_MAX) { ok = false; break; }
+		Part p; p.raw = (uint32_t)len; p.frame.assign(buf.data(), buf.data() + n);
 		parts.push_back(std::move(p));
 	}
+	ZSTD_freeCCtx(cctx);
+	if (!ok) return {};
 	uint64_t total = 8ull + (uint64_t)chunks * 8ull;
 	for (const auto& p : parts) total += p.frame.size();
 	if (total > UINT32_MAX) return {};
@@ -2307,6 +2315,43 @@ static std::vector<uint8_t> packBits(const std::vector<uint8_t>& bits) {
 // strictly smaller: tag 0 = a repeating bit period (<= 64 bits), tag 1 =
 // alternating run lengths. The raw length is unambiguous because a
 // compressed plane is only used when it is shorter than ceil(n/8).
+static inline uint64_t loadBitWord64(const uint8_t* raw, size_t rawBytes, size_t bitPos) {
+	const size_t byte = bitPos >> 3;
+	const unsigned shift = (unsigned)(bitPos & 7u);
+	uint64_t v = 0;
+	if (byte < rawBytes) {
+		const size_t avail = rawBytes - byte;
+		if (avail >= 8) std::memcpy(&v, raw + byte, 8);
+		else for (size_t k = 0; k < avail; ++k) v |= (uint64_t)raw[byte + k] << (8 * k);
+	}
+	if (shift != 0) {
+		const uint64_t hi = (byte + 8 < rawBytes) ? (uint64_t)raw[byte + 8] : 0ull;
+		v = (v >> shift) | (hi << (64 - shift));
+	}
+	return v;
+}
+
+static bool bitPeriodMatches(const std::vector<uint8_t>& raw, size_t n, size_t p) {
+	if (p == 0 || p > n) return false;
+	const uint8_t* rp = raw.data();
+	const size_t rb = raw.size();
+	const size_t total = n - p;
+	size_t done = 0;
+	while (done < total) {
+		size_t take = total - done;
+		if (take > 64) take = 64;
+		uint64_t a = loadBitWord64(rp, rb, done);
+		uint64_t b = loadBitWord64(rp, rb, done + p);
+		if (take < 64) {
+			const uint64_t mask = (1ull << take) - 1ull;
+			a &= mask; b &= mask;
+		}
+		if (a != b) return false;
+		done += take;
+	}
+	return true;
+}
+
 static bool encodeBitPlane(const std::vector<uint8_t>& bits, std::vector<uint8_t>& out) {
 	const size_t n = bits.size();
 	const std::vector<uint8_t> raw = packBits(bits);
@@ -2318,11 +2363,7 @@ static bool encodeBitPlane(const std::vector<uint8_t>& bits, std::vector<uint8_t
 		int bestP = 0;
 		const size_t maxP = n < 64 ? n : 64;
 		for (size_t p = 1; p <= maxP; ++p) {
-			bool ok = true;
-			for (size_t i = p; i < n; ++i) {
-				if ((bits[i] != 0) != (bits[i % p] != 0)) { ok = false; break; }
-			}
-			if (ok) { bestP = (int)p; break; }
+			if (bitPeriodMatches(raw, n, p)) { bestP = (int)p; break; }
 		}
 		if (bestP > 0) {
 			std::vector<uint8_t> pat((size_t)(bestP + 7) / 8, 0);
@@ -2372,88 +2413,108 @@ static inline bool fieldDelta(uint64_t w, uint64_t tag, int32_t& out) {
 	return false;
 }
 
-static std::vector<uint8_t> encodeFieldStream(const std::vector<uint32_t>& vals, uint32_t startVal, uint64_t tag) {
-	const size_t n = vals.size();
-	const size_t cc = (n + 3) / 4;
-	std::vector<uint64_t> cmds(cc * 4, kPosInf);
-	uint32_t prev = startVal;
-	for (size_t j = 0; j < n; ++j) {
-		uint32_t cur = vals[j];
-		int32_t d = (int32_t)(cur - prev);
-		prev = cur;
-		cmds[j] = fieldElem(tag, d);
-	}
-	// Prepare the raw form.
-	std::vector<uint8_t> rawOut;
-	{
-		ByteWriter w;
-		w.put8(0);
-		for (size_t i = 0; i < cc; ++i) {
-			w.put64(cmds[i * 4 + 0]); w.put64(cmds[i * 4 + 1]);
-			w.put64(cmds[i * 4 + 2]); w.put64(cmds[i * 4 + 3]);
+// Find the smallest (prefix, period) pair such that ids[] is periodic with
+// period p after the prefix. A period p works from prefix sOff iff every
+// ids[i] == ids[i-p] for i >= sOff+p, so only the last mismatch matters.
+template <class T>
+static bool findBestPeriod(const std::vector<T>& ids, int& bestP, size_t& bestS) {
+	const size_t n = ids.size();
+	bestP = 0; bestS = 0;
+	if (n == 0) return false;
+	const size_t maxP = n < 16 ? n : 16;
+	const size_t maxS = n < 33 ? n : 32;
+	size_t bestCost = (size_t)-1;
+	for (size_t p = 1; p <= maxP; ++p) {
+		if (p >= bestCost) break;
+		size_t lastMis = p - 1;
+		for (size_t i = n; i > p; ) {
+			--i;
+			if (ids[i] != ids[i - p]) { lastMis = i; break; }
 		}
-		w.b.swap(rawOut);
+		const size_t sOff = lastMis >= p ? lastMis - p + 1 : 0;
+		if (sOff > maxS || sOff + p > n) continue;
+		const size_t cost = sOff + p;
+		if (cost < bestCost) { bestCost = cost; bestP = (int)p; bestS = sOff; }
 	}
-	// Dictionary + RLE runs.
+	return bestP > 0;
+}
+
+struct FieldStreamBuilder {
 	std::vector<std::array<uint64_t, 4>> dict;
 	std::unordered_map<uint64_t, std::vector<uint32_t>> buckets;
-	std::vector<uint32_t> ids(cc);
-	uint64_t hseed = 1469598103934665603ull;
-	for (size_t i = 0; i < cc; ++i) {
-		uint64_t h = hseed;
-		for (int e = 0; e < 4; ++e) {
-			h ^= cmds[i * 4 + e];
-			h *= 1099511628211ull;
-		}
-		auto& bucket = buckets[h];
+	bool useBuckets = false;
+	std::vector<uint32_t> ids;
+	uint64_t lastC[4] = { 0, 0, 0, 0 };
+	uint32_t lastFound = UINT32_MAX;
+
+	void init(size_t cc) { ids.resize(cc); dict.clear(); buckets.clear(); useBuckets = false; lastFound = UINT32_MAX; }
+
+	void addCommand(size_t i, const uint64_t c[4]) {
 		uint32_t found = UINT32_MAX;
-		for (uint32_t cand : bucket) {
-			const auto& de = dict[cand];
-			if (de[0] == cmds[i * 4 + 0] && de[1] == cmds[i * 4 + 1]
-				&& de[2] == cmds[i * 4 + 2] && de[3] == cmds[i * 4 + 3]) { found = cand; break; }
-		}
-		if (found == UINT32_MAX) {
-			found = (uint32_t)dict.size();
-			std::array<uint64_t, 4> d = { cmds[i * 4 + 0], cmds[i * 4 + 1], cmds[i * 4 + 2], cmds[i * 4 + 3] };
-			dict.push_back(d);
-			bucket.push_back(found);
+		if (lastFound != UINT32_MAX && c[0] == lastC[0] && c[1] == lastC[1]
+				&& c[2] == lastC[2] && c[3] == lastC[3]) {
+			found = lastFound;
+		} else {
+			if (!useBuckets) {
+				for (uint32_t cand = 0; cand < (uint32_t)dict.size(); ++cand) {
+					const auto& de = dict[cand];
+					if (de[0] == c[0] && de[1] == c[1] && de[2] == c[2] && de[3] == c[3]) {
+						found = cand; break;
+					}
+				}
+				if (found == UINT32_MAX) {
+					found = (uint32_t)dict.size();
+					dict.push_back({ c[0], c[1], c[2], c[3] });
+					if (dict.size() > 16) {
+						useBuckets = true;
+						buckets.reserve(dict.size() * 2);
+						for (uint32_t k = 0; k < (uint32_t)dict.size(); ++k) {
+							uint64_t hh = 1469598103934665603ull;
+							for (int e = 0; e < 4; ++e) { hh ^= dict[k][(size_t)e]; hh *= 1099511628211ull; }
+							buckets[hh].push_back(k);
+						}
+					}
+				}
+			} else {
+				uint64_t h = 1469598103934665603ull;
+				for (int e = 0; e < 4; ++e) { h ^= c[e]; h *= 1099511628211ull; }
+				auto& bucket = buckets[h];
+				for (uint32_t cand : bucket) {
+					const auto& de = dict[cand];
+					if (de[0] == c[0] && de[1] == c[1] && de[2] == c[2] && de[3] == c[3]) { found = cand; break; }
+				}
+				if (found == UINT32_MAX) {
+					found = (uint32_t)dict.size();
+					dict.push_back({ c[0], c[1], c[2], c[3] });
+					bucket.push_back(found);
+				}
+			}
+			lastFound = found;
+			lastC[0] = c[0]; lastC[1] = c[1]; lastC[2] = c[2]; lastC[3] = c[3];
 		}
 		ids[i] = found;
 	}
-	std::vector<std::pair<uint32_t, uint32_t>> runs;
-	for (size_t i = 0; i < cc; ) {
-		size_t j = i + 1;
-		while (j < cc && ids[j] == ids[i]) ++j;
-		runs.push_back({ ids[i], (uint32_t)(j - i) });
-		i = j;
-	}
-	ByteWriter dw;
-	dw.put8(1);
-	dw.putVarint(dict.size());
-	for (const auto& d : dict) { dw.put64(d[0]); dw.put64(d[1]); dw.put64(d[2]); dw.put64(d[3]); }
-	dw.putVarint(runs.size());
-	for (const auto& r : runs) { dw.putVarint(r.first); dw.putVarint((uint64_t)r.second - 1); }
-	// Mode 2: dictionary + a repeating command period with a short prefix
-	// (e.g. a lane cycle, or one opening command followed by a 2-command cycle).
-	ByteWriter pw;
-	{
-		int bestP = 0; size_t bestS = 0; size_t bestCost = (size_t)-1;
-		const size_t maxP = cc < 16 ? cc : 16;
-		const size_t maxS = cc < 33 ? cc : 32;
-		for (size_t p = 1; p <= maxP; ++p) {
-			for (size_t sOff = 0; sOff <= maxS && sOff + p <= cc; ++sOff) {
-				bool ok = true;
-				for (size_t i = sOff + p; i < cc; ++i) {
-					if (ids[i] != ids[sOff + ((i - sOff) % p)]) { ok = false; break; }
-				}
-				if (ok) {
-					const size_t cost = sOff + p;
-					if (cost < bestCost) { bestCost = cost; bestP = (int)p; bestS = sOff; }
-					break; // smallest prefix for this period
-				}
-			}
+
+	std::vector<uint8_t> finish() {
+		const size_t cc = ids.size();
+		std::vector<std::pair<uint32_t, uint32_t>> runs;
+		for (size_t i = 0; i < cc; ) {
+			size_t j = i + 1;
+			while (j < cc && ids[j] == ids[i]) ++j;
+			runs.push_back({ ids[i], (uint32_t)(j - i) });
+			i = j;
 		}
-		if (bestP > 0) {
+		ByteWriter dw;
+		dw.put8(1);
+		dw.putVarint(dict.size());
+		for (const auto& d : dict) { dw.put64(d[0]); dw.put64(d[1]); dw.put64(d[2]); dw.put64(d[3]); }
+		dw.putVarint(runs.size());
+		for (const auto& r : runs) { dw.putVarint(r.first); dw.putVarint((uint64_t)r.second - 1); }
+		// Mode 2: dictionary + a repeating command period with a short prefix
+		// (e.g. a lane cycle, or one opening command followed by a 2-command cycle).
+		ByteWriter pw;
+		int bestP = 0; size_t bestS = 0;
+		if (findBestPeriod(ids, bestP, bestS)) {
 			pw.put8(2);
 			pw.putVarint(dict.size());
 			for (const auto& d : dict) { pw.put64(d[0]); pw.put64(d[1]); pw.put64(d[2]); pw.put64(d[3]); }
@@ -2462,11 +2523,76 @@ static std::vector<uint8_t> encodeFieldStream(const std::vector<uint32_t>& vals,
 			pw.putVarint((uint64_t)bestP);
 			for (int k = 0; k < bestP; ++k) pw.putVarint(ids[bestS + (size_t)k]);
 		}
+		const size_t rawSize = 1 + cc * 32;
+		const std::vector<uint8_t>* best = nullptr;
+		if (dw.b.size() < rawSize) best = &dw.b;
+		if (!pw.b.empty() && pw.b.size() < (best ? best->size() : rawSize)) best = &pw.b;
+		if (best) return *best;
+		// Raw form: 4 little-endian 64-bit command words per command.
+		std::vector<uint8_t> rawOut(rawSize, 0);
+		uint8_t* dst = rawOut.data() + 1;
+		for (size_t i = 0; i < cc; ++i) {
+			const auto& d = dict[ids[i]];
+			for (int e = 0; e < 4; ++e) {
+				const uint64_t word = d[(size_t)e];
+				uint8_t* p = dst + (i * 4 + (size_t)e) * 8;
+				for (int b = 0; b < 8; ++b) p[b] = (uint8_t)(word >> (8 * b));
+			}
+		}
+		return rawOut;
 	}
-	const std::vector<uint8_t>* best = &rawOut;
-	if (dw.b.size() < best->size()) best = &dw.b;
-	if (!pw.b.empty() && pw.b.size() < best->size()) best = &pw.b;
-	return *best;
+};
+
+static std::vector<uint8_t> encodeFieldStream(const std::vector<uint32_t>& vals, uint32_t startVal, uint64_t tag) {
+	const size_t n = vals.size();
+	const size_t cc = (n + 3) / 4;
+	FieldStreamBuilder b;
+	b.init(cc);
+	uint32_t prev = startVal;
+	for (size_t i = 0; i < cc; ++i) {
+		uint64_t c[4] = { kPosInf, kPosInf, kPosInf, kPosInf };
+		const size_t base = i * 4;
+		for (int e = 0; e < 4; ++e) {
+			const size_t j = base + (size_t)e;
+			if (j >= n) break;
+			const uint32_t cur = vals[j];
+			const int32_t d = (int32_t)(cur - prev);
+			prev = cur;
+			c[e] = fieldElem(tag, d);
+		}
+		b.addCommand(i, c);
+	}
+	return b.finish();
+}
+
+static void encodeFieldStreamsDirect(const ChartNote* notes, size_t n,
+		uint32_t startLane, uint32_t startType, uint32_t startIndex,
+		std::vector<uint8_t>& laneOut, std::vector<uint8_t>& typeOut, std::vector<uint8_t>& indexOut) {
+	const size_t cc = (n + 3) / 4;
+	FieldStreamBuilder L, T, I;
+	L.init(cc); T.init(cc); I.init(cc);
+	uint32_t prevL = startLane, prevT = startType, prevI = startIndex;
+	for (size_t i = 0; i < cc; ++i) {
+		uint64_t cl[4] = { kPosInf, kPosInf, kPosInf, kPosInf };
+		uint64_t ct[4] = { kPosInf, kPosInf, kPosInf, kPosInf };
+		uint64_t ci[4] = { kPosInf, kPosInf, kPosInf, kPosInf };
+		const size_t base = i * 4;
+		for (int e = 0; e < 4; ++e) {
+			const size_t j = base + (size_t)e;
+			if (j >= n) break;
+			const ChartNote& nt = notes[j];
+			const uint32_t lv = chart_laneOf(nt);
+			cl[e] = fieldElem(kLaneTag, (int32_t)(lv - prevL)); prevL = lv;
+			const uint32_t tv = chart_typeOf(nt);
+			ct[e] = fieldElem(kTypeTag, (int32_t)(tv - prevT)); prevT = tv;
+			const uint32_t iv = nt.idx;
+			ci[e] = fieldElem(kIndexTag, (int32_t)(iv - prevI)); prevI = iv;
+		}
+		L.addCommand(i, cl); T.addCommand(i, ct); I.addCommand(i, ci);
+	}
+	laneOut = L.finish();
+	typeOut = T.finish();
+	indexOut = I.finish();
 }
 
 static bool decodeFieldStream(const uint8_t* p, size_t len, size_t n, uint32_t startVal,
@@ -2479,97 +2605,168 @@ static inline bool isTickPosMode(uint8_t m) {
 	return m == 0 || m == 1 || m == 4 || m == 5;
 }
 
-static bool calcScaleExp(const ChartNote* notes, size_t n, int& outE, std::vector<int64_t>& ticks) {
-	double maxAbs = 0.0;
-	for (size_t i = 0; i < n; ++i) {
-		const double a = std::fabs(notes[i].pos);
-		if (a > maxAbs) maxAbs = a;
-	}
+static bool calcTickGaps(const ChartNote* notes, size_t n, double maxAbs, int& outE,
+		int64_t& firstTick, std::vector<uint64_t>& gaps) {
+	gaps.clear();
+	if (n > 1) gaps.resize(n - 1);
 	int e = 0;
 	if (maxAbs > 0.0) std::frexp(maxAbs, &e);
 	int E = 61 - e;
 	if (E < 0) E = 0;
 	if (E > 62) E = 62;
 	for (; E <= 62; ++E) {
+		const double scale = std::ldexp(1.0, E);
+		const double invScale = std::ldexp(1.0, -E);
 		bool ok = true;
-		ticks.resize(n);
+		int64_t prev = 0;
+		size_t gi = 0;
 		for (size_t i = 0; i < n; ++i) {
-			if (notes[i].pos == 0.0 && std::signbit(notes[i].pos)) { ok = false; break; }
-			const double scaled = std::ldexp(notes[i].pos, E);
-			if (!std::isfinite(scaled) || std::fabs(scaled) >= 9.0e18) { ok = false; break; }
-			const int64_t k = (int64_t)std::llrint(scaled);
-			if (std::ldexp((double)k, -E) != notes[i].pos) { ok = false; break; }
-			if (i > 0 && k < ticks[i - 1]) { ok = false; break; }
-			ticks[i] = k;
+			const double pos = notes[i].pos;
+			if (pos == 0.0 && std::signbit(pos)) { ok = false; break; }
+			const double scaled = pos * scale;
+			if (!(std::fabs(scaled) < 9.0e18)) { ok = false; break; }
+			// A valid scaling makes scaled an exact integer; truncation is then
+			// exact and the check below rejects any fractional value.
+			const int64_t k = (int64_t)scaled;
+			if ((double)k * invScale != pos) { ok = false; break; }
+			if (i == 0) {
+				firstTick = k;
+				prev = k;
+			} else {
+				if (k < prev) { ok = false; break; }
+				gaps[gi++] = (uint64_t)k - (uint64_t)prev;
+				prev = k;
+			}
 		}
 		if (ok) { outE = E; return true; }
 	}
+	gaps.clear();
 	return false;
 }
 
-static bool encodeGapDictRle(const std::vector<uint64_t>& gaps, std::vector<uint8_t>& out) {
+static bool encodeGapDictRle(const std::vector<uint64_t>& gaps, std::vector<uint8_t>& out,
+		std::vector<RleSeekState>* cpStates = nullptr, size_t cpStride = 0) {
+	const size_t n = gaps.size();
+	// Small dictionaries (the common case) use a linear lookup and avoid
+	// hashing millions of gaps. Larger ones switch to a hash map. The period
+	// search works directly on the gap values, so no full ids array is needed.
 	std::vector<uint64_t> dict;
 	std::unordered_map<uint64_t, uint32_t> map;
-	std::vector<uint32_t> ids(gaps.size());
-	for (size_t i = 0; i < gaps.size(); ++i) {
-		auto it = map.find(gaps[i]);
-		if (it == map.end()) {
-			uint32_t id = (uint32_t)dict.size();
-			dict.push_back(gaps[i]);
-			map.emplace(gaps[i], id);
-			ids[i] = id;
-		} else ids[i] = it->second;
+	bool useMap = false;
+	uint32_t firstIds[64];
+	ByteWriter runData;
+	runData.b.reserve(n + 64);
+	size_t runCount = 0;
+	uint32_t runId = 0;
+	size_t runStart = 0;
+	uint32_t lastId = UINT32_MAX;
+	uint64_t lastGap = 0;
+	size_t cpCount = 0;
+	if (cpStates) {
+		if (cpStride == 0) return false;
+		cpCount = (n + 1 > 0 ? n / cpStride : 0);
+		cpStates->assign(cpCount, RleSeekState());
 	}
+	std::vector<RleSeekState> cpTmp(cpCount);
+	size_t cpNext = 0;
+	bool cpOk = true;
+	auto closeRun = [&](size_t runEnd) {
+		runData.putVarint(runId);
+		runData.putVarint((uint64_t)(runEnd - runStart - 1));
+		++runCount;
+		if (cpCount > 0) {
+			const uint64_t offAfter = (uint64_t)runData.b.size();
+			while (cpNext < cpCount) {
+				const uint64_t target = (uint64_t)(cpNext + 1) * (uint64_t)cpStride - 1;
+				if (target > runEnd) break;
+				if (target <= runStart) { cpOk = false; return; }
+				const uint64_t rem = (uint64_t)runEnd - target;
+				if (offAfter > UINT32_MAX || runCount > UINT32_MAX
+						|| rem > UINT32_MAX || runId > UINT32_MAX) { cpOk = false; return; }
+				cpTmp[cpNext].byteOffset = (uint32_t)offAfter;
+				cpTmp[cpNext].runsLoaded = (uint32_t)runCount;
+				cpTmp[cpNext].runRemaining = (uint32_t)rem;
+				cpTmp[cpNext].runId = runId;
+				++cpNext;
+			}
+		}
+	};
+	for (size_t i = 0; i < n; ++i) {
+		const uint64_t g = gaps[i];
+		uint32_t found = UINT32_MAX;
+		if (lastId != UINT32_MAX && g == lastGap) {
+			found = lastId;
+		} else if (!useMap) {
+			for (uint32_t k = 0; k < (uint32_t)dict.size(); ++k) {
+				if (dict[k] == g) { found = k; break; }
+			}
+			if (found == UINT32_MAX) {
+				found = (uint32_t)dict.size();
+				dict.push_back(g);
+				if (dict.size() > 8) {
+					useMap = true;
+					map.reserve(dict.size() * 2);
+					for (uint32_t k = 0; k < (uint32_t)dict.size(); ++k) map.emplace(dict[k], k);
+				}
+			}
+		} else {
+			auto it = map.find(g);
+			if (it == map.end()) {
+				found = (uint32_t)dict.size();
+				dict.push_back(g);
+				map.emplace(g, found);
+			} else found = it->second;
+		}
+		if (i < 64) firstIds[i] = found;
+		lastId = found; lastGap = g;
+		if (i == 0) {
+			runId = found;
+			runStart = 0;
+		} else if (found != runId) {
+			closeRun(i);
+			runId = found;
+			runStart = i;
+		}
+	}
+	if (n > 0) {
+		closeRun(n);
+	}
+	if (!cpOk || cpNext != cpCount) return false;
 	// Common dictionary prefix.
 	ByteWriter prefix;
 	prefix.putVarint(dict.size());
 	for (uint64_t d : dict) prefix.putVarint(d);
 	// Sub-mode 0: runs of a dictionary index.
 	ByteWriter w0;
+	w0.b.reserve(prefix.b.size() + 16 + runData.b.size());
 	w0.putBytes(prefix.b.data(), prefix.b.size());
-	{
-		std::vector<std::pair<uint32_t, uint32_t>> runs;
-		for (size_t i = 0; i < ids.size(); ) {
-			size_t j = i + 1;
-			while (j < ids.size() && ids[j] == ids[i]) ++j;
-			runs.push_back({ ids[i], (uint32_t)(j - i) });
-			i = j;
-		}
-		w0.putVarint(0);
-		w0.putVarint(runs.size());
-		for (const auto& r : runs) { w0.putVarint(r.first); w0.putVarint((uint64_t)r.second - 1); }
-	}
+	w0.putVarint(0);
+	w0.putVarint(runCount);
+	w0.putBytes(runData.b.data(), runData.b.size());
 	// Sub-mode 1: a repeating dictionary-index period with an optional prefix.
 	ByteWriter w1;
-	bool have1 = false;
-	{
-		int bestP = 0; size_t bestS = 0; size_t bestCost = (size_t)-1;
-		const size_t maxP = ids.size() < 16 ? ids.size() : 16;
-		const size_t maxS = ids.size() < 33 ? ids.size() : 32;
-		for (size_t p = 1; p <= maxP; ++p) {
-			for (size_t sOff = 0; sOff <= maxS && sOff + p <= ids.size(); ++sOff) {
-				bool ok = true;
-				for (size_t i = sOff + p; i < ids.size(); ++i) {
-					if (ids[i] != ids[sOff + ((i - sOff) % p)]) { ok = false; break; }
-				}
-				if (ok) {
-					const size_t cost = sOff + p;
-					if (cost < bestCost) { bestCost = cost; bestP = (int)p; bestS = sOff; }
-					break;
-				}
-			}
-		}
-		if (bestP > 0) {
-			w1.putBytes(prefix.b.data(), prefix.b.size());
-			w1.putVarint(1);
-			w1.putVarint((uint64_t)bestS);
-			for (size_t k = 0; k < bestS; ++k) w1.putVarint(ids[k]);
-			w1.putVarint((uint64_t)bestP);
-			for (int k = 0; k < bestP; ++k) w1.putVarint(ids[bestS + (size_t)k]);
-			have1 = true;
+	int bestP = 0; size_t bestS = 0;
+	const bool have1 = findBestPeriod(gaps, bestP, bestS);
+	if (have1) {
+		w1.putBytes(prefix.b.data(), prefix.b.size());
+		w1.putVarint(1);
+		w1.putVarint((uint64_t)bestS);
+		for (size_t k = 0; k < bestS; ++k) w1.putVarint(firstIds[k]);
+		w1.putVarint((uint64_t)bestP);
+		for (int k = 0; k < bestP; ++k) w1.putVarint(firstIds[bestS + (size_t)k]);
+	}
+	const bool useW1 = have1 && w1.b.size() < w0.b.size();
+	if (cpStates && !useW1) {
+		const uint64_t runBase = (uint64_t)w0.b.size() - (uint64_t)runData.b.size();
+		for (size_t k = 0; k < cpCount; ++k) {
+			const uint64_t off = (uint64_t)cpTmp[k].byteOffset + runBase;
+			if (off > UINT32_MAX) return false;
+			RleSeekState st = cpTmp[k];
+			st.byteOffset = (uint32_t)off;
+			(*cpStates)[k] = st;
 		}
 	}
-	if (have1 && w1.b.size() < w0.b.size()) out.swap(w1.b);
+	if (useW1) out.swap(w1.b);
 	else out.swap(w0.b);
 	return true;
 }
@@ -2651,70 +2848,73 @@ static std::vector<uint8_t> encodePositionXorZstdChunked(const std::vector<uint6
 	return w.b;
 }
 
-static bool appendSeekCheckpoints(std::vector<uint8_t>& block);
+struct SeekCheckpointHints {
+	std::vector<RleSeekState> gap;
+	std::vector<int64_t> tick;
+	std::vector<uint32_t> durBefore;
+	uint32_t durTotal = 0;
+};
+static bool appendSeekCheckpoints(std::vector<uint8_t>& block, const SeekCheckpointHints* hints = nullptr);
 
 static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int innerThreads = 1) {
 	const uint32_t startLane = chart_laneOf(notes[0]);
 	const uint32_t startType = chart_typeOf(notes[0]);
 	const uint32_t startIndex = notes[0].idx;
-	std::vector<uint32_t> lanes(n), types(n), idxs(n);
-	std::vector<uint8_t> hasDur(n, 0), neg(n, 0);
+	const bool fuseFields = innerThreads <= 1;
+	std::vector<uint32_t> lanes, types, idxs;
+	if (!fuseFields) { lanes.resize(n); types.resize(n); idxs.resize(n); }
 	std::vector<double> durs;
 	bool anyDur = false, anyNeg = false;
+	double maxAbs = 0.0, sumGap = 0.0, minGap = 0.0, maxGap = 0.0;
+	double prevPos = 0.0;
 	for (size_t i = 0; i < n; ++i) {
-		lanes[i] = chart_laneOf(notes[i]);
-		types[i] = chart_typeOf(notes[i]);
-		idxs[i] = notes[i].idx;
-		if (notes[i].dur > 0.0) { hasDur[i] = 1; durs.push_back(notes[i].dur); anyDur = true; }
-		if (std::signbit(notes[i].pos)) { neg[i] = 1; anyNeg = true; }
+		if (!fuseFields) {
+			lanes[i] = chart_laneOf(notes[i]);
+			types[i] = chart_typeOf(notes[i]);
+			idxs[i] = notes[i].idx;
+		}
+		const double pos = notes[i].pos;
+		const double a = std::fabs(pos);
+		if (a > maxAbs) maxAbs = a;
+		if (notes[i].dur > 0.0) { durs.push_back(notes[i].dur); anyDur = true; }
+		if (std::signbit(pos)) anyNeg = true;
+		if (i > 0) {
+			const double gap = pos - prevPos;
+			sumGap += gap;
+			if (i == 1) { minGap = gap; maxGap = gap; }
+			else { if (gap < minGap) minGap = gap; if (gap > maxGap) maxGap = gap; }
+		}
+		prevPos = pos;
 	}
 
 	int E = 0;
-	std::vector<int64_t> ticks;
-	const bool exactTicks = calcScaleExp(notes, n, E, ticks);
+	int64_t firstTick = 0;
+	std::vector<uint64_t> gaps;
+	std::vector<RleSeekState> gapCpStates;
+	const bool exactTicks = calcTickGaps(notes, n, maxAbs, E, firstTick, gaps);
 
 	// Position stream candidates.
 	uint8_t posMode = 3;
 	std::vector<uint8_t> posStream;
-	std::vector<uint64_t> storedBits(n);
-	for (size_t i = 0; i < n; ++i)
-		storedBits[i] = dbits(std::fabs(notes[i].pos)) | (hasDur[i] ? kSignBit : 0ull);
 
 	// Tick candidates are built before the parallel stream jobs so the zstd
 	// frames can be compressed on separate threads from the field streams.
 	bool haveTickCand = false;
 	std::vector<uint8_t> tickA0, tickRaw;
 	if (exactTicks) {
-		std::vector<uint64_t> gaps;
-		gaps.reserve(n > 0 ? n - 1 : 0);
-		bool mono = true;
-		for (size_t i = 1; i < n; ++i) {
-			if (ticks[i] < ticks[i - 1]) { mono = false; break; }
-			gaps.push_back((uint64_t)ticks[i] - (uint64_t)ticks[i - 1]);
-		}
-		if (mono) {
-			if (gaps.empty()) {
-				posStream.clear(); posMode = 1;
-			} else {
-				encodeGapDictRle(gaps, tickA0);
-				ByteWriter raw1;
-				for (uint64_t g : gaps) raw1.putVarint(g);
-				tickRaw.swap(raw1.b);
-				haveTickCand = true;
-			}
+		if (gaps.empty()) {
+			posStream.clear(); posMode = 1;
+		} else {
+			const size_t cpCount = n > kSeekStride ? ((uint64_t)n - 1) / kSeekStride : 0;
+			encodeGapDictRle(gaps, tickA0, cpCount ? &gapCpStates : nullptr, kSeekStride);
+			haveTickCand = true;
 		}
 	}
 	// XOR + byte shuffle + zstd: only when the gap residual is small.
 	bool xorAllowed = false;
 	if (n >= 2) {
-		double sum = 0.0;
-		for (size_t i = 1; i < n; ++i) sum += notes[i].pos - notes[i - 1].pos;
-		const double mean = sum / (double)(n - 1);
-		double residual = 0.0;
-		for (size_t i = 1; i < n; ++i) {
-			const double r = std::fabs((notes[i].pos - notes[i - 1].pos) - mean);
-			if (r > residual) residual = r;
-		}
+		const double mean = sumGap / (double)(n - 1);
+		const double residual = std::max(0.0, std::max(maxGap - mean, mean - minGap));
 		xorAllowed = mean > 0.0 && residual <= mean * 0.05 + 1e-12;
 	} else if (n == 1) {
 		xorAllowed = true;
@@ -2723,18 +2923,43 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	std::vector<uint8_t> laneStream, typeStream, indexStream, durStream, zdict, zraw, xorCand;
 	auto streamJob = [&](size_t job) {
 		switch (job) {
-		case 0: laneStream = encodeFieldStream(lanes, startLane, kLaneTag); break;
-		case 1: typeStream = encodeFieldStream(types, startType, kTypeTag); break;
-		case 2: indexStream = encodeFieldStream(idxs, startIndex, kIndexTag); break;
+		case 0:
+			if (fuseFields) encodeFieldStreamsDirect(notes, n, startLane, startType, startIndex,
+				laneStream, typeStream, indexStream);
+			else laneStream = encodeFieldStream(lanes, startLane, kLaneTag);
+			break;
+		case 1:
+			if (!fuseFields) typeStream = encodeFieldStream(types, startType, kTypeTag);
+			break;
+		case 2:
+			if (!fuseFields) indexStream = encodeFieldStream(idxs, startIndex, kIndexTag);
+			break;
 		case 3: encodeDurStream(durs, durStream); break;
 		case 4:
 			if (haveTickCand && tickA0.size() >= 64) zdict = n > kSeekStride ? zstdWrapChunked(tickA0) : zstdWrap(tickA0);
 			break;
 		case 5:
-			if (haveTickCand && tickRaw.size() >= 64) zraw = n > kSeekStride ? zstdWrapChunked(tickRaw) : zstdWrap(tickRaw);
+			if (haveTickCand) {
+				bool skipRaw = false;
+				// Each gap needs at least one varint byte, so the raw tick
+				// candidate is at least n-1 bytes. Use the same policy for every
+				// thread count so output bytes do not depend on innerThreads.
+				if (!zdict.empty() && n > 1 && zdict.size() * 64 < n - 1) skipRaw = true;
+				if (!skipRaw) {
+					ByteWriter raw1;
+					raw1.b.reserve(n > 0 ? n * 2 : 0);
+					for (uint64_t g : gaps) raw1.putVarint(g);
+					tickRaw.swap(raw1.b);
+					if (tickRaw.size() >= 64)
+						zraw = n > kSeekStride ? zstdWrapChunked(tickRaw) : zstdWrap(tickRaw);
+				}
+			}
 			break;
 		case 6:
 			if (xorAllowed) {
+				std::vector<uint64_t> storedBits(n);
+				for (size_t i = 0; i < n; ++i)
+					storedBits[i] = dbits(std::fabs(notes[i].pos)) | (notes[i].dur > 0.0 ? kSignBit : 0ull);
 				if (n > kXorDirectMax) {
 					// Remaining threads (after the other six stream jobs) split
 					// the chunk frames; the caller thread is one of those threads.
@@ -2787,17 +3012,40 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	if (posStream.empty()) {
 		// Raw stored doubles (mode 3).
 		ByteWriter w;
-		for (size_t i = 0; i < n; ++i) w.put64(storedBits[i]);
+		w.b.reserve(n * 8 + 8);
+		for (size_t i = 0; i < n; ++i)
+			w.put64(dbits(std::fabs(notes[i].pos)) | (notes[i].dur > 0.0 ? kSignBit : 0ull));
 		posStream = std::move(w.b);
 		posMode = 3;
 	}
 
 	std::vector<uint8_t> hasDurPlane, negPlane;
+	uint32_t durTotal = 0;
+	std::vector<uint32_t> cpDurBefore;
 	// Double position modes carry the duration flag in the stored position
 	// sign bit (the decoder reads it back); tick modes carry the position
 	// sign in the tick, so the duration flag rides a compressed bit plane.
-	if (anyDur && isTickPosMode(posMode)) encodeBitPlane(hasDur, hasDurPlane);
-	if (anyNeg && !isTickPosMode(posMode)) encodeBitPlane(neg, negPlane);
+	if (anyDur && isTickPosMode(posMode)) {
+		std::vector<uint8_t> hasDur(n, 0);
+		const size_t hc = n > kSeekStride ? ((uint64_t)n - 1) / kSeekStride : 0;
+		cpDurBefore.assign(hc, 0);
+		size_t cpi = 0;
+		uint32_t dc = 0;
+		for (size_t i = 0; i < n; ++i) {
+			if (cpi < hc && i == (cpi + 1) * (size_t)kSeekStride) {
+				cpDurBefore[cpi] = dc;
+				++cpi;
+			}
+			if (notes[i].dur > 0.0) { hasDur[i] = 1; ++dc; }
+		}
+		durTotal = dc;
+		encodeBitPlane(hasDur, hasDurPlane);
+	}
+	if (anyNeg && !isTickPosMode(posMode)) {
+		std::vector<uint8_t> neg(n, 0);
+		for (size_t i = 0; i < n; ++i) if (std::signbit(notes[i].pos)) neg[i] = 1;
+		encodeBitPlane(neg, negPlane);
+	}
 
 	ByteWriter w;
 	w.put32((uint32_t)'F' | ((uint32_t)'6' << 8) | ((uint32_t)'B' << 16) | ((uint32_t)'2' << 24));
@@ -2808,7 +3056,7 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	w.put32(startLane);
 	w.put32(startType);
 	w.put32(startIndex);
-	w.put64(exactTicks && isTickPosMode(posMode) ? (uint64_t)ticks[0] : 0ull);
+	w.put64(exactTicks && isTickPosMode(posMode) ? (uint64_t)firstTick : 0ull);
 	w.put32((uint32_t)laneStream.size());
 	w.put32((uint32_t)typeStream.size());
 	w.put32((uint32_t)indexStream.size());
@@ -2824,7 +3072,26 @@ static std::vector<uint8_t> encodeBlock(const ChartNote* notes, size_t n, int in
 	w.putBytes(durStream.data(), durStream.size());
 	w.putBytes(hasDurPlane.data(), hasDurPlane.size());
 	w.putBytes(negPlane.data(), negPlane.size());
-	if (!appendSeekCheckpoints(w.b)) return {};
+	SeekCheckpointHints hint;
+	const size_t hintCount = n > kSeekStride ? ((uint64_t)n - 1) / kSeekStride : 0;
+	if (exactTicks && haveTickCand && (posMode == 0 || posMode == 4) && !anyNeg
+			&& hintCount > 0 && gapCpStates.size() == hintCount) {
+		hint.gap.swap(gapCpStates);
+		hint.tick.resize(hintCount);
+		const double scale = std::ldexp(1.0, E);
+		for (size_t k = 1; k <= hintCount; ++k) {
+			const size_t idx = k * (size_t)kSeekStride - 1;
+			hint.tick[k - 1] = (int64_t)std::llrint(notes[idx].pos * scale);
+		}
+		if (anyDur && cpDurBefore.size() == hintCount) {
+			hint.durBefore.swap(cpDurBefore);
+			hint.durTotal = durTotal;
+		}
+	}
+	const bool passHint = hintCount > 0 && hint.tick.size() == hintCount
+		&& (!anyDur || hint.durBefore.size() == hintCount);
+	if (!appendSeekCheckpoints(w.b, passHint ? &hint : nullptr))
+		return {};
 	return w.b;
 }
 
@@ -3526,6 +3793,22 @@ struct BitPlaneReader {
 		return true;
 	}
 
+	bool skipTo(size_t target) {
+		if (!initialized || bad || target < pos || target > n) return false;
+		if (kind != kRuns) { pos = target; return true; }
+		while (pos < target) {
+			if (runRemaining == 0) {
+				if (!loadRun()) return false;
+			}
+			size_t take = target - pos;
+			if ((uint64_t)take > runRemaining) take = (size_t)runRemaining;
+			runRemaining -= take;
+			pos += take;
+			if (runRemaining == 0) runBit ^= 1;
+		}
+		return true;
+	}
+
 	bool seekState(BitSeekState& st) const {
 		st = BitSeekState();
 		if (!initialized || bad) return false;
@@ -3719,6 +4002,79 @@ struct FieldCursor {
 		prev = v;
 		pendingElem = 4;
 		notesEmitted += 4;
+		return true;
+	}
+
+	static inline uint32_t cmdDeltaSum(const std::array<int32_t, 4>& cmd) {
+		return (uint32_t)cmd[0] + (uint32_t)cmd[1] + (uint32_t)cmd[2] + (uint32_t)cmd[3];
+	}
+
+	// Advance to a command boundary without decoding each note. Used by the
+	// encoder's seek checkpoint writer; state after this matches next() calls.
+	bool skipToCheckpoint(size_t targetRank) {
+		if (bad || targetRank > n || (targetRank & 3u) != 0 || targetRank < notesEmitted
+				|| (notesEmitted & 3u) != 0) return false;
+		const size_t targetCmd = targetRank / 4;
+		if (targetCmd < commandsLoaded) return false;
+		if (mode == 0) {
+			while (commandsLoaded < targetCmd) {
+				if ((size_t)(end - p) < 32) { bad = true; return false; }
+				for (int e = 0; e < 4; ++e) {
+					const uint64_t w = u64At(p); p += 8;
+					int32_t d = 0;
+					if (!fieldDelta(w, tag, d)) { bad = true; return false; }
+					prev = (uint32_t)(prev + (uint32_t)d);
+				}
+				++commandsLoaded;
+			}
+		} else if (mode == 1) {
+			while (commandsLoaded < targetCmd) {
+				if (runRemaining == 0) {
+					if (runsLoaded >= runCount) { bad = true; return false; }
+					uint64_t idx = 0, lenMinus = 0;
+					if (!getVarint(idx) || !getVarint(lenMinus) || idx >= dict.size()) return false;
+					if (lenMinus >= (uint64_t)INT64_MAX) { bad = true; return false; }
+					const uint64_t len = lenMinus + 1;
+					if (len > cc - commandsLoaded) { bad = true; return false; }
+					runId = (uint32_t)idx;
+					runRemaining = len;
+					++runsLoaded;
+				}
+				uint64_t take = (uint64_t)(targetCmd - commandsLoaded);
+				if (take > runRemaining) take = runRemaining;
+				prev = (uint32_t)(prev + cmdDeltaSum(dict[runId]) * (uint32_t)take);
+				runRemaining -= take;
+				commandsLoaded += (size_t)take;
+			}
+		} else if (mode == 2) {
+			while (commandsLoaded < targetCmd) {
+				if ((uint64_t)commandsLoaded < prefixCount) {
+					const uint32_t sel = pre[commandsLoaded];
+					prev = (uint32_t)(prev + cmdDeltaSum(dict[sel]));
+					++commandsLoaded;
+					continue;
+				}
+				const uint64_t rem = (uint64_t)(targetCmd - commandsLoaded);
+				const size_t cyc = (size_t)(((uint64_t)commandsLoaded - prefixCount) % period);
+				if (cyc == 0 && rem >= period) {
+					uint32_t psum = 0;
+					for (uint64_t k = 0; k < period; ++k) psum += cmdDeltaSum(dict[pat[(size_t)k]]);
+					const uint64_t full = rem / period;
+					prev = (uint32_t)(prev + psum * (uint32_t)full);
+					commandsLoaded += (size_t)(full * period);
+					continue;
+				}
+				prev = (uint32_t)(prev + cmdDeltaSum(dict[pat[cyc]]));
+				++commandsLoaded;
+			}
+		} else {
+			return false;
+		}
+		notesEmitted = targetRank;
+		if (mode == 2)
+			cyclePos = targetCmd >= prefixCount ? (size_t)(((uint64_t)targetCmd - prefixCount) % period) : 0;
+		pendingElem = 4;
+		haveCmd = true;
 		return true;
 	}
 
@@ -4154,7 +4510,7 @@ static double seekPosBefore(const BlockView& v, const uint8_t* rec) {
 }
 
 // Build and append the seek checkpoint table to a freshly encoded block.
-static bool appendSeekCheckpoints(std::vector<uint8_t>& block) {
+static bool appendSeekCheckpoints(std::vector<uint8_t>& block, const SeekCheckpointHints* hints) {
 	BlockView v;
 	if (!v.parse(block.data(), block.size())) return false;
 	const uint32_t stride = seekStrideForMode(v.posMode);
@@ -4171,12 +4527,119 @@ static bool appendSeekCheckpoints(std::vector<uint8_t>& block) {
 	const bool anyNeg = (v.flags & 2u) != 0;
 	if (anyDur && v.lens[4] == 0) return false;
 
-	PositionReader pr;
-	if (!pr.init(v)) return false;
 	FieldCursor lc, tc, ic;
 	if (!lc.init(v.laneP, v.lens[0], v.n, v.startLane, kLaneTag)) return false;
 	if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
 	if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
+	const bool haveHint = hints && hints->gap.size() == cpCount && hints->tick.size() == cpCount;
+	const bool haveDurHint = hints && hints->durBefore.size() == cpCount;
+	const bool fastMode = (v.posMode == 0 || v.posMode == 4) && !anyNeg
+		&& (!anyDur || (haveHint && haveDurHint));
+	if (fastMode) {
+		size_t cpi = 0;
+		if (haveHint && (!anyDur || haveDurHint)) {
+			RleDictCursor durCur;
+			BitPlaneReader durR;
+			if (anyDur) {
+				if (v.lens[4] == 0 || v.lens[5] == 0 || v.lens[6] != 0) return false;
+				ByteInput din;
+				din.initMem(v.durP, v.lens[4]);
+				if (!durCur.init(din, (uint64_t)v.n, false, (uint64_t)v.n)) return false;
+				if (!durR.init(v.hasDurP, v.lens[5], v.n)) return false;
+			}
+			uint64_t durProduced = 0;
+			for (uint64_t k = 1; k <= cpCount; ++k) {
+				const uint32_t rank = (uint32_t)(k * (uint64_t)stride);
+				SeekRecord rec{};
+				rec.posOrTick = (uint64_t)hints->tick[(size_t)(k - 1)];
+				rec.gap = hints->gap[(size_t)(k - 1)];
+				if (anyDur) {
+					if (!durR.skipTo(rank) || !durR.seekState(rec.hasDur)) return false;
+					const uint32_t db = hints->durBefore[(size_t)(k - 1)];
+					if ((uint64_t)db < durProduced) return false;
+					if ((uint64_t)db > durProduced) {
+						if (!durCur.skip((uint64_t)db - durProduced)) return false;
+						durProduced = db;
+					}
+					rec.durBefore = db;
+					if (!durCur.seekState(rec.dur)) return false;
+				}
+				if (!lc.skipToCheckpoint(rank) || !tc.skipToCheckpoint(rank)
+						|| !ic.skipToCheckpoint(rank)) return false;
+				if (!lc.seekState(rec.field[0]) || !tc.seekState(rec.field[1])
+						|| !ic.seekState(rec.field[2])) return false;
+				writeSeekRecord(raw.data() + cpi * (size_t)kSeekRecordBytes, rec);
+				++cpi;
+			}
+			if (anyDur) {
+				if (!durR.skipTo(v.n) || !durR.finish()) return false;
+				const uint32_t totalDur = hints->durTotal;
+				if ((uint64_t)totalDur < durProduced) return false;
+				if (!durCur.skip((uint64_t)totalDur - durProduced)) return false;
+				if (durCur.produced != totalDur) return false;
+				if (durCur.sub == 0 && (durCur.runsLoaded != durCur.runCount || durCur.runRemaining != 0))
+					return false;
+				if (!durCur.in.atEnd()) return false;
+			} else if (v.lens[4] != 0 || v.lens[5] != 0 || v.lens[6] != 0) {
+				return false;
+			}
+		} else {
+			PositionReader pr;
+			if (!pr.init(v)) return false;
+			uint64_t consumedGaps = 0;
+			for (uint64_t k = 1; k <= cpCount; ++k) {
+				const uint32_t rank = (uint32_t)(k * (uint64_t)stride);
+				const uint64_t targetGaps = (uint64_t)rank - 1;
+				const uint64_t addGaps = targetGaps - consumedGaps;
+				uint64_t sum = 0;
+				if (addGaps != 0 && !pr.gapCur.skipSum(addGaps, sum)) return false;
+				consumedGaps = targetGaps;
+				if (sum > (uint64_t)INT64_MAX) return false;
+				const int64_t addTick = (int64_t)sum;
+				if (addTick > 0 && pr.tick > INT64_MAX - addTick) return false;
+				pr.tick += addTick;
+				SeekRecord rec{};
+				rec.posOrTick = (uint64_t)pr.tick;
+				if (!pr.gapCur.seekState(rec.gap)) return false;
+				if (!lc.skipToCheckpoint(rank) || !tc.skipToCheckpoint(rank)
+						|| !ic.skipToCheckpoint(rank)) return false;
+				if (!lc.seekState(rec.field[0]) || !tc.seekState(rec.field[1])
+						|| !ic.seekState(rec.field[2])) return false;
+				writeSeekRecord(raw.data() + cpi * (size_t)kSeekRecordBytes, rec);
+				++cpi;
+			}
+			const uint64_t totalGaps = (uint64_t)v.n - 1;
+			const uint64_t remGaps = totalGaps - consumedGaps;
+			uint64_t tailSum = 0;
+			if (remGaps != 0 && !pr.gapCur.skipSum(remGaps, tailSum)) return false;
+			if (tailSum > (uint64_t)INT64_MAX) return false;
+			const int64_t tailTick = (int64_t)tailSum;
+			if (tailTick > 0 && pr.tick > INT64_MAX - tailTick) return false;
+			pr.tick += tailTick;
+			pr.tickIndex = v.n;
+			if (!pr.finish()) return false;
+			if (v.lens[4] != 0) return false;
+		}
+		const uint32_t tailStart = (uint32_t)((uint64_t)cpCount * stride);
+		for (uint32_t i = tailStart; i < v.n; ++i) {
+			uint32_t a = 0, b = 0, c = 0;
+			if (!lc.next(a) || !tc.next(b) || !ic.next(c)) return false;
+		}
+		if (!lc.finish() || !tc.finish() || !ic.finish()) return false;
+		if (cpi != cpCount) return false;
+		const std::vector<uint8_t> frame = zstdWrapChecksum(raw);
+		if (frame.empty()) return false;
+		if (4ull + frame.size() > UINT32_MAX) return false;
+		ByteWriter sw;
+		sw.put32(stride);
+		sw.putBytes(frame.data(), frame.size());
+		if (sw.b.size() > UINT32_MAX) return false;
+		w32At(block.data() + 60, (uint32_t)sw.b.size());
+		block.insert(block.end(), sw.b.begin(), sw.b.end());
+		return true;
+	}
+	PositionReader pr;
+	if (!pr.init(v)) return false;
 	RleDictCursor durCur;
 	if (anyDur) {
 		ByteInput din;
@@ -4846,27 +5309,33 @@ static void planShardBlocksImpl(const ChartNote* notes, size_t n,
 		uint64_t limit = startLimit;
 		std::unordered_map<uint64_t, uint8_t> gapSeen;
 		gapSeen.reserve(256);
+		double prevPos = notes[begin].pos;
+		double prevGap = 0.0;
+		bool distinctOpen = true;
 		while (end < n) {
-			if (notes[end].pos < notes[end - 1].pos) break;
-			if (end - begin >= 2) {
-				const double g = notes[end].pos - notes[end - 1].pos;
-				const double pg = notes[end - 1].pos - notes[end - 2].pos;
-				if (majorGapChange(g, pg)) break;
-			}
-			if ((uint64_t)(end - begin) >= limit) {
+			const double curPos = notes[end].pos;
+			if (curPos < prevPos) break;
+			const double gap = curPos - prevPos;
+			if (end - begin >= 2 && majorGapChange(gap, prevGap)) break;
+			const size_t len = end - begin;
+			if ((uint64_t)len >= limit) {
 				if (limit >= maxLimit) break;
-				const uint64_t len = (uint64_t)(end - begin);
-				uint64_t threshold = len / 16;
+				uint64_t threshold = (uint64_t)len / 16;
 				if (threshold < 64) threshold = 64;
 				if (threshold > kDistinctCap) threshold = kDistinctCap;
 				if (gapSeen.size() > threshold) break; // too noisy to extend
 				limit = std::min<uint64_t>(maxLimit, limit * 2ull);
 			}
-			if (end > begin) {
-				const double gap = notes[end].pos - notes[end - 1].pos;
-				if (gap > 0.0 && gapSeen.size() < kDistinctCap)
+			if (distinctOpen && gap > 0.0) {
+				if (gapSeen.size() < kDistinctCap) {
 					gapSeen.emplace(dbits(gap), (uint8_t)1);
+					if (gapSeen.size() >= kDistinctCap) distinctOpen = false;
+				} else {
+					distinctOpen = false;
+				}
 			}
+			prevPos = curPos;
+			prevGap = gap;
 			++end;
 		}
 		out.push_back({ begin, end - begin });
