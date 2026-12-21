@@ -11,6 +11,7 @@
 #include <unordered_map>
 #include <thread>
 #include <condition_variable>
+#include <memory>
 
 // chart_file_core.cpp ships with no third-party ordered container: the
 // shard store is fully self-contained (see the F18 quad-tree below).
@@ -47,6 +48,12 @@ extern "C" {
 #include "./include/rapidjson/ostreamwrapper.h"
 #include "./include/rapidjson/prettywriter.h"
 #include "./include/rapidjson/error/en.h"
+#endif
+
+#if defined(_MSC_VER)
+#define FVC_HOT_INLINE __forceinline
+#else
+#define FVC_HOT_INLINE inline
 #endif
 
 template <class MainFn, class WorkerFn>
@@ -3048,7 +3055,7 @@ public:
 		}
 	}
 
-	bool getByte(uint8_t& b) {
+	FVC_HOT_INLINE bool getByte(uint8_t& b) {
 		if (bufPos >= bufLen) {
 			if (!fill()) return false;
 		}
@@ -3100,16 +3107,34 @@ public:
 		return true;
 	}
 
-	bool getVarint(uint64_t& v) {
-		v = 0; int shift = 0;
+	FVC_HOT_INLINE bool getVarint(uint64_t& v) {
+		if (bufPos >= bufLen && !fill()) return false;
+		uint8_t c = buf[bufPos++];
+		++outPos;
+		if ((c & 0x80) == 0) { v = c; return true; }
+		v = (uint64_t)(c & 0x7F);
+		int shift = 7;
 		for (;;) {
-			uint8_t c = 0;
-			if (!getByte(c)) return false;
+			if (bufPos >= bufLen && !fill()) return false;
+			c = buf[bufPos++];
+			++outPos;
 			if (shift < 64) v |= (uint64_t)(c & 0x7F) << shift;
 			if ((c & 0x80) == 0) return true;
 			shift += 7;
 			if (shift > 70) { bad = true; return false; }
 		}
+	}
+
+	FVC_HOT_INLINE bool getVarint2(uint64_t& a, uint64_t& b) {
+		if (bufLen - bufPos >= 2) {
+			const uint8_t c0 = buf[bufPos];
+			const uint8_t c1 = buf[bufPos + 1];
+			if ((c0 & 0x80) == 0 && (c1 & 0x80) == 0) {
+				a = c0; b = c1; bufPos += 2; outPos += 2;
+				return true;
+			}
+		}
+		return getVarint(a) && getVarint(b);
 	}
 
 	bool atEnd() {
@@ -3168,12 +3193,29 @@ struct ByteInput {
 		if (zs) return zs->contentSize;
 		return (uint64_t)(memEnd - memP);
 	}
-	bool getVarint(uint64_t& v) {
+	FVC_HOT_INLINE bool getVarint2(uint64_t& a, uint64_t& b) {
+		if (zs) return zs->getVarint2(a, b);
+		if ((size_t)(memEnd - memP) >= 2) {
+			const uint8_t c0 = memP[0];
+			const uint8_t c1 = memP[1];
+			if ((c0 & 0x80) == 0 && (c1 & 0x80) == 0) {
+				a = c0; b = c1; memP += 2;
+				return true;
+			}
+		}
+		return getVarint(a) && getVarint(b);
+	}
+
+	FVC_HOT_INLINE bool getVarint(uint64_t& v) {
 		if (zs) return zs->getVarint(v);
-		v = 0; int shift = 0;
+		if (memP >= memEnd) return false;
+		uint8_t c = *memP++;
+		if ((c & 0x80) == 0) { v = c; return true; }
+		v = (uint64_t)(c & 0x7F);
+		int shift = 7;
 		for (;;) {
 			if (memP >= memEnd) return false;
-			const uint8_t c = *memP++;
+			c = *memP++;
 			if (shift < 64) v |= (uint64_t)(c & 0x7F) << shift;
 			if ((c & 0x80) == 0) return true;
 			shift += 7;
@@ -3247,10 +3289,10 @@ struct RleDictCursor {
 		return true;
 	}
 
-	bool loadRun() {
+	FVC_HOT_INLINE bool loadRun() {
 		if (runsLoaded >= runCount) return false;
 		uint64_t idx = 0, lenMinus = 0;
-		if (!in.getVarint(idx) || !in.getVarint(lenMinus)) { bad = true; return false; }
+		if (!in.getVarint2(idx, lenMinus)) { bad = true; return false; }
 		if (idx >= dict.size()) { bad = true; return false; }
 		if (lenMinus >= (uint64_t)INT64_MAX) { bad = true; return false; }
 		const uint64_t len = lenMinus + 1;
@@ -3262,7 +3304,7 @@ struct RleDictCursor {
 		return true;
 	}
 
-	bool next(uint64_t& v) {
+	FVC_HOT_INLINE bool next(uint64_t& v) {
 		if (!initialized || bad || produced >= limit) return false;
 		if (sub == 0) {
 			if (runRemaining == 0) {
@@ -3533,10 +3575,11 @@ struct FieldCursor {
 	size_t n = 0, cc = 0, commandsLoaded = 0, notesEmitted = 0;
 	uint32_t prev = 0;
 	uint8_t mode = 0;
-	std::vector<std::array<uint64_t, 4>> dict;
+	std::vector<std::array<int32_t, 4>> dict;
 	uint64_t runCount = 0, runsLoaded = 0, runRemaining = 0;
 	uint32_t runId = 0;
 	uint64_t prefixCount = 0, period = 0;
+	size_t cyclePos = 0;
 	std::vector<uint32_t> pre, pat;
 	int32_t pending[4] = { 0, 0, 0, 0 };
 	int pendingElem = 0;
@@ -3569,7 +3612,7 @@ struct FieldCursor {
 		cc = (n + 3) / 4;
 		dict.clear(); pre.clear(); pat.clear();
 		commandsLoaded = notesEmitted = 0; pendingElem = 0; haveCmd = false; bad = false;
-		runCount = runsLoaded = runRemaining = 0; runId = 0; prefixCount = period = 0;
+		runCount = runsLoaded = runRemaining = 0; runId = 0; prefixCount = period = 0; cyclePos = 0;
 		uint8_t m = 0;
 		if (!getByte(m)) return false;
 		mode = m;
@@ -3583,8 +3626,11 @@ struct FieldCursor {
 		if (dc > (uint64_t)(end - p) / 32) return false; // 32 bytes per entry
 		dict.resize((size_t)dc);
 		for (size_t i = 0; i < dict.size(); ++i)
-			for (int e = 0; e < 4; ++e)
-				if (!getWord(dict[i][e])) return false;
+			for (int e = 0; e < 4; ++e) {
+				uint64_t w = 0;
+				if (!getWord(w)) return false;
+				if (!fieldDelta(w, tag, dict[i][e])) return false;
+			}
 		if (mode == 1) {
 			if (!getVarint(runCount) || runCount > cc) return false;
 			return true;
@@ -3608,10 +3654,12 @@ struct FieldCursor {
 
 	bool loadCommand() {
 		if (commandsLoaded >= cc) { bad = true; return false; }
-		std::array<uint64_t, 4> cmd;
 		if (mode == 0) {
 			if ((size_t)(end - p) < 32) { bad = true; return false; }
-			for (int e = 0; e < 4; ++e) { cmd[e] = u64At(p); p += 8; }
+			for (int e = 0; e < 4; ++e) {
+				const uint64_t w = u64At(p); p += 8;
+				if (!fieldDelta(w, tag, pending[e])) { bad = true; return false; }
+			}
 		} else {
 			size_t sel = 0;
 			if (mode == 1) {
@@ -3629,16 +3677,15 @@ struct FieldCursor {
 				sel = runId;
 				--runRemaining;
 			} else {
-				sel = commandsLoaded < prefixCount
-					? pre[(size_t)commandsLoaded]
-					: pat[(size_t)((commandsLoaded - prefixCount) % period)];
+				if (commandsLoaded < prefixCount) {
+					sel = pre[(size_t)commandsLoaded];
+				} else {
+					sel = pat[cyclePos];
+					if (++cyclePos >= period) cyclePos = 0;
+				}
 			}
-			cmd = dict[sel];
-		}
-		for (int e = 0; e < 4; ++e) {
-			int32_t d = 0;
-			if (!fieldDelta(cmd[e], tag, d)) { bad = true; return false; }
-			pending[e] = d;
+			const std::array<int32_t, 4>& cmd = dict[sel];
+			pending[0] = cmd[0]; pending[1] = cmd[1]; pending[2] = cmd[2]; pending[3] = cmd[3];
 		}
 		++commandsLoaded;
 		pendingElem = 0;
@@ -3654,6 +3701,24 @@ struct FieldCursor {
 		prev = (uint32_t)(prev + (uint32_t)pending[pendingElem++]);
 		val = prev;
 		++notesEmitted;
+		return true;
+	}
+
+	// Fast path for four notes when the cursor is at a command boundary.
+	bool next4(uint32_t* vals) {
+		if (bad || notesEmitted > n || n - notesEmitted < 4) return false;
+		if (!haveCmd || pendingElem >= 4) {
+			if (!loadCommand()) return false;
+		}
+		if (pendingElem != 0) return false;
+		uint32_t v = prev;
+		v = (uint32_t)(v + (uint32_t)pending[0]); vals[0] = v;
+		v = (uint32_t)(v + (uint32_t)pending[1]); vals[1] = v;
+		v = (uint32_t)(v + (uint32_t)pending[2]); vals[2] = v;
+		v = (uint32_t)(v + (uint32_t)pending[3]); vals[3] = v;
+		prev = v;
+		pendingElem = 4;
+		notesEmitted += 4;
 		return true;
 	}
 
@@ -3703,6 +3768,10 @@ struct FieldCursor {
 			return false;
 		}
 		prev = st.prev;
+		if (mode == 2 && (uint64_t)cd >= prefixCount)
+			cyclePos = (size_t)(((uint64_t)cd - prefixCount) % period);
+		else
+			cyclePos = 0;
 		commandsLoaded = cd;
 		notesEmitted = rank;
 		pendingElem = 0;
@@ -3727,6 +3796,7 @@ struct PositionReader {
 	// tick modes
 	int innerMode = 1;
 	int64_t tick = 0;
+	double tickScale = 1.0;
 	size_t tickIndex = 0;
 	bool haveGapCursor = false;
 	RleDictCursor gapCur;
@@ -3782,10 +3852,13 @@ struct PositionReader {
 			if (innerMode == 0) {
 				haveGapCursor = true;
 				if (!gapCur.init(tickIn, v.n > 0 ? (uint64_t)v.n - 1 : 0, true, v.n)) return false;
+				// Every gap value must fit in int64 before per-note tick adds.
+				for (uint64_t g : gapCur.dict) if (g > (uint64_t)INT64_MAX) return false;
 			} else {
 				haveGapCursor = false;
 			}
 			tick = v.firstTick; tickIndex = 0;
+			tickScale = std::ldexp(1.0, -(int)v.E);
 		} else {
 			if (v.lens[5] != 0) return false;
 			if (anyNeg) {
@@ -3850,32 +3923,35 @@ struct PositionReader {
 		return true;
 	}
 
-	bool next(double& pos, bool& hasDur) {
-		if (!initialized || bad) return false;
-		if (tickMode) {
-			if (tickIndex >= v.n) return false;
-			if (tickIndex > 0) {
-				uint64_t gap = 0;
-				if (innerMode == 1) {
-					if (!tickIn.getVarint(gap)) { bad = true; return false; }
-				} else {
-					if (!gapCur.next(gap)) { bad = true; return false; }
-				}
-				int64_t nt = 0;
-				if (!addTickGap(tick, gap, nt)) { bad = true; return false; }
-				tick = nt;
-			}
-			pos = std::ldexp((double)tick, -(int)v.E);
-			++tickIndex;
-			if (anyDur) {
-				uint8_t b = 0;
-				if (!durR.next(b)) { bad = true; return false; }
-				hasDur = b != 0;
+	FVC_HOT_INLINE bool nextTick(double& pos, bool& hasDur) {
+		if (tickIndex >= v.n) return false;
+		if (tickIndex > 0) {
+			uint64_t gap = 0;
+			if (innerMode == 1) {
+				if (!tickIn.getVarint(gap)) { bad = true; return false; }
+				if (gap > (uint64_t)INT64_MAX) { bad = true; return false; }
 			} else {
-				hasDur = false;
+				if (!gapCur.next(gap)) { bad = true; return false; }
 			}
-			return true;
+			const int64_t g = (int64_t)gap;
+			if (tick > 0 && g > INT64_MAX - tick) { bad = true; return false; }
+			tick += g;
 		}
+		pos = (double)tick * tickScale;
+		++tickIndex;
+		if (anyDur) {
+			uint8_t b = 0;
+			if (!durR.next(b)) { bad = true; return false; }
+			hasDur = b != 0;
+		} else {
+			hasDur = false;
+		}
+		return true;
+	}
+
+	FVC_HOT_INLINE bool next(double& pos, bool& hasDur) {
+		if (!initialized || bad) return false;
+		if (tickMode) return nextTick(pos, hasDur);
 		if (dblIndex >= v.n) return false;
 		uint64_t sb = 0;
 		if (v.posMode == 3) {
@@ -3906,6 +3982,114 @@ struct PositionReader {
 		}
 		pos = neg ? -mag : mag;
 		++dblIndex;
+		return true;
+	}
+
+	// Fast fill for one rank chunk [start, end) of a contiguous RLE tick
+	// block (modes 0/4). Writes positions and zero durations; fields are
+	// filled by the caller while the chunk is cache-hot. Cursor state stays
+	// exactly the same as repeated next() calls; caller calls finish().
+	bool fillTickRleChunk(ChartNote* dst, uint32_t start, uint32_t end,
+			std::vector<uint8_t>* hasDurBits, uint64_t& durCount) {
+		if (!initialized || bad || !tickMode || innerMode != 0 || !haveGapCursor
+				|| gapCur.sub != 0 || gapCur.bad || start != tickIndex
+				|| start >= end || end > v.n || !dst) return false;
+		int64_t t = tick;
+		const double scale = tickScale;
+		RleDictCursor& gc = gapCur;
+		const bool trackBits = hasDurBits && !hasDurBits->empty();
+		durCount = 0;
+		uint32_t i = start;
+		if (i == 0) {
+			dst[0].pos = (double)t * scale;
+			dst[0].dur = 0.0;
+			if (anyDur) {
+				uint8_t b = 0;
+				if (!durR.next(b)) { bad = true; return false; }
+				if (b) {
+					++durCount;
+					if (trackBits) (*hasDurBits)[0] |= 1u;
+				}
+			}
+			i = 1;
+		}
+		if (!anyDur) {
+			uint64_t rLoaded = gc.runsLoaded, rCount = gc.runCount;
+			uint64_t rRem = gc.runRemaining, rVal = gc.runValue;
+			uint64_t produced = gc.produced;
+			const uint64_t limit = gc.limit;
+			const uint64_t* dictP = gc.dict.data();
+			const size_t dictN = gc.dict.size();
+			ByteInput in = gc.in;
+			bool failed = false;
+			while (i < end) {
+				if (rRem == 0) {
+					if (rLoaded >= rCount) { failed = true; break; }
+					uint64_t idx = 0, lenMinus = 0;
+					if (!in.getVarint2(idx, lenMinus) || idx >= dictN
+							|| lenMinus >= (uint64_t)INT64_MAX) { failed = true; break; }
+					const uint64_t runLen = lenMinus + 1;
+					if (produced > limit || runLen > limit - produced) { failed = true; break; }
+					rVal = dictP[idx];
+					rRem = runLen;
+					++rLoaded;
+				}
+				uint64_t len = rRem;
+				if (len > (uint64_t)(end - i)) len = (uint64_t)(end - i);
+				const int64_t g = (int64_t)rVal;
+				if (g == 0) {
+					const double pos = (double)t * scale;
+					for (uint64_t k = 0; k < len; ++k) {
+						dst[i].pos = pos;
+						dst[i].dur = 0.0;
+						++i;
+					}
+				} else {
+					for (uint64_t k = 0; k < len; ++k) {
+						if (t > 0 && g > INT64_MAX - t) { failed = true; break; }
+						t += g;
+						dst[i].pos = (double)t * scale;
+						dst[i].dur = 0.0;
+						++i;
+					}
+					if (failed) break;
+				}
+				rRem -= len;
+				produced += len;
+			}
+			gc.in = in;
+			gc.runsLoaded = rLoaded;
+			gc.runRemaining = rRem;
+			gc.runValue = rVal;
+			gc.produced = produced;
+			if (failed) { gc.bad = true; bad = true; return false; }
+		} else {
+			while (i < end) {
+				if (gc.runRemaining == 0) {
+					if (gc.produced >= gc.limit || !gc.loadRun()) { bad = true; return false; }
+				}
+				uint64_t len = gc.runRemaining;
+				if (len > (uint64_t)(end - i)) len = (uint64_t)(end - i);
+				const int64_t g = (int64_t)gc.runValue;
+				for (uint64_t k = 0; k < len; ++k) {
+					if (t > 0 && g > INT64_MAX - t) { bad = true; return false; }
+					t += g;
+					dst[i].pos = (double)t * scale;
+					dst[i].dur = 0.0;
+					uint8_t b = 0;
+					if (!durR.next(b)) { bad = true; return false; }
+					if (b) {
+						++durCount;
+						if (trackBits) (*hasDurBits)[i >> 3] |= (uint8_t)(1u << (i & 7u));
+					}
+					++i;
+				}
+				gc.runRemaining -= len;
+				gc.produced += len;
+			}
+		}
+		tick = t;
+		tickIndex = end;
 		return true;
 	}
 
@@ -4173,14 +4357,20 @@ static bool appendScratchId(std::vector<int64_t>& v, int64_t id) {
 
 // Core partial block decode. rankMode selects [r0, r1); otherwise the
 // shared WindowFilter selects every note in [from, to) with skip-gap rules.
-// Matching notes are appended to `scratch` (and ids when requested).
-// Field streams decode on one thread and duration streams on the other.
+// Matching notes go to `scratch` (and ids when requested) or, for a rank
+// range, to fixedOut. Rank ranges are contiguous: they need no rank array,
+// and unit duration flags use one bit per note when durations exist.
+// Field streams decode on one thread and duration streams on the other when
+// allowDual is true; whole-file decode runs blocks in parallel and leaves
+// each block single-threaded.
 static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
-		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase) {
+		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
+		bool allowDual = true, ChartNote* fixedOut = nullptr) {
 	BlockView v;
 	if (!v.parse(p, len)) return false;
 	if (rankMode && (r0 > r1 || r1 > v.n)) return false;
+	if (fixedOut && !rankMode) return false;
 	SeekTable st;
 	if (!loadSeekTable(v, st)) return false;
 	if (rankMode && r0 == r1) return true;
@@ -4223,13 +4413,84 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	PositionReader pr;
 	if (!pr.init(v)) return false;
 	if (seekApplied && !pr.seekToRank(startRank, seekRec)) return false;
+	const bool contiguous = rankMode;
+	const uint32_t outCount = contiguous ? (r1 - r0) : 0;
 	const size_t outBase = scratch.size();
+	if (contiguous && !fixedOut && outCount > 0) {
+		if (outBase > (size_t)-1 - (size_t)outCount) return false;
+		try { scratch.reserve(outBase + (size_t)outCount); } catch (...) { return false; }
+	}
+	// Contiguous rank ranges store the duration flag as bits; dense windows do
+	// not allocate a per-note duration ordinal unless a note has a duration.
+	std::vector<uint8_t> hasDurBits;
+	if (contiguous && (v.flags & 1u) && outCount > 0) {
+		try { hasDurBits.assign((outCount + 7u) / 8u, 0); } catch (...) { return false; }
+	}
 	std::vector<uint32_t> ranks;
-	std::vector<uint32_t> durAt;
-	ranks.reserve(64);
-	durAt.reserve(64);
+	std::vector<uint32_t> durOrds;
+	if (!contiguous) { ranks.reserve(64); durOrds.reserve(64); }
+	const uint32_t kSelHasDur = 0x80000000u;
+	const uint32_t kSelRankMask = 0x7FFFFFFFu;
 	uint64_t durSeen = seekApplied ? (uint64_t)seekRec.durBefore : 0;
+	uint64_t durBase = 0;
+	uint64_t selectedHasDur = 0;
+	uint32_t written = 0;
 	bool stopped = false;
+	bool fusedFilled = false;
+	// Full contiguous tick/RLE blocks decode positions and all three field
+	// streams in cache-sized tiles, so each ChartNote is written once.
+	auto decodeFusedFullRle = [&](ChartNote* dst, uint64_t& fusedDurCount) -> bool {
+		FieldCursor lc, tc, ic;
+		if (!lc.init(v.laneP, v.lens[0], v.n, v.startLane, kLaneTag)) return false;
+		if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
+		if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
+		const uint32_t n = v.n;
+		const uint32_t kTile = 4096; // multiple of 4 keeps field commands aligned
+		uint64_t durCount = 0;
+		uint32_t lane4[4], type4[4], idx4[4];
+		for (uint32_t ts = 0; ts < n; ts += kTile) {
+			const uint32_t te = std::min<uint32_t>(n, ts + kTile);
+			uint64_t chunkDur = 0;
+			if (!pr.fillTickRleChunk(dst, ts, te, hasDurBits.empty() ? nullptr : &hasDurBits, chunkDur))
+				return false;
+			durCount += chunkDur;
+			uint32_t i = ts;
+			for (; i + 4 <= te; i += 4) {
+				if (!lc.next4(lane4) || !tc.next4(type4) || !ic.next4(idx4)) return false;
+				for (int e = 0; e < 4; ++e) {
+					ChartNote& cn = dst[i + (uint32_t)e];
+					cn.idx = idx4[e];
+					cn.kindLo = ((type4[e] & 0xFFFFFFu) << 8) | (lane4[e] & 0xFFu);
+				}
+			}
+			for (; i < te; ++i) {
+				uint32_t lane = 0, type = 0, idx = 0;
+				if (!lc.next(lane) || !tc.next(type) || !ic.next(idx)) return false;
+				ChartNote& cn = dst[i];
+				cn.idx = idx;
+				cn.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+			}
+		}
+		if (!lc.finish() || !tc.finish() || !ic.finish()) return false;
+		fusedDurCount = durCount;
+		return true;
+	};
+	if (rankMode && !seekApplied && r0 == 0 && r1 == v.n && v.n > 0 && !ids
+			&& pr.tickMode && pr.innerMode == 0 && pr.haveGapCursor && pr.gapCur.sub == 0
+			&& !pr.gapCur.bad && pr.gapCur.produced == 0 && pr.tickIndex == 0 && !pr.bad) {
+		if (!fixedOut) {
+			try { scratch.resize(outBase + (size_t)outCount); } catch (...) { return false; }
+		}
+		ChartNote* dst = fixedOut ? fixedOut : scratch.data() + outBase;
+		uint64_t fusedDurCount = 0;
+		if (!decodeFusedFullRle(dst, fusedDurCount)) return false;
+		fusedFilled = true;
+		written = outCount;
+		durSeen = fusedDurCount;
+		selectedHasDur = fusedDurCount;
+		durBase = 0;
+	}
+	if (!fusedFilled) {
 	for (uint32_t i = startRank; i < v.n; ++i) {
 		double pos = 0.0;
 		bool hasDur = false;
@@ -4249,22 +4510,68 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 		if (!accept) continue;
 		ChartNote cn;
 		cn.pos = pos; cn.dur = 0.0; cn.idx = 0; cn.kindLo = 0;
-		if (!appendScratchNote(scratch, cn)) return false;
+		if (contiguous) {
+			const uint32_t k = i - r0;
+			if (k == 0) durBase = curDur;
+			if (hasDur) {
+				++selectedHasDur;
+				if (!hasDurBits.empty()) hasDurBits[k >> 3] |= (uint8_t)(1u << (k & 7u));
+			}
+			if (fixedOut) fixedOut[k] = cn;
+			else scratch.push_back(cn);
+		} else {
+			if (!appendScratchNote(scratch, cn)) return false;
+			ranks.push_back(i | (hasDur ? kSelHasDur : 0u));
+			if (hasDur) { durOrds.push_back(curDur); ++selectedHasDur; }
+		}
 		if (ids) {
 			if (!appendScratchId(*ids, idBase + (int64_t)i)) return false;
 		}
-		ranks.push_back(i);
-		durAt.push_back(hasDur ? curDur : UINT32_MAX);
+		++written;
+	}
 	}
 	if (!stopped && !pr.finish()) return false;
-	if (ranks.empty()) return true;
-	const bool allAccepted = !seekApplied && !stopped && ranks.size() == (size_t)v.n && ranks.back() == v.n - 1;
+	if (!contiguous && ranks.empty()) return true;
+	if (contiguous && written != outCount) return false;
+	const size_t selectedCount = contiguous ? (size_t)outCount : ranks.size();
+	const bool allAccepted = !seekApplied && !stopped && (contiguous
+		? (r0 == 0 && r1 == v.n && selectedCount == (size_t)v.n)
+		: (ranks.size() == (size_t)v.n && (ranks.back() & kSelRankMask) == v.n - 1));
 
 	auto decodeFields = [&]() -> bool {
 		FieldCursor lc, tc, ic;
 		if (!lc.init(v.laneP, v.lens[0], v.n, v.startLane, kLaneTag)) return false;
 		if (!tc.init(v.typeP, v.lens[1], v.n, v.startType, kTypeTag)) return false;
 		if (!ic.init(v.indexP, v.lens[2], v.n, v.startIndex, kIndexTag)) return false;
+		if (contiguous) {
+			if (seekApplied && (!lc.seekToRank(startRank, seekRec.field[0])
+				|| !tc.seekToRank(startRank, seekRec.field[1])
+				|| !ic.seekToRank(startRank, seekRec.field[2]))) return false;
+			uint32_t i = startRank;
+			if (startRank == 0 && r0 == 0) {
+				uint32_t lane4[4], type4[4], idx4[4];
+				for (; i + 4 <= r1; i += 4) {
+					if (!lc.next4(lane4) || !tc.next4(type4) || !ic.next4(idx4)) return false;
+					ChartNote* dst = fixedOut ? fixedOut : scratch.data() + outBase;
+					for (int e = 0; e < 4; ++e) {
+						ChartNote& cn = dst[(size_t)i + (size_t)e];
+						cn.idx = idx4[e];
+						cn.kindLo = ((type4[e] & 0xFFFFFFu) << 8) | (lane4[e] & 0xFFu);
+					}
+				}
+			}
+			for (; i < r1; ++i) {
+				uint32_t lane = 0, type = 0, idx = 0;
+				if (!lc.next(lane) || !tc.next(type) || !ic.next(idx)) return false;
+				if (i < r0) continue;
+				const size_t k = (size_t)(i - r0);
+				ChartNote& cn = fixedOut ? fixedOut[k] : scratch[outBase + k];
+				cn.idx = idx;
+				cn.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
+			}
+			if (allAccepted && (!lc.finish() || !tc.finish() || !ic.finish())) return false;
+			return true;
+		}
 		uint32_t rankPos = 0;
 		if (seekApplied) {
 			if (!lc.seekToRank(startRank, seekRec.field[0])
@@ -4273,7 +4580,7 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 			rankPos = startRank;
 		}
 		for (size_t k = 0; k < ranks.size(); ++k) {
-			const uint32_t target = ranks[k];
+			const uint32_t target = ranks[k] & kSelRankMask;
 			if (target < rankPos) return false;
 			while (rankPos < target) {
 				uint32_t t0, t1, t2;
@@ -4294,9 +4601,7 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	};
 
 	auto decodeDurations = [&]() -> bool {
-		bool anyNeed = false;
-		for (uint32_t d : durAt) if (d != UINT32_MAX) { anyNeed = true; break; }
-		if (!anyNeed) {
+		if (selectedHasDur == 0) {
 			if (!stopped && durSeen == 0 && v.lens[4] != 0) return false;
 			return true;
 		}
@@ -4311,22 +4616,37 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 			if (!dc.restore(seekRec.durBefore, seekRec.dur)) return false;
 			produced = seekRec.durBefore;
 		}
-		for (size_t k = 0; k < ranks.size(); ++k) {
-			if (durAt[k] == UINT32_MAX) continue;
-			const uint64_t target = durAt[k];
-			if (target < produced) return false;
-			if (!dc.skip(target - produced)) return false;
-			uint64_t bits = 0;
-			if (!dc.next(bits)) return false;
-			scratch[outBase + k].dur = bitsToDouble(bits);
-			produced = target + 1;
+		if (contiguous) {
+			if (durBase < produced) return false;
+			if (!dc.skip(durBase - produced)) return false;
+			for (uint32_t k = 0; k < outCount; ++k) {
+				if (!hasDurBits.empty() && !(hasDurBits[k >> 3] & (uint8_t)(1u << (k & 7u)))) continue;
+				uint64_t bits = 0;
+				if (!dc.next(bits)) return false;
+				ChartNote& cn = fixedOut ? fixedOut[k] : scratch[outBase + k];
+				cn.dur = bitsToDouble(bits);
+			}
+		} else {
+			size_t di = 0;
+			for (size_t k = 0; k < ranks.size(); ++k) {
+				if (!(ranks[k] & kSelHasDur)) continue;
+				const uint64_t target = durOrds[di++];
+				if (target < produced) return false;
+				if (!dc.skip(target - produced)) return false;
+				uint64_t bits = 0;
+				if (!dc.next(bits)) return false;
+				scratch[outBase + k].dur = bitsToDouble(bits);
+				produced = target + 1;
+			}
 		}
 		if (allAccepted && !dc.finish()) return false;
 		return true;
 	};
 
 	bool fieldsOk = true, dursOk = true;
-	if (ranks.size() >= 256) {
+	if (fusedFilled) {
+		dursOk = decodeDurations();
+	} else if (allowDual && selectedCount >= 256 && selectedHasDur > 0) {
 		chart_dual_run([&] { dursOk = decodeDurations(); }, [&] { fieldsOk = decodeFields(); });
 	} else {
 		fieldsOk = decodeFields();
@@ -4347,6 +4667,16 @@ static bool decodeBlock(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 	}
 	if (out.size() != (size_t)v.n) { out.clear(); return false; }
 	return true;
+}
+
+// Full block into a caller-owned slice (no temporary output vector).
+static bool decodeBlockToPointer(const uint8_t* p, size_t len, ChartNote* dst,
+		uint32_t expectedCount, bool allowDual) {
+	BlockView v;
+	if (!v.parse(p, len) || v.n != expectedCount || !dst) return false;
+	std::vector<ChartNote> dummy;
+	return decodeBlockPartialImpl(p, len, true, 0, v.n, nullptr, dummy, nullptr, 0,
+		allowDual, dst);
 }
 
 struct ShardBlockRef {
@@ -4600,14 +4930,27 @@ static bool decodeShard(const uint8_t* p, size_t len, std::vector<ChartNote>& ou
 	std::vector<ShardBlockRef> blocks;
 	uint32_t n = 0;
 	if (!parseShardBlocks(p, len, blocks, nullptr, nullptr, nullptr, nullptr, nullptr, &n)) return false;
-	out.reserve(n);
-	for (const auto& b : blocks) {
-		std::vector<ChartNote> tmp;
-		if (!decodeBlock(p + b.offset, b.bytes, tmp)) return false;
-		if (tmp.size() != b.noteCount) return false;
-		out.insert(out.end(), tmp.begin(), tmp.end());
+	try { out.resize(n); } catch (...) { return false; }
+	std::atomic<bool> failed{ false };
+	auto runOne = [&](size_t i) {
+		if (failed.load(std::memory_order_relaxed)) return;
+		const ShardBlockRef& b = blocks[i];
+		const bool allowDual = blocks.size() == 1;
+		if (!decodeBlockToPointer(p + b.offset, b.bytes, out.data() + b.rankBase,
+				b.noteCount, allowDual)) failed.store(true, std::memory_order_relaxed);
+	};
+	const int T = fvc6_all_threads();
+	const int use = (blocks.size() > 1 && n >= 4096)
+		? (int)std::min<size_t>((size_t)T, blocks.size()) : 1;
+	try {
+		if (use > 1) fvc6_parallel_for(blocks.size(), use, runOne);
+		else for (size_t i = 0; i < blocks.size(); ++i) runOne(i);
+	} catch (...) {
+		out.clear();
+		return false;
 	}
-	return out.size() == n;
+	if (failed.load(std::memory_order_relaxed)) { out.clear(); return false; }
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -4741,6 +5084,160 @@ static inline bool dirEntryAt(const uint8_t* data, uint32_t idx, DirEntry& d) {
 	d.firstPos = f64At(e + 24);
 	d.lastPos = f64At(e + 32);
 	d.payloadBytes = u32At(e + 40);
+	return true;
+}
+
+struct FileBlockJob {
+	uint32_t shardIndex = 0;
+	const uint8_t* p = nullptr;
+	uint32_t bytes = 0;
+	uint32_t noteCount = 0;
+	uint64_t globalRankBase = 0;
+};
+
+// Parse the directory and every shard directory into one flat block job list.
+static bool collectFileBlockJobs(const uint8_t* data, size_t size,
+		std::vector<FileBlockJob>& jobs, uint32_t& shardCount, uint64_t& totalNotes) {
+	if (!parseFile(data, size, shardCount, totalNotes)) return false;
+	jobs.clear();
+	uint64_t global = 0;
+	std::vector<ShardBlockRef> blocks;
+	for (uint32_t s = 0; s < shardCount; ++s) {
+		DirEntry d;
+		dirEntryAt(data, s, d);
+		const uint8_t* sp = data + d.payloadOffset;
+		uint32_t sn = 0;
+		if (!parseShardBlocks(sp, d.payloadBytes, blocks, nullptr, nullptr, nullptr,
+				nullptr, nullptr, &sn) || sn != d.noteCount) return false;
+		for (const ShardBlockRef& b : blocks) {
+			if (b.noteCount > totalNotes - global) return false;
+			FileBlockJob job;
+			job.shardIndex = s;
+			job.p = sp + b.offset;
+			job.bytes = b.bytes;
+			job.noteCount = b.noteCount;
+			job.globalRankBase = global;
+			jobs.push_back(job);
+			global += b.noteCount;
+		}
+	}
+	if (global != totalNotes) return false;
+	// Longest blocks first keeps worker tails short under work stealing.
+	std::stable_sort(jobs.begin(), jobs.end(), [](const FileBlockJob& a, const FileBlockJob& b) {
+		return a.noteCount > b.noteCount;
+	});
+	return true;
+}
+
+using FileBlockVisitor = bool (*)(const ChartNote* notes, size_t count,
+		uint32_t shardIndex, uint64_t globalRankBase, void* user);
+
+// Parallel full-file decode across blocks. Each worker owns one reusable
+// block buffer and calls visit() immediately, so the whole chart does not
+// need to fit in RAM. Calls arrive in block-completion order, not file order;
+// globalRankBase gives each block's exact note offset in the file.
+static bool decodeFileStream(const uint8_t* data, size_t size,
+		FileBlockVisitor visit, void* user,
+		uint64_t* outNoteCount = nullptr, uint32_t* outShardCount = nullptr) {
+	if (!visit) return false;
+	std::vector<FileBlockJob> jobs;
+	uint32_t sc = 0;
+	uint64_t total = 0;
+	try {
+		if (!collectFileBlockJobs(data, size, jobs, sc, total)) return false;
+	} catch (...) {
+		return false;
+	}
+	if (jobs.empty()) {
+		if (outNoteCount) *outNoteCount = 0;
+		if (outShardCount) *outShardCount = 0;
+		return true;
+	}
+	size_t maxBlock = 0;
+	for (const FileBlockJob& job : jobs) if (job.noteCount > maxBlock) maxBlock = job.noteCount;
+	const int T = fvc6_all_threads();
+	const int use = (jobs.size() > 1 && total >= 4096)
+		? (int)std::min<size_t>((size_t)T, jobs.size()) : 1;
+	if (use <= 1) {
+		try {
+			std::unique_ptr<ChartNote[]> buf(new ChartNote[maxBlock]);
+			for (const FileBlockJob& job : jobs) {
+				if (!decodeBlockToPointer(job.p, job.bytes, buf.get(), job.noteCount,
+						jobs.size() == 1)) return false;
+				if (!visit(buf.get(), job.noteCount, job.shardIndex, job.globalRankBase, user)) return false;
+			}
+		} catch (...) {
+			return false;
+		}
+	} else {
+		std::atomic<size_t> next{ 0 };
+		std::atomic<bool> failed{ false };
+		auto worker = [&]() {
+			try {
+				std::unique_ptr<ChartNote[]> buf(new ChartNote[maxBlock]);
+				for (;;) {
+					if (failed.load(std::memory_order_relaxed)) break;
+					const size_t i = next.fetch_add(1, std::memory_order_relaxed);
+					if (i >= jobs.size()) break;
+					const FileBlockJob& job = jobs[i];
+					if (!decodeBlockToPointer(job.p, job.bytes, buf.get(), job.noteCount, false)
+							|| !visit(buf.get(), job.noteCount, job.shardIndex, job.globalRankBase, user)) {
+						failed.store(true, std::memory_order_relaxed);
+						break;
+					}
+				}
+			} catch (...) {
+				failed.store(true, std::memory_order_relaxed);
+			}
+		};
+		const int spawn = (int)std::min<size_t>((size_t)use - 1, jobs.size() - 1);
+		std::vector<std::thread> threads;
+		threads.reserve((size_t)spawn);
+		for (int t = 0; t < spawn; ++t) {
+			try { threads.emplace_back(worker); } catch (...) { break; }
+		}
+		worker();
+		for (std::thread& th : threads) th.join();
+		if (failed.load(std::memory_order_relaxed)) return false;
+	}
+	if (outNoteCount) *outNoteCount = total;
+	if (outShardCount) *outShardCount = sc;
+	return true;
+}
+
+// Parallel full-file decode into one flat vector (small callers/tests).
+static bool decodeFile(const uint8_t* data, size_t size, std::vector<ChartNote>& out) {
+	out.clear();
+	std::vector<FileBlockJob> jobs;
+	uint32_t sc = 0;
+	uint64_t total = 0;
+	try {
+		if (!collectFileBlockJobs(data, size, jobs, sc, total)) return false;
+		if (total > (uint64_t)((size_t)-1 / sizeof(ChartNote))) return false;
+		out.resize((size_t)total);
+	} catch (...) {
+		out.clear();
+		return false;
+	}
+	if (jobs.empty()) return true;
+	std::atomic<bool> failed{ false };
+	auto runOne = [&](size_t i) {
+		if (failed.load(std::memory_order_relaxed)) return;
+		const FileBlockJob& job = jobs[i];
+		if (!decodeBlockToPointer(job.p, job.bytes, out.data() + job.globalRankBase,
+				job.noteCount, jobs.size() == 1)) failed.store(true, std::memory_order_relaxed);
+	};
+	const int T = fvc6_all_threads();
+	const int use = (jobs.size() > 1 && total >= 4096)
+		? (int)std::min<size_t>((size_t)T, jobs.size()) : 1;
+	try {
+		if (use > 1) fvc6_parallel_for(jobs.size(), use, runOne);
+		else for (size_t i = 0; i < jobs.size(); ++i) runOne(i);
+	} catch (...) {
+		out.clear();
+		return false;
+	}
+	if (failed.load(std::memory_order_relaxed)) { out.clear(); return false; }
 	return true;
 }
 

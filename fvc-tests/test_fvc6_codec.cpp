@@ -26,20 +26,35 @@ static bool noteBitsEq(const ChartNote& a, const ChartNote& b) {
 }
 
 static bool decodeFileAll(const std::vector<uint8_t>& file, std::vector<ChartNote>& out) {
-	out.clear();
-	uint32_t shardCount = 0; uint64_t totalNotes = 0;
-	if (!fvc6::parseFile(file.data(), file.size(), shardCount, totalNotes)) return false;
-	uint64_t got = 0;
-	for (uint32_t s = 0; s < shardCount; ++s) {
-		fvc6::DirEntry d;
-		fvc6::dirEntryAt(file.data(), s, d);
-		std::vector<ChartNote> shard;
-		if (!fvc6::decodeShard(file.data() + d.payloadOffset, d.payloadBytes, shard)) return false;
-		if (shard.size() != d.noteCount) return false;
-		out.insert(out.end(), shard.begin(), shard.end());
-		got += shard.size();
+	return fvc6::decodeFile(file.data(), file.size(), out);
+}
+
+struct FileVisitProbe {
+	const std::vector<ChartNote>* notes = nullptr;
+	std::atomic<int> blocks{ 0 };
+	std::atomic<bool> mismatch{ false };
+	bool failImmediately = false;
+};
+
+static bool checkFileBlockVisit(const ChartNote* got, size_t count, uint32_t shardIndex,
+		uint64_t globalRankBase, void* user) {
+	(void)shardIndex;
+	FileVisitProbe* probe = (FileVisitProbe*)user;
+	if (probe->failImmediately) return false;
+	if (!probe->notes || globalRankBase > probe->notes->size()
+			|| count > probe->notes->size() - (size_t)globalRankBase) {
+		probe->mismatch.store(true);
+		return false;
 	}
-	return got == totalNotes;
+	const ChartNote* ref = probe->notes->data() + (size_t)globalRankBase;
+	for (size_t i = 0; i < count; ++i) {
+		if (!noteBitsEq(got[i], ref[i])) {
+			probe->mismatch.store(true);
+			return false;
+		}
+	}
+	probe->blocks.fetch_add(1);
+	return true;
 }
 
 static std::vector<ChartNote> makeRegularChart(size_t n, double t0, double dt, double durEvery) {
@@ -1775,6 +1790,145 @@ static void testSeekCheckpoints() {
 	}
 }
 
+static void testParallelFullDecode() {
+	// Two blocks in one second, 6000 notes: file decode, shard decode and the
+	// streaming block visitor all take their parallel block paths here.
+	std::vector<ChartNote> notes;
+	double t = 0.0;
+	for (int i = 0; i < 3000; ++i) {
+		notes.push_back(packNote(t, (i % 17 == 3) ? 0.25 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)(i % 3), (uint32_t)(i % 2)));
+		t += 0.00001;
+	}
+	t += 0.001;
+	for (int i = 0; i < 3000; ++i) {
+		notes.push_back(packNote(t, (i % 19 == 5) ? 0.125 : 0.0,
+			(uint32_t)(i % 5), (uint32_t)(i % 4), (uint32_t)(i % 3)));
+		t += 0.00001;
+	}
+	const std::vector<uint8_t> file = fvc6::encodeFile(notes);
+	uint32_t sc = 0; uint64_t tn = 0;
+	CHECK(fvc6::parseFile(file.data(), file.size(), sc, tn));
+	CHECK(sc == 1 && tn == notes.size());
+	fvc6::DirEntry d; fvc6::dirEntryAt(file.data(), 0, d);
+	const uint8_t* sp = file.data() + d.payloadOffset;
+	std::vector<fvc6::ShardBlockRef> blocks;
+	CHECK(fvc6::parseShardBlocks(sp, d.payloadBytes, blocks));
+	CHECK(blocks.size() == 2);
+
+	// Serial and parallel full-file decode produce the same notes.
+	for (const char* threads : { "1", "8" }) {
+		_putenv_s("FVC6_THREADS", threads);
+		std::vector<ChartNote> dec;
+		CHECK(fvc6::decodeFile(file.data(), file.size(), dec));
+		CHECK(notesEqualRange(dec, notes, 0, notes.size()));
+		std::vector<ChartNote> shard;
+		CHECK(fvc6::decodeShard(sp, d.payloadBytes, shard));
+		CHECK(notesEqualRange(shard, notes, 0, notes.size()));
+	}
+	_putenv_s("FVC6_THREADS", "8");
+	{
+		FileVisitProbe probe;
+		probe.notes = &notes;
+		uint64_t outNotes = 0; uint32_t outShards = 0;
+		CHECK(fvc6::decodeFileStream(file.data(), file.size(), checkFileBlockVisit, &probe,
+			&outNotes, &outShards));
+		CHECK(outNotes == notes.size() && outShards == 1);
+		CHECK(probe.blocks.load() == (int)blocks.size() && !probe.mismatch.load());
+
+		FileVisitProbe stopProbe;
+		stopProbe.notes = &notes;
+		stopProbe.failImmediately = true;
+		CHECK(!fvc6::decodeFileStream(file.data(), file.size(), checkFileBlockVisit, &stopProbe));
+	}
+	// Multi-shard jobs are size-sorted for work stealing; verify both full-file
+	// paths still place every block at its global rank.
+	{
+		std::vector<ChartNote> multi;
+		double mt = 0.0;
+		const int counts[3] = { 100, 5000, 300 };
+		for (int s = 0; s < 3; ++s) {
+			mt = (double)s + 0.125;
+			for (int i = 0; i < counts[s]; ++i) {
+				multi.push_back(packNote(mt, (i % 23 == 7) ? 0.125 : 0.0,
+					(uint32_t)(i % 5), (uint32_t)(s + i % 3), (uint32_t)(i % 2)));
+				mt += 0.00001;
+			}
+		}
+		const std::vector<uint8_t> mfile = fvc6::encodeFile(multi);
+		std::vector<ChartNote> mdec;
+		CHECK(fvc6::decodeFile(mfile.data(), mfile.size(), mdec));
+		CHECK(notesEqualRange(mdec, multi, 0, multi.size()));
+		FileVisitProbe mprobe;
+		mprobe.notes = &multi;
+		uint64_t mnotes = 0; uint32_t mshards = 0;
+		CHECK(fvc6::decodeFileStream(mfile.data(), mfile.size(), checkFileBlockVisit, &mprobe,
+			&mnotes, &mshards));
+		CHECK(mnotes == multi.size() && mshards == 3 && !mprobe.mismatch.load());
+	}
+	_putenv_s("FVC6_THREADS", "");
+
+	// Full tick/RLE blocks larger than one cache tile, with a non-multiple-of-4
+	// tail and durations, take the fused full-block path.
+	{
+		const uint32_t fn = 4096 * 2 + 3;
+		std::vector<ChartNote> fnotes;
+		fnotes.reserve(fn);
+		for (uint32_t i = 0; i < fn; ++i) {
+			const double dur = (i % 97 == 5) ? 0.25 : 0.0;
+			fnotes.push_back(packNote(0.25, dur, (uint32_t)(i % 7),
+				(uint32_t)((i / 3) % 5), (uint32_t)(i % 2)));
+		}
+		const std::vector<uint8_t> fblk = fvc6::encodeBlock(fnotes.data(), fn, 4);
+		CHECK(!fblk.empty());
+		fvc6::BlockView fv;
+		CHECK(fv.parse(fblk.data(), fblk.size()));
+		CHECK(fv.posMode == 4 || fv.posMode == 0);
+		CHECK((fv.flags & 1u) != 0);
+		std::vector<ChartNote> fdec;
+		CHECK(fvc6::decodeBlock(fblk.data(), fblk.size(), fdec));
+		CHECK(notesEqualRange(fdec, fnotes, 0, fn));
+		std::vector<ChartNote> frank;
+		CHECK(fvc6::decodeBlockPartialImpl(fblk.data(), fblk.size(), true, 0, fn,
+			nullptr, frank, nullptr, 0));
+		CHECK(notesEqualRange(frank, fnotes, 0, fn));
+		std::vector<ChartNote> ffix(fn);
+		CHECK(fvc6::decodeBlockToPointer(fblk.data(), fblk.size(), ffix.data(), fn, false));
+		CHECK(notesEqualRange(ffix, fnotes, 0, fn));
+	}
+	_putenv_s("FVC6_THREADS", "8");
+	{
+		fvc6::RleDictCursor c;
+		uint64_t v = 0;
+		CHECK(!c.next(v));
+	}
+
+	// Rank range below the checkpoint stride uses the compact contiguous path
+	// and skips durations before the range.
+	{
+		std::vector<ChartNote> range;
+		const uint8_t* bp = sp + blocks[0].offset;
+		CHECK(fvc6::decodeBlockPartialImpl(bp, blocks[0].bytes, true, 100, 2800,
+			nullptr, range, nullptr, 0));
+		CHECK(notesEqualRange(range, notes, 100, 2700));
+	}
+
+	// Block corruption rejects both full-file paths; the streaming visitor sees
+	// a failure when any block cannot decode.
+	{
+		std::vector<uint8_t> bad = file;
+		bad[d.payloadOffset + blocks[0].offset] = 'X';
+		std::vector<ChartNote> dec;
+		CHECK(!fvc6::decodeFile(bad.data(), bad.size(), dec));
+		FileVisitProbe probe;
+		probe.notes = &notes;
+		CHECK(!fvc6::decodeFileStream(bad.data(), bad.size(), checkFileBlockVisit, &probe));
+		std::vector<ChartNote> badShard;
+		CHECK(!fvc6::decodeShard(bad.data() + d.payloadOffset, d.payloadBytes, badShard));
+	}
+	_putenv_s("FVC6_THREADS", "");
+}
+
 int main() {
 	testVarint();
 	testFieldCommands();
@@ -1785,6 +1939,7 @@ int main() {
 	testRegularChart();
 	testPositionModes();
 	testAdaptiveWindowAndThreads();
+	testParallelFullDecode();
 	testSeekCheckpoints();
 	testLargeDictionary();
 	testTickDurationPlane();
