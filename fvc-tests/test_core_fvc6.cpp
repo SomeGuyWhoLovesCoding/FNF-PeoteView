@@ -303,10 +303,10 @@ static void testBlockLimit() {
 	CHECK(fvc6::isPowerOfTwoSize(window.capacity()) && window.capacity() >= window.size());
 	CHECK(st.debugOpenUnitCount() == 0);
 
-	// Time cursor streams lazily without a decoded window buffer.
+	// Time cursor keeps its scratch in RAM and reuses capacity.
 	CHECK(st.timePrepare(notes[65000].pos, notes[66000].pos, 0.0) == 1);
-	CHECK(st.debugTimeScratchSize() == 0);
-	CHECK(st.debugTimeScratchCapacity() == 0);
+	CHECK(st.debugTimeScratchSize() == 1000);
+	CHECK(fvc6::isPowerOfTwoSize(st.debugTimeScratchCapacity()));
 	const size_t capBefore = st.debugTimeScratchCapacity();
 	int64_t walked = 0;
 	while (st.timeNext()) {
