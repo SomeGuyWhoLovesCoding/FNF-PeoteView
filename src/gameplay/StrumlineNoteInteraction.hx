@@ -889,13 +889,8 @@ class StrumlineNoteInteraction {
 			var lastStep = take - 1;
 			for (k in 0...take) {
 				// Last sample is the exact end of the slice.
-				var i:Int64;
-				if (k == lastStep)
-					i = hi;
-				else if (take <= 1)
-					i = lo;
-				else
-					i = Int64.add(lo, Int64.div(Int64.mul(span, Int64.ofInt(k)), Int64.ofInt(lastStep)));
+				var i:Int64 = k == lastStep ? hi
+					: Int64.add(lo, Int64.div(Int64.mul(span, Int64.ofInt(k)), Int64.ofInt(lastStep)));
 				File.readCmd(i, cmd);
 				var si = NoteSystem.clampLane(cmd.lane, strumlines.length);
 				var strumline = strumlines[si];

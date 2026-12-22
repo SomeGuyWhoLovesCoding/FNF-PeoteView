@@ -1,6 +1,5 @@
 package underlying.rhythm;
 
-import haxe.ds.IntMap;
 import tooling.Stack;
 import underlying.rhythm.NoteVB.VirtualNote;
 import underlying.rhythm.NoteVB.VirtualSustain;
@@ -719,85 +718,144 @@ class NotePool {
 }
 
 /**
- * Sparse global-index slot table backed by a two-level IntMap (high/low
- * 32-bit id words) plus a dense array of live entries for range recycling.
- * Memory and cost are proportional to the live bindings, never to the
- * global note index span (which can exceed 32 bits on huge charts).
+ * Sparse global-index slot table backed by Array<Array<Int>> pages. The
+ * outer index is the global note id's 1024-slot page relative to basePage;
+ * the inner index is the offset inside that page. Hot get/set/remove paths
+ * are plain array indexing, so they stay fast for global ids above 2^31
+ * and near 2^48. Dense live arrays support O(live) window recycling
+ * without walking empty global id ranges.
 **/
 private class SparseSlotTable<T> {
-	var pages:IntMap<IntMap<Int>>;
+	static inline var PAGE_SHIFT:Int = 10;
+	static inline var PAGE_SIZE:Int = 1 << PAGE_SHIFT;
+	static inline var PAGE_MASK:Int = PAGE_SIZE - 1;
+	static var MAX_PAGE:Int64 = Int64.ofInt(0x3fffffff);
+
+	var pages:Array<Array<Int>>;
+	var basePage:Int64;
 	var vals:Array<T>;
-	var his:Array<Int>;
-	var los:Array<Int>;
+	var keyHi:Array<Int>;
+	var keyLo:Array<Int>;
 	public var count(default, null):Int = 0;
 
 	public function new() {
-		pages = new IntMap();
+		pages = [];
+		basePage = Int64.ofInt(0);
 		vals = [];
-		his = [];
-		los = [];
+		keyHi = [];
+		keyLo = [];
+	}
+
+	inline function relativePage(index:Int64):Int {
+		var rel = Int64.sub(index >> PAGE_SHIFT, basePage);
+		if (rel < 0 || rel > MAX_PAGE)
+			return -1;
+		return Int64.toInt(rel);
 	}
 
 	public inline function get(index:Int64):Null<T> {
-		var p = pages.get(index.high);
-		if (p == null || !p.exists(index.low))
+		var rel = relativePage(index);
+		if (rel < 0 || rel >= pages.length)
 			return null;
-		return vals[p.get(index.low)];
+		var p = pages[rel];
+		if (p == null)
+			return null;
+		var off = index.low & PAGE_MASK;
+		if (off >= p.length)
+			return null;
+		var slot = p[off];
+		return slot <= 0 ? null : vals[slot - 1];
 	}
 
 	public function set(index:Int64, value:T):Void {
-		var hi = index.high;
-		var lo = index.low;
-		var p = pages.get(hi);
-		if (p == null) {
-			p = new IntMap();
-			pages.set(hi, p);
+		var page = index >> PAGE_SHIFT;
+		if (count == 0) {
+			pages.resize(0);
+			basePage = page;
 		}
-		if (p.exists(lo)) {
-			vals[p.get(lo)] = value;
+		if (Int64.compare(page, basePage) < 0) {
+			var pad = Int64.toInt(Int64.sub(basePage, page));
+			var oldLen = pages.length;
+			pages.resize(oldLen + pad);
+			var i = oldLen - 1;
+			while (i >= 0) {
+				pages[i + pad] = pages[i];
+				--i;
+			}
+			var k = 0;
+			while (k < pad) {
+				pages[k] = null;
+				++k;
+			}
+			basePage = page;
+		}
+		var rel = relativePage(index);
+		if (rel >= pages.length)
+			pages.resize(rel + 1);
+		var p = pages[rel];
+		if (p == null) {
+			p = [];
+			pages[rel] = p;
+		}
+		var off = index.low & PAGE_MASK;
+		while (p.length <= off)
+			p.push(0);
+		var existing = p[off];
+		if (existing > 0) {
+			vals[existing - 1] = value;
 			return;
 		}
 		var slot = count++;
 		if (slot < vals.length) {
 			vals[slot] = value;
-			his[slot] = hi;
-			los[slot] = lo;
+			keyHi[slot] = index.high;
+			keyLo[slot] = index.low;
 		} else {
 			vals.push(value);
-			his.push(hi);
-			los.push(lo);
+			keyHi.push(index.high);
+			keyLo.push(index.low);
 		}
-		p.set(lo, slot);
+		p[off] = slot + 1;
 	}
 
 	public function remove(index:Int64):Null<T> {
-		var hi = index.high;
-		var lo = index.low;
-		var p = pages.get(hi);
-		if (p == null || !p.exists(lo))
+		var rel = relativePage(index);
+		if (rel < 0 || rel >= pages.length)
 			return null;
-		var slot = p.get(lo);
-		p.remove(lo);
-		var removed = vals[slot];
-		swapRemoveFrom(slot);
+		var p = pages[rel];
+		var off = index.low & PAGE_MASK;
+		if (p == null || off >= p.length)
+			return null;
+		var slot = p[off];
+		if (slot <= 0)
+			return null;
+		p[off] = 0;
+		var removed = vals[slot - 1];
+		swapRemoveFrom(slot - 1);
 		return removed;
 	}
 
 	inline function swapRemoveFrom(slot:Int):Void {
 		var last = --count;
 		if (slot != last) {
-			var lh = his[last];
-			var ll = los[last];
+			var lh = keyHi[last];
+			var ll = keyLo[last];
 			vals[slot] = vals[last];
-			his[slot] = lh;
-			los[slot] = ll;
-			var lp = pages.get(lh);
-			if (lp != null)
-				lp.set(ll, slot);
+			keyHi[slot] = lh;
+			keyLo[slot] = ll;
+			var rel = relativePage(Int64.make(lh, ll));
+			if (rel >= 0 && rel < pages.length) {
+				var lp = pages[rel];
+				if (lp != null) {
+					var off = ll & PAGE_MASK;
+					if (off < lp.length)
+						lp[off] = slot + 1;
+				}
+			}
 		}
 		vals[last] = null;
-		his[last] = 0;
-		los[last] = 0;
+		keyHi[last] = 0;
+		keyLo[last] = 0;
 	}
 
 	static inline function compareKey(aHi:Int, aLo:Int, bHi:Int, bLo:Int):Int {
@@ -819,18 +877,43 @@ private class SparseSlotTable<T> {
 		var hhi = hi.high, hlo = hi.low;
 		var i = count - 1;
 		while (i >= 0) {
-			var kh = his[i];
-			var kl = los[i];
+			var kh = keyHi[i];
+			var kl = keyLo[i];
 			if (compareKey(kh, kl, lhi, llo) >= 0 && compareKey(kh, kl, hhi, hlo) < 0) {
 				var v = vals[i];
-				var p = pages.get(kh);
-				if (p != null)
-					p.remove(kl);
+				var rel = relativePage(Int64.make(kh, kl));
+				if (rel >= 0 && rel < pages.length) {
+					var p = pages[rel];
+					if (p != null) {
+						var off = kl & PAGE_MASK;
+						if (off < p.length)
+							p[off] = 0;
+					}
+				}
 				out.push(v);
 				swapRemoveFrom(i);
 			}
 			--i;
 		}
+		trimPages();
+	}
+
+	function trimPages():Void {
+		while (pages.length > 0 && isEmptyPage(pages[0])) {
+			pages.shift();
+			basePage = Int64.add(basePage, 1);
+		}
+		while (pages.length > 0 && isEmptyPage(pages[pages.length - 1]))
+			pages.pop();
+	}
+
+	static function isEmptyPage(p:Array<Int>):Bool {
+		if (p == null)
+			return true;
+		for (v in p)
+			if (v > 0)
+				return false;
+		return true;
 	}
 
 	public function extractAll(out:Array<T>):Void {
@@ -842,8 +925,9 @@ private class SparseSlotTable<T> {
 		}
 		count = 0;
 		vals.resize(0);
-		his.resize(0);
-		los.resize(0);
-		pages = new IntMap();
+		keyHi.resize(0);
+		keyLo.resize(0);
+		pages = [];
+		basePage = Int64.ofInt(0);
 	}
 }
