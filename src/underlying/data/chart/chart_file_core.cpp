@@ -13,11 +13,10 @@
 #include <condition_variable>
 #include <memory>
 #include <limits>
-#include <cstdlib>
-#include <atomic>
 
 // chart_file_core.cpp ships with no third-party ordered container: the
 // shard store is fully self-contained (see the F18 quad-tree below).
+#include <atomic>
 #include <exception>
 #ifdef _WIN32
 #define NOMINMAX
@@ -34,60 +33,11 @@
 // Single-file zstd 1.5.7 library (BSD/GPLv2, see zstd/LICENSE). It is
 // compiled inside this translation unit so every target gets real zstd
 // blocks without a separate build dependency.
-#ifdef CHART_FILE_TEST
-// Route zstd's C allocator through test counters so the zero-allocation
-// tests see malloc/calloc calls as well as C++ operator new.
-static std::atomic<unsigned long long> g_testZstdAllocCalls{ 0 };
-static std::atomic<unsigned long long> g_testZstdAllocBytes{ 0 };
-static std::atomic<bool> g_testZstdAllocTrack{ false };
-static void* fvcTestZstdMalloc(size_t n) {
-	void* p = std::malloc(n ? n : 1);
-	if (p && g_testZstdAllocTrack.load(std::memory_order_relaxed)) {
-		g_testZstdAllocCalls.fetch_add(1, std::memory_order_relaxed);
-		g_testZstdAllocBytes.fetch_add(n, std::memory_order_relaxed);
-	}
-	return p;
-}
-static void* fvcTestZstdCalloc(size_t n, size_t s) {
-	void* p = std::calloc(n ? n : 1, s ? s : 1);
-	if (p && g_testZstdAllocTrack.load(std::memory_order_relaxed)) {
-		g_testZstdAllocCalls.fetch_add(1, std::memory_order_relaxed);
-		g_testZstdAllocBytes.fetch_add(n * s, std::memory_order_relaxed);
-	}
-	return p;
-}
-static void fvcTestZstdFree(void* p) { std::free(p); }
-static void chartTestZstdAllocsReset() {
-	g_testZstdAllocCalls.store(0, std::memory_order_relaxed);
-	g_testZstdAllocBytes.store(0, std::memory_order_relaxed);
-}
-static void chartTestZstdAllocsEnable(bool on) {
-	g_testZstdAllocTrack.store(on, std::memory_order_relaxed);
-}
-static unsigned long long chartTestZstdAllocCalls() {
-	return g_testZstdAllocCalls.load(std::memory_order_relaxed);
-}
-static unsigned long long chartTestZstdAllocBytes() {
-	return g_testZstdAllocBytes.load(std::memory_order_relaxed);
-}
-#endif
 #if defined(_MSC_VER)
 #pragma warning(push, 0)
 #endif
 extern "C" {
-#ifdef CHART_FILE_TEST
-#define ZSTD_DEPS_MALLOC
-#define ZSTD_malloc(s) fvcTestZstdMalloc((size_t)(s))
-#define ZSTD_calloc(n, s) fvcTestZstdCalloc((size_t)(n), (size_t)(s))
-#define ZSTD_free(p) fvcTestZstdFree((p))
-#endif
 #include "zstd/zstd.c"
-#ifdef CHART_FILE_TEST
-#undef ZSTD_malloc
-#undef ZSTD_calloc
-#undef ZSTD_free
-#undef ZSTD_DEPS_MALLOC
-#endif
 }
 #if defined(_MSC_VER)
 #pragma warning(pop)
@@ -2059,20 +2009,6 @@ static constexpr size_t kMaxSeekRawBytes =
 	(((size_t)kMaxBlockNotes - 1) / (size_t)kSeekStride) * (size_t)kSeekRecordBytes;
 static constexpr size_t kMaxPartSeekRawBytes =
 	(((size_t)kMaxBlockNotes - 1) / (size_t)kSeekStride) * (size_t)kPartSeekRecordBytes;
-static constexpr size_t kMaxLaneSeekRecordBytes = 28u + 256u * 4u;
-static constexpr size_t kMaxLaneSeekRawBytes =
-	(((size_t)kMaxBlockNotes - 1) / (size_t)kSeekStride) * kMaxLaneSeekRecordBytes;
-
-// Cursor scratch capacities sized from the blocks present in a file during
-// load, so reads after load do not grow any scratch vector.
-struct CursorReserveShape {
-	size_t planesBytes = 4096;
-	size_t storedChunkNotes = 256;
-	size_t zstdChunks = 16;
-	size_t laneCount = 2;
-	size_t laneSeekBytes = 65536;
-	size_t xorChunkEntries = 64;
-};
 
 // Read-only memory mapping for the .fvc file. The loader parses and streams
 // directly from these mapped bytes, so the file is never copied into a
@@ -2432,20 +2368,6 @@ static std::vector<uint8_t> zstdWrapChecksum(const std::vector<uint8_t>& in) {
 	return out;
 }
 
-// One decode context per thread, created during load and reused for every
-// seek-table frame. ZSTD_decompress() would allocate and free a context on
-// each call (bounds, random point reads, and time-source opens).
-static ZSTD_DCtx* zstdDecodeCtx() {
-	struct Holder {
-		ZSTD_DCtx* ctx = nullptr;
-		~Holder() { if (ctx) ZSTD_freeDCtx(ctx); }
-	};
-	static thread_local Holder h;
-	if (!h.ctx) h.ctx = ZSTD_createDCtx();
-	return h.ctx;
-}
-static void zstdWarmDecodeCtx() { (void)zstdDecodeCtx(); }
-
 static bool zstdUnwrap(const uint8_t* data, size_t n, std::vector<uint8_t>& out,
 	size_t maxOut = ((size_t)1 << 30)) {
 	out.clear();
@@ -2458,11 +2380,9 @@ static bool zstdUnwrap(const uint8_t* data, size_t n, std::vector<uint8_t>& out,
 	// that claims a huge output cannot force a large allocation.
 	if (fcs > (unsigned long long)maxOut) return false;
 	if (fcs > (1ull << 31)) return false;
-	ZSTD_DCtx* dctx = zstdDecodeCtx();
-	if (!dctx) { out.clear(); return false; }
 	out.resize((size_t)fcs);
 	uint8_t dummy = 0;
-	const size_t r = ZSTD_decompressDCtx(dctx, out.empty() ? &dummy : out.data(),
+	const size_t r = ZSTD_decompress(out.empty() ? &dummy : out.data(),
 		out.size(), data, n);
 	if (ZSTD_isError(r) || r != fcs) {
 		out.clear();
@@ -2968,12 +2888,10 @@ static std::vector<uint8_t> encodePositionXorZstd(const std::vector<uint64_t>& s
 	return encodePositionXorZstdRange(storedBits.data(), storedBits.size());
 }
 
-static bool decodePositionXorZstd(const uint8_t* p, size_t len, size_t n,
-		std::vector<uint64_t>& storedBits, std::vector<uint8_t>* scratch = nullptr) {
+static bool decodePositionXorZstd(const uint8_t* p, size_t len, size_t n, std::vector<uint64_t>& storedBits) {
 	if (n > ((size_t)-1) / 8) return false;
 	const size_t expected = n * 8;
-	std::vector<uint8_t> localPlanes;
-	std::vector<uint8_t>& planes = scratch ? *scratch : localPlanes;
+	std::vector<uint8_t> planes;
 	if (!zstdUnwrap(p, len, planes, expected)) return false;
 	if (planes.size() != expected) return false;
 	storedBits.resize(n);
@@ -3622,11 +3540,10 @@ public:
 	bool chunkLoaded = false;
 	~ZstdByteStream() { if (ds) ZSTD_freeDStream(ds); }
 
-	void reserveWorkspace(size_t chunkCap = 16) {
-		if (chunkCap < 16) chunkCap = 16;
+	void reserveWorkspace() {
 		buf.reserve(65536);
-		chunkSrcOff.reserve(chunkCap); chunkCompSize.reserve(chunkCap);
-		chunkRawSize.reserve(chunkCap); chunkRawBase.reserve(chunkCap);
+		chunkSrcOff.reserve(16); chunkCompSize.reserve(16);
+		chunkRawSize.reserve(16); chunkRawBase.reserve(16);
 		if (!ds) ds = ZSTD_createDStream();
 	}
 
@@ -4945,7 +4862,7 @@ struct PositionReader {
 		if (c >= chunkCount) { bad = true; return false; }
 		const size_t base = c * (size_t)kXorChunkNotes;
 		const size_t len = std::min<size_t>((size_t)kXorChunkNotes, (size_t)v.n - base);
-		if (!decodePositionXorZstd(v.posP + chunkOffsets[c], chunkSizes[c], len, storedChunk, &planes)) {
+		if (!decodePositionXorZstd(v.posP + chunkOffsets[c], chunkSizes[c], len, storedChunk)) {
 			bad = true; return false;
 		}
 		currentChunk = c;
@@ -6916,7 +6833,7 @@ struct FlatBlockCursor {
 	FlatBlockCursor(const FlatBlockCursor&) = delete;
 	FlatBlockCursor& operator=(const FlatBlockCursor&) = delete;
 
-	void reserveWorkspace(const CursorReserveShape& sh = CursorReserveShape()) {
+	void reserveWorkspace() {
 		st.raw.reserve(kMaxSeekRawBytes);
 		auto reserveRle = [](RleDictCursor& c) {
 			c.dict.reserve(64); c.prefixVals.reserve(64); c.periodVals.reserve(64);
@@ -6927,11 +6844,11 @@ struct FlatBlockCursor {
 		reserveRle(pr.gapCur);
 		reserveRle(dc);
 		reserveField(lc); reserveField(tc); reserveField(ic);
-		pr.planes.reserve(sh.planesBytes);
-		pr.storedChunk.reserve(sh.storedChunkNotes);
-		pr.chunkSizes.reserve(sh.xorChunkEntries);
-		pr.chunkOffsets.reserve(sh.xorChunkEntries);
-		pr.zs.reserveWorkspace(sh.zstdChunks);
+		pr.planes.reserve(4096);
+		pr.storedChunk.reserve(256);
+		pr.chunkSizes.reserve(64);
+		pr.chunkOffsets.reserve(64);
+		pr.zs.reserveWorkspace();
 	}
 
 	bool initBase(const uint8_t* p, size_t len) {
@@ -7095,10 +7012,10 @@ struct PartPullCursor {
 	PartPullCursor(const PartPullCursor&) = delete;
 	PartPullCursor& operator=(const PartPullCursor&) = delete;
 
-	void reserveWorkspace(const CursorReserveShape& sh = CursorReserveShape()) {
+	void reserveWorkspace() {
 		st.raw.reserve(kMaxPartSeekRawBytes);
-		part[0].reserveWorkspace(sh);
-		part[1].reserveWorkspace(sh);
+		part[0].reserveWorkspace();
+		part[1].reserveWorkspace();
 	}
 
 	bool startAt(uint32_t startRank, const uint8_t* recP) {
@@ -7307,15 +7224,13 @@ struct LanePullCursor {
 	LanePullCursor(const LanePullCursor&) = delete;
 	LanePullCursor& operator=(const LanePullCursor&) = delete;
 
-	void reserveWorkspace(const CursorReserveShape& sh = CursorReserveShape()) {
-		st.raw.reserve(sh.laneSeekBytes > 65536 ? sh.laneSeekBytes : 65536);
+	void reserveWorkspace() {
+		st.raw.reserve(65536);
 		oc.dict.reserve(64); oc.pre.reserve(64); oc.pat.reserve(64);
-		size_t laneNeed = sh.laneCount < 2 ? 2 : sh.laneCount;
-		if (laneNeed > 256) laneNeed = 256;
-		laneCur.reserve(laneNeed > 4 ? laneNeed : 4);
-		while (laneCur.size() < laneNeed) {
+		laneCur.reserve(4);
+		while (laneCur.size() < 2) {
 			std::unique_ptr<FlatBlockCursor> c(new FlatBlockCursor());
-			c->reserveWorkspace(sh);
+			c->reserveWorkspace();
 			laneCur.push_back(std::move(c));
 		}
 	}
@@ -7478,10 +7393,10 @@ struct BlockPullCursor {
 	BlockPullCursor(const BlockPullCursor&) = delete;
 	BlockPullCursor& operator=(const BlockPullCursor&) = delete;
 
-	void reserveWorkspace(const CursorReserveShape& sh = CursorReserveShape()) {
-		flat.reserveWorkspace(sh);
-		part.reserveWorkspace(sh);
-		lane.reserveWorkspace(sh);
+	void reserveWorkspace() {
+		flat.reserveWorkspace();
+		part.reserveWorkspace();
+		lane.reserveWorkspace();
 	}
 
 	bool initFromPos(const uint8_t* p, size_t len, double from, bool useFrom) {
@@ -7586,68 +7501,8 @@ struct BlockPullCursor {
 	}
 };
 
-// Reusable point-read state. Sequential getNoteFields() calls continue from
-// the cursor's current position instead of restoring the block from rank 0 on
-// every note. Bounds queries reuse the same cursor after invalidating it.
-struct PointReadWorkspace {
-	BlockPullCursor cur;
-	const uint8_t* blockP = nullptr;
-	size_t blockLen = 0;
-	uint32_t nextRank = 0;
-	bool sequentialValid = false;
-	uint64_t ownerToken = 0;
-	uint64_t ownerGen = 0;
-
-	void invalidate() {
-		sequentialValid = false;
-		blockP = nullptr;
-		blockLen = 0;
-		nextRank = 0;
-	}
-	void touchOwner(uint64_t token, uint64_t gen) {
-		if (ownerToken != token || ownerGen != gen) {
-			ownerToken = token;
-			ownerGen = gen;
-			invalidate();
-		}
-	}
-	void reserveWorkspace(const CursorReserveShape& sh = CursorReserveShape()) {
-		cur.reserveWorkspace(sh);
-	}
-	BlockPullCursor& forQuery(uint64_t token, uint64_t gen) {
-		touchOwner(token, gen);
-		invalidate();
-		return cur;
-	}
-	bool readAt(const uint8_t* p, size_t len, uint32_t rank, ChartNote& out,
-			uint64_t token, uint64_t gen) {
-		touchOwner(token, gen);
-		if (sequentialValid && blockP == p && blockLen == len && rank == nextRank) {
-			if (cur.fillCurrent(out)) {
-				if (cur.advanceCurrent()) {
-					nextRank = rank + 1;
-					return true;
-				}
-				invalidate();
-				return true;
-			}
-			invalidate();
-		}
-		sequentialValid = false;
-		if (!cur.initFromRank(p, len, rank)) return false;
-		if (!cur.fillCurrent(out)) return false;
-		if (cur.advanceCurrent()) {
-			blockP = p; blockLen = len; nextRank = rank + 1;
-			sequentialValid = true;
-		} else {
-			invalidate();
-		}
-		return true;
-	}
-};
-
-static PointReadWorkspace& pointReadWorkspace() {
-	static thread_local PointReadWorkspace ws;
+static BlockPullCursor& pointReadWorkspace() {
+	static thread_local BlockPullCursor ws;
 	return ws;
 }
 
@@ -7655,10 +7510,9 @@ static PointReadWorkspace& pointReadWorkspace() {
 // reusable pull cursor workspace, so repeated Haxe point/bound queries do
 // not allocate seek tables or decoded block note vectors.
 static bool blockRankAtOrAfterReuse(const uint8_t* p, size_t len, double target,
-		bool strict, uint32_t& rankOut, bool& found,
-		uint64_t ownerToken, uint64_t ownerGen) {
+		bool strict, uint32_t& rankOut, bool& found) {
 	found = false;
-	BlockPullCursor& ws = pointReadWorkspace().forQuery(ownerToken, ownerGen);
+	BlockPullCursor& ws = pointReadWorkspace();
 	if (!ws.initFromPos(p, len, target, true)) return false;
 	uint32_t skipped = 0;
 	if (!ws.skipBelow(target, skipped)) return false;
@@ -8163,61 +8017,6 @@ public:
 	}
 };
 
-static void scanFlatCursorShape(const BlockView& v, CursorReserveShape& sh) {
-	if (v.n == 0) return;
-	size_t chunkLen = v.n < (size_t)kXorChunkNotes ? (size_t)v.n : (size_t)kXorChunkNotes;
-	if (v.posMode == 2 && v.n <= kXorLegacyMax) {
-		size_t need = (size_t)v.n * 8u;
-		if (need > sh.planesBytes) sh.planesBytes = need;
-	} else if (v.posMode == 6 && v.lens[3] >= 8 && v.posP
-			&& u32At(v.posP) == kXorChunkNotes) {
-		const uint32_t cc = u32At(v.posP + 4);
-		if (cc > 0) {
-			size_t bytes = chunkLen * 8u;
-			if (bytes > sh.planesBytes) sh.planesBytes = bytes;
-			if (chunkLen > sh.storedChunkNotes) sh.storedChunkNotes = chunkLen;
-			if ((size_t)cc > sh.xorChunkEntries) sh.xorChunkEntries = cc;
-		}
-	} else if ((v.posMode == 4 || v.posMode == 5) && v.lens[3] >= 8 && v.posP
-			&& u32At(v.posP) == kTickZstdChunkMagic) {
-		const uint32_t cc = u32At(v.posP + 4);
-		if (cc > 0 && cc <= (size_t)(v.lens[3] / 8u) + 1u) {
-			if ((size_t)cc > sh.zstdChunks) sh.zstdChunks = cc;
-		}
-	}
-}
-
-static void scanBlockCursorShape(const uint8_t* p, size_t len, CursorReserveShape& sh, int depth) {
-	if (!p || len < 4 || depth > 4) return;
-	const uint32_t magic = u32At(p);
-	if (magic == kLaneBlockMagic) {
-		LaneBlockView lb;
-		if (!lb.parse(p, len)) return;
-		if ((size_t)lb.laneCount > sh.laneCount) sh.laneCount = lb.laneCount;
-		if (lb.seekLen >= 8 && lb.seekP && lb.n > kSeekStride) {
-			const uint32_t stride = u32At(lb.seekP);
-			if (stride == kSeekStride) {
-				const uint64_t cnt = ((uint64_t)lb.n - 1u) / stride;
-				const uint64_t rawBytes = cnt * (28ull + (uint64_t)lb.laneCount * 4ull);
-				if (rawBytes <= kMaxLaneSeekRawBytes && rawBytes > sh.laneSeekBytes)
-					sh.laneSeekBytes = (size_t)rawBytes;
-			}
-		}
-		for (uint32_t i = 0; i < lb.laneCount; ++i)
-			scanBlockCursorShape(lb.lanes[i].block, lb.lanes[i].blockBytes, sh, depth + 1);
-		return;
-	}
-	if (magic == kPartBlockMagic) {
-		PartBlockView pb;
-		if (!pb.parse(p, len)) return;
-		scanBlockCursorShape(pb.part1P, pb.part1Bytes, sh, depth + 1);
-		scanBlockCursorShape(pb.part2P, pb.part2Bytes, sh, depth + 1);
-		return;
-	}
-	BlockView v;
-	if (v.parse(p, len)) scanFlatCursorShape(v, sh);
-}
-
 // ---------------------------------------------------------------------------
 // ShardedNoteStore — one-second shards, cold FVC6 shard blobs, warm decoded
 // units for edits, per-note judgement bits, streaming time cursor.
@@ -8253,11 +8052,6 @@ public:
 	const uint8_t* rawData = nullptr;
 	size_t rawSize = 0;
 	uint64_t fileGen = 1;
-	uint64_t storeToken = 0;
-	static uint64_t nextStoreToken() {
-		static std::atomic<uint64_t> counter{ 1 };
-		return counter.fetch_add(1, std::memory_order_relaxed);
-	}
 	int64_t totalNotes = 0;
 	mutable size_t lastUnit = 0;
 	bool editorBudget = false;
@@ -8448,7 +8242,7 @@ public:
 	}
 
 	// ---- construction / loading ----
-	ShardedNoteStore() : storeToken(nextStoreToken()) {}
+	ShardedNoteStore() = default;
 	~ShardedNoteStore() = default;
 	ShardedNoteStore(const ShardedNoteStore&) = delete;
 	ShardedNoteStore& operator=(const ShardedNoteStore&) = delete;
@@ -8469,7 +8263,6 @@ public:
 		lastUnit = 0;
 		++fileGen;
 		tc.reset();
-		pointReadWorkspace().invalidate();
 	}
 
 	bool finishAdopt() {
@@ -8497,21 +8290,9 @@ public:
 		rebuildTotals();
 		if (totalNotes != (int64_t)tn) { clear(); return false; }
 		try {
-			CursorReserveShape shape;
 			for (auto& u : units) u.blocks.reserve(16);
-			for (uint32_t s = 0; s < sc; ++s) {
-				Unit& u = units[s];
-				if (!u.hasRaw || u.rawOffset > rawSize || u.rawBytes > rawSize - u.rawOffset) continue;
-				const uint8_t* sp = rawData + u.rawOffset;
-				if (!parseShardBlocks(sp, u.rawBytes, u.blocks, nullptr, nullptr, nullptr,
-						nullptr, nullptr, nullptr)) { u.blocks.clear(); continue; }
-				u.blocksParsed = true;
-				for (const ShardBlockRef& br : u.blocks)
-					scanBlockCursorShape(sp + br.offset, br.bytes, shape, 0);
-			}
-			zstdWarmDecodeCtx();
-			tc.cur.reserveWorkspace(shape);
-			pointReadWorkspace().reserveWorkspace(shape);
+			tc.cur.reserveWorkspace();
+			pointReadWorkspace().reserveWorkspace();
 		} catch (...) {
 		}
 		return true;
@@ -8537,8 +8318,6 @@ public:
 	bool isMapped() const { return mappedFile != nullptr; }
 	void detachMapping() {
 		tc.reset(); // no cursor may keep pointers into the unmapped view
-		pointReadWorkspace().invalidate();
-		++fileGen;
 		rawData = nullptr;
 		rawSize = 0;
 		mappedFile.reset();
@@ -8546,7 +8325,6 @@ public:
 	bool reattachMapping(std::unique_ptr<MappedFile> map) {
 		if (!map) return false;
 		tc.reset();
-		pointReadWorkspace().invalidate();
 		mappedFile = std::move(map);
 		rawData = mappedFile->data();
 		rawSize = mappedFile->size();
@@ -8566,7 +8344,6 @@ public:
 			if (units[s].sec != d.sec || units[s].noteCount != d.noteCount) return false;
 		}
 		tc.reset();
-		pointReadWorkspace().invalidate();
 		mappedFile = std::move(map);
 		rawData = mappedFile->data();
 		rawSize = mappedFile->size();
@@ -8642,9 +8419,10 @@ public:
 		const uint8_t* p = rawShardData(u);
 		if (!p) return false;
 		const uint64_t inBlock = local - br.rankBase;
+		BlockPullCursor& ws = pointReadWorkspace();
+		if (!ws.initFromRank(p + br.offset, br.bytes, (uint32_t)inBlock)) return false;
 		ChartNote n;
-		if (!pointReadWorkspace().readAt(p + br.offset, br.bytes, (uint32_t)inBlock, n,
-				storeToken, fileGen)) return false;
+		if (!ws.fillCurrent(n)) return false;
 		pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
 		return true;
 	}
@@ -8684,8 +8462,7 @@ public:
 			const uint8_t* p = rawShardData(u);
 			if (!p) continue;
 			uint32_t rank = 0; bool found = false;
-			if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, false, rank, found,
-					storeToken, fileGen)) continue;
+			if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, false, rank, found)) continue;
 			if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 		}
 		return totalNotes;
@@ -8720,8 +8497,7 @@ public:
 					const uint8_t* p = rawShardData(u);
 					if (!p) break;
 					uint32_t rank = 0; bool found = false;
-					if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, true, rank, found,
-							storeToken, fileGen)) break;
+					if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, true, rank, found)) break;
 					if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 					break;
 				}
