@@ -617,8 +617,9 @@ class StrumlineNoteInteraction {
 		var tol = MetaNote.floatToMetaNotePosition(parent.editorMode.snapMs * 0.5);
 		var count = File.findNotesNear(lane, strumlineIdx, target, tol,
 			parent.noteSystem.strumlines.length);
+		var n = count <= 0 ? 0 : (count > Int64.ofInt(0x3fffffff) ? 0x3fffffff : Int64.toInt(count));
 		var ids:Array<Int64> = [];
-		for (k in 0...Int64.toInt(count))
+		for (k in 0...n)
 			ids.push(File.getRangeNoteAt(k));
 		return ids;
 	}
@@ -879,14 +880,22 @@ class StrumlineNoteInteraction {
 			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
 			if (lo > hi)
 				continue;
-			var count = Int64.toInt(hi - lo) + 1;
+			var span = Int64.sub(hi, lo);
+			var count64 = Int64.add(span, 1);
+			var count = count64 > Int64.ofInt(0x3fffffff) ? 0x3fffffff : Int64.toInt(count64);
 			var take = count > samplesLeft ? samplesLeft : count;
 			if (take <= 0)
 				break;
-			var step = take > 1 ? Std.int((count - 1) / (take - 1)) : 0;
+			var lastStep = take - 1;
 			for (k in 0...take) {
 				// Last sample is the exact end of the slice.
-				var i:Int64 = (k == take - 1) ? hi : lo + step * k;
+				var i:Int64;
+				if (k == lastStep)
+					i = hi;
+				else if (take <= 1)
+					i = lo;
+				else
+					i = Int64.add(lo, Int64.div(Int64.mul(span, Int64.ofInt(k)), Int64.ofInt(lastStep)));
 				File.readCmd(i, cmd);
 				var si = NoteSystem.clampLane(cmd.lane, strumlines.length);
 				var strumline = strumlines[si];
