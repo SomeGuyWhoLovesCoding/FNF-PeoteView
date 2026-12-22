@@ -2005,6 +2005,10 @@ static constexpr size_t kShardHeaderBytes = 48;
 static constexpr size_t kShardDirEntryBytes = 24;
 static constexpr size_t kFileHeaderBytes = 64;
 static constexpr size_t kFileDirEntryBytes = 48;
+static constexpr size_t kMaxSeekRawBytes =
+	(((size_t)kMaxBlockNotes - 1) / (size_t)kSeekStride) * (size_t)kSeekRecordBytes;
+static constexpr size_t kMaxPartSeekRawBytes =
+	(((size_t)kMaxBlockNotes - 1) / (size_t)kSeekStride) * (size_t)kPartSeekRecordBytes;
 
 // Read-only memory mapping for the .fvc file. The loader parses and streams
 // directly from these mapped bytes, so the file is never copied into a
@@ -3536,8 +3540,21 @@ public:
 	bool chunkLoaded = false;
 	~ZstdByteStream() { if (ds) ZSTD_freeDStream(ds); }
 
+	void reserveWorkspace() {
+		buf.reserve(65536);
+		chunkSrcOff.reserve(16); chunkCompSize.reserve(16);
+		chunkRawSize.reserve(16); chunkRawBase.reserve(16);
+		if (!ds) ds = ZSTD_createDStream();
+	}
+
+	bool prepareStream() {
+		if (!ds) ds = ZSTD_createDStream();
+		if (!ds) return false;
+		if (ZSTD_isError(ZSTD_initDStream(ds))) return false;
+		return true;
+	}
+
 	bool init(const uint8_t* data, size_t n, uint64_t maxOut) {
-		if (ds) { ZSTD_freeDStream(ds); ds = nullptr; }
 		initialized = false; bad = false; done = false; frameEnded = false;
 		chunked = false; chunkSrc = nullptr; chunkCount = curChunk = 0;
 		chunkSrcOff.clear(); chunkCompSize.clear(); chunkRawSize.clear(); chunkRawBase.clear();
@@ -3576,11 +3593,7 @@ public:
 		if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN) return false;
 		if ((uint64_t)fcs > maxOut) return false;
 		contentSize = (uint64_t)fcs;
-		ds = ZSTD_createDStream();
-		if (!ds) return false;
-		if (ZSTD_isError(ZSTD_initDStream(ds))) {
-			ZSTD_freeDStream(ds); ds = nullptr; return false;
-		}
+		if (!prepareStream()) return false;
 		in.src = data; in.size = n; in.pos = 0;
 		buf.resize(65536);
 		initialized = true;
@@ -3589,7 +3602,6 @@ public:
 
 	bool loadChunk(uint32_t c) {
 		if (c >= chunkCount) { bad = true; return false; }
-		if (ds) { ZSTD_freeDStream(ds); ds = nullptr; }
 		const uint8_t* p = chunkSrc + chunkSrcOff[c];
 		const size_t cn = chunkCompSize[c];
 		const size_t fs = ZSTD_findFrameCompressedSize(p, cn);
@@ -3597,11 +3609,7 @@ public:
 		const unsigned long long fcs = ZSTD_getFrameContentSize(p, cn);
 		if (fcs == ZSTD_CONTENTSIZE_ERROR || fcs == ZSTD_CONTENTSIZE_UNKNOWN
 				|| (uint64_t)fcs != chunkRawSize[c]) { bad = true; return false; }
-		ds = ZSTD_createDStream();
-		if (!ds) { bad = true; return false; }
-		if (ZSTD_isError(ZSTD_initDStream(ds))) {
-			ZSTD_freeDStream(ds); ds = nullptr; bad = true; return false;
-		}
+		if (!prepareStream()) { bad = true; return false; }
 		in.src = p; in.size = cn; in.pos = 0;
 		buf.resize(65536); bufPos = bufLen = 0;
 		frameEnded = false; done = false;
@@ -6825,6 +6833,24 @@ struct FlatBlockCursor {
 	FlatBlockCursor(const FlatBlockCursor&) = delete;
 	FlatBlockCursor& operator=(const FlatBlockCursor&) = delete;
 
+	void reserveWorkspace() {
+		st.raw.reserve(kMaxSeekRawBytes);
+		auto reserveRle = [](RleDictCursor& c) {
+			c.dict.reserve(64); c.prefixVals.reserve(64); c.periodVals.reserve(64);
+		};
+		auto reserveField = [](FieldCursor& c) {
+			c.dict.reserve(64); c.pre.reserve(64); c.pat.reserve(64);
+		};
+		reserveRle(pr.gapCur);
+		reserveRle(dc);
+		reserveField(lc); reserveField(tc); reserveField(ic);
+		pr.planes.reserve(4096);
+		pr.storedChunk.reserve(256);
+		pr.chunkSizes.reserve(64);
+		pr.chunkOffsets.reserve(64);
+		pr.zs.reserveWorkspace();
+	}
+
 	bool initBase(const uint8_t* p, size_t len) {
 		bad = false; haveCur = false; curPos = 0.0; curHasDur = false;
 		curRank = 0; fieldRank = 0; nextRank = 0; durBeforeCur = 0;
@@ -6986,6 +7012,12 @@ struct PartPullCursor {
 	PartPullCursor(const PartPullCursor&) = delete;
 	PartPullCursor& operator=(const PartPullCursor&) = delete;
 
+	void reserveWorkspace() {
+		st.raw.reserve(kMaxPartSeekRawBytes);
+		part[0].reserveWorkspace();
+		part[1].reserveWorkspace();
+	}
+
 	bool startAt(uint32_t startRank, const uint8_t* recP) {
 		uint32_t c1 = 0, c2 = 0, tie = 0;
 		if (startRank > 0) {
@@ -7057,9 +7089,9 @@ struct PartPullCursor {
 		if (!startAt(startRank, recP)) return false;
 		while (passed < targetRank) {
 			if (!resolveChoice()) return false;
-			const uint32_t p = chosenPart;
-			if (!part[p].advanceCurrent()) { bad = true; return false; }
-			if (part[p].bad) { bad = true; return false; }
+			const uint32_t take = chosenPart;
+			if (!part[take].advanceCurrent()) { bad = true; return false; }
+			if (part[take].bad) { bad = true; return false; }
 			chosenValid = false; haveCur = false; ++passed;
 		}
 		return true;
@@ -7192,6 +7224,17 @@ struct LanePullCursor {
 	LanePullCursor(const LanePullCursor&) = delete;
 	LanePullCursor& operator=(const LanePullCursor&) = delete;
 
+	void reserveWorkspace() {
+		st.raw.reserve(65536);
+		oc.dict.reserve(64); oc.pre.reserve(64); oc.pat.reserve(64);
+		laneCur.reserve(4);
+		while (laneCur.size() < 2) {
+			std::unique_ptr<FlatBlockCursor> c(new FlatBlockCursor());
+			c->reserveWorkspace();
+			laneCur.push_back(std::move(c));
+		}
+	}
+
 	bool startAt(uint32_t startRank, const uint8_t* recP) {
 		if (startRank > 0) {
 			if (!recP || !st.present || startRank >= lb.n || st.stride == 0
@@ -7223,7 +7266,9 @@ struct LanePullCursor {
 			laneMap[i] = -1; counts[i] = 0; started[i] = 0;
 		}
 		for (uint32_t i = 0; i < lb.laneCount; ++i) laneMap[lb.lanes[i].laneId] = (int)i;
-		try { laneCur.resize((size_t)lb.laneCount); } catch (...) { return false; }
+		try {
+			if (laneCur.size() < (size_t)lb.laneCount) laneCur.resize((size_t)lb.laneCount);
+		} catch (...) { return false; }
 		if (!oc.init(lb.orderP, lb.orderLen, lb.n, lb.startLane, kLaneTag)) return false;
 		return true;
 	}
@@ -7279,7 +7324,10 @@ struct LanePullCursor {
 		const uint32_t c = counts[li];
 		if (c >= lb.lanes[li].noteCount) { bad = true; return false; }
 		if (!laneCur[li]) {
-			try { laneCur[li].reset(new FlatBlockCursor()); } catch (...) { bad = true; return false; }
+			try {
+				laneCur[li].reset(new FlatBlockCursor());
+				laneCur[li]->reserveWorkspace();
+			} catch (...) { laneCur[li].reset(); bad = true; return false; }
 		}
 		FlatBlockCursor& child = *laneCur[li];
 		if (!started[li]) {
@@ -7344,6 +7392,12 @@ struct BlockPullCursor {
 	BlockPullCursor() = default;
 	BlockPullCursor(const BlockPullCursor&) = delete;
 	BlockPullCursor& operator=(const BlockPullCursor&) = delete;
+
+	void reserveWorkspace() {
+		flat.reserveWorkspace();
+		part.reserveWorkspace();
+		lane.reserveWorkspace();
+	}
 
 	bool initFromPos(const uint8_t* p, size_t len, double from, bool useFrom) {
 		bad = false; kind = None;
@@ -7964,41 +8018,6 @@ public:
 };
 
 // ---------------------------------------------------------------------------
-// Last-decoded-block cache (thread local). Each entry holds one block's notes.
-// ---------------------------------------------------------------------------
-struct BlockCacheEntry {
-	const uint8_t* src = nullptr;
-	uint32_t bytes = 0;
-	uint64_t gen = 0;
-	uint64_t stamp = 0;
-	std::vector<ChartNote> notes;
-};
-
-static thread_local BlockCacheEntry gBlockCache[4];
-static thread_local uint64_t gBlockCacheStamp = 0;
-
-static const std::vector<ChartNote>* cacheDecodeBlock(const uint8_t* src, uint32_t bytes, uint64_t gen) {
-	for (auto& e : gBlockCache) {
-		if (e.gen == gen && e.src == src && e.bytes == bytes) {
-			e.stamp = ++gBlockCacheStamp;
-			return &e.notes;
-		}
-	}
-	int victim = 0;
-	for (int k = 1; k < 4; ++k)
-		if (gBlockCache[k].stamp < gBlockCache[victim].stamp) victim = k;
-	BlockCacheEntry& e = gBlockCache[victim];
-	std::vector<ChartNote> tmp;
-	if (!decodeBlock(src, bytes, tmp)) return nullptr;
-	e.notes.swap(tmp);
-	e.src = src;
-	e.bytes = bytes;
-	e.gen = gen;
-	e.stamp = ++gBlockCacheStamp;
-	return &e.notes;
-}
-
-// ---------------------------------------------------------------------------
 // ShardedNoteStore — one-second shards, cold FVC6 shard blobs, warm decoded
 // units for edits, per-note judgement bits, streaming time cursor.
 // ---------------------------------------------------------------------------
@@ -8270,6 +8289,12 @@ public:
 		}
 		rebuildTotals();
 		if (totalNotes != (int64_t)tn) { clear(); return false; }
+		try {
+			for (auto& u : units) u.blocks.reserve(16);
+			tc.cur.reserveWorkspace();
+			pointReadWorkspace().reserveWorkspace();
+		} catch (...) {
+		}
 		return true;
 	}
 
@@ -8288,6 +8313,52 @@ public:
 		rawData = mappedFile->data();
 		rawSize = mappedFile->size();
 		return finishAdopt();
+	}
+
+	bool isMapped() const { return mappedFile != nullptr; }
+	void detachMapping() {
+		tc.reset(); // no cursor may keep pointers into the unmapped view
+		rawData = nullptr;
+		rawSize = 0;
+		mappedFile.reset();
+	}
+	bool reattachMapping(std::unique_ptr<MappedFile> map) {
+		if (!map) return false;
+		tc.reset();
+		mappedFile = std::move(map);
+		rawData = mappedFile->data();
+		rawSize = mappedFile->size();
+		++fileGen;
+		return rawData != nullptr;
+	}
+	bool refreshMapped(std::unique_ptr<MappedFile> map) {
+		if (!map || !map->data() || map->size() < 4) return false;
+		const uint8_t* data = map->data();
+		const size_t size = map->size();
+		uint32_t sc = 0; uint64_t tn = 0;
+		if (!parseFile(data, size, sc, tn)) return false;
+		if ((int64_t)tn != totalNotes || sc != units.size()) return false;
+		for (uint32_t s = 0; s < sc; ++s) {
+			DirEntry d;
+			dirEntryAt(data, s, d);
+			if (units[s].sec != d.sec || units[s].noteCount != d.noteCount) return false;
+		}
+		tc.reset();
+		mappedFile = std::move(map);
+		rawData = mappedFile->data();
+		rawSize = mappedFile->size();
+		++fileGen;
+		for (uint32_t s = 0; s < sc; ++s) {
+			DirEntry d;
+			dirEntryAt(rawData, s, d);
+			Unit& u = units[s];
+			u.hasRaw = true;
+			u.rawOffset = d.payloadOffset;
+			u.rawBytes = d.payloadBytes;
+			u.blocksParsed = false;
+			u.blocks.clear();
+		}
+		return true;
 	}
 
 	bool adoptDecoded(std::vector<ChartNote>&& all) {
@@ -8348,18 +8419,10 @@ public:
 		const uint8_t* p = rawShardData(u);
 		if (!p) return false;
 		const uint64_t inBlock = local - br.rankBase;
-		if (br.noteCount > kDeltaLimitStart) {
-			BlockPullCursor& ws = pointReadWorkspace();
-			if (!ws.initFromRank(p + br.offset, br.bytes, (uint32_t)inBlock)) return false;
-			ChartNote n;
-			if (!ws.fillCurrent(n)) return false;
-			pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
-			return true;
-		}
-		const std::vector<ChartNote>* bn = cacheDecodeBlock(p + br.offset, br.bytes, fileGen);
-		if (!bn) return false;
-		if (inBlock >= bn->size()) return false;
-		const ChartNote& n = (*bn)[(size_t)inBlock];
+		BlockPullCursor& ws = pointReadWorkspace();
+		if (!ws.initFromRank(p + br.offset, br.bytes, (uint32_t)inBlock)) return false;
+		ChartNote n;
+		if (!ws.fillCurrent(n)) return false;
 		pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
 		return true;
 	}
@@ -8398,17 +8461,9 @@ public:
 			const ShardBlockRef& br = u.blocks[b];
 			const uint8_t* p = rawShardData(u);
 			if (!p) continue;
-			if (br.noteCount > kDeltaLimitStart) {
-				uint32_t rank = 0; bool found = false;
-				if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, false, rank, found)) continue;
-				if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
-				continue;
-			}
-			const std::vector<ChartNote>* bn = cacheDecodeBlock(p + br.offset, br.bytes, fileGen);
-			if (!bn) continue;
-			const auto it = std::lower_bound(bn->begin(), bn->end(), target, posLess);
-			const uint64_t idx = (uint64_t)(it - bn->begin());
-			if (idx < bn->size()) return base + (int64_t)br.rankBase + (int64_t)idx;
+			uint32_t rank = 0; bool found = false;
+			if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, false, rank, found)) continue;
+			if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 		}
 		return totalNotes;
 	}
@@ -8441,17 +8496,9 @@ public:
 					const ShardBlockRef& br = u.blocks[b];
 					const uint8_t* p = rawShardData(u);
 					if (!p) break;
-					if (br.noteCount > kDeltaLimitStart) {
-						uint32_t rank = 0; bool found = false;
-						if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, true, rank, found)) break;
-						if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
-						break;
-					}
-					const std::vector<ChartNote>* bn = cacheDecodeBlock(p + br.offset, br.bytes, fileGen);
-					if (!bn) break;
-					const auto it = std::upper_bound(bn->begin(), bn->end(), target, [](double v, const ChartNote& n) { return v < n.pos; });
-					const uint64_t idx = (uint64_t)(it - bn->begin());
-					if (idx < bn->size()) return base + (int64_t)br.rankBase + (int64_t)idx;
+					uint32_t rank = 0; bool found = false;
+					if (!blockRankAtOrAfterReuse(p + br.offset, br.bytes, target, true, rank, found)) break;
+					if (found) return base + (int64_t)br.rankBase + (int64_t)rank;
 					break;
 				}
 			}
@@ -8746,8 +8793,8 @@ public:
 	}
 
 	// Decode only the notes in [fromSec, toSec) into an external scratch
-	// vector. Cold shards stay compressed in fileBytes; their blocks are
-	// scanned partially with a shared skip-gap window and two decode threads.
+	// vector. Cold shards stay compressed in the mapped/raw backing bytes;
+	// their blocks are scanned partially with a shared skip-gap window.
 	// `ids` (optional) receives the global note ids matching `scratch`.
 	bool readTimeWindow(double fromSec, double toSec, double skipGapSec,
 			std::vector<ChartNote>& scratch, std::vector<int64_t>* ids = nullptr) {
@@ -9008,6 +9055,28 @@ public:
 	static void drain() { instance().flush(); }
 	static bool lastWriteOk() { return instance().lastWriteSucceeded.load(); }
 	static void shutdown() { instance().stop(); }
+	static bool writeRawAtomic(const std::string& path, const uint8_t* data, size_t size) {
+		const std::string tmp = path + ".tmp";
+		bool ok = false;
+		{
+			std::ofstream fout(tmp, std::ios::binary | std::ios::trunc);
+			if (fout) {
+				if (size != 0) fout.write(reinterpret_cast<const char*>(data), (std::streamsize)size);
+				ok = fout.good();
+				fout.close();
+			}
+		}
+		if (ok) {
+#ifdef _WIN32
+			ok = MoveFileExA(tmp.c_str(), path.c_str(),
+				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+#else
+			ok = std::rename(tmp.c_str(), path.c_str()) == 0;
+#endif
+		}
+		if (!ok) std::remove(tmp.c_str());
+		return ok;
+	}
 
 private:
 	ChartSaver() : stopFlag(false) {
@@ -9063,28 +9132,7 @@ private:
 		}
 	}
 	static void writeJob(const Job& j) {
-		const std::string tmp = j.path + ".tmp";
-		bool ok = false;
-		{
-			std::ofstream fout(tmp, std::ios::binary | std::ios::trunc);
-			if (fout) {
-				fout.write(reinterpret_cast<const char*>(j.bytes.data()),
-					(std::streamsize)j.bytes.size());
-				ok = fout.good();
-				fout.close();
-			}
-		}
-		if (ok) {
-#ifdef _WIN32
-			// Atomic replace: the target is never missing between a remove
-			// and a rename (the old code could lose the chart on a crash).
-			ok = MoveFileExA(tmp.c_str(), j.path.c_str(),
-				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-			ok = std::rename(tmp.c_str(), j.path.c_str()) == 0;
-#endif
-		}
-		if (!ok) std::remove(tmp.c_str());
+		const bool ok = writeRawAtomic(j.path, j.bytes.data(), j.bytes.size());
 		instance().lastWriteSucceeded.store(ok);
 	}
 	std::mutex qMutex;
@@ -9580,6 +9628,9 @@ public:
 			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			std::vector<uint8_t> bytes;
 			if (store.snapshotTo(bytes)) {
+				// Release the mapped view before the writer tries to replace
+				// the file on Windows.
+				if (store.isMapped()) store.detachMapping();
 				dirty = false;
 				ChartSaver::queue(filename, std::move(bytes));
 			}
@@ -10532,6 +10583,41 @@ public:
 		return addedRanges[(size_t)(2 * at + 1)];
 	}
 
+	// Replace a mapped file on the same path: unmap, write atomically, then
+	// remap (or keep the snapshot in an owned buffer if remapping fails).
+	bool writeMappedSamePath(const char* path, std::vector<uint8_t>& bytes) {
+		store.detachMapping();
+		const bool ok = ChartSaver::writeRawAtomic(path, bytes.data(), bytes.size());
+		auto map = std::make_unique<fvc6::MappedFile>();
+		const bool opened = map->open(path);
+		if (!ok) {
+			if (opened) store.reattachMapping(std::move(map));
+			else if (!store.adoptFvc6(std::move(bytes))) dirty = true;
+			dirty = true;
+			return false;
+		}
+		if (!opened || !store.refreshMapped(std::move(map))) {
+			if (!store.adoptFvc6(std::move(bytes))) { dirty = true; return false; }
+		}
+		return true;
+	}
+
+	// Write a new path while the old mapping stays live, then remap the store
+	// to the new file on success.
+	bool writeMappedNewPath(const char* path, std::vector<uint8_t>& bytes) {
+		if (!ChartSaver::writeRawAtomic(path, bytes.data(), bytes.size())) {
+			dirty = true;
+			return false;
+		}
+		auto map = std::make_unique<fvc6::MappedFile>();
+		if (!map->open(path) || !store.refreshMapped(std::move(map))) {
+			if (!store.adoptFvc6(std::move(bytes))) { dirty = true; return false; }
+		}
+		filename = path;
+		loadedFromDisk = true;
+		return true;
+	}
+
 	bool save() {
 		// v3.8.3 DEFERRED SAVE: snapshot the store to bytes under the
 		// lock, hand them to the background writer, and DRAIN before
@@ -10540,9 +10626,9 @@ public:
 		// confirmation sound on that true). The snapshot itself is the
 		// cheap part; the encode+write runs on the writer thread while
 		// THIS thread is free to drain without holding the store lock.
-		// The automatic paths that nobody waits on (the destructor's
-		// final save, LRU closes) queue and return immediately — that
-		// is where the deferral pays.
+		// A mapped file is the exception: Windows cannot replace a file
+		// while a view is mapped, so unmap, write atomically, and remap
+		// under the same lock.
 		std::vector<uint8_t> bytes;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
@@ -10551,6 +10637,7 @@ public:
 			// The snapshot covers everything up to now. An edit during the
 			// drain sets dirty again and is NOT cleared on success.
 			dirty = false;
+			if (store.isMapped()) return writeMappedSamePath(filename.c_str(), bytes);
 			ChartSaver::queue(filename, std::move(bytes));
 		}
 		ChartSaver::drain();
@@ -10570,6 +10657,14 @@ public:
 			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 			if (!store.snapshotTo(bytes)) return false;
 			dirty = false;
+			if (store.isMapped()) {
+				if (filename == path) {
+					if (!writeMappedSamePath(path, bytes)) return false;
+					loadedFromDisk = true;
+					return true;
+				}
+				return writeMappedNewPath(path, bytes);
+			}
 			ChartSaver::queue(path, std::move(bytes));
 		}
 		ChartSaver::drain();

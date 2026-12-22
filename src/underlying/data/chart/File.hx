@@ -81,10 +81,12 @@ extern class File {
 
 	// === Streaming time window for the note spawner ===
 	// Positions are seconds. timePrepare selects [fromSec, toSec); each
-	// timeNext() call publishes the next note in the scratch fields below and
+	// timeNext() call publishes the next note in the shared output slots and
 	// returns true; after the last note it returns false. A positive skipGap
 	// skips notes whose gap from the last emitted note is below skipGap
-	// (0.005 ms = 0.000005 s), by binary search, keeping same-position chords.
+	// (0.005 ms = 0.000005 s) with lazy position jumps, keeping same-position
+	// chords. The mapped shards stream in place through reusable cursors, so
+	// reading a window does not allocate per-note buffers.
 	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
 	@:native("timeNext") static function timeNext():Bool;
 	@:native("timePos") static function timePos():Float;
@@ -246,8 +248,8 @@ extern class File {
 	// === Position bound queries (v4.6) ===
 	/**
 	 * First global id whose note position is >= `position` (seconds), or
-	 * getLength() when no note qualifies. Segment directed: at most ONE
-	 * segment decodes, instead of one per global binary-search probe.
+	 * getLength() when no note qualifies. Reads the mapped block directly
+	 * with the reusable cursor, without decoding note vectors.
 	 */
 	@:native("lowerBoundPos") static function lowerBoundPos(position:Float):Int64;
 	/** First global id whose note position is > `position` (seconds), or getLength(). */

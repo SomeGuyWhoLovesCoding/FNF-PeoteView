@@ -196,9 +196,9 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 // The editor's visible-window searches (selection bounds, marquee) and
 // every slot query used to binary-search GLOBAL ids. On a cold FVC5
 // chart that decoded one whole segment per probe — hundreds of ms per
-// hover on a 2.36M-note chart. These search through the segment
-// directory first (router keys, no decode), so at most the ONE segment
-// that can hold the answer is decoded.
+// hover on a 2.36M-note chart. These search the mapped shard directory
+// and block metadata first, then use the reusable cursor to read the one
+// block that can hold the answer without decoding note vectors.
 //   lowerBoundPos: first note id whose position >= position (seconds)
 //   upperBoundPos: first note id whose position >  position (seconds)
 // Both return getLength() when no note qualifies.
@@ -213,9 +213,10 @@ int getJudgeState(int64_t globalIndex);
 // === Streaming time window (for the Haxe spawner) ===
 // All positions are seconds. timePrepare selects notes with
 // fromSec <= position < toSec. timeNext streams them one by one: each
-// call fills the scratch note and returns true while a note remains.
+// call fills the shared output note and returns true while a note remains.
 // skipGapSec > 0 skips notes whose positive gap from the last emitted note
-// is below skipGapSec by binary search; same-position chords are kept.
+// is below skipGapSec with lazy position jumps; same-position chords are
+// kept. The mapped shards stream in place without per-note allocation.
 int64_t timePrepare(double fromSec, double toSec, double skipGapSec);
 bool timeNext(void);
 double timePos(void);
