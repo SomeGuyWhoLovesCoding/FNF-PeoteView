@@ -1,6 +1,5 @@
 package underlying.rhythm;
 
-import haxe.ds.IntMap;
 import tooling.Stack;
 import underlying.rhythm.NoteVB.VirtualNote;
 import underlying.rhythm.NoteVB.VirtualSustain;
@@ -27,10 +26,18 @@ class NotePool {
 	// While a note stays visible, drawNote() rebinds the SAME object every
 	// frame (zero steady-state allocation); on despawn putNote/putSustain
 	// push the object back onto the free stacks for other notes to reuse.
-	var virtualNoteSlots:SparseSlotTable<VirtualNote>;
-	var virtualSustainSlots:SparseSlotTable<VirtualSustain>;
-	var recycleNoteBuf:Array<VirtualNote> = [];
-	var recycleSustainBuf:Array<VirtualSustain> = [];
+	var virtualNoteSlots:Array<VirtualNote>;
+	var virtualSustainSlots:Array<VirtualSustain>;
+
+	// F7: global chart index of slot 0. The slot arrays used to be indexed
+	// by raw global index and only ever GROW — scrolling a long chart end
+	// to end left one (null) entry per chart note even though the live
+	// window is a few hundred. compactSlots() (called by the spawner once
+	// the dead prefix below the window passes a threshold) shifts the live
+	// window down to base 0 and raises slotBase; rebaseUp() restores
+	// headroom when a backward scroll walks below the base. Every slot
+	// access converts global index -> local slot through slotBase.
+	var slotBase:Int = 0;
 
 	// =================================================================
 	//  F19: the index-ordered element store (tier-2 rework)
@@ -104,8 +111,8 @@ class NotePool {
 		this.parent = parent;
 		inactiveVirtualNotes = new Stack<VirtualNote>();
 		inactiveVirtualSusses = new Stack<VirtualSustain>();
-		virtualNoteSlots = new SparseSlotTable<VirtualNote>();
-		virtualSustainSlots = new SparseSlotTable<VirtualSustain>();
+		virtualNoteSlots = [];
+		virtualSustainSlots = [];
 		// F19: the element stores are the only note/sustain element owners.
 		noteStore = [];
 		sustainStore = [];
@@ -122,9 +129,18 @@ class NotePool {
 	 * @return The allocated VirtualNote at the given index.
 	 */
 	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
+		var slot = Int64.toInt(index);
+		// F7: a backward scroll can walk the window below slotBase —
+		// grow headroom so the local index is never negative.
+		if (slot < slotBase)
+			rebaseUp(slot);
+		var local = slot - slotBase;
+
 		// Fast path: this global index was drawn last frame and is still
 		// visible — reuse the same object in place. Zero allocation.
-		var obj = virtualNoteSlots.get(index);
+		var obj:VirtualNote = null;
+		if (local < virtualNoteSlots.length)
+			obj = virtualNoteSlots[local];
 
 		if (obj == null) {
 			obj = inactiveVirtualNotes.pop();
@@ -132,7 +148,9 @@ class NotePool {
 				obj = new VirtualNote(0, 0, 0);
 			}
 			obj.onFreeStack = false; // F2: leaving the stack
-			virtualNoteSlots.set(index, obj);
+			if (local >= virtualNoteSlots.length)
+				virtualNoteSlots.resize(local + 1);
+			virtualNoteSlots[local] = obj;
 		}
 
 		obj.initialAlpha = Note.defaultAlpha;
@@ -159,7 +177,10 @@ class NotePool {
 	 * Only a plain scroll keeps bindings alive.
 	**/
 	inline function peekNote(index:Int64):MetaNote {
-		var obj = virtualNoteSlots.get(index);
+		var local = Int64.toInt(index) - slotBase;
+		if (local < 0 || local >= virtualNoteSlots.length)
+			return null;
+		var obj = virtualNoteSlots[local];
 		return obj == null ? null : obj.ref;
 	}
 
@@ -172,14 +193,23 @@ class NotePool {
 	 * @return The allocated VirtualSustain at the given index.
 	 */
 	function getSustain(id:Int, n:MetaNote, index:Int64):VirtualSustain {
-		var obj = virtualSustainSlots.get(index);
+		var slot = Int64.toInt(index);
+		if (slot < slotBase)
+			rebaseUp(slot); // F7: same headroom rule as getNote
+		var local = slot - slotBase;
+
+		var obj:VirtualSustain = null;
+		if (local < virtualSustainSlots.length)
+			obj = virtualSustainSlots[local];
 
 		if (obj == null) {
 			obj = inactiveVirtualSusses.pop();
 			if (obj == null)
 				obj = new VirtualSustain(-9999, -9999, 0, 0);
 			obj.onFreeStack = false; // F2: leaving the stack
-			virtualSustainSlots.set(index, obj);
+			if (local >= virtualSustainSlots.length)
+				virtualSustainSlots.resize(local + 1);
+			virtualSustainSlots[local] = obj;
 		}
 
 		// F10: full field reset on EVERY path (mirroring getNote's
@@ -212,21 +242,25 @@ class NotePool {
 	 * recycled instead (same logic as the light-reset edge recycler).
 	 */
 	function putNote(cmd:MetaNoteCmd, index:Int64) {
-		var obj = virtualNoteSlots.get(index);
-		// Field check: note reads build a fresh wrapper on every call, so
-		// object identity is never stable. A field mismatch means the chart
-		// shifted under us since this binding was made. A null ref is a
-		// half-recycled binding — treated as a mismatch (strip recycle is the
-		// conservative action).
-		if (obj != null && (obj.ref == null || !MetaNote.sameFields(obj.ref,
-				cmd.position, cmd.duration, cmd.index, cmd.type, cmd.lane))) {
-			// Structural edit: recycle the whole affected strip. The spawner
-			// knows the window; route through it.
-			if (parent.noteSpawner != null)
-				parent.noteSpawner.recycleWindowForEdit();
-			else
-				recycleNoteAt(index);
-			return;
+		var slot = Int64.toInt(index);
+		var local = slot - slotBase; // F7: slots are slotBase-relative
+		if (local >= 0 && local < virtualNoteSlots.length) {
+			var obj = virtualNoteSlots[local];
+							// Field check: note reads build a fresh wrapper on every
+				// call, so object identity is never stable. A field mismatch
+				// means the chart shifted under us since this binding was
+				// made. A null ref is a half-recycled binding — treated as a
+				// mismatch (the strip recycle is the conservative action).
+				if (obj != null && (obj.ref == null || !MetaNote.sameFields(obj.ref,
+					cmd.position, cmd.duration, cmd.index, cmd.type, cmd.lane))) {
+				// Structural edit: recycle the whole affected strip. The
+				// spawner knows the window; route through it.
+				if (parent.noteSpawner != null)
+					parent.noteSpawner.recycleWindowForEdit();
+				else
+					recycleNoteAt(index);
+				return;
+			}
 		}
 		recycleNoteAt(index);
 	}
@@ -239,16 +273,20 @@ class NotePool {
 	 * the stack this just fed).
 	 */
 	function recycleNoteAt(index:Int64) {
-		var obj = virtualNoteSlots.remove(index);
-		if (obj != null) {
-			// Keep obj.ref: it is the slot's stable MetaNote render
-			// buffer, reused when this pooled object takes a slot again.
-			// F2: refuse a duplicate push — an object already on the
-			// free stack must never be pushed again (two slots aliasing
-			// one object was the reset()-after-edit duplicate leak).
-			if (!obj.onFreeStack) {
-				obj.onFreeStack = true;
-				inactiveVirtualNotes.push(obj);
+		var local = Int64.toInt(index) - slotBase; // F7: slotBase-relative
+		if (local >= 0 && local < virtualNoteSlots.length) {
+			var obj = virtualNoteSlots[local];
+			if (obj != null) {
+				// Keep obj.ref: it is the slot's stable MetaNote render
+				// buffer, reused when this pooled object takes a slot again.
+				// F2: refuse a duplicate push — an object already on the
+				// free stack must never be pushed again (two slots aliasing
+				// one object was the reset()-after-edit duplicate leak).
+				if (!obj.onFreeStack) {
+					obj.onFreeStack = true;
+					inactiveVirtualNotes.push(obj);
+				}
+				virtualNoteSlots[local] = null;
 			}
 		}
 	}
@@ -260,20 +298,25 @@ class NotePool {
 	 * whole window strip is recycled instead of this one slot.
 	 */
 	function putSustain(cmd:MetaNoteCmd, index:Int64) {
-		var obj = virtualSustainSlots.get(index);
-		// Sustain bindings store no MetaNote (their ref is the VirtualNote of
-		// the head note), so the identity check compares via the value fields,
-		// since File.getNote() returns a fresh wrapper every call (see
-		// putNote). A null link means the binding is half-recycled — treated as
-		// a mismatch and strip-recycled.
-		if (obj != null && (obj.ref == null || obj.ref.ref == null
+		var slot = Int64.toInt(index);
+		var local = slot - slotBase; // F7: slots are slotBase-relative
+		if (local >= 0 && local < virtualSustainSlots.length) {
+			var obj = virtualSustainSlots[local];
+			// Sustain bindings store no MetaNote (their ref is the VirtualNote
+			// of the head note), so the identity check compares via the
+			// ... BY VALUE (high/low words), since File.getNote() returns a
+			// fresh wrapper every call (see putNote). A null at any link
+			// means the binding is already half-recycled — treat as a
+			// mismatch and strip-recycle.
+			if (obj != null && (obj.ref == null || obj.ref.ref == null
 				|| !MetaNote.sameFields(obj.ref.ref, cmd.position, cmd.duration,
 					cmd.index, cmd.type, cmd.lane))) {
-			if (parent.noteSpawner != null)
-				parent.noteSpawner.recycleWindowForEdit();
-			else
-				recycleSustainAt(index);
-			return;
+				if (parent.noteSpawner != null)
+					parent.noteSpawner.recycleWindowForEdit();
+				else
+					recycleSustainAt(index);
+				return;
+			}
 		}
 		recycleSustainAt(index);
 	}
@@ -283,13 +326,17 @@ class NotePool {
 	 * body of putSustain and the light-reset edge recycler.
 	 */
 	function recycleSustainAt(index:Int64) {
-		var obj = virtualSustainSlots.remove(index);
-		if (obj != null) {
-			obj.ref = null; // drop the VirtualNote ref early
-			// F2: refuse a duplicate push (see recycleNoteAt).
-			if (!obj.onFreeStack) {
-				obj.onFreeStack = true;
-				inactiveVirtualSusses.push(obj);
+		var local = Int64.toInt(index) - slotBase; // F7: slotBase-relative
+		if (local >= 0 && local < virtualSustainSlots.length) {
+			var obj = virtualSustainSlots[local];
+			if (obj != null) {
+				obj.ref = null; // drop the VirtualNote ref early
+				// F2: refuse a duplicate push (see recycleNoteAt).
+				if (!obj.onFreeStack) {
+					obj.onFreeStack = true;
+					inactiveVirtualSusses.push(obj);
+				}
+				virtualSustainSlots[local] = null;
 			}
 		}
 	}
@@ -330,29 +377,13 @@ class NotePool {
 	 * @param hi old window top
 	 */
 	function recycleWindowRange(lo:Int64, hi:Int64) {
-		if (Int64.compare(lo, hi) >= 0)
-			return;
-		// Only live bindings are visited; a global id span of billions costs
-		// O(live notes), not O(hi - lo).
-		recycleNoteBuf.resize(0);
-		virtualNoteSlots.extractRange(lo, hi, recycleNoteBuf);
-		for (obj in recycleNoteBuf) {
-			if (!obj.onFreeStack) {
-				obj.onFreeStack = true;
-				inactiveVirtualNotes.push(obj);
-			}
+		var i = Int64.toInt(lo);
+		var end = Int64.toInt(hi);
+		while (i < end) {
+			recycleNoteAt(i);
+			recycleSustainAt(i);
+			i++;
 		}
-		recycleNoteBuf.resize(0);
-		recycleSustainBuf.resize(0);
-		virtualSustainSlots.extractRange(lo, hi, recycleSustainBuf);
-		for (obj in recycleSustainBuf) {
-			obj.ref = null;
-			if (!obj.onFreeStack) {
-				obj.onFreeStack = true;
-				inactiveVirtualSusses.push(obj);
-			}
-		}
-		recycleSustainBuf.resize(0);
 	}
 
 
@@ -462,7 +493,9 @@ class NotePool {
 		// part) can leave >100K inactive VirtualNote objects — and their
 		// MetaNote refs — rooted forever in the free stacks. Keep only the
 		// current spawn window plus a small reuse cache.
-		var windowNow = virtualNoteSlots != null ? virtualNoteSlots.count : 0;
+		var windowNow = 0;
+		if (parent.noteSpawner != null)
+			windowNow = parent.noteSpawner.windowNoteCount();
 		if (windowNow < 0)
 			windowNow = 0;
 		var keepVirtual = windowNow + 1024;
@@ -552,8 +585,6 @@ class NotePool {
 		inactiveVirtualSusses = null;
 		virtualNoteSlots = null;
 		virtualSustainSlots = null;
-		recycleNoteBuf = null;
-		recycleSustainBuf = null;
 		frameOpen = false;
 	}
 
@@ -620,12 +651,9 @@ class NotePool {
 	 *      next still frame instead (applyPendingGrowth).
 	**/
 	function reserveWindow(bottom:Int64, top:Int64) {
-		var span = Int64.sub(top, bottom);
-		if (span <= 0)
+		var count = Int64.toInt(Int64.sub(top, bottom));
+		if (count <= 0)
 			return;
-		// Global ids can span billions while the live window holds far fewer
-		// notes (skipped dense runs). Saturate instead of overflowing toInt.
-		var count = span > Int64.ofInt(0x3fffffff) ? 0x3fffffff : Int64.toInt(span);
 		var noteTarget = count > noteStore.length * 3 + 1024 ? noteStore.length * 3 + 1024 : count;
 		var susTarget = count > sustainStore.length * 3 + 1024 ? sustainStore.length * 3 + 1024 : count;
 		reserveNoteGrowth(NoteSystem.notesBuf, noteTarget);
@@ -675,6 +703,94 @@ class NotePool {
 	}
 
 	/**
+	 * F7: grow headroom below slot 0. A backward scroll can walk the
+	 * window below the current base; the live bindings are shifted UP by
+	 * `padding` and slotBase drops to the new window bottom, so the local
+	 * slot index is never negative.
+	 *
+	 * ONE pass, O(padding + live): the head is exposed by a single resize
+	 * and the live entries move up with one backward copy. The old code
+	 * inserted the pad one entry at a time (`insert(0, null)` per index),
+	 * and every insert moves the whole array — O(padding x live). In the
+	 * editor that is a backward scroll after a long forward one, where
+	 * the pad can be tens of thousands of indexes against a dense window
+	 * of the same order: the freeze that took up to a minute.
+	 */
+	function rebaseUp(globalBottom:Int) {
+		var padding = slotBase - globalBottom;
+		if (padding <= 0)
+			return;
+		padHead(virtualNoteSlots, padding);
+		padHead(virtualSustainSlots, padding);
+		slotBase = globalBottom;
+	}
+
+	/**
+	 * Grows `arr` by `padding` NULL entries at the head, moving the live
+	 * entries up in one backward copy. The copy runs from the END down,
+	 * so a source slot is never overwritten before it is read.
+	 */
+	static function padHead<T>(arr:Array<T>, padding:Int) {
+		var live = arr.length;
+		arr.resize(live + padding);
+		var i = live - 1;
+		while (i >= 0) {
+			arr[i + padding] = arr[i];
+			--i;
+		}
+		var k = 0;
+		while (k < padding) {
+			arr[k] = null;
+			++k;
+		}
+	}
+
+	/**
+	 * F7: reclaim the dead prefix. During a long forward scroll the null
+	 * entries BELOW the window (already-recycled slots) are pure waste —
+	 * the slot arrays used to be global-indexed and grow-only, so a full
+	 * end-to-end scroll left one dead entry per chart note. Called by the
+	 * spawner when the dead prefix passes double the live window size:
+	 * every live binding is shifted down to base 0 (their global keys are
+	 * implicit: local + new slotBase) and the arrays are truncated to the
+	 * live window. All live bindings at that moment sit inside
+	 * [windowBottom, windowTop) — the spawner guarantees it — so nothing
+	 * live can be dropped.
+	 */
+	function compactSlots(windowBottom:Int64, windowTop:Int64) {
+		var bottom = Int64.toInt(windowBottom);
+		var top = Int64.toInt(windowTop);
+		var dead = bottom - slotBase;
+		var live = top - bottom;
+		// Guards: dead <= 0 → nothing to reclaim (or bottom walked below
+		// slotBase — getNote's rebaseUp will fix headroom); live < 0 → the
+		// window is transiently inverted mid-seek; dead <= live → not
+		// worth the shift yet.
+		if (dead <= 0 || live < 0 || dead <= live)
+			return;
+
+		// Shift live entries [bottom-slotBase, top-slotBase) down to 0.
+		// Destination is always BELOW the source (dead prefix removal), so
+		// a forward copy can never overwrite an unread entry. Grow first:
+		// writing past .length is undefined on cpp/hl arrays.
+		var noteSrc = bottom - slotBase;
+		var susSrc = bottom - slotBase;
+		if (virtualNoteSlots.length < live)
+			virtualNoteSlots.resize(live);
+		if (virtualSustainSlots.length < live)
+			virtualSustainSlots.resize(live);
+		var i = 0;
+		while (i < live) {
+			virtualNoteSlots[i] = (noteSrc + i < virtualNoteSlots.length) ? virtualNoteSlots[noteSrc + i] : null;
+			virtualSustainSlots[i] = (susSrc + i < virtualSustainSlots.length) ? virtualSustainSlots[susSrc + i] : null;
+			i++;
+		}
+		virtualNoteSlots.resize(live);
+		virtualSustainSlots.resize(live);
+		slotBase = bottom;
+	}
+
+	/**
 	 * Rewinds the pool for a song-position jump (F19 semantics).
 	 *
 	 * The elements STAY in the buffers: they are added once at acquire
@@ -693,157 +809,37 @@ class NotePool {
 		frameOpen = false; // a reset mid-bracket re-closes the frame state
 		noteGeneration++; // F9: invalidate every cached sprite reference
 
-		// Rebuild the free stacks from the live slot tables so recycled
-		// virtual objects survive the jump instead of being orphaned. The
-		// tables hold each live binding once, so no duplicate can be pushed.
+		// Rebuild the free stacks from the slot arrays so recycled
+		// virtual objects survive the jump instead of being orphaned.
+		// F2: this USED to push bindings that were already on the free
+		// stack (an edit's recycleWindowRange followed by this reset),
+		// duplicating them — two slots then aliased one object. The
+		// rebuild now routes through recycleNoteAt/recycleSustainAt, whose
+		// onFreeStack guard refuses the duplicate push by construction.
+		// F7: the rebuild re-bases the slots at global 0.
+		slotBase = 0;
 		inactiveVirtualNotes = new Stack<VirtualNote>();
-		recycleNoteBuf.resize(0);
-		virtualNoteSlots.extractAll(recycleNoteBuf);
-		for (obj in recycleNoteBuf) {
-			obj.onFreeStack = false; // fresh stack — object was only in a slot
-			// Keep obj.ref (stable slot MetaNote buffer; refilled on reuse).
-			inactiveVirtualNotes.push(obj);
+		for (i in 0...virtualNoteSlots.length) {
+			var obj = virtualNoteSlots[i];
+			if (obj != null) {
+				obj.onFreeStack = false; // fresh stack — object was only in a slot
+				// Keep obj.ref (stable slot MetaNote buffer; refilled on reuse).
+				inactiveVirtualNotes.push(obj);
+				virtualNoteSlots[i] = null;
+			}
 		}
-		recycleNoteBuf.resize(0);
+		virtualNoteSlots.resize(0);
 
 		inactiveVirtualSusses = new Stack<VirtualSustain>();
-		recycleSustainBuf.resize(0);
-		virtualSustainSlots.extractAll(recycleSustainBuf);
-		for (obj in recycleSustainBuf) {
-			obj.onFreeStack = false;
-			obj.ref = null;
-			inactiveVirtualSusses.push(obj);
-		}
-		recycleSustainBuf.resize(0);
-	}
-}
-
-/**
- * Sparse global-index slot table backed by a two-level IntMap (high/low
- * 32-bit id words) plus a dense array of live entries for range recycling.
- * Memory and cost are proportional to the live bindings, never to the
- * global note index span (which can exceed 32 bits on huge charts).
-**/
-private class SparseSlotTable<T> {
-	var pages:IntMap<IntMap<Int>>;
-	var vals:Array<T>;
-	var his:Array<Int>;
-	var los:Array<Int>;
-	public var count(default, null):Int = 0;
-
-	public function new() {
-		pages = new IntMap();
-		vals = [];
-		his = [];
-		los = [];
-	}
-
-	public inline function get(index:Int64):Null<T> {
-		var p = pages.get(index.high);
-		if (p == null || !p.exists(index.low))
-			return null;
-		return vals[p.get(index.low)];
-	}
-
-	public function set(index:Int64, value:T):Void {
-		var hi = index.high;
-		var lo = index.low;
-		var p = pages.get(hi);
-		if (p == null) {
-			p = new IntMap();
-			pages.set(hi, p);
-		}
-		if (p.exists(lo)) {
-			vals[p.get(lo)] = value;
-			return;
-		}
-		var slot = count++;
-		if (slot < vals.length) {
-			vals[slot] = value;
-			his[slot] = hi;
-			los[slot] = lo;
-		} else {
-			vals.push(value);
-			his.push(hi);
-			los.push(lo);
-		}
-		p.set(lo, slot);
-	}
-
-	public function remove(index:Int64):Null<T> {
-		var hi = index.high;
-		var lo = index.low;
-		var p = pages.get(hi);
-		if (p == null || !p.exists(lo))
-			return null;
-		var slot = p.get(lo);
-		p.remove(lo);
-		var removed = vals[slot];
-		swapRemoveFrom(slot);
-		return removed;
-	}
-
-	inline function swapRemoveFrom(slot:Int):Void {
-		var last = --count;
-		if (slot != last) {
-			var lh = his[last];
-			var ll = los[last];
-			vals[slot] = vals[last];
-			his[slot] = lh;
-			los[slot] = ll;
-			var lp = pages.get(lh);
-			if (lp != null)
-				lp.set(ll, slot);
-		}
-		vals[last] = null;
-		his[last] = 0;
-		los[last] = 0;
-	}
-
-	static inline function compareKey(aHi:Int, aLo:Int, bHi:Int, bLo:Int):Int {
-		if (aHi != bHi)
-			return aHi < bHi ? -1 : 1;
-		if (aLo == bLo)
-			return 0;
-		var an = aLo < 0;
-		var bn = bLo < 0;
-		if (an != bn)
-			return an ? 1 : -1;
-		return aLo < bLo ? -1 : 1;
-	}
-
-	public function extractRange(lo:Int64, hi:Int64, out:Array<T>):Void {
-		if (Int64.compare(lo, hi) >= 0 || count == 0)
-			return;
-		var lhi = lo.high, llo = lo.low;
-		var hhi = hi.high, hlo = hi.low;
-		var i = count - 1;
-		while (i >= 0) {
-			var kh = his[i];
-			var kl = los[i];
-			if (compareKey(kh, kl, lhi, llo) >= 0 && compareKey(kh, kl, hhi, hlo) < 0) {
-				var v = vals[i];
-				var p = pages.get(kh);
-				if (p != null)
-					p.remove(kl);
-				out.push(v);
-				swapRemoveFrom(i);
+		for (i in 0...virtualSustainSlots.length) {
+			var obj = virtualSustainSlots[i];
+			if (obj != null) {
+				obj.onFreeStack = false;
+				obj.ref = null;
+				inactiveVirtualSusses.push(obj);
+				virtualSustainSlots[i] = null;
 			}
-			--i;
 		}
-	}
-
-	public function extractAll(out:Array<T>):Void {
-		var i = 0;
-		while (i < count) {
-			out.push(vals[i]);
-			vals[i] = null;
-			++i;
-		}
-		count = 0;
-		vals.resize(0);
-		his.resize(0);
-		los.resize(0);
-		pages = new IntMap();
+		virtualSustainSlots.resize(0);
 	}
 }

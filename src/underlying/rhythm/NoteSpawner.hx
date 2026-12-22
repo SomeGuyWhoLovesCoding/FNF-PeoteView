@@ -191,6 +191,7 @@ class NoteSpawner {
 		}
 		windowLoId = newLo;
 		windowHiId = newHi;
+		parent.notePool.compactSlots(newLo, newHi);
 	}
 
 	/**
@@ -204,12 +205,11 @@ class NoteSpawner {
 			return;
 		var probeBottom = File.lowerBoundPos(toSec(newBottom));
 		var probeTop = File.upperBoundPos(toSec(newTop));
-		var db = Int64.sub(probeBottom, windowLoId);
-		if (db < 0) db = Int64.sub(Int64.ofInt(0), db);
-		var dt = Int64.sub(probeTop, windowHiId);
-		if (dt < 0) dt = Int64.sub(Int64.ofInt(0), dt);
-		// Compare 64-bit distances so global ids beyond 2^31 never overflow.
-		if (Int64.add(db, dt) > Int64.ofInt(FAST_WINDOW_WALK)) {
+		var db = Int64.toInt(probeBottom) - Int64.toInt(windowLoId);
+		var dt = Int64.toInt(probeTop) - Int64.toInt(windowHiId);
+		if (db < 0) db = -db;
+		if (dt < 0) dt = -dt;
+		if (db + dt > FAST_WINDOW_WALK) {
 			jumpWindow(newBottom, newTop, probeBottom, probeTop);
 		} else {
 			bottomTime = newBottom;
@@ -227,6 +227,7 @@ class NoteSpawner {
 			}
 			windowLoId = probeBottom;
 			windowHiId = probeTop;
+			parent.notePool.compactSlots(probeBottom, probeTop);
 		}
 		parent.notePool.reserveWindow(windowLoId, windowHiId);
 	}
@@ -237,12 +238,18 @@ class NoteSpawner {
 		topTime = newTop;
 		windowLoId = probeBottom;
 		windowHiId = probeTop;
+		parent.notePool.compactSlots(probeBottom, probeTop);
 		curBottomNote = null;
 		curTopNote = null;
 	}
 
 	function recycleWindowForEdit() {
 		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
+	}
+
+	inline function windowNoteCount():Int {
+		var v = Int64.toInt(Int64.sub(windowHiId, windowLoId));
+		return v > 0 ? v : 0;
 	}
 
 	function resetNotes(songPosition:Float, pushToOffset:Float = 0, resetStrumlinesAfter:Bool = true, lightReset:Bool = false) {
