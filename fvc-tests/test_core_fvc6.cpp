@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <new>
 #include <random>
 #include <string>
 #include <vector>
@@ -16,6 +17,50 @@
 static int gChecks = 0;
 static int gFailures = 0;
 #define CHECK(cond) do { ++gChecks; if (!(cond)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++gFailures; } } while (0)
+
+// Test-only allocation counter. Tests enable it around read calls to assert
+// that the mapped read path allocates no heap memory after load.
+struct alignas(16) TestAllocHeader { size_t size; };
+static std::atomic<bool> gTestAllocTrack{ false };
+static std::atomic<unsigned long long> gTestAllocCalls{ 0 };
+static std::atomic<unsigned long long> gTestAllocBytes{ 0 };
+static void testAllocReset() {
+	gTestAllocCalls.store(0, std::memory_order_relaxed);
+	gTestAllocBytes.store(0, std::memory_order_relaxed);
+}
+static void testAllocEnable(bool on) {
+	gTestAllocTrack.store(on, std::memory_order_relaxed);
+}
+static void* testAllocRaw(size_t n) {
+	if (n == 0) n = 1;
+	TestAllocHeader* h = (TestAllocHeader*)std::malloc(sizeof(TestAllocHeader) + n);
+	if (!h) throw std::bad_alloc();
+	h->size = n;
+	if (gTestAllocTrack.load(std::memory_order_relaxed)) {
+		gTestAllocCalls.fetch_add(1, std::memory_order_relaxed);
+		gTestAllocBytes.fetch_add(n, std::memory_order_relaxed);
+	}
+	return h + 1;
+}
+static void testAllocFree(void* p) noexcept {
+	if (!p) return;
+	TestAllocHeader* h = ((TestAllocHeader*)p) - 1;
+	std::free(h);
+}
+void* operator new(size_t n) { return testAllocRaw(n); }
+void* operator new[](size_t n) { return testAllocRaw(n); }
+void* operator new(size_t n, const std::nothrow_t&) noexcept {
+	try { return testAllocRaw(n); } catch (...) { return nullptr; }
+}
+void* operator new[](size_t n, const std::nothrow_t&) noexcept {
+	try { return testAllocRaw(n); } catch (...) { return nullptr; }
+}
+void operator delete(void* p) noexcept { testAllocFree(p); }
+void operator delete[](void* p) noexcept { testAllocFree(p); }
+void operator delete(void* p, size_t) noexcept { testAllocFree(p); }
+void operator delete[](void* p, size_t) noexcept { testAllocFree(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { testAllocFree(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { testAllocFree(p); }
 
 struct Rec {
 	double pos = 0.0, dur = 0.0;
@@ -59,6 +104,15 @@ static std::vector<Rec> readAllFromCore() {
 		out.push_back(r);
 	}
 	return out;
+}
+
+static bool writeChartFile(const char* path, const std::vector<ChartNote>& notes) {
+	const std::vector<uint8_t> bytes = fvc6::encodeFile(notes);
+	if (bytes.empty()) return false;
+	std::ofstream f(path, std::ios::binary | std::ios::trunc);
+	if (!f) return false;
+	f.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+	return f.good();
 }
 
 static bool multisetEq(std::vector<Rec> a, std::vector<Rec> b) {
@@ -1028,6 +1082,239 @@ static void testCursorReentry() {
 	std::remove(path);
 }
 
+static void testZeroAllocReads() {
+	const char* path = "core_fvc6_zeroalloc.fvc";
+	std::remove(path);
+	std::vector<ChartNote> notes;
+	notes.reserve(300256);
+	// First shard: a small block. Second shard: a single 300,000-note block
+	// with a seek checkpoint, covering both cursor paths.
+	for (int i = 0; i < 256; ++i) {
+		notes.push_back(packNote((double)i / 512.0, (i % 8 == 3) ? 0.125 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
+	}
+	const double step = std::ldexp(1.0, -19);
+	for (int i = 0; i < 300000; ++i) {
+		notes.push_back(packNote(1.0 + (double)i * step, (i % 8 == 3) ? 0.125 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)((i / 4) % 2), (uint32_t)(i % 2)));
+	}
+	// Self-check both trackers: encoding uses C++ new and zstd C malloc.
+	testAllocReset();
+	chartTestZstdAllocsReset();
+	testAllocEnable(true);
+	chartTestZstdAllocsEnable(true);
+	const bool wrote = writeChartFile(path, notes);
+	testAllocEnable(false);
+	chartTestZstdAllocsEnable(false);
+	CHECK(wrote);
+	CHECK(gTestAllocCalls.load() > 0);
+	CHECK(chartTestZstdAllocCalls() > 0);
+	const int64_t total = (int64_t)notes.size();
+	core_loadChart(path);
+	CHECK(core_testStore() != nullptr && core_testStore()->isMapped());
+	CHECK(core_testStore()->shardCount() == 2);
+	CHECK(core_getLength() == total);
+
+	// Point reads: sequential across both blocks plus random re-seeks.
+	testAllocReset();
+	chartTestZstdAllocsReset();
+	testAllocEnable(true);
+	chartTestZstdAllocsEnable(true);
+	double posSum = 0.0;
+	bool pointOk = true;
+	for (int64_t i = 0; i < total; ++i) {
+		const int64_t kind = core_getNoteFields3(i);
+		const double p = core_getNoteFieldsPos();
+		const double d = core_getNoteFieldsDur();
+		posSum += p;
+		if (std::memcmp(&p, &notes[(size_t)i].pos, 8) != 0
+				|| std::memcmp(&d, &notes[(size_t)i].dur, 8) != 0
+				|| (uint64_t)kind != chart_kindOf(notes[(size_t)i])) pointOk = false;
+	}
+	for (int i = 0; i < 32; ++i) {
+		const int64_t id = (int64_t)((uint64_t)i * 7919u % (uint64_t)total);
+		const int64_t kind = core_getNoteFields3(id);
+		const double p = core_getNoteFieldsPos();
+		const double d = core_getNoteFieldsDur();
+		if (std::memcmp(&p, &notes[(size_t)id].pos, 8) != 0
+				|| std::memcmp(&d, &notes[(size_t)id].dur, 8) != 0
+				|| (uint64_t)kind != chart_kindOf(notes[(size_t)id])) pointOk = false;
+	}
+	testAllocEnable(false);
+	chartTestZstdAllocsEnable(false);
+	CHECK(gTestAllocCalls.load() == 0);
+	CHECK(gTestAllocBytes.load() == 0);
+	CHECK(chartTestZstdAllocCalls() == 0);
+	CHECK(chartTestZstdAllocBytes() == 0);
+	CHECK(pointOk);
+	CHECK(posSum > 0.0);
+
+	// Bounds queries.
+	testAllocReset();
+	chartTestZstdAllocsReset();
+	testAllocEnable(true);
+	chartTestZstdAllocsEnable(true);
+	int64_t lb0 = 0, ub0 = 0, lb1 = 0, ub1 = 0;
+	for (int i = 0; i < 32; ++i) {
+		double target = (double)i * 0.05;
+		lb0 = core_lowerBoundPos(target);
+		ub0 = core_upperBoundPos(target);
+	}
+	lb1 = core_lowerBoundPos(1.0);
+	ub1 = core_upperBoundPos(1.0);
+	testAllocEnable(false);
+	chartTestZstdAllocsEnable(false);
+	CHECK(gTestAllocCalls.load() == 0);
+	CHECK(gTestAllocBytes.load() == 0);
+	CHECK(chartTestZstdAllocCalls() == 0);
+	CHECK(chartTestZstdAllocBytes() == 0);
+	CHECK(lb0 >= 0 && ub0 >= 0);
+	CHECK(lb1 == 256);
+	CHECK(ub1 == 257);
+
+	// Time streaming across the small block, the large block, and the shard
+	// boundary.
+	testAllocReset();
+	chartTestZstdAllocsReset();
+	testAllocEnable(true);
+	chartTestZstdAllocsEnable(true);
+	const bool streamPrepared = core_timePrepare(0.0, 2.0, 0.0) == 1;
+	int64_t streamed = 0;
+	double lastPos = -1.0;
+	bool sorted = true;
+	bool streamOk = true;
+	while (core_timeNext()) {
+		const double p = core_timePos();
+		const double d = core_timeDur();
+		const int64_t id = core_timeId();
+		const int64_t kind = core_timeKind();
+		if (p < lastPos) sorted = false;
+		lastPos = p;
+		if (streamed >= total || id != streamed
+				|| std::memcmp(&p, &notes[(size_t)streamed].pos, 8) != 0
+				|| std::memcmp(&d, &notes[(size_t)streamed].dur, 8) != 0
+				|| (uint64_t)kind != chart_kindOf(notes[(size_t)streamed])) streamOk = false;
+		++streamed;
+	}
+	testAllocEnable(false);
+	chartTestZstdAllocsEnable(false);
+	CHECK(gTestAllocCalls.load() == 0);
+	CHECK(gTestAllocBytes.load() == 0);
+	CHECK(chartTestZstdAllocCalls() == 0);
+	CHECK(chartTestZstdAllocBytes() == 0);
+	CHECK(streamPrepared);
+	CHECK(streamed == total);
+	CHECK(sorted);
+	CHECK(streamOk);
+
+	// skipGap streaming must also stay allocation-free.
+	testAllocReset();
+	chartTestZstdAllocsReset();
+	testAllocEnable(true);
+	chartTestZstdAllocsEnable(true);
+	CHECK(core_timePrepare(0.0, 2.0, 0.000005) == 1);
+	int64_t skippedCount = 0;
+	while (core_timeNext()) ++skippedCount;
+	testAllocEnable(false);
+	chartTestZstdAllocsEnable(false);
+	CHECK(gTestAllocCalls.load() == 0);
+	CHECK(gTestAllocBytes.load() == 0);
+	CHECK(chartTestZstdAllocCalls() == 0);
+	CHECK(chartTestZstdAllocBytes() == 0);
+	CHECK(skippedCount > 0 && skippedCount < total);
+
+	core_destroyChart();
+	std::remove(path);
+}
+
+static void testMappedSaveCursorSafety() {
+	const char* p1 = "core_fvc6_save_cursor.fvc";
+	const char* p2 = "core_fvc6_save_cursor_as.fvc";
+	std::remove(p1);
+	std::remove(p2);
+	std::vector<ChartNote> notes;
+	for (int i = 0; i < 30; ++i) {
+		notes.push_back(packNote((double)i * 0.07, (i % 5 == 0) ? 0.25 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
+	}
+	CHECK(writeChartFile(p1, notes));
+	core_loadChart(p1);
+	CHECK(core_getLength() == 30);
+	CHECK(core_testStore() != nullptr && core_testStore()->isMapped());
+
+	// An active stream cursor and an active sequential point cursor must not
+	// dangle across a mapped save.
+	Rec rr;
+	CHECK(readFields(5, rr));
+	CHECK(std::fabs(rr.pos - 0.35) < 1e-9);
+	CHECK(core_timePrepare(0.0, 3.0, 0.0) == 1);
+	CHECK(core_timeNext());
+	CHECK(core_saveChart());
+	CHECK(core_testStore()->isMapped());
+	CHECK(!core_timeNext()); // invalidated, not reading the old map
+	CHECK(readFields(6, rr));
+	CHECK(std::fabs(rr.pos - 0.42) < 1e-9);
+	CHECK(core_timePrepare(0.0, 3.0, 0.0) == 1);
+	int64_t cnt = 0;
+	while (core_timeNext()) ++cnt;
+	CHECK(cnt == 30);
+
+	// Save-as to another path with active cursors: the store maps the new
+	// file and drops both old cursors.
+	CHECK(readFields(7, rr));
+	CHECK(core_timePrepare(0.0, 3.0, 0.0) == 1);
+	CHECK(core_timeNext());
+	CHECK(gReader != nullptr && gReader->saveAs(p2));
+	CHECK(core_testStore()->isMapped());
+	CHECK(!core_timeNext());
+	CHECK(readFields(8, rr));
+	CHECK(std::fabs(rr.pos - 0.56) < 1e-9);
+	core_addNote(0.05, 0.0, 0, 0, 0);
+	CHECK(core_getLength() == 31);
+	CHECK(core_saveChart());
+	CHECK(core_testStore()->isMapped());
+	CHECK(core_timePrepare(0.0, 3.0, 0.0) == 1);
+	cnt = 0;
+	while (core_timeNext()) ++cnt;
+	CHECK(cnt == 31);
+	core_destroyChart();
+
+	core_loadChart(p1);
+	CHECK(core_getLength() == 30);
+	core_destroyChart();
+	core_loadChart(p2);
+	CHECK(core_getLength() == 31);
+	CHECK(readFields(1, rr));
+	CHECK(std::fabs(rr.pos - 0.05) < 1e-9);
+	core_destroyChart();
+	std::remove(p1);
+	std::remove(p2);
+}
+
+static void testMappedDestructorSave() {
+	const char* path = "core_fvc6_destructor.fvc";
+	std::remove(path);
+	std::vector<ChartNote> notes;
+	for (int i = 0; i < 20; ++i) {
+		notes.push_back(packNote((double)i * 0.1, 0.0,
+			(uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 2)));
+	}
+	CHECK(writeChartFile(path, notes));
+	core_loadChart(path);
+	CHECK(core_testStore() != nullptr && core_testStore()->isMapped());
+	CHECK(core_getLength() == 20);
+	core_addNote(5.0, 0.25, 2, 1, 0);
+	CHECK(core_getLength() == 21);
+	core_destroyChart(); // destructor snapshots, unmaps, queues; drain writes
+	CHECK(ChartSaver::lastWriteOk());
+	core_loadChart(path);
+	CHECK(core_getLength() == 21);
+	CHECK(core_getNote_pos(20) == 5.0);
+	CHECK(core_testStore() != nullptr && core_testStore()->isMapped());
+	core_destroyChart();
+	std::remove(path);
+}
+
 int main() {
 	testCodecShapes();
 	testBlockLimit();
@@ -1037,6 +1324,9 @@ int main() {
 	testEditorOps();
 	testRandomEditorStress();
 	testCursorReentry();
+	testZeroAllocReads();
+	testMappedSaveCursorSafety();
+	testMappedDestructorSave();
 	std::printf("core_fvc6 tests: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures ? 1 : 0;
 }
