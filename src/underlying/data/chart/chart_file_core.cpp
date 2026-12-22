@@ -5643,7 +5643,7 @@ struct PartBlockStream {
 		return true;
 	}
 
-	bool nextPosition(double& outPos, bool& outHasDur, uint32_t& partOut,
+	bool nextNote(double& outPos, bool& outHasDur, uint32_t& partOut,
 			uint32_t& localOut, uint32_t& durOut) {
 		if (nextRank >= pb.n) return false;
 		const bool has0 = consumed[0] < pb.part1N;
@@ -5675,7 +5675,7 @@ struct PartBlockStream {
 			double p = 0.0;
 			bool hd = false;
 			uint32_t part = 0, lr = 0, dord = 0;
-			if (!nextPosition(p, hd, part, lr, dord)) return false;
+			if (!nextNote(p, hd, part, lr, dord)) return false;
 		}
 		return true;
 	}
@@ -6015,75 +6015,50 @@ static bool decodeBlockPartialImpl(const uint8_t* p, size_t len,
 	return fieldsOk && dursOk;
 }
 
-// Checkpoint selected from an outer seek table for a grouped block.
-struct GroupedCheckpoint {
-	uint32_t rank = 0;
-	const uint8_t* rec = nullptr;
-};
-
-// Checkpoint at or before r0 for a rank-range decode.
-template <class Table>
-static bool selectRankCheckpoint(const Table& st, uint32_t n, uint32_t r0,
-		GroupedCheckpoint& out) {
-	out = GroupedCheckpoint();
-	if (!st.present || r0 < st.stride) return true;
-	const uint64_t cpRank = ((uint64_t)r0 / st.stride) * (uint64_t)st.stride;
-	if (cpRank >= n) return false;
-	const size_t ci = (size_t)(cpRank / st.stride - 1);
-	if (ci >= st.count) return false;
-	out.rank = (uint32_t)cpRank;
-	out.rec = st.record(ci);
-	return true;
-}
-
-// Last checkpoint whose stored position is before target (or before/at it
-// when strict is true). Shared by window decode and rank scans.
-template <class Table>
-static bool selectPosCheckpoint(const Table& st, uint32_t n, double target,
-		bool strict, GroupedCheckpoint& out) {
-	out = GroupedCheckpoint();
-	if (!st.present) return true;
-	size_t lo = 0, hi = st.count;
-	while (lo < hi) {
-		const size_t mid = lo + (hi - lo) / 2;
-		const double p0 = bitsToDouble(u64At(st.record(mid)));
-		const bool pass = strict ? (p0 <= target) : (p0 < target);
-		if (pass) lo = mid + 1; else hi = mid;
-	}
-	if (lo > 0) {
-		const uint64_t sr = (uint64_t)lo * st.stride;
-		if (sr >= n) return false;
-		out.rank = (uint32_t)sr;
-		out.rec = st.record(lo - 1);
-	}
-	return true;
-}
-
-// Shared partial decode for lane (F6L2) and two-part (F6P2) blocks. Both
-// streams expose init/skipToRank/nextPosition/fillNote/finish with the same
-// shape, so checkpoint selection and the selection loop stay in one place.
-template <class View, class Table, class Stream, class LoadTable>
-static bool decodeGroupedBlockPartialImpl(const uint8_t* p, size_t len,
+static bool decodeLaneBlockPartialImpl(const uint8_t* p, size_t len,
 		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
 		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
-		ChartNote* fixedOut, LoadTable loadTable) {
-	View view;
-	if (!view.parse(p, len)) return false;
-	if (rankMode && (r0 > r1 || r1 > view.n)) return false;
+		bool allowDual, ChartNote* fixedOut) {
+	(void)allowDual;
+	LaneBlockView lb;
+	if (!lb.parse(p, len)) return false;
+	if (rankMode && (r0 > r1 || r1 > lb.n)) return false;
 	if (fixedOut && !rankMode) return false;
 	if (!rankMode && !wf) return false;
-	Table st;
-	if (!loadTable(view, st)) return false;
+	LaneSeekTable st;
+	if (!loadLaneSeekTable(lb, st)) return false;
 	if (rankMode && r0 == r1) return true;
 
-	GroupedCheckpoint cp;
-	if (rankMode) {
-		if (!selectRankCheckpoint(st, view.n, r0, cp)) return false;
-	} else if (wf && wf->from == wf->from) {
-		if (!selectPosCheckpoint(st, view.n, wf->from, false, cp)) return false;
+	uint32_t startRank = 0;
+	const uint8_t* checkpointRec = nullptr;
+	if (st.present) {
+		if (rankMode) {
+			if (r0 >= st.stride) {
+				const uint64_t cpRank = ((uint64_t)r0 / st.stride) * (uint64_t)st.stride;
+				if (cpRank >= lb.n) return false;
+				const size_t ci = (size_t)(cpRank / st.stride - 1);
+				if (ci >= st.count) return false;
+				startRank = (uint32_t)cpRank;
+				checkpointRec = st.record(ci);
+			}
+		} else if (wf && wf->from == wf->from) {
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p0 = bitsToDouble(u64At(st.record(mid)));
+				if (p0 < wf->from) lo = mid + 1; else hi = mid;
+			}
+			if (lo > 0) {
+				const size_t ci = lo - 1;
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= lb.n) return false;
+				startRank = (uint32_t)sr;
+				checkpointRec = st.record(ci);
+			}
+		}
 	}
-	Stream bs;
-	if (!bs.init(view, st, cp.rank, cp.rec)) return false;
+	LaneBlockStream bs;
+	if (!bs.init(lb, st, startRank, checkpointRec)) return false;
 	if (rankMode && !bs.skipToRank(r0)) return false;
 
 	const size_t outBase = scratch.size();
@@ -6092,16 +6067,16 @@ static bool decodeGroupedBlockPartialImpl(const uint8_t* p, size_t len,
 		if (outBase > (size_t)-1 - outCount) return false;
 		try { scratch.reserve(outBase + outCount); } catch (...) { return false; }
 	}
-	const uint32_t loopStart = rankMode ? r0 : cp.rank;
+	const uint32_t loopStart = rankMode ? r0 : startRank;
 	uint32_t written = 0;
 	bool stopped = false;
 	bool anyReject = false;
-	for (uint32_t i = loopStart; i < view.n; ++i) {
+	for (uint32_t i = loopStart; i < lb.n; ++i) {
 		if (rankMode && i >= r1) { stopped = true; break; }
 		double pos = 0.0;
 		bool hasDur = false;
-		uint32_t group = 0, localRank = 0, durOrd = 0;
-		if (!bs.nextPosition(pos, hasDur, group, localRank, durOrd)) return false;
+		uint32_t li = 0, localRank = 0, durOrd = 0;
+		if (!bs.nextPosition(pos, hasDur, li, localRank, durOrd)) return false;
 		bool accept = false;
 		if (rankMode) {
 			accept = true;
@@ -6112,7 +6087,7 @@ static bool decodeGroupedBlockPartialImpl(const uint8_t* p, size_t len,
 		}
 		if (!accept) { anyReject = true; continue; }
 		ChartNote cn;
-		if (!bs.fillNote(group, localRank, pos, hasDur, durOrd, cn)) return false;
+		if (!bs.fillNote(li, localRank, pos, hasDur, durOrd, cn)) return false;
 		if (rankMode) {
 			if (fixedOut) fixedOut[(size_t)(i - r0)] = cn;
 			else {
@@ -6126,20 +6101,10 @@ static bool decodeGroupedBlockPartialImpl(const uint8_t* p, size_t len,
 	}
 	if (rankMode && written != r1 - r0) return false;
 	if (stopped) return true;
-	const bool allAccepted = !bs.seekApplied && !anyReject && cp.rank == 0
-		&& written == view.n
-		&& (rankMode ? (r0 == 0 && r1 == view.n) : true);
+	const bool allAccepted = !bs.seekApplied && !anyReject && startRank == 0
+		&& written == lb.n
+		&& (rankMode ? (r0 == 0 && r1 == lb.n) : true);
 	return bs.finish(allAccepted, false);
-}
-
-static bool decodeLaneBlockPartialImpl(const uint8_t* p, size_t len,
-		bool rankMode, uint32_t r0, uint32_t r1, WindowFilter* wf,
-		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
-		bool allowDual, ChartNote* fixedOut) {
-	(void)allowDual;
-	return decodeGroupedBlockPartialImpl<LaneBlockView, LaneSeekTable, LaneBlockStream>(
-		p, len, rankMode, r0, r1, wf, scratch, ids, idBase, fixedOut,
-		[](const LaneBlockView& v, LaneSeekTable& st) { return loadLaneSeekTable(v, st); });
 }
 
 static bool decodePartBlockPartialImpl(const uint8_t* p, size_t len,
@@ -6147,9 +6112,91 @@ static bool decodePartBlockPartialImpl(const uint8_t* p, size_t len,
 		std::vector<ChartNote>& scratch, std::vector<int64_t>* ids, int64_t idBase,
 		bool allowDual, ChartNote* fixedOut) {
 	(void)allowDual;
-	return decodeGroupedBlockPartialImpl<PartBlockView, PartSeekTable, PartBlockStream>(
-		p, len, rankMode, r0, r1, wf, scratch, ids, idBase, fixedOut,
-		[](const PartBlockView& v, PartSeekTable& st) { return loadPartSeekTable(v, st); });
+	PartBlockView pb;
+	if (!pb.parse(p, len)) return false;
+	if (rankMode && (r0 > r1 || r1 > pb.n)) return false;
+	if (fixedOut && !rankMode) return false;
+	if (!rankMode && !wf) return false;
+	PartSeekTable st;
+	if (!loadPartSeekTable(pb, st)) return false;
+	if (rankMode && r0 == r1) return true;
+
+	uint32_t startRank = 0;
+	const uint8_t* checkpointRec = nullptr;
+	if (st.present) {
+		if (rankMode) {
+			if (r0 >= st.stride) {
+				const uint64_t cpRank = ((uint64_t)r0 / st.stride) * (uint64_t)st.stride;
+				if (cpRank >= pb.n) return false;
+				const size_t ci = (size_t)(cpRank / st.stride - 1);
+				if (ci >= st.count) return false;
+				startRank = (uint32_t)cpRank;
+				checkpointRec = st.record(ci);
+			}
+		} else if (wf && wf->from == wf->from) {
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p0 = bitsToDouble(u64At(st.record(mid)));
+				if (p0 < wf->from) lo = mid + 1; else hi = mid;
+			}
+			if (lo > 0) {
+				const size_t ci = lo - 1;
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= pb.n) return false;
+				startRank = (uint32_t)sr;
+				checkpointRec = st.record(ci);
+			}
+		}
+	}
+	PartBlockStream bs;
+	if (!bs.init(pb, st, startRank, checkpointRec)) return false;
+	if (rankMode && !bs.skipToRank(r0)) return false;
+
+	const size_t outBase = scratch.size();
+	if (rankMode && !fixedOut) {
+		const size_t outCount = (size_t)(r1 - r0);
+		if (outBase > (size_t)-1 - outCount) return false;
+		try { scratch.reserve(outBase + outCount); } catch (...) { return false; }
+	}
+	const uint32_t loopStart = rankMode ? r0 : startRank;
+	uint32_t written = 0;
+	bool stopped = false;
+	bool anyReject = false;
+	for (uint32_t i = loopStart; i < pb.n; ++i) {
+		if (rankMode && i >= r1) { stopped = true; break; }
+		double pos = 0.0;
+		bool hasDur = false;
+		uint32_t part = 0, localRank = 0, durOrd = 0;
+		if (!bs.nextNote(pos, hasDur, part, localRank, durOrd)) return false;
+		bool accept = false;
+		if (rankMode) {
+			accept = true;
+		} else {
+			const WindowFilter::Result res = wf->feed(pos);
+			if (res == WindowFilter::Stop) { stopped = true; break; }
+			accept = res == WindowFilter::Accept;
+		}
+		if (!accept) { anyReject = true; continue; }
+		ChartNote cn;
+		if (!bs.fillNote(part, localRank, pos, hasDur, durOrd, cn)) return false;
+		if (rankMode) {
+			if (fixedOut) fixedOut[(size_t)(i - r0)] = cn;
+			else {
+				try { scratch.push_back(cn); } catch (...) { return false; }
+			}
+		} else {
+			if (!appendScratchNote(scratch, cn)) return false;
+		}
+		if (ids && !appendScratchId(*ids, idBase + (int64_t)i)) return false;
+		++written;
+	}
+	if (rankMode && written != r1 - r0) return false;
+	if (stopped) return true;
+	const bool allAccepted = !bs.seekApplied && !anyReject && startRank == 0
+		&& written == pb.n
+		&& (rankMode ? (r0 == 0 && r1 == pb.n) : true);
+	return bs.finish(allAccepted, false);
 }
 
 static bool blockNoteCount(const uint8_t* p, size_t len, uint32_t& n) {
@@ -6281,41 +6328,81 @@ static bool decodeBlockRank(const uint8_t* p, size_t len, uint32_t rank, ChartNo
 
 // Rank of the first note >= target (or > target when strict) without
 // materializing the block's notes.
-template <class View, class Table, class Stream, class LoadTable>
-static bool groupedRankAtOrAfter(const uint8_t* p, size_t len, double target,
-		bool strict, uint32_t& rankOut, bool& found, LoadTable loadTable) {
-	found = false;
-	View view;
-	if (!view.parse(p, len)) return false;
-	Table st;
-	if (!loadTable(view, st)) return false;
-	GroupedCheckpoint cp;
-	if (!selectPosCheckpoint(st, view.n, target, strict, cp)) return false;
-	Stream bs;
-	if (!bs.init(view, st, cp.rank, cp.rec)) return false;
-	for (uint32_t i = cp.rank; i < view.n; ++i) {
-		double pos = 0.0;
-		bool hasDur = false;
-		uint32_t group = 0, localRank = 0, durOrd = 0;
-		if (!bs.nextPosition(pos, hasDur, group, localRank, durOrd)) return false;
-		if (strict ? (pos > target) : (pos >= target)) {
-			rankOut = i; found = true; return true;
-		}
-	}
-	return bs.finish(false, true);
-}
-
 static bool blockRankAtOrAfter(const uint8_t* p, size_t len, double target, bool strict,
 		uint32_t& rankOut, bool& found) {
 	found = false;
-	if (p && len >= 4 && u32At(p) == kLaneBlockMagic)
-		return groupedRankAtOrAfter<LaneBlockView, LaneSeekTable, LaneBlockStream>(
-			p, len, target, strict, rankOut, found,
-			[](const LaneBlockView& v, LaneSeekTable& st) { return loadLaneSeekTable(v, st); });
-	if (p && len >= 4 && u32At(p) == kPartBlockMagic)
-		return groupedRankAtOrAfter<PartBlockView, PartSeekTable, PartBlockStream>(
-			p, len, target, strict, rankOut, found,
-			[](const PartBlockView& v, PartSeekTable& st) { return loadPartSeekTable(v, st); });
+	if (p && len >= 4 && u32At(p) == kLaneBlockMagic) {
+		LaneBlockView lb;
+		if (!lb.parse(p, len)) return false;
+		LaneSeekTable st;
+		if (!loadLaneSeekTable(lb, st)) return false;
+		uint32_t startRank = 0;
+		const uint8_t* checkpointRec = nullptr;
+		if (st.present) {
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p0 = bitsToDouble(u64At(st.record(mid)));
+				const bool pass = strict ? (p0 <= target) : (p0 < target);
+				if (pass) lo = mid + 1; else hi = mid;
+			}
+			if (lo > 0) {
+				const size_t ci = lo - 1;
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= lb.n) return false;
+				startRank = (uint32_t)sr;
+				checkpointRec = st.record(ci);
+			}
+		}
+		LaneBlockStream bs;
+		if (!bs.init(lb, st, startRank, checkpointRec)) return false;
+		for (uint32_t i = startRank; i < lb.n; ++i) {
+			double pos = 0.0;
+			bool hasDur = false;
+			uint32_t li = 0, localRank = 0, durOrd = 0;
+			if (!bs.nextPosition(pos, hasDur, li, localRank, durOrd)) return false;
+			if (strict ? (pos > target) : (pos >= target)) {
+				rankOut = i; found = true; return true;
+			}
+		}
+		return bs.finish(false, true);
+	}
+	if (p && len >= 4 && u32At(p) == kPartBlockMagic) {
+		PartBlockView pb;
+		if (!pb.parse(p, len)) return false;
+		PartSeekTable st;
+		if (!loadPartSeekTable(pb, st)) return false;
+		uint32_t startRank = 0;
+		const uint8_t* checkpointRec = nullptr;
+		if (st.present) {
+			size_t lo = 0, hi = st.count;
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				const double p0 = bitsToDouble(u64At(st.record(mid)));
+				const bool pass = strict ? (p0 <= target) : (p0 < target);
+				if (pass) lo = mid + 1; else hi = mid;
+			}
+			if (lo > 0) {
+				const size_t ci = lo - 1;
+				const uint64_t sr = (uint64_t)lo * st.stride;
+				if (sr >= pb.n) return false;
+				startRank = (uint32_t)sr;
+				checkpointRec = st.record(ci);
+			}
+		}
+		PartBlockStream bs;
+		if (!bs.init(pb, st, startRank, checkpointRec)) return false;
+		for (uint32_t i = startRank; i < pb.n; ++i) {
+			double pos = 0.0;
+			bool hasDur = false;
+			uint32_t part = 0, localRank = 0, durOrd = 0;
+			if (!bs.nextNote(pos, hasDur, part, localRank, durOrd)) return false;
+			if (strict ? (pos > target) : (pos >= target)) {
+				rankOut = i; found = true; return true;
+			}
+		}
+		return bs.finish(false, true);
+	}
 	BlockView v;
 	if (!v.parse(p, len)) return false;
 	SeekTable st;
