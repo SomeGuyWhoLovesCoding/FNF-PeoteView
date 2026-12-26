@@ -6,7 +6,7 @@
 
 void loadChart(const char* inFile);
 // v4 note record: 24 bytes = pos:float64 seconds (exact source double) |
-// dur:float64 seconds (exact double, 0 = tap) | idx:32 | type:24 | lane:8.
+// dur:float64 seconds (exact double, 0 = no duration) | idx:32 | type:24 | lane:8.
 // getNote_kind returns the kind word packed as (idx << 32) | (type << 8) | lane.
 double getNote_pos(int64_t atIndex);
 double getNote_dur(int64_t atIndex);
@@ -23,7 +23,7 @@ int64_t getLength(void);
 void destroyChart();
 // Primary add API: addNote(position, duration, index, type, lane).
 //   position: seconds (float64; the exact double becomes the note's lane 0)
-//   duration: seconds (float64; 0 = tap; negatives clamp to 0)
+//   duration: seconds (float64; 0 = no duration; negatives clamp to 0)
 //   index:    column index within the strumline (full 32-bit field)
 //   type:     note type (24-bit field, still routed through the skin table)
 //   lane:     strumline id stored ON the note (full 8-bit field)
@@ -102,13 +102,15 @@ int64_t removeNotesFromRangeArray(void);
 void clearStaged(void);
 
 // === Mirror API (v3.7) — in-place column flip, undo = same call again ===
-// mirrorNotesFromSelectionRanges rewrites the 10-bit column index of
+// mirrorNotesFromSelectionRanges rewrites the full 32-bit column index of
 // every note whose global id sits in a staged mirror range: index :=
-// indexLo + indexHi - index (an INVOLUTION — running it twice returns
-// every note to its original column). In-place: no note is added or
-// removed, ids never move (the store orders by position only), so the
-// selection (a set of ids) survives untouched and UNDO/REDO simply
+// indexLo + indexHi - index (unsigned 32-bit wrap; an INVOLUTION — running
+// it twice returns every note to its original column). In-place: no note is
+// added or removed, ids never move (the store orders by position only), so
+// the selection (a set of ids) survives untouched and UNDO/REDO simply
 // replay the same call on the same ranges — "mirror the notes back".
+// Blocks of 4 notes run in SSE2; the tail and out-of-range blocks use the
+// exact scalar path.
 //   stageMirrorRange: queue one inclusive [lo..hi] id range to mirror.
 //   mirrorNotesFromSelectionRanges: commit every staged range as ONE
 //                  locked pass (ranges are NOT normalized — mirror is
@@ -116,22 +118,23 @@ void clearStaged(void);
 //                  flips it twice = back to the original column; and
 //                  ranges are clamped to the store bounds only).
 //                  Returns the number of notes flipped.
-//   indexLo/indexHi: the SELECTION's column-index bounds — the mirror
-//                  axis pair (e.g. a 4K selection over columns 1..4
+//   indexLo/indexHi: the SELECTION's 32-bit column-index bounds — the
+//                  mirror axis pair (e.g. a 4K selection over columns 1..4
 //                  flips 1<->4, 2<->3; pass the full mania for a
 //                  whole-strumline mirror).
 int64_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi);
 void stageMirrorRange(int64_t lo, int64_t hi);
 
 // === Shift API (v3.8) — in-place column/lane move (Alt+arrows) ===
-// shiftNotesFromSelectionRanges rewrites the 10-bit column index and the
-// 6-bit lane of every note whose global id sits in a staged shift
-// range: column := wrapMod(column + dIndex, mania), lane :=
-// wrapMod(lane + dLane, strumlineCount) — the exact landing discipline
-// of the paste (non-negative modulo wrap, "wrap it around the same way
-// you'd bulk-add for paste"). In place: no note is added or removed,
-// ids never move, so the selection survives untouched; UNDO/REDO
-// replay the inverse delta (-dIndex, -dLane) on the same ranges.
+// shiftNotesFromSelectionRanges rewrites the 32-bit column index and the
+// 8-bit lane of every note whose global id sits in a staged shift range:
+// column := wrapMod(column + dIndex, mania), lane :=
+// wrapMod(lane + dLane, strumlineCount) — non-negative modulo wrap, run on
+// blocks of 4 notes in SSE2 with an exact scalar tail. strumlineCount is
+// capped at 256 (the lane field is 8 bits). In place: no note is added or
+// removed, ids never move, so the selection survives untouched. The
+// recorded deltas are canonicalized into [0, range), so UNDO/REDO replay
+// the modular inverse (+(range - delta) mod range) on the same ranges.
 //   stageShiftRange: queue one inclusive [lo..hi] id range to shift.
 //   Returns the number of notes shifted.
 int64_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,

@@ -85,7 +85,7 @@ class StrumlineNoteInteraction {
 	/** Side length of the square ghost graphic, in pixels (before strumline scale). */
 	static inline var SQUARE_SIZE:Int = 40;
 
-	/** Minimum sustain duration (ms) the editor will write — shorter is a tap. */
+	/** Minimum sustain duration (ms) the editor will write — shorter has no duration. */
 	static inline var MIN_SUSTAIN_MS:Float = 0.0;
 
 	var parent(default, null):PlayField;
@@ -987,7 +987,7 @@ class StrumlineNoteInteraction {
 		// Hold-edit drag: while LMB is held on a note, the cursor's lane
 		// position (snapped to the grid, relative to the note's fixed
 		// position) directly sets the sustain length. Dragging above the
-		// note (upscroll) shortens toward a tap; dragging below lengthens.
+		// note (upscroll) shortens toward no duration; dragging below lengthens.
 		// A 36px DEAD ZONE applies first: placing a note immediately
 		// enters this state, and without the threshold the tiniest
 		// cursor wobble during the click would snap the fresh note's
@@ -1683,9 +1683,9 @@ class StrumlineNoteInteraction {
 	 *  already holds every wheel/drag write. Kept as a named hook so the
 	 *  release path reads clearly. */
 	function heldNoopRelease(noteId:Int64, finalDuration:Float) {
-		// The note keeps its (possibly modified) duration. A tap-length
-		// hold-edit (duration 0) stays a tap note — exactly what the user
-		// dialed in.
+		// The note keeps its (possibly modified) duration. A zero-length
+		// hold-edit (duration 0) stays a note without a duration — exactly
+		// what the user dialed in.
 	}
 
 	function mouseWheel(deltaX:Float, deltaY:Float, mode:MouseWheelMode) {
@@ -1805,7 +1805,7 @@ class StrumlineNoteInteraction {
 			// dialed duration. Reference proportions: the bar is ~44%
 			// of the note head's width, square-edged, horizontally
 			// centered on the lane. The bar is hidden when the duration
-			// is zero (a tap).
+			// is zero (no duration).
 			if (holdEditing && isDown) {
 				// No ghost square over the head while editing — the bare
 				// note plus the red bar is the whole graphic.

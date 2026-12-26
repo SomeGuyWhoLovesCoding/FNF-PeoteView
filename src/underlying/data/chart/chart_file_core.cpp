@@ -47,6 +47,18 @@
 #define FVC_HOT_INLINE inline
 #endif
 
+// The native editor's mirror/shift range kernels use SSE2 when the target has
+// it (always on x86-64): four notes' (idx, kindLo) 32-bit pairs are loaded
+// into two 4-lane vectors, transformed together and stored back as the 8-byte
+// tail of each 24-byte ChartNote. Define FVC_EDIT_NO_SSE2 to force the exact
+// scalar path; the send-off tests build and run both paths.
+#if !defined(FVC_EDIT_NO_SSE2) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
+#define FVC_EDIT_SSE2 1
+#include <emmintrin.h>
+#else
+#define FVC_EDIT_SSE2 0
+#endif
+
 template <class MainFn, class WorkerFn>
 static void chart_dual_run(MainFn&& mainFn, WorkerFn&& workerFn) {
 	std::exception_ptr workerErr;
@@ -180,7 +192,7 @@ public:
 // 64-bit lanes:
 //   lane 0: position  float64 seconds — the EXACT source double
 //   lane 1: duration  float64 seconds — the EXACT source double
-//            (0 = tap; negatives clamp to 0 on ingest)
+//            (0 = no duration; negatives clamp to 0 on ingest)
 //   lane 2: idx:32 | type:24 | lane:8  (kindLo word)
 // Full 32-bit column index, 24-bit semantic type, full 8-bit
 // strumline. The 24-byte aligned record is CPU-shaped: one note
@@ -190,7 +202,7 @@ public:
 #pragma pack(push, 1)
 struct ChartNote {
 	double   pos;      // seconds — exact source double
-	double   dur;      // seconds — exact double, 0 = tap
+	double   dur;      // seconds — exact double, 0 = no duration
 	uint32_t idx;      // column index, full 32 bits
 	uint32_t kindLo;   // (type:24 << 8) | lane:8
 };
@@ -651,36 +663,186 @@ public:
 
 	void rebuildAccounting(const std::vector<size_t>&) { rebuildTotals(); }
 
-	void mirrorIndex(int64_t id, int32_t sum) {
-		if (id < 0 || id >= totalNotes) return;
-		const size_t ui = unitById(id);
-		if (ui >= units.size()) return;
-		Unit& u = units[ui];
-		const size_t local = (size_t)(id - u.baseId);
-		if (local >= u.notes.size()) return;
-		ChartNote& n = u.notes[local];
-		const int64_t v = (int64_t)sum - (int64_t)n.idx;
-		n.idx = (uint32_t)v;
+	// ---- column/lane range kernels (the editor's mirror and shift) ----
+	// Mirror and shift act on whole id ranges. Walking the units once per
+	// range and the unit's contiguous note array turns the old per-note
+	// unitById() binary search + read/modify into one tight pass. Blocks of
+	// four notes use SSE2 for the 32-bit column/lane math; the tail and any
+	// block with out-of-range stored fields use the exact scalar wrap.
+	static inline uint32_t edWrapMod(int64_t v, uint32_t m) {
+		if (m <= 1u) return 0u;
+		const int64_t r = v % (int64_t)m;
+		return (uint32_t)(r < 0 ? r + m : r);
 	}
 
-	void shiftNote(int64_t id, int32_t dIndex, int32_t dLane, int32_t mania, int32_t strumlineCount) {
-		if (id < 0 || id >= totalNotes) return;
-		const size_t ui = unitById(id);
-		if (ui >= units.size()) return;
-		Unit& u = units[ui];
-		const size_t local = (size_t)(id - u.baseId);
-		if (local >= u.notes.size()) return;
-		ChartNote& n = u.notes[local];
-		if (mania > 0) {
-			int64_t idx = ((int64_t)n.idx + dIndex) % mania;
-			if (idx < 0) idx += mania;
-			n.idx = (uint32_t)idx;
+	static inline bool edSegment(const Unit& u, int64_t lo, int64_t hi, size_t& a, size_t& n) {
+		const int64_t uLo = u.baseId;
+		const int64_t uHi = u.baseId + (int64_t)u.notes.size() - 1;
+		if (uHi < lo || uLo > hi) return false;
+		const int64_t sLo = lo > uLo ? lo : uLo;
+		const int64_t sHi = hi < uHi ? hi : uHi;
+		if (sLo > sHi) return false;
+		a = (size_t)(sLo - uLo);
+		n = (size_t)(sHi - sLo + 1);
+		return true;
+	}
+
+	static inline void edShiftOneScalar(ChartNote& n, uint32_t di, uint32_t dl,
+			uint32_t m, uint32_t s) {
+		n.idx = (uint32_t)(((uint64_t)n.idx + di) % m);
+		const uint32_t lane = (uint32_t)(((uint64_t)(n.kindLo & 0xFFu) + dl) % s);
+		n.kindLo = (n.kindLo & 0xFFFFFF00u) | lane;
+	}
+
+#if FVC_EDIT_SSE2
+	// Loads the (idx, kindLo) pairs of 4 consecutive ChartNotes: each pair is
+	// the 8-byte tail of a 24-byte record, so one 64-bit load per note.
+	static inline void edLoadPairs4(const ChartNote* notes, __m128i& idx, __m128i& kind) {
+		const __m128i a = _mm_unpacklo_epi64(
+			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&notes[0].idx)),
+			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&notes[1].idx)));
+		const __m128i b = _mm_unpacklo_epi64(
+			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&notes[2].idx)),
+			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&notes[3].idx)));
+		idx = _mm_unpacklo_epi64(_mm_shuffle_epi32(a, _MM_SHUFFLE(2, 2, 2, 0)),
+			_mm_shuffle_epi32(b, _MM_SHUFFLE(2, 2, 2, 0)));
+		kind = _mm_unpacklo_epi64(_mm_shuffle_epi32(a, _MM_SHUFFLE(3, 3, 3, 1)),
+			_mm_shuffle_epi32(b, _MM_SHUFFLE(3, 3, 3, 1)));
+	}
+	static inline void edStorePairs4(ChartNote* notes, __m128i idx, __m128i kind) {
+		const __m128i p01 = _mm_unpacklo_epi32(idx, kind);   // [i0,k0,i1,k1]
+		const __m128i p23 = _mm_unpackhi_epi32(idx, kind);   // [i2,k2,i3,k3]
+		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[0].idx), p01);
+		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[1].idx), _mm_srli_si128(p01, 8));
+		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[2].idx), p23);
+		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[3].idx), _mm_srli_si128(p23, 8));
+	}
+#endif
+
+	// Min/max of the 32-bit column index over an id range (clamped). Returns
+	// the number of notes scanned; minIdx = 0xFFFFFFFF and maxIdx = 0 when
+	// the range holds no note.
+	int64_t indexBoundsRange(int64_t lo, int64_t hi, uint32_t& minIdx, uint32_t& maxIdx) {
+		minIdx = 0xFFFFFFFFu;
+		maxIdx = 0u;
+		if (hi < lo || totalNotes <= 0) return 0;
+		if (lo < 0) lo = 0;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (lo > hi) return 0;
+		int64_t seen = 0;
+		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (u.baseId > hi) break;
+			size_t a = 0, n = 0;
+			if (!edSegment(u, lo, hi, a, n)) continue;
+			const ChartNote* notes = u.notes.data() + a;
+			for (size_t k = 0; k < n; ++k) {
+				const uint32_t v = notes[k].idx;
+				if (v < minIdx) minIdx = v;
+				if (v > maxIdx) maxIdx = v;
+			}
+			seen += (int64_t)n;
 		}
-		if (strumlineCount > 0) {
-			int64_t lane = ((int64_t)chart_laneOf(n) + dLane) % strumlineCount;
-			if (lane < 0) lane += strumlineCount;
-			n.kindLo = ((chart_typeOf(n) & 0xFFFFFFu) << 8) | ((uint32_t)lane & 0xFFu);
+		return seen;
+	}
+
+	// Column mirror over an id range: idx := sum - idx (unsigned 32-bit wrap).
+	int64_t mirrorIndexRange(int64_t lo, int64_t hi, uint32_t sum) {
+		if (hi < lo || totalNotes <= 0) return 0;
+		if (lo < 0) lo = 0;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (lo > hi) return 0;
+		int64_t flipped = 0;
+		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (u.baseId > hi) break;
+			size_t a = 0, n = 0;
+			if (!edSegment(u, lo, hi, a, n)) continue;
+			ChartNote* notes = u.notes.data() + a;
+			size_t k = 0;
+#if FVC_EDIT_SSE2
+			const __m128i vsum = _mm_set1_epi32((int)sum);
+			for (; k + 4 <= n; k += 4) {
+				__m128i idx, kind;
+				edLoadPairs4(notes + k, idx, kind);
+				idx = _mm_sub_epi32(vsum, idx);
+				edStorePairs4(notes + k, idx, kind);
+			}
+#endif
+			for (; k < n; ++k) notes[k].idx = sum - notes[k].idx;
+			flipped += (int64_t)n;
 		}
+		return flipped;
+	}
+
+	// Column/lane shift over an id range: idx := (idx + dIndex) mod mania,
+	// lane := (lane + dLane) mod strumlineCount (floor-mod, unsigned wrap).
+	int64_t shiftRange(int64_t lo, int64_t hi, int32_t dIndex, int32_t dLane,
+			uint32_t mania, uint32_t strumlineCount) {
+		if (hi < lo || totalNotes <= 0) return 0;
+		if (mania < 1u) mania = 1u;
+		if (strumlineCount < 1u) strumlineCount = 1u;
+		// The lane field is 8 bits: a wider strumline range is capped at 256
+		// so a wrapped lane can never spill into the type bits.
+		if (strumlineCount > 256u) strumlineCount = 256u;
+		if (lo < 0) lo = 0;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (lo > hi) return 0;
+		const uint32_t m = mania, s = strumlineCount;
+		const uint32_t di = edWrapMod(dIndex, m);
+		const uint32_t dl = edWrapMod(dLane, s);
+		int64_t shifted = 0;
+		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
+			Unit& u = units[ui];
+			if (u.baseId > hi) break;
+			size_t a = 0, n = 0;
+			if (!edSegment(u, lo, hi, a, n)) continue;
+			ChartNote* notes = u.notes.data() + a;
+			size_t k = 0;
+#if FVC_EDIT_SSE2
+			// The vector wrap needs idx + di < 2^31 for a signed compare, so
+			// the fast path only runs for ranges up to 2^30; bigger ranges use
+			// the exact scalar modulo.
+			if (m <= 0x40000000u && s <= 0x100u) {
+				const __m128i signBit = _mm_set1_epi32((int)0x80000000u);
+				const __m128i vm = _mm_set1_epi32((int)m);
+				const __m128i vmx = _mm_xor_si128(vm, signBit);
+				const __m128i vm1 = _mm_set1_epi32((int)m - 1);
+				const __m128i vs = _mm_set1_epi32((int)s);
+				const __m128i vsx = _mm_xor_si128(vs, signBit);
+				const __m128i vs1 = _mm_set1_epi32((int)s - 1);
+				const __m128i vdi = _mm_set1_epi32((int)di);
+				const __m128i vdl = _mm_set1_epi32((int)dl);
+				const __m128i laneMask = _mm_set1_epi32(0xFF);
+				const __m128i kindKeep = _mm_set1_epi32((int)0xFFFFFF00u);
+				for (; k + 4 <= n; k += 4) {
+					__m128i idx, kind;
+					edLoadPairs4(notes + k, idx, kind);
+					const __m128i lanes = _mm_and_si128(kind, laneMask);
+					// Fast path only when every stored idx < mania and lane < strumlines.
+					const __m128i idxOk = _mm_cmpgt_epi32(vmx, _mm_xor_si128(idx, signBit));
+					const __m128i laneOk = _mm_cmpgt_epi32(vsx, _mm_xor_si128(lanes, signBit));
+					if (_mm_movemask_epi8(_mm_and_si128(idxOk, laneOk)) != 0xFFFF) {
+						for (size_t t = k; t < k + 4; ++t) edShiftOneScalar(notes[t], di, dl, m, s);
+						continue;
+					}
+					const __m128i isum = _mm_add_epi32(idx, vdi);
+					const __m128i icmp = _mm_cmpgt_epi32(isum, vm1); // isum >= mania
+					idx = _mm_or_si128(_mm_and_si128(icmp, _mm_sub_epi32(isum, vm)),
+						_mm_andnot_si128(icmp, isum));
+					const __m128i lsum = _mm_add_epi32(lanes, vdl);
+					const __m128i lcmp = _mm_cmpgt_epi32(lsum, vs1); // lsum >= strumlines
+					const __m128i laneNew = _mm_or_si128(_mm_and_si128(lcmp, _mm_sub_epi32(lsum, vs)),
+						_mm_andnot_si128(lcmp, lsum));
+					kind = _mm_or_si128(_mm_and_si128(kind, kindKeep), laneNew);
+					edStorePairs4(notes + k, idx, kind);
+				}
+			}
+#endif
+			for (; k < n; ++k) edShiftOneScalar(notes[k], di, dl, m, s);
+			shifted += (int64_t)n;
+		}
+		return shifted;
 	}
 
 	void remove(int64_t id) {
@@ -2102,26 +2264,20 @@ public:
 	// of notes flipped.
 	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
-		if (indexLo < 0) indexLo = 0;
-		if (indexHi < indexLo) { const int32_t t = indexLo; indexLo = indexHi; indexHi = t; }
-		if (indexHi < 0) indexHi = 0;  // full 32-bit column field (no cap)
+		// Mirror over the full 32-bit column field: idx := lo + hi - idx
+		// (unsigned wrap). The staged ranges stay as-is (an id staged twice
+		// flips twice = lands back on its original column).
+		uint32_t lo = (uint32_t)indexLo, hi = (uint32_t)indexHi;
+		if (hi < lo) { const uint32_t t = lo; lo = hi; hi = t; }
+		const uint32_t sum = lo + hi;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		int64_t flipped = 0;
-		const int32_t sum = indexLo + indexHi;
-		for (const StagedRange& sr : ranges) {
-			int64_t lo = sr.lo < 0 ? 0 : sr.lo;
-			int64_t hi = sr.hi;
-			if (hi >= store.size()) hi = (int64_t)store.size() - 1;
-			for (int64_t id = lo; id <= hi; ++id) {
-				if (id >= (int64_t)store.size() || id < 0) continue;
-				store.mirrorIndex(id, sum);
-				++flipped;
-			}
-		}
+		for (const StagedRange& sr : ranges)
+			flipped += store.mirrorIndexRange(sr.lo, sr.hi, sum);
 		if (flipped > 0) dirty = true;
-		return (int64_t)flipped;
+		return flipped;
 	}
 
 	// === Shift commit (v3.8) — the Alt+arrow column/lane move ===
@@ -2145,18 +2301,11 @@ public:
 		ranges.swap(stagedShiftRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		int64_t shifted = 0;
-		for (const StagedRange& sr : ranges) {
-			int64_t lo = sr.lo < 0 ? 0 : sr.lo;
-			int64_t hi = sr.hi;
-			if (hi >= store.size()) hi = (int64_t)store.size() - 1;
-			for (int64_t id = lo; id <= hi; ++id) {
-				if (id >= (int64_t)store.size() || id < 0) continue;
-				store.shiftNote(id, dIndex, dLane, mania, strumlineCount);
-				++shifted;
-			}
-		}
+		for (const StagedRange& sr : ranges)
+			shifted += store.shiftRange(sr.lo, sr.hi, dIndex, dLane,
+				(uint32_t)mania, (uint32_t)strumlineCount);
 		if (shifted > 0) dirty = true;
-		return (int64_t)shifted;
+		return shifted;
 	}
 
 	// ================================================================
@@ -2506,17 +2655,21 @@ public:
 	}
 	bool edHasSelection() const { return !edSelection.empty(); }
 
+	// In-place coalesce: drops empty spans and merges touching/overlapping
+	// ones while keeping the vector's capacity (no allocation per remap).
 	void edCoalesce() {
-		std::vector<EdRange> out;
-		for (const EdRange& r : edSelection) {
-			if (r.lo > r.hi) continue;
-			if (!out.empty() && out.back().hi + 1 >= r.lo) {
-				if (r.hi > out.back().hi) out.back().hi = r.hi;
+		size_t w = 0;
+		for (size_t r = 0; r < edSelection.size(); ++r) {
+			const EdRange cur = edSelection[r];
+			if (cur.lo > cur.hi) continue;
+			if (w > 0 && edSelection[w - 1].hi + 1 >= cur.lo) {
+				if (cur.hi > edSelection[w - 1].hi) edSelection[w - 1].hi = cur.hi;
 			} else {
-				out.push_back(r);
+				if (w != r) edSelection[w] = cur;
+				++w;
 			}
 		}
-		edSelection = std::move(out);
+		edSelection.resize(w);
 	}
 
 	void edInsertId(int64_t id) {
@@ -2659,11 +2812,13 @@ public:
 		return edSelection[(size_t)at].hi;
 	}
 
+	// Selection remap for an insert: every selected endpoint at or after the
+	// insert point moves up. (lo <= hi, so both endpoints test the same way.)
 	void edRemapForInsert(int64_t at) {
 		if (edSelection.empty()) return;
 		for (EdRange& r : edSelection) {
-			if (r.lo >= at) { r.lo += 1; r.hi += 1; }
-			else if (r.hi >= at) { r.hi += 1; }
+			if (r.lo >= at) r.lo += 1;
+			if (r.hi >= at) r.hi += 1;
 		}
 		edCoalesce();
 	}
@@ -2679,8 +2834,8 @@ public:
 			const int64_t at = r.lo;
 			const int64_t count = r.hi - r.lo + 1;
 			for (EdRange& s : edSelection) {
-				if (s.lo >= at) { s.lo += count; s.hi += count; }
-				else if (s.hi >= at) { s.hi += count; }
+				if (s.lo >= at) s.lo += count;
+				if (s.hi >= at) s.hi += count;
 			}
 		}
 		edCoalesce();
@@ -2690,19 +2845,25 @@ public:
 		if (edSelection.empty()) return;
 		for (EdRange& r : edSelection) {
 			if (r.hi < at) continue;
-			if (r.lo > at) { r.lo -= 1; r.hi -= 1; }
-			else { r.hi -= 1; }
+			if (r.lo > at) r.lo -= 1;
+			r.hi -= 1;
 		}
 		edCoalesce();
 	}
 
+	// Selection remap for removing [lo..hi]: ids below stay, ids above shift
+	// down by count, and a selected range that straddles the removed span
+	// keeps BOTH surviving sides as one range [.. lo-1] + [lo .. hi-count]
+	// = [lo' .. hi-count]. A range wholly inside the removed span disappears.
 	void edRemapForRemoveSpan(int64_t lo, int64_t hi) {
-		if (edSelection.empty()) return;
+		if (edSelection.empty() || lo > hi) return;
 		const int64_t count = hi - lo + 1;
 		for (EdRange& r : edSelection) {
 			if (r.hi < lo) continue;
-			if (r.lo > hi) { r.lo -= count; r.hi -= count; }
-			else { r.hi -= count; }
+			if (r.lo > hi) { r.lo -= count; r.hi -= count; continue; }
+			if (r.lo >= lo && r.hi <= hi) { r.lo = 1; r.hi = 0; continue; }
+			if (r.lo >= lo) r.lo = lo;
+			r.hi = r.hi > hi ? r.hi - count : lo - 1;
 		}
 		edCoalesce();
 	}
@@ -2828,11 +2989,31 @@ public:
 		edRemapForRemove(id);
 	}
 
-	int64_t edMirrorCommit(const std::vector<EdRange>& ranges, int32_t indexLo, int32_t indexHi) {
+	// Unrecorded replace at one id: replaces in place through the store's
+	// position-sorted replace (same id when the position is unchanged, the
+	// sorted slot otherwise) and remaps the selection with the move. Used by
+	// edReplace and by the kind-2 undo/redo replay so the store order stays
+	// exact either way.
+	int64_t edSilentReplace(int64_t oldId, const EdNote& d) {
+		const bool wasSelected = edIsSelected(oldId);
+		const int64_t newId = replaceNoteAtId(oldId, d.pos, d.dur,
+			(uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane);
+		if (newId < 0) return -1;
+		if (newId != oldId) {
+			edRemapForRemove(oldId);
+			edRemapForInsert(newId);
+			if (wasSelected && !edIsSelected(newId)) edInsertId(newId);
+		} else if (wasSelected && !edIsSelected(newId)) {
+			edInsertId(newId);
+		}
+		return newId;
+	}
+
+	int64_t edMirrorCommit(const std::vector<EdRange>& ranges, uint32_t indexLo, uint32_t indexHi) {
 		if (ranges.empty()) return 0;
 		clearStaged();
 		for (const EdRange& r : ranges) stageMirrorRange(r.lo, r.hi);
-		return mirrorNotes(indexLo, indexHi);
+		return mirrorNotes((int32_t)indexLo, (int32_t)indexHi);
 	}
 
 	int64_t edShiftCommit(const std::vector<EdRange>& ranges, int32_t dIndex, int32_t dLane,
@@ -2923,35 +3104,33 @@ public:
 		if (oldId < 0 || oldId >= (int64_t)store.size()) return -1;
 		EdNote before;
 		if (!edReadNote(oldId, before)) return -1;
-		const bool wasSelected = edIsSelected(oldId);
-		const int64_t newId = replaceNoteAtId(oldId, position, duration,
-			(uint32_t)index, (uint32_t)type, (uint32_t)lane);
+		EdNote wanted;
+		wanted.pos = position;
+		wanted.dur = duration;
+		wanted.idx = (int64_t)(uint32_t)index;
+		wanted.type = (int64_t)(uint32_t)type & 0xFFFFFF;
+		wanted.lane = (int64_t)(uint32_t)lane & 0xFF;
+		const int64_t newId = edSilentReplace(oldId, wanted);
 		if (newId < 0) return -1;
-		if (newId != oldId) {
-			edRemapForRemove(oldId);
-			edRemapForInsert(newId);
-			if (wasSelected && !edIsSelected(newId)) edInsertId(newId);
-		} else if (wasSelected && !edIsSelected(newId)) {
-			edInsertId(newId);
-		}
+		EdNote after;
+		if (!edReadNote(newId, after)) return -1;
 		EdCmd cmd;
 		cmd.kind = 2;
 		cmd.befores.push_back(before);
-		EdNote after;
-		if (!edReadNote(newId, after)) return -1;
 		cmd.afters.push_back(after);
-		cmd.ids.push_back(newId);
+		cmd.ids.push_back(oldId);   // ids[0] = id before the replace
+		cmd.ids.push_back(newId);   // ids[1] = id after the replace
 		edPushCmd(std::move(cmd));
 		return newId;
 	}
 
+	// Clipboard copy is not a chart edit: it never touches the undo history
+	// and never clears the redo stack.
 	bool edCopy() {
 		if (edSelection.empty()) return false;
 		clearStaged();
 		for (const EdRange& r : edSelection) stageClipboardRange(r.lo, r.hi);
-		if (clipboardCopy() <= 0) return false;
-		edClearRedo();
-		return true;
+		return clipboardCopy() > 0;
 	}
 
 	bool edDeleteSelection() {
@@ -2976,16 +3155,21 @@ public:
 		if (clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount) <= 0) return false;
 		const std::vector<EdRange> ranges = edReadAddedRanges();
 		if (ranges.empty()) return false;
+		// Capture the notes that actually landed so redo replays THIS paste
+		// and never re-reads the live clipboard (a copy made after the paste
+		// must not change what redo inserts).
+		std::vector<EdNote> placed;
+		for (const EdRange& r : ranges) {
+			for (int64_t id = r.lo; id <= r.hi; ++id) {
+				EdNote e;
+				if (edReadNote(id, e)) placed.push_back(e);
+			}
+		}
+		if (placed.empty()) return false;
 		edRemapForInsertSpan(ranges);
 		EdCmd cmd;
 		cmd.kind = 5;
-		EdNote anchor;
-		anchor.pos = anchorPos;
-		anchor.dur = (double)originIndex;
-		anchor.idx = (int64_t)originLane;
-		anchor.type = (int64_t)mania;
-		anchor.lane = (int64_t)strumlineCount;
-		cmd.befores.push_back(anchor);
+		cmd.afters = std::move(placed);
 		cmd.addedRanges = ranges;
 		edPushCmd(std::move(cmd));
 		edSelectRanges(ranges);
@@ -2994,29 +3178,34 @@ public:
 
 	bool edMirrorSelection() {
 		if (edSelection.empty()) return false;
-		int64_t indexLo = 0x3FF, indexHi = 0;
+		// Mirror axis = the min/max 32-bit column over the SELECTED notes.
+		// Scans the selected id ranges through the store's contiguous range
+		// walk (no per-note binary search; full 32-bit column values).
+		uint32_t indexLo = 0xFFFFFFFFu, indexHi = 0u;
+		int64_t seen = 0;
 		const int64_t len = (int64_t)store.size();
 		{
 			std::shared_lock<std::shared_mutex> lk(dataMutex);
 			for (const EdRange& r : edSelection) {
 				const int64_t lo = r.lo < 0 ? 0 : r.lo;
 				const int64_t hi = r.hi >= len ? len - 1 : r.hi;
-				for (int64_t i = lo; i <= hi; ++i) {
-					const uint64_t k = store.getNote_kind(i);
-					const int64_t idx = (int32_t)(k >> 32);
-					if (idx < indexLo) indexLo = idx;
-					if (idx > indexHi) indexHi = idx;
-				}
+				if (lo > hi) continue;
+				uint32_t mn = 0xFFFFFFFFu, mx = 0u;
+				const int64_t hit = store.indexBoundsRange(lo, hi, mn, mx);
+				if (hit <= 0) continue;
+				seen += hit;
+				if (mn < indexLo) indexLo = mn;
+				if (mx > indexHi) indexHi = mx;
 			}
 		}
-		if (indexLo > indexHi) return false;
-		const int64_t flipped = edMirrorCommit(edSelection, (int32_t)indexLo, (int32_t)indexHi);
+		if (seen <= 0 || indexLo > indexHi) return false;
+		const int64_t flipped = edMirrorCommit(edSelection, indexLo, indexHi);
 		if (flipped <= 0) return false;
 		EdCmd cmd;
 		cmd.kind = 3;
 		EdNote axis;
-		axis.idx = indexLo;
-		axis.lane = indexHi;
+		axis.idx = (int64_t)indexLo;
+		axis.lane = (int64_t)indexHi;
 		cmd.befores.push_back(axis);
 		cmd.addedRanges = edSelection;
 		edPushCmd(std::move(cmd));
@@ -3027,13 +3216,23 @@ public:
 		if (edSelection.empty()) return false;
 		if (dIndex == 0 && dLane == 0) return false;
 		if (mania < 1) mania = 1;
-		const int64_t shifted = edShiftCommit(edSelection, dIndex, dLane, mania, strumlineCount);
+		if (strumlineCount < 1) strumlineCount = 1;
+		if (strumlineCount > 256) strumlineCount = 256; // 8-bit lane field
+		// Record the deltas canonicalized into [0, range) so the stored
+		// command can never hold a delta whose negation overflows (INT32_MIN)
+		// and undo/redo replay the exact same modular move (undo = +inverse).
+		const uint32_t normIndex = (uint32_t)((((int64_t)dIndex % mania) + mania) % mania);
+		const uint32_t normLane = (uint32_t)((((int64_t)dLane % strumlineCount) + strumlineCount) % strumlineCount);
+		// A delta that lands on the same index and lane changes nothing:
+		// report it as a no-op and push no history entry.
+		if (normIndex == 0u && normLane == 0u) return false;
+		const int64_t shifted = edShiftCommit(edSelection, (int32_t)normIndex, (int32_t)normLane, mania, strumlineCount);
 		if (shifted <= 0) return false;
 		EdCmd cmd;
 		cmd.kind = 4;
 		EdNote d;
-		d.dur = (double)dIndex;
-		d.idx = (int64_t)dLane;
+		d.dur = (double)normIndex;
+		d.idx = (int64_t)normLane;
 		d.type = (int64_t)mania;
 		d.lane = (int64_t)strumlineCount;
 		cmd.befores.push_back(d);
@@ -3083,26 +3282,52 @@ public:
 				edSelectRanges(ranges);
 				break;
 			}
+			case 2: {
+				if (cmd.ids.size() < 2 || cmd.befores.empty() || cmd.afters.empty()) {
+					edUndoStack.push_back(std::move(cmd));
+					return false;
+				}
+				const int64_t curId = cmd.ids[1];
+				if (!edNoteMatches(curId, cmd.afters[0])) {
+					edUndoStack.push_back(std::move(cmd));
+					return false;
+				}
+				// Replace in place through the position-sorted store, so a
+				// position-changing replace undoes back to its sorted slot.
+				const int64_t prevId = edSilentReplace(curId, cmd.befores[0]);
+				if (prevId < 0) {
+					edUndoStack.push_back(std::move(cmd));
+					return false;
+				}
+				cmd.ids[0] = prevId;
+				break;
+			}
 			case 3: {
-				if (cmd.addedRanges.empty()) {
+				if (cmd.addedRanges.empty() || cmd.befores.empty()) {
 					edUndoStack.push_back(std::move(cmd));
 					return false;
 				}
 				const EdNote& axis = cmd.befores[0];
-				if (edMirrorCommit(cmd.addedRanges, (int32_t)axis.idx, (int32_t)axis.lane) <= 0) {
+				if (edMirrorCommit(cmd.addedRanges, (uint32_t)axis.idx, (uint32_t)axis.lane) <= 0) {
 					edUndoStack.push_back(std::move(cmd));
 					return false;
 				}
 				break;
 			}
 			case 4: {
-				if (cmd.addedRanges.empty()) {
+				if (cmd.addedRanges.empty() || cmd.befores.empty()) {
 					edUndoStack.push_back(std::move(cmd));
 					return false;
 				}
 				const EdNote& d = cmd.befores[0];
-				if (edShiftCommit(cmd.addedRanges, -(int32_t)d.dur, -(int32_t)d.idx,
-						(int32_t)d.type, (int32_t)d.lane) <= 0) {
+				const uint32_t m = (uint32_t)d.type == 0u ? 1u : (uint32_t)d.type;
+				const uint32_t s = (uint32_t)d.lane == 0u ? 1u : (uint32_t)d.lane;
+				const uint32_t di = (uint32_t)d.dur % m;
+				const uint32_t dl = (uint32_t)d.idx % s;
+				const uint32_t invIndex = di == 0u ? 0u : m - di;
+				const uint32_t invLane = dl == 0u ? 0u : s - dl;
+				if (edShiftCommit(cmd.addedRanges, (int32_t)invIndex, (int32_t)invLane,
+						(int32_t)m, (int32_t)s) <= 0) {
 					edUndoStack.push_back(std::move(cmd));
 					return false;
 				}
@@ -3117,20 +3342,8 @@ public:
 				break;
 			}
 			default: {
-				const int64_t curId = !cmd.ids.empty() ? cmd.ids[0] : edFindNoteByData(cmd.afters[0]);
-				if (!edNoteMatches(curId, cmd.afters[0])) {
-					edUndoStack.push_back(std::move(cmd));
-					return false;
-				}
-				const bool wasSelected = edIsSelected(curId);
-				edSilentRemove(curId);
-				const int64_t id = edSilentInsertAt(curId, cmd.befores[0]);
-				if (id < 0) {
-					edUndoStack.push_back(std::move(cmd));
-					return false;
-				}
-				if (wasSelected && !edIsSelected(id)) edInsertId(id);
-				break;
+				edUndoStack.push_back(std::move(cmd));
+				return false;
 			}
 		}
 		edRedoStack.push_back(std::move(cmd));
@@ -3164,58 +3377,73 @@ public:
 				cmd.addedRanges.clear();
 				break;
 			}
+			case 2: {
+				if (cmd.ids.size() < 2 || cmd.befores.empty() || cmd.afters.empty()) {
+					edRedoStack.push_back(std::move(cmd));
+					return false;
+				}
+				const int64_t curId = cmd.ids[0];
+				if (!edNoteMatches(curId, cmd.befores[0])) {
+					edRedoStack.push_back(std::move(cmd));
+					return false;
+				}
+				const int64_t nextId = edSilentReplace(curId, cmd.afters[0]);
+				if (nextId < 0) {
+					edRedoStack.push_back(std::move(cmd));
+					return false;
+				}
+				cmd.ids[1] = nextId;
+				break;
+			}
 			case 3: {
-				if (cmd.addedRanges.empty()) {
+				if (cmd.addedRanges.empty() || cmd.befores.empty()) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;
 				}
 				const EdNote& axis = cmd.befores[0];
-				if (edMirrorCommit(cmd.addedRanges, (int32_t)axis.idx, (int32_t)axis.lane) <= 0) {
+				if (edMirrorCommit(cmd.addedRanges, (uint32_t)axis.idx, (uint32_t)axis.lane) <= 0) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;
 				}
 				break;
 			}
 			case 4: {
-				if (cmd.addedRanges.empty()) {
+				if (cmd.addedRanges.empty() || cmd.befores.empty()) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;
 				}
 				const EdNote& d = cmd.befores[0];
-				if (edShiftCommit(cmd.addedRanges, (int32_t)d.dur, (int32_t)d.idx,
-						(int32_t)d.type, (int32_t)d.lane) <= 0) {
+				const uint32_t m = (uint32_t)d.type == 0u ? 1u : (uint32_t)d.type;
+				const uint32_t s = (uint32_t)d.lane == 0u ? 1u : (uint32_t)d.lane;
+				const uint32_t di = (uint32_t)d.dur % m;
+				const uint32_t dl = (uint32_t)d.idx % s;
+				if (edShiftCommit(cmd.addedRanges, (int32_t)di, (int32_t)dl,
+						(int32_t)m, (int32_t)s) <= 0) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;
 				}
 				break;
 			}
 			case 5: {
-				const EdNote& a = cmd.befores[0];
-				if (clipboardPaste(a.pos, (int32_t)a.dur, (int32_t)a.idx, (int32_t)a.type, (int32_t)a.lane) <= 0) {
+				// Re-insert the notes recorded at paste time: self-contained,
+				// independent of the live clipboard and its occupied-slot scan.
+				if (cmd.afters.empty()) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;
 				}
-				const std::vector<EdRange> ranges5 = edReadAddedRanges();
+				const std::vector<EdRange> ranges5 = edBulkAdd(cmd.afters);
+				if (ranges5.empty()) {
+					edRedoStack.push_back(std::move(cmd));
+					return false;
+				}
 				cmd.addedRanges = ranges5;
 				edRemapForInsertSpan(ranges5);
 				edSelectRanges(ranges5);
 				break;
 			}
 			default: {
-				const int64_t oldId = !cmd.ids.empty() ? cmd.ids[0] : edFindNoteByData(cmd.befores[0]);
-				if (!edNoteMatches(oldId, cmd.befores[0])) {
-					edRedoStack.push_back(std::move(cmd));
-					return false;
-				}
-				const bool wasSelected = edIsSelected(oldId);
-				edSilentRemove(oldId);
-				const int64_t id = edSilentInsertAt(oldId, cmd.afters[0]);
-				if (id < 0) {
-					edRedoStack.push_back(std::move(cmd));
-					return false;
-				}
-				if (wasSelected && !edIsSelected(id)) edInsertId(id);
-				break;
+				edRedoStack.push_back(std::move(cmd));
+				return false;
 			}
 		}
 		edUndoStack.push_back(std::move(cmd));
@@ -3678,7 +3906,7 @@ int64_t core_lowerBoundPos(double position) {
 int64_t core_upperBoundPos(double position) {
 	if (!gReader) return 0;
 	return gReader->upperBoundPos(position);
-}// === Chart editor note tool (native selection / history / commands) ===
+} // === Chart editor note tool (native selection / history / commands) ===
 
 void core_editorClearSelection() { if (gReader) gReader->edClearSelection(); }
 bool core_editorHasSelection() { return gReader && gReader->edHasSelection(); }

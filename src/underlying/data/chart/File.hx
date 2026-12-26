@@ -112,7 +112,7 @@ extern class File {
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
 	 *   position: seconds (float64 — the exact double is stored on the note)
-	 *   duration: seconds (float64; 0 = tap note; negatives clamp to 0)
+	 *   duration: seconds (float64; 0 = no duration; negatives clamp to 0)
 	 *   index:    column index within the strumline (full 32-bit field)
 	 *   type:     notetype — a pure skin/behavior id (NoteSystem.typeToHandle);
 	 *             it does NOT decide where the note draws (24-bit field)

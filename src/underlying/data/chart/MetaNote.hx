@@ -7,7 +7,7 @@ package underlying.data.chart;
  * "varint stuff" lives in the shard (see include/chart_format.h). In RAM
  * the note stays this 24-byte record (192 bits — three 64-bit lanes):
  *   [0..63]   position (float64 seconds, the exact source double)
- *   [64..127] duration (float64 seconds, the exact source double; 0 = tap)
+ *   [64..127] duration (float64 seconds, the exact source double; 0 = no duration)
  *   [128..159] index (column within the strumline, 32-bit)
  *   [160..183] type (notetype, 24-bit)
  *   [184..191] lane (strumline id, 8-bit)
@@ -145,7 +145,7 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 @:struct
 class MetaNoteImpl {
 	public var pos:Float;   // seconds — exact source double
-	public var dur:Float;   // seconds — exact double (0 = tap)
+	public var dur:Float;   // seconds — exact double (0 = no duration)
 	public var kind:Int64;  // (idx:32 << 32) | (type:24 << 8) | lane:8
 
 	public inline function new(pos, dur, kind) {
