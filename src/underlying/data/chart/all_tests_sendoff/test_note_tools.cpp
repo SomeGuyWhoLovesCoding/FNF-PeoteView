@@ -8,7 +8,7 @@
 //   * editor snap / hold-duration clamp / hold-from-cursor math;
 //   * editorReplaceNote and editorNoteType note-tool operations;
 //   * the whole chart loop through the FVC8 save/load path (pure float64
-//     note elements [position (sign bit = duration)][duration] + shard varints);
+//     note elements [position (sign bit = duration)][duration] + shard increment markers);
 //   * the native editor note tool moved out of EditorEditSystem.hx:
 //     selection ranges, undo/redo history, add/remove/replace, copy/cut/paste,
 //     mirror, shift, delete-selection, hold-duration and retype.
@@ -265,6 +265,9 @@ static void testChartLoopAndNoteTools() {
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(saved.data(), saved.size(), decoded));
 	CHECK(decoded.size() == 4);
+	// The FVC8 stream stores each shard in increment-sweep order; the stable
+	// position sort is what the loader applies, and it restores the live order.
+	std::stable_sort(decoded.begin(), decoded.end(), [](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });
 	for (size_t i = 0; i < 4 && i < decoded.size(); ++i) {
 		CHECK(decoded[i].pos == all[i].pos);
 		CHECK(decoded[i].dur == all[i].dur);
@@ -295,10 +298,9 @@ static void testChartLoopAndNoteTools() {
 	fs::remove(tmpPath, ec);
 }
 
-// Replace / retype on charts whose shards each hold ONE note. The replaced
-// note must stay in its own second's shard and the saved FVC8 file must
-// still reload (an old remove+insertAtId replace could move the note into
-// the next shard and corrupt the save).
+// Replace / retype on sparse charts (one note per second). The replaced
+// note must keep its id and slot, and the saved FVC8 file must still reload
+// (the loader re-splits the decoded notes into per-second in-memory shards).
 static void testSparseShardReplace() {
 	namespace fs = std::filesystem;
 	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_sparse.fvc";
@@ -336,12 +338,14 @@ static void testSparseShardReplace() {
 	CHECK(readRec(2, r) && r.pos == 2.5 && r.dur == 0.0 && r.idx == 0 && r.type == 0 && r.lane == 0);
 	CHECK(readRec(3, r) && r.pos == 3.5 && r.dur == 0.5 && r.idx == 1 && r.type == 0 && r.lane == 0);
 
-	// Save -> the FVC8 container decodes and reloads cleanly.
+	// Save -> the FVC8 container decodes and reloads cleanly. The shard is in
+	// increment-sweep order; the stable position sort restores the note order.
 	CHECK(core_saveChart());
 	const std::vector<uint8_t> saved = readFileBytes(path);
 	CHECK(saved.size() >= fvc8::kHeaderBytes && std::memcmp(saved.data(), "FVC8", 4) == 0);
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(saved.data(), saved.size(), decoded));
+	std::stable_sort(decoded.begin(), decoded.end(), [](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });
 	CHECK(decoded.size() == 4);
 	if (decoded.size() == 4) {
 		CHECK(decoded[0].pos == 0.75 && decoded[0].dur == 0.75 && decoded[0].type == 2);
@@ -352,7 +356,7 @@ static void testSparseShardReplace() {
 	uint32_t shardCount = 0;
 	uint64_t totalNotes = 0;
 	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
-	CHECK(shardCount == 4 && totalNotes == 4);
+	CHECK(shardCount == 1 && totalNotes == 4);
 	core_destroyChart();
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == 4);
@@ -1491,6 +1495,388 @@ static void testEditorShiftDeep() {
 	fs::remove(tmpPath, ec);
 }
 
+// ---------------------------------------------------------------------------
+// Direct tests of the store's range kernels (index bounds, mirror, shift).
+// run_tests.bat builds this file with SSE2 and with /DFVC_EDIT_NO_SSE2; both
+// builds must match the exact scalar reference on every range.
+// ---------------------------------------------------------------------------
+static void testRangeKernelsDeep() {
+	uint32_t rng = 0x5EED1234u;
+	auto nextRng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+	auto wrapMod = [](int64_t v, uint32_t m) -> uint32_t {
+		if (m <= 1u) return 0u;
+		const int64_t r = v % (int64_t)m;
+		return (uint32_t)(r < 0 ? r + m : r);
+	};
+	// 90 notes over 4 seconds with arbitrary columns (some high-bit), lanes
+	// and types; sorted by position so adoptDecoded keeps the ids.
+	std::vector<ChartNote> seed;
+	for (int i = 0; i < 90; ++i) {
+		const uint32_t r = nextRng();
+		const uint32_t idx = (r % 7u == 0u) ? (r | 0x80000000u) : (r % 12u);
+		const uint32_t lane = (r >> 8) & 0xFFu;
+		const uint32_t type = (r >> 16) & 0xFFFFFFu;
+		seed.push_back(packNote(0.037 * i, 0.0, idx, type, lane));
+	}
+	CHECK(seed.size() == 90);
+
+	// ---- indexBoundsRange ----
+	{
+		ShardedNoteStore store;
+		CHECK(store.adoptDecoded(std::vector<ChartNote>(seed)));
+		for (int t = 0; t < 80; ++t) {
+			const int64_t lo = (int64_t)(nextRng() % 104u) - 7;
+			const int64_t hi = lo + (int64_t)(nextRng() % 30u) - 5;
+			uint32_t mn = 0u, mx = 0u;
+			const int64_t seen = store.indexBoundsRange(lo, hi, mn, mx);
+			const int64_t rlo = std::max<int64_t>(0, lo);
+			const int64_t rhi = std::min<int64_t>((int64_t)seed.size() - 1, hi);
+			uint32_t rmn = 0xFFFFFFFFu, rmx = 0u;
+			int64_t rseen = 0;
+			if (rlo <= rhi) {
+				for (int64_t i = rlo; i <= rhi; ++i) {
+					const uint32_t v = seed[(size_t)i].idx;
+					rmn = std::min(rmn, v);
+					rmx = std::max(rmx, v);
+					++rseen;
+				}
+			}
+			CHECK(seen == rseen && mn == rmn && mx == rmx);
+		}
+		// Whole store, one note, empty range, inverted range.
+		uint32_t mn = 0u, mx = 0u;
+		CHECK(store.indexBoundsRange(0, 89, mn, mx) == 90);
+		CHECK(store.indexBoundsRange(-10, 500, mn, mx) == 90);
+		CHECK(store.indexBoundsRange(5, 5, mn, mx) == 1 && mn == seed[5].idx && mx == seed[5].idx);
+		CHECK(store.indexBoundsRange(10, 9, mn, mx) == 0 && mn == 0xFFFFFFFFu && mx == 0u);
+		CHECK(store.indexBoundsRange(200, 300, mn, mx) == 0 && mn == 0xFFFFFFFFu && mx == 0u);
+	}
+
+	// ---- mirrorIndexRange ----
+	{
+		for (int t = 0; t < 40; ++t) {
+			ShardedNoteStore store;
+			CHECK(store.adoptDecoded(std::vector<ChartNote>(seed)));
+			const int64_t lo = (int64_t)(nextRng() % 100u) - 5;
+			const int64_t hi = lo + (int64_t)(nextRng() % 25u) - 3;
+			const uint32_t sum = nextRng();
+			const int64_t flipped = store.mirrorIndexRange(lo, hi, sum);
+			const int64_t rlo = std::max<int64_t>(0, lo);
+			const int64_t rhi = std::min<int64_t>((int64_t)seed.size() - 1, hi);
+			const int64_t rflipped = rlo <= rhi ? (rhi - rlo + 1) : 0;
+			CHECK(flipped == rflipped);
+			bool ok = true;
+			for (int i = 0; i < 90; ++i) {
+				const uint32_t expectIdx = (i >= rlo && i <= rhi) ? (uint32_t)(sum - seed[(size_t)i].idx) : seed[(size_t)i].idx;
+				double p = 0.0, d = 0.0;
+				uint64_t k = 0;
+				if (!store.getNoteFields(i, p, d, k)) ok = false;
+				if ((uint32_t)(k >> 32) != expectIdx || (uint32_t)k != seed[(size_t)i].kindLo
+						|| p != seed[(size_t)i].pos || d != seed[(size_t)i].dur) ok = false;
+			}
+			CHECK(ok);
+			// Mirroring the same range twice is the identity (unsigned wrap).
+			CHECK(store.mirrorIndexRange(lo, hi, sum) == rflipped);
+			bool backOk = true;
+			for (int i = 0; i < 90; ++i) {
+				double p = 0.0, d = 0.0;
+				uint64_t k = 0;
+				if (!store.getNoteFields(i, p, d, k)) backOk = false;
+				if ((uint32_t)(k >> 32) != seed[(size_t)i].idx || (uint32_t)k != seed[(size_t)i].kindLo) backOk = false;
+			}
+			CHECK(backOk);
+		}
+		// Inverted / out-of-store ranges are no-ops that report 0.
+		ShardedNoteStore store;
+		CHECK(store.adoptDecoded(std::vector<ChartNote>(seed)));
+		CHECK(store.mirrorIndexRange(10, 9, 3u) == 0);
+		CHECK(store.mirrorIndexRange(500, 600, 3u) == 0);
+		CHECK(store.mirrorIndexRange(-20, -1, 3u) == 0);
+	}
+
+	// ---- shiftRange ----
+	{
+		for (int t = 0; t < 64; ++t) {
+			const int32_t dIdx = (int32_t)nextRng();
+			const int32_t dLane = (int32_t)nextRng();
+			uint32_t mania = 1u, strum = 1u;
+			switch (nextRng() % 7u) {
+			case 0: mania = 4; strum = 2; break;
+			case 1: mania = 1u + nextRng() % 9u; strum = 1u + nextRng() % 4u; break;
+			case 2: mania = 4; strum = 256; break;
+			case 3: mania = 4; strum = 300; break; // capped at 256 in the kernel
+			case 4: mania = 0x40000000u + (nextRng() & 0xFFFFu); strum = 2; break; // SSE2 fast path off
+			case 5: mania = 1; strum = 1; break;
+			default: mania = 9; strum = 9; break;
+			}
+			const uint32_t effMania = mania < 1u ? 1u : mania;
+			const uint32_t effStrum = strum < 1u ? 1u : (strum > 256u ? 256u : strum);
+			ShardedNoteStore store;
+			CHECK(store.adoptDecoded(std::vector<ChartNote>(seed)));
+			const int64_t lo = (int64_t)(nextRng() % 100u) - 5;
+			const int64_t hi = lo + (int64_t)(nextRng() % 30u) - 3;
+			const int64_t shifted = store.shiftRange(lo, hi, dIdx, dLane, mania, strum);
+			const int64_t rlo = std::max<int64_t>(0, lo);
+			const int64_t rhi = std::min<int64_t>((int64_t)seed.size() - 1, hi);
+			CHECK(shifted == (rlo <= rhi ? (rhi - rlo + 1) : 0));
+			bool ok = true;
+			for (int i = 0; i < 90; ++i) {
+				const uint32_t oldLane = seed[(size_t)i].kindLo & 0xFFu;
+				const uint32_t oldType = (seed[(size_t)i].kindLo >> 8) & 0xFFFFFFu;
+				const bool inRange = (i >= rlo && i <= rhi);
+				const uint32_t expectIdx = inRange
+					? wrapMod((int64_t)(uint64_t)seed[(size_t)i].idx + dIdx, effMania)
+					: seed[(size_t)i].idx;
+				const uint32_t expectLane = inRange ? wrapMod((int64_t)oldLane + dLane, effStrum) : oldLane;
+				double p = 0.0, d = 0.0;
+				uint64_t k = 0;
+				if (!store.getNoteFields(i, p, d, k)) ok = false;
+				if ((uint32_t)(k >> 32) != expectIdx) ok = false;
+				if ((uint32_t)(k & 0xFFu) != expectLane) ok = false;
+				if (((uint32_t)k >> 8) != oldType) ok = false; // type bits untouched
+				if (p != seed[(size_t)i].pos || d != seed[(size_t)i].dur) ok = false;
+			}
+			CHECK(ok);
+		}
+		ShardedNoteStore store;
+		CHECK(store.adoptDecoded(std::vector<ChartNote>(seed)));
+		CHECK(store.shiftRange(10, 9, 1, 1, 4, 2) == 0);
+		CHECK(store.shiftRange(500, 600, 1, 1, 4, 2) == 0);
+		// mania 0 / strumlineCount 0 behave as 1 (no column/lane movement).
+		CHECK(store.shiftRange(0, 89, 5, 7, 0, 0) == 90);
+		bool zeroOk = true;
+		for (int i = 0; i < 90; ++i) {
+			double p = 0.0, d = 0.0;
+			uint64_t k = 0;
+			if (!store.getNoteFields(i, p, d, k)) zeroOk = false;
+			// idx wraps to 0 mod 1 and lane to 0 mod 1; the type stays.
+			if ((uint32_t)(k >> 32) != 0u || (uint32_t)k != (seed[(size_t)i].kindLo & 0xFFFFFF00u)) zeroOk = false;
+		}
+		CHECK(zeroOk);
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Selection mirroring: mirror twice on the same selection restores the notes,
+// mirror never moves the selected ids, and undo/redo replay the flip exactly.
+// ---------------------------------------------------------------------------
+static void testMirrorTwiceAndSelectionStable() {
+	namespace fs = std::filesystem;
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_editor_mirror2.fvc";
+	const std::string path = tmpPath.string();
+	std::error_code ec;
+	fs::remove(tmpPath, ec);
+
+	std::vector<fvc8::Note> seed;
+	uint32_t rng = 0x0DDBA11u;
+	auto nextRng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+	for (int i = 0; i < 24; ++i)
+		seed.push_back(mk(0.0625 * i, (i % 6 == 0) ? 0.0625 : 0.0,
+			nextRng() % 4000u, nextRng() % 4u, nextRng() % 3u));
+	loadSeedChart(path, seed);
+	const std::vector<Rec> original = readAll();
+	for (int t = 0; t < 20; ++t) {
+		loadSeedChart(path, seed);
+		core_editorClearSelection();
+		const int64_t lo = (int64_t)(nextRng() % 24u);
+		const int64_t hi = std::min<int64_t>(23, lo + (int64_t)(nextRng() % 10u));
+		core_editorStageSelectionRange(lo, hi);
+		core_editorSelectStaged();
+		const int64_t size0 = core_editorSelectionSize();
+		CHECK(core_editorMirrorSelection());
+		// Selection ids are unchanged by mirroring.
+		CHECK(selectionIs(lo, hi));
+		CHECK(core_editorSelectionSize() == size0);
+		const std::vector<Rec> once = readAll();
+		bool onlySelectedChanged = true;
+		for (size_t i = 0; i < once.size(); ++i) {
+			const bool sel = (int64_t)i >= lo && (int64_t)i <= hi;
+			if (!sel && !(once[i] == original[i])) onlySelectedChanged = false;
+			if (sel && (once[i].pos != original[i].pos || once[i].dur != original[i].dur
+					|| once[i].type != original[i].type || once[i].lane != original[i].lane)) onlySelectedChanged = false;
+		}
+		CHECK(onlySelectedChanged);
+		CHECK(recsEq(readAll(), once));
+		// Second mirror on the same selection = identity.
+		CHECK(core_editorMirrorSelection());
+		CHECK(recsEq(readAll(), original));
+		CHECK(selectionIs(lo, hi));
+		// Undo twice -> mirrored once; redo twice -> identity.
+		CHECK(core_editorUndo());
+		CHECK(recsEq(readAll(), once));
+		CHECK(core_editorUndo());
+		CHECK(recsEq(readAll(), original));
+		CHECK(core_editorRedo());
+		CHECK(recsEq(readAll(), once));
+		CHECK(core_editorRedo());
+		CHECK(recsEq(readAll(), original));
+		checkSelectionInvariants();
+	}
+	core_destroyChart();
+	fs::remove(tmpPath, ec);
+}
+
+// ---------------------------------------------------------------------------
+// Randomized editor state-machine test: a long mixed sequence of add,
+// remove, toggle, staged select, select-all, mirror, shift, copy, cut, paste,
+// delete, hold/retype, undo and redo. After every step the selection
+// invariants and the store's position order are checked; every 10 steps the
+// live chart is saved and decoded through FVC8 to prove the editor store and
+// the codec agree. At the end, undoing every command must restore the seed
+// chart bit-exact and redoing every command must restore the final chart.
+// ---------------------------------------------------------------------------
+static void testEditorRandomModel() {
+	namespace fs = std::filesystem;
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_editor_random.fvc";
+	const std::string path = tmpPath.string();
+	std::error_code ec;
+	fs::remove(tmpPath, ec);
+
+	std::vector<fvc8::Note> seed;
+	for (int i = 0; i < 24; ++i)
+		seed.push_back(mk(0.125 * i + 0.0625 * (i % 3), (i % 4 == 0) ? 0.0625 : 0.0,
+			(uint32_t)(i % 4), (uint32_t)(i % 3), (uint32_t)(i % 2)));
+	loadSeedChart(path, seed);
+	const std::vector<Rec> initial = readAll();
+	CHECK(core_getLength() == 24);
+
+	uint32_t rng = 0xA11CE5u;
+	auto nextRng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
+	auto storeSorted = [&]() -> bool {
+		const std::vector<Rec> all = readAll();
+		if ((int64_t)all.size() != core_getLength()) return false;
+		for (size_t i = 1; i < all.size(); ++i)
+			if (all[i].pos < all[i - 1].pos) return false;
+		return true;
+	};
+	bool ok = true;
+	for (int step = 0; step < 150 && ok; ++step) {
+		const uint32_t r = nextRng();
+		const int64_t len = core_getLength();
+		const uint32_t lenU = (uint32_t)(len > 0 ? len : 0);
+		switch (r % 11u) {
+		case 0: { // add
+			const double pos = 0.0625 * (double)((r >> 8) % 40u);
+			const double dur = (((r >> 16) % 4u) == 0u) ? 0.0625 * (double)(1u + ((r >> 20) % 4u)) : 0.0;
+			core_editorAdd(pos, dur, (int32_t)((r >> 24) % 4u), (int32_t)((r >> 28) % 3u), (int32_t)((r >> 4) % 2u));
+			break;
+		}
+		case 1: { // toggle a random id (sometimes invalid)
+			const int64_t id = (int64_t)(nextRng() % (lenU + 4u)) - 2;
+			core_editorToggleSelected(id);
+			break;
+		}
+		case 2: { // staged select of a random span
+			const int64_t a = (int64_t)(nextRng() % (lenU + 4u)) - 2;
+			const int64_t b = a + (int64_t)(nextRng() % 7u) - 2;
+			core_editorClearSelectionStage();
+			core_editorStageSelectionRange(a, b);
+			core_editorSelectStaged();
+			break;
+		}
+		case 3: { // staged union add of a random span
+			const int64_t a = (int64_t)(nextRng() % (lenU + 4u)) - 2;
+			const int64_t b = a + (int64_t)(nextRng() % 7u) - 2;
+			core_editorClearSelectionStage();
+			core_editorStageSelectionRange(a, b);
+			core_editorAddStagedToSelection();
+			break;
+		}
+		case 4: { // select all / clear
+			if (nextRng() & 1u) core_editorSelectAll();
+			else core_editorClearSelection();
+			break;
+		}
+		case 5: { // mirror
+			core_editorMirrorSelection();
+			break;
+		}
+		case 6: { // shift columns / lanes (in-range mania 4, strumlines 2)
+			const int32_t dIdx = (int32_t)(nextRng() % 11u) - 5;
+			const int32_t dLane = (int32_t)(nextRng() % 7u) - 3;
+			core_editorShiftSelection(dIdx, dLane, 4, 2);
+			break;
+		}
+		case 7: { // copy / paste
+			if (core_editorHasSelection() && (nextRng() & 1u)) core_editorCopy();
+			const double at = 0.0625 * (double)(nextRng() % 40u);
+			core_editorPaste(at, (int32_t)(nextRng() % 4u), (int32_t)(nextRng() % 2u), 4, 2);
+			break;
+		}
+		case 8: { // remove a random id, delete the selection or cut it
+			const uint32_t pick = nextRng() % 3u;
+			if (pick == 0u) core_editorRemove((int64_t)(nextRng() % (lenU + 2u)) - 1);
+			else if (pick == 1u) core_editorDeleteSelection();
+			else core_editorCut();
+			break;
+		}
+		case 9: { // hold duration / retype on a random id
+			if (len > 0) {
+				const int64_t id = (int64_t)(nextRng() % lenU);
+				if (nextRng() & 1u) core_editorSetHoldDurationMs(id, 50.0 * (double)(nextRng() % 8u), 50.0);
+				else core_editorRetypeHeld(id, (int32_t)(nextRng() % 5u));
+			}
+			break;
+		}
+		default: { // undo / redo
+			if (nextRng() & 1u) core_editorUndo();
+			else core_editorRedo();
+			break;
+		}
+		}
+		if (!storeSorted()) { CHECK(!"store order broke"); ok = false; break; }
+		checkSelectionInvariants();
+		if (step % 10 == 9) {
+			CHECK(core_saveChart());
+			const std::vector<uint8_t> bytes = readFileBytes(path);
+			std::vector<fvc8::Note> dec;
+			if (!fvc8::decodeFile(bytes.data(), bytes.size(), dec)) {
+				CHECK(!"random editor save did not decode");
+				ok = false;
+				break;
+			}
+			std::vector<Rec> decRec;
+			decRec.reserve(dec.size());
+			for (const fvc8::Note& n : dec) {
+				Rec rr;
+				rr.pos = n.pos; rr.dur = n.dur;
+				rr.idx = (int32_t)n.idx; rr.type = (int32_t)n.type; rr.lane = (int32_t)n.lane;
+				decRec.push_back(rr);
+			}
+			std::stable_sort(decRec.begin(), decRec.end(), [](const Rec& a, const Rec& b) { return a.pos < b.pos; });
+			CHECK(recsEq(decRec, readAll()));
+		}
+	}
+	CHECK(ok);
+	const std::vector<Rec> finalState = readAll();
+	// Fewer than the 256-command history limit: undo everything -> seed chart.
+	int undone = 0;
+	while (core_editorUndo()) {
+		++undone;
+		checkSelectionInvariants();
+	}
+	CHECK(undone > 0);
+	CHECK(recsEq(readAll(), initial));
+	CHECK(!core_editorCanUndo());
+	// Redo everything -> the final state bit-exact.
+	int redone = 0;
+	while (core_editorRedo()) {
+		++redone;
+		checkSelectionInvariants();
+	}
+	CHECK(redone == undone);
+	CHECK(recsEq(readAll(), finalState));
+	CHECK(!core_editorCanRedo());
+	// The final chart reloads from its own save with identical ids and fields.
+	CHECK(core_saveChart());
+	core_destroyChart();
+	core_loadChart(path.c_str());
+	CHECK(core_getLength() == (int64_t)finalState.size());
+	CHECK(recsEq(readAll(), finalState));
+	core_destroyChart();
+	fs::remove(tmpPath, ec);
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	testKindPacking();
@@ -1503,6 +1889,9 @@ int main() {
 	testEditorRemapAndHistoryDeep();
 	testEditorMirrorDeep();
 	testEditorShiftDeep();
+	testRangeKernelsDeep();
+	testMirrorTwiceAndSelectionStable();
+	testEditorRandomModel();
 	std::printf("test_note_tools: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

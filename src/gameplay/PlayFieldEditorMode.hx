@@ -110,7 +110,7 @@ class PlayFieldEditorMode {
 		because the selection is a set of global chart indexes that every
 		structural edit shifts: the recorders remap it as they write, so
 		the three stay coherent. EVERY structural editor write goes
-		through it (editorAdd / editorRemove / replaceNote + the batch
+		through it (recordAddNote / recordRemoveNote / replaceNote + the batch
 		ops delete/cut/paste).
 	**/
 	var edits:EditorEditSystem;
@@ -603,7 +603,7 @@ class PlayFieldEditorMode {
 
 		if (remove) {
 			var id = strumlineInput.findNoteAt(lane, 1, timeMs);
-			if (id >= 0 && edits.editorRemove(id)) {
+			if (id >= 0 && edits.recordRemoveNote(id)) {
 				Main.current.playScrollSound();
 				onChartEdited();
 			}
@@ -613,9 +613,9 @@ class PlayFieldEditorMode {
 		if (strumlineInput.findNoteAt(lane, 1, timeMs) < 0) {
 			// Keybind placement writes the PLAYER strumline into the
 			// note's stored lane; the pen type rides along as-is (the
-			// lane no longer depends on the type's routing). editorAdd
+			// lane no longer depends on the type's routing). recordAddNote
 			// records the undo entry.
-			var id = edits.editorAdd(MetaNote.floatToMetaNotePosition(timeMs), 0, lane, notetype, 1);   // seconds-domain edit stage
+			var id = edits.recordAddNote(MetaNote.floatToMetaNotePosition(timeMs), 0, lane, notetype, 1);   // seconds-domain edit stage
 			if (id >= 0) {
 				Main.current.playScrollSound();
 				onChartEdited();
@@ -814,7 +814,7 @@ class PlayFieldEditorMode {
 			field.noteSystem.onChartMutated(smoothPosition);   // ms
 	}
 
-	// The recorders (editorAdd / editorRemove / replaceNote), the
+	// The recorders (recordAddNote / recordRemoveNote / replaceNote), the
 	// undo/redo machine and the selection/clipboard state live in
 	// EditorEditSystem (`edits`) — every structural write goes through
 	// them so the selection's note-id set stays coherent.

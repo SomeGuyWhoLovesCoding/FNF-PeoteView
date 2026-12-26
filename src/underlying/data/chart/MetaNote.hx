@@ -4,7 +4,7 @@ package underlying.data.chart;
  * This is the in-RAM form of a chart note. The on-disk FVC8 format stores
  * the note element itself as pure float64s — [float64 position (sign bit
  * = duration follows)][float64 duration] — while the lane/type/index
- * "varint stuff" lives in the shard (see include/chart_format.h). In RAM
+ * increment markers live in the shard (see include/chart_format.h). In RAM
  * the note stays this 24-byte record (192 bits — three 64-bit lanes):
  *   [0..63]   position (float64 seconds, the exact source double)
  *   [64..127] duration (float64 seconds, the exact source double; 0 = no duration)

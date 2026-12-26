@@ -85,10 +85,14 @@ class EditorEditSystem {
 	// Recorded note-tool commands (native: one call = one undo entry)
 	// ===================================================================
 
-	function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64
+	// NOTE: named recordAddNote / recordRemoveNote, not editorAdd / editorRemove
+	// (same name as the File.editor* extern makes the hxcpp output call itself:
+	// MSVC C4717, stack overflow at runtime) and not addNote / removeNote
+	// (those are different File externs: the plain, unrecorded note ops).
+	function recordAddNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64
 		return File.editorAdd(position, duration, index, type, lane);
 
-	function editorRemove(id:Int64):Bool
+	function recordRemoveNote(id:Int64):Bool
 		return File.editorRemove(id);
 
 	/** Removes every id in the set as ONE recorded command; returns the count removed. */

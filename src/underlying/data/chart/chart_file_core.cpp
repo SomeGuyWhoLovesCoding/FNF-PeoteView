@@ -30,7 +30,7 @@
 #endif
 
 // Current chart format: FVC8, uncompressed 64-bit-float note elements
-// plus the shard varint stuff (see include/chart_format.h).
+// plus the shard's increment markers (see include/chart_format.h).
 #include "./include/chart_format.h"
 
 #ifndef CHART_FILE_NO_TRANSPILER
@@ -395,9 +395,10 @@ struct TimeWindowFilter {
 // ---------------------------------------------------------------------------
 // ShardedNoteStore — one-second shards in memory, per-note judgement bits,
 // streaming time cursor. The chart format (FVC8, include/chart_format.h)
-// stores a shard as pure float64 note elements [position (sign bit =
-// duration follows)][duration] plus the shard's varint ID stuff. Loading
-// decodes the whole file into these shards; saving encodes them back.
+// stores each file shard as pure float64 note elements [position (sign bit =
+// duration follows)][duration] plus the shard's increment markers. Loading
+// decodes the whole file and re-splits the notes into these per-second
+// in-memory shards; saving encodes them back into note-budget file shards.
 // ---------------------------------------------------------------------------
 class ShardedNoteStore {
 public:
@@ -945,7 +946,7 @@ public:
 
 	// ---- snapshot / write ----
 	// Writes the live store as an FVC8 file (exact doubles, pure float64 note
-	// elements + the shard varint stuff). fvc8::encodeFile owns the container.
+	// elements + the shard increment markers). fvc8::encodeFile owns the container.
 	bool snapshotTo(std::vector<uint8_t>& out) {
 		out.clear();
 		std::vector<fvc8::Note> all;
@@ -1456,7 +1457,8 @@ private:
 			return;
 		}
 
-		// FVC8 output: uncompressed incremental SoA, one shard per second.
+		// FVC8 output: uncompressed incremental SoA, shards of up to 4096
+		// notes (every note element is 8 bytes, 16 with a duration).
 		{
 			std::vector<uint8_t> file;
 			if (!encodeFvc7FromChartNotes(collected, file)) return;
@@ -1498,7 +1500,7 @@ private:
 		in.close();
 
 		// FVC8 is the only chart format: uncompressed 64-bit-float note
-		// elements plus the shard varint stuff. Anything else is rejected
+		// elements plus the shard increment markers. Anything else is rejected
 		// (a JSON source beside it is re-transpiled by open()).
 		if (std::memcmp(bytes.data(), "FVC8", 4) != 0) return false;
 		std::vector<fvc8::Note> decoded;

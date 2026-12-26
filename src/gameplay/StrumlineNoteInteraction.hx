@@ -1512,9 +1512,9 @@ class StrumlineNoteInteraction {
 				// hold-editing. The NOTETYPE comes from the pen as-is —
 				// the v2 note stores the lane (the hovered strumline)
 				// independently of the type, so the ghost's type no
-				// longer needs coercing to a side. editorAdd records the
-				// undo entry.
-				var id = parent.editorMode.edits.editorAdd(MetaNote.floatToMetaNotePosition(downTimeMs), 0, downLane, parent.editorMode.notetype, downStrumline);
+				// longer needs coercing to a side. recordAddNote records
+				// the undo entry.
+				var id = parent.editorMode.edits.recordAddNote(MetaNote.floatToMetaNotePosition(downTimeMs), 0, downLane, parent.editorMode.notetype, downStrumline);
 				if (id >= 0) {
 					downNoteId = id;
 					Main.current.playScrollSound();
