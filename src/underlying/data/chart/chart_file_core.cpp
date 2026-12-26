@@ -1019,12 +1019,6 @@ public:
 	}
 };
 
-static bool ends_with_fvc(const std::string& str) {
-	static const std::string suffix = ".fvc";
-	if (suffix.size() > str.size()) return false;
-	return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
 // === v3.8.3: THE DEFERRED SAVER ==========================================
 // Saves never run on the game thread: save() snapshots the store to a
 // complete FVC8 byte image under the store lock (the only part that reads
@@ -1406,6 +1400,8 @@ public:
 		return rangeBlock[(size_t)at];
 	}
 
+	// Editor implementation, split by feature. Include order matters: the
+	// selection/range types come before the headers that use them.
 #include "./include/encode-contents.h"
 #include "./include/editor-select-contents.h"
 #include "./include/editor-contents.h"
@@ -1851,7 +1847,9 @@ int64_t core_lowerBoundPos(double position) {
 int64_t core_upperBoundPos(double position) {
 	if (!gReader) return 0;
 	return gReader->upperBoundPos(position);
-} // === Chart editor note tool (native selection / history / commands) ===
+}
+
+// === Chart editor note tool (native selection / history / commands) ===
 
 void core_editorClearSelection() { if (gReader) gReader->edClearSelection(); }
 bool core_editorHasSelection() { return gReader && gReader->edHasSelection(); }

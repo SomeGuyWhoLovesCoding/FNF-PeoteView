@@ -11,11 +11,6 @@
 		dirty = true;
 	}
 
-	// v3.8: the per-shard AFTERWORK of a bulk removal — dense per-shard
-	// rebuilds on TWO THREADS via the store's postRemoveShards (disjoint
-	// shard state = race-free halves). The reader's pass stays thin: the
-	// id walk collects touched shards, then hands them over.
-
 	// Commits EVERY staged removal range as one removal. The ranges are
 	// normalized first (sorted, overlapping/touching merged, clamped to the
 	// store bounds) so double-staging an id can never remove it twice;

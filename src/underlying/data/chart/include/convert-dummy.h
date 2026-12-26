@@ -5,6 +5,11 @@
 // files (header.txt and eventList.json) from a chart JSON, and creates a new
 // empty (dummy) chart file.
 
+	bool ends_with(const std::string& str, const std::string& suffix) {
+		if (suffix.size() > str.size()) return false;
+		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
+	}
+
 #ifndef CHART_FILE_NO_TRANSPILER
 	void generateHeaderOnly(const char* jsonPath, const std::string& songDir) {
 		std::ifstream ifs(jsonPath);
@@ -32,11 +37,6 @@
 		if (totalColumns < 4) totalColumns = ammo[0];
 		writeHeaderFile(songDir, doc, totalColumns);
 		generateEventJson(songDir, doc);
-	}
-
-	bool ends_with(const std::string& str, const std::string& suffix) {
-		if (suffix.size() > str.size()) return false;
-		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
 	}
 #endif // CHART_FILE_NO_TRANSPILER
 

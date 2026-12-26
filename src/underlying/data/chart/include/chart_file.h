@@ -5,8 +5,8 @@
 #include <cstdint>
 
 void loadChart(const char* inFile);
-// v4 note record: 24 bytes = pos:float64 seconds (exact source double) |
-// dur:float64 seconds (exact double, 0 = no duration) | idx:32 | type:24 | lane:8.
+// Note fields: pos:float64 seconds (exact source double) | dur:float64 seconds
+// (exact double, 0 = no duration) | idx:32 | type:24 | lane:8.
 // getNote_kind returns the kind word packed as (idx << 32) | (type << 8) | lane.
 double getNote_pos(int64_t atIndex);
 double getNote_dur(int64_t atIndex);

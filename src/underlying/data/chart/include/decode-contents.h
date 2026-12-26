@@ -39,7 +39,7 @@ public:
 		std::string songDir = (lastSlash == std::string::npos) ? "." : pathStr.substr(0, lastSlash);
 
 #ifdef CHART_FILE_NO_TRANSPILER
-		if (!ends_with_fvc(pathStr)) {
+		if (!ends_with(pathStr, ".fvc")) {
 			return false;
 		}
 		filename = pathStr;
@@ -58,8 +58,6 @@ public:
 				jsonTest.close();
 				if (jsonExists) {
 					generateHeaderOnly(jsonPath.c_str(), songDir);
-				}
-				else {
 				}
 			}
 		}
