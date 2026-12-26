@@ -90,8 +90,7 @@
 //
 // File container (little-endian):
 //   0  char[4] "FVC8"
-//   4  uint16  version (3; 2 = legacy one-shard-per-second, 1 = legacy
-//               position-ordered shards; both old versions are still read)
+//   4  uint16  version (3; the only version this build reads and writes)
 //   6  uint16  headerBytes (48)
 //   8  uint32  flags (0)
 //   12 uint32  shardCount
@@ -118,14 +117,11 @@
 namespace fvc8 {
 
 static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-// Version 1 wrote one shard per second with its notes in position order;
-// version 2 wrote one shard per second in increment-sweep order; version 3
-// groups notes into balanced shards of up to kShardNoteBudget notes (which
-// may span seconds) in increment-sweep order. All decode (note order inside
-// a shard is free); new files are always written as kVersion.
+// Version 3 groups notes into balanced shards of up to kShardNoteBudget
+// notes (which may span seconds) in increment-sweep order. Note order inside
+// a shard is free on decode; files are always written as kVersion. Older
+// versions are not read (no backwards compatibility).
 static constexpr uint16_t kVersion = 3;
-static constexpr uint16_t kLegacyPositionOrderVersion = 1;
-static constexpr uint16_t kLegacyPerSecondShardVersion = 2;
 // Target notes per shard in a written file (a chord that straddles a shard
 // boundary stays whole, so a shard can hold a few notes more): makes the
 // per-shard increment markers and shard header/directory cost negligible.
@@ -838,9 +834,7 @@ static inline bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCo
 	totalNotes = getU64(data + 24);
 	const uint64_t dataOffset = getU64(data + 32);
 	const uint64_t totalBytes = getU64(data + 40);
-	if ((version != kVersion && version != kLegacyPerSecondShardVersion
-			&& version != kLegacyPositionOrderVersion)
-			|| headerBytes != kHeaderBytes || flags != 0u) return false;
+	if (version != kVersion || headerBytes != kHeaderBytes || flags != 0u) return false;
 	if (dirEntryBytes != kDirEntryBytes || reserved != 0u) return false;
 	if (dataOffset != (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes) return false;
 	if (totalBytes != (uint64_t)size) return false;

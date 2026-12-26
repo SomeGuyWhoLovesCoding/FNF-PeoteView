@@ -99,7 +99,7 @@ class Main extends Application {
 					var dur:Float = 0.2;               // seconds
 					var ind = i % 9;
 					var typ = 1;
-					File.insertNote(pos, dur, ind, typ);
+					File.addNote(pos, dur, ind, typ, typ == 0 ? 0 : 1);
 				}
 				insertTime += haxe.Timer.stamp() - stamp2;
 				// Sys.println('Done! Took ${(haxe.Timer.stamp() - stamp2) * 1000}ms');

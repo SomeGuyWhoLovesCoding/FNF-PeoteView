@@ -111,8 +111,8 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	}
 
 	// Time conversion — units are SECONDS on the wire now.
-	// The four legacy-named helpers keep their call sites valid; the
-	// arithmetic lives in the C++ chart extern (File).
+	// The four helpers keep their call sites valid; the arithmetic lives
+	// in the C++ chart extern (File).
 	static var MS_PER_SECOND:Float = 1000.0;
 
 	// Convert song time (ms) to note position (seconds)

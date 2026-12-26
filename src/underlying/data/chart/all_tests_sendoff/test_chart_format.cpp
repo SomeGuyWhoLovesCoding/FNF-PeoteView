@@ -747,19 +747,17 @@ static void testFileContainer() {
 	// No compression: the file must not carry a zstd frame magic.
 	const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
-	// Version 3 is written (note-budget shards in increment-sweep order);
-	// legacy version 2 (one shard per second) and version 1 (position-ordered
-	// shards) are still read.
+	// Version 3 is written (note-budget shards in increment-sweep order) and
+	// is the only accepted version: older versions (1, 2) are rejected, and
+	// so is any unknown version.
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
-	CHECK(fvc8::kVersion == 3 && fvc8::kLegacyPerSecondShardVersion == 2
-		&& fvc8::kLegacyPositionOrderVersion == 1);
-	for (uint16_t legacyVersion = 1; legacyVersion <= 2; ++legacyVersion) {
-		std::vector<uint8_t> legacy = file;
-		legacy[4] = (uint8_t)(legacyVersion & 0xFFu);
-		legacy[5] = 0;
-		std::vector<fvc8::Note> legacyOut;
-		CHECK(fvc8::decodeFile(legacy.data(), legacy.size(), legacyOut));
-		CHECK(notesEq(sortedByPos(legacyOut), sortedByPos(notes)));
+	CHECK(fvc8::kVersion == 3);
+	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4 }) {
+		std::vector<uint8_t> bad = file;
+		bad[4] = (uint8_t)(badVersion & 0xFFu);
+		bad[5] = (uint8_t)(badVersion >> 8);
+		std::vector<fvc8::Note> badOut;
+		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), badOut));
 	}
 
 	uint32_t shardCount = 0;
@@ -1468,9 +1466,9 @@ static void testSizeReasonable() {
 	CHECK(notesEq(sortedByPos(nineDecoded), nine));
 }
 
-// Legacy multi-shard files (v1/v2: one shard per second) still decode: this
-// builds a real 3-shard container by hand and checks multi-shard corruption.
-static void testLegacyMultiShardRead() {
+// Multi-shard containers: builds a real 3-shard container by hand and checks
+// multi-shard decode, multi-shard corruption and rejection of old versions.
+static void testMultiShardContainer() {
 	std::vector<fvc8::Note> s0 = { mk(0.125, 0.0, 0, 0, 0), mk(0.5, 0.25, 1, 1, 1) };
 	std::vector<fvc8::Note> s1 = { mk(1.25, 0.0, 2, 0, 0), mk(1.75, 0.0, 0, 1, 1), mk(1.75, 0.0, 2, 0, 0) };
 	std::vector<fvc8::Note> s2 = { mk(2.5, 0.5, 3, 2, 1) };
@@ -1491,8 +1489,8 @@ static void testLegacyMultiShardRead() {
 	}
 	std::vector<uint8_t> file;
 	for (int i = 0; i < 4; ++i) file.push_back((uint8_t)fvc8::kMagic[i]);
-	file.push_back(2);
-	file.push_back(0);
+	file.push_back((uint8_t)(fvc8::kVersion & 0xFFu));
+	file.push_back((uint8_t)((fvc8::kVersion >> 8u) & 0xFFu));
 	file.push_back((uint8_t)(fvc8::kHeaderBytes & 0xFFu));
 	file.push_back((uint8_t)((fvc8::kHeaderBytes >> 8u) & 0xFFu));
 	fvc8::putU32(file, 0u);
@@ -1516,11 +1514,18 @@ static void testLegacyMultiShardRead() {
 	std::vector<fvc8::Note> expected = s0;
 	expected.insert(expected.end(), s1.begin(), s1.end());
 	expected.insert(expected.end(), s2.begin(), s2.end());
-	for (uint16_t ver : { (uint16_t)1, (uint16_t)2 }) {
-		file[4] = (uint8_t)(ver & 0xFFu);
+	{
 		std::vector<fvc8::Note> out;
 		CHECK(fvc8::decodeFile(file.data(), file.size(), out));
 		CHECK(notesEq(sortedByPos(out), sortedByPos(expected)));
+	}
+	// Old format versions are not read (backwards compatibility removed).
+	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2 }) {
+		std::vector<uint8_t> old = file;
+		old[4] = (uint8_t)(oldVer & 0xFFu);
+		old[5] = 0;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::decodeFile(old.data(), old.size(), out));
 	}
 	// Multi-shard corruption: a wrong per-shard sec and an overlapping
 	// payload offset (shard 1 pointing at shard 0) are rejected.
@@ -1618,7 +1623,7 @@ int main() {
 	testRangesFromActualValues();
 	testCorruptionRejected();
 	testFileContainer();
-	testLegacyMultiShardRead();
+	testMultiShardContainer();
 	testOrderPaths();
 	testOrderOptimality();
 	testFuzzRoundTrip();

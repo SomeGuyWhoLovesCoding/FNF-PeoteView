@@ -107,7 +107,6 @@ extern class File {
 	@:native("editorFindNoteByData") static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/** Full note field equality (MetaNote.sameNote / sameFields). */
 	@:native("noteFieldsEqual") static function noteFieldsEqual(posA:Float, durA:Float, kindA:Int64, posB:Float, durB:Float, kindB:Int64):Bool;
-	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
@@ -506,9 +505,6 @@ class File {
 	public static function getNoteFieldsDur():Float {
 		return 0.0;
 	}
-
-	@:hlNative("chart_file", "insertNote")
-	public static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void {}
 
 	@:hlNative("chart_file", "insertNoteAtId")
 	public static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {

@@ -29,8 +29,6 @@ void destroyChart();
 //   lane:     strumline id stored ON the note (full 8-bit field)
 // Returns the new note's global chart index — pass it to removeNote().
 int64_t addNote(double position, double duration, int index, int type, int lane);
-// Legacy alias: the lane is derived from the type (0 → strumline 0, else 1).
-void insertNote(double globalPosition, double duration, int index, int type);
 // Undo/redo replace: insert at the id the note was removed from.
 int64_t insertNoteAtId(int64_t id, double position, double duration, int index, int type, int lane);
 // Remove by global chart index (the id addNote returned).
@@ -197,8 +195,8 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 
 // === Position bound queries (v4.6) ===
 // The editor's visible-window searches (selection bounds, marquee) and
-// every slot query used to binary-search GLOBAL ids. On a cold legacy
-// chart that decoded one whole segment per probe — hundreds of ms per
+// every slot query used to binary-search GLOBAL ids. On a cold chart that
+// decoded one whole segment per probe — hundreds of ms per
 // hover on a 2.36M-note chart. These search through the segment
 // directory first (router keys, no decode), so at most the ONE segment
 // that can hold the answer is decoded.

@@ -45,10 +45,6 @@ HL_PRIM int64_t HL_NAME(addNote)(double position, double duration, int index, in
     return core_addNote(position, duration, index, type, lane);
 }
 
-HL_PRIM void HL_NAME(insertNote)(double globalPosition, double duration, int index, int type) {
-    core_insertNote(globalPosition, duration, index, type);
-}
-
 HL_PRIM int64_t HL_NAME(insertNoteAtId)(int64_t id, double position, double duration, int index, int type, int lane) {
     return core_insertNoteAtId(id, position, duration, index, type, lane);
 }
@@ -203,7 +199,6 @@ DEFINE_PRIM(_I64,  upperBoundPos, _F64)
 DEFINE_PRIM(_I64,  getNote_first8, _I64)
 DEFINE_PRIM(_I64,  getNote_last4, _I64)
 DEFINE_PRIM(_I64,  addNote, _I64 _I32 _I32 _I32 _I32)
-DEFINE_PRIM(_VOID,  insertNote, _I64 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  insertNoteAtId, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_VOID, removeNote, _I64)
 // === Chart format note-field helpers (moved out of Haxe) ===
