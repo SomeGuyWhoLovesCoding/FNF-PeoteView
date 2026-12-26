@@ -1299,15 +1299,9 @@ class StrumlineNoteInteraction {
 		var anchor = strumline.receptors[0].note;
 
 		var cursorMs = yToTimeMs(y, anchor.y);
-		var noteMs = downTimeMs;
-		// Upscroll: the sustain extends DOWN the screen (later times are
-		// lower); downscroll mirrors that. Either way "cursor below the
-		// note head" = longer sustain — clamp to a tap when inverted.
-		var endMs = snapTime(cursorMs);
-		var dur = endMs - noteMs;
-		if (dur < MIN_SUSTAIN_MS)
-			dur = MIN_SUSTAIN_MS;
-		setHoldDuration(dur);
+		// Native hold-duration math: snap the cursor to the step grid,
+		// subtract the note head, snap the duration and clamp it.
+		setHoldDuration(File.editorHoldDurationFromCursorMs(cursorMs, downTimeMs, parent.editorMode.snapMs));
 	}
 
 	/**
@@ -1322,18 +1316,17 @@ class StrumlineNoteInteraction {
 		if (downNoteId < 0)
 			return;
 
-		var step = parent.editorMode.snapMs;
-		if (step > 0)
-			dur = Math.round(dur / step) * step;
-		if (dur < MIN_SUSTAIN_MS)
-			dur = MIN_SUSTAIN_MS;
-		if (dur > 16777215)
-			dur = 16777215; // the chart's 24-bit duration field
+		// Native note-tool math: snap to the grid, clamp to the chart's
+		// 24-bit duration field ([0, 16777215] ms).
+		dur = File.editorClampHoldDurationMs(dur, parent.editorMode.snapMs);
 		if (dur == holdDurationMs)
 			return; // no change — don't churn the chart
 
 		var old = File.getNote(downNoteId);
 		if (old == null)
+			return;
+		var newDur = File.msToNoteDuration(dur);
+		if (newDur == old.duration)
 			return;
 		var position = old.position;
 		var index = old.index;
@@ -1341,7 +1334,7 @@ class StrumlineNoteInteraction {
 		var lane = old.lane; // the stored lane rides along unchanged
 
 		// One recorded replace: remove + re-add as a single undo entry.
-		downNoteId = parent.editorMode.edits.replaceNote(downNoteId, position, Std.int(dur), index, type, lane);
+		downNoteId = parent.editorMode.edits.replaceNote(downNoteId, position, newDur, index, type, lane);
 		if (downNoteId < 0)
 			return; // write failed — stop editing
 
@@ -1377,7 +1370,7 @@ class StrumlineNoteInteraction {
 		if (old == null)
 			return penType;
 
-		if (penType != old.type) {
+		if (penType != File.editorNoteType(downNoteId)) {
 			var position = old.position;
 			var duration = old.duration;
 			var index = old.index;
@@ -1543,7 +1536,7 @@ class StrumlineNoteInteraction {
 				// one. (A freshly placed note does NOT do this — its type
 				// was just coerced by the placement, and re-writing the
 				// pen would fight the user's chosen pen type.)
-				var picked = File.getNote(downNoteId).type;
+				var picked = File.editorNoteType(downNoteId);
 				if (picked != parent.editorMode.notetype) {
 					parent.editorMode.notetype = picked;
 					parent.editorMode.updateReadout();
@@ -1555,8 +1548,8 @@ class StrumlineNoteInteraction {
 			// edit (wheel/UI-key edits are always live).
 			holdDragArmed = false;
 			if (holdEditing) {
-				// note.duration is already in ms (the chart's duration unit).
-				holdDurationMs = File.getNote(downNoteId).duration;
+				// The chart stores duration in seconds; the editor works in ms.
+				holdDurationMs = File.noteDurationToMs(File.getNote(downNoteId).duration);
 			} else if (!downOnGrid) {
 				// BACKGROUND press: no slot, no note — this gesture is a
 				// PAN. A grab while the transport is playing STOPS it

@@ -35,10 +35,10 @@ class MetaNoteCmd {
 	inline function setFields(pos:Float, dur:Float, k:Int64) {
 		position = pos;
 		renderPosition = pos;
-		duration = dur;
 		kind = k;
-		index = MetaNote.kindIndex(k);
-		type = MetaNote.kindType(k);
-		lane = MetaNote.kindLane(k);
+		index = File.kindIndex(k);
+		type = File.kindType(k);
+		lane = File.kindLane(k);
+		duration = dur;
 	}
 }

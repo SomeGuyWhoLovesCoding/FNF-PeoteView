@@ -261,6 +261,65 @@ int64_t timeKind(void) {
     return core_timeKind();
 }
 
+// === Chart format note-field helpers (moved out of Haxe) ===
+int64_t packNoteKind(int index, int type, int lane) {
+    return core_packNoteKind(index, type, lane);
+}
+
+int kindIndex(int64_t kind) {
+    return core_kindIndex(kind);
+}
+
+int kindType(int64_t kind) {
+    return core_kindType(kind);
+}
+
+int kindLane(int64_t kind) {
+    return core_kindLane(kind);
+}
+
+double msToNotePosition(double ms) {
+    return core_msToNotePosition(ms);
+}
+
+double notePositionToMs(double position) {
+    return core_notePositionToMs(position);
+}
+
+double msToNoteDuration(double ms) {
+    return core_msToNoteDuration(ms);
+}
+
+double noteDurationToMs(double duration) {
+    return core_noteDurationToMs(duration);
+}
+
+double getNotePosition(int64_t atIndex) {
+    return core_getNotePosition(atIndex);
+}
+
+// === Chart editor note tool (moved out of Haxe) ===
+double editorSnapTimeMs(double timeMs, double stepMs) {
+    return core_editorSnapTimeMs(timeMs, stepMs);
+}
+
+double editorClampHoldDurationMs(double durMs, double stepMs) {
+    return core_editorClampHoldDurationMs(durMs, stepMs);
+}
+
+double editorHoldDurationFromCursorMs(double cursorMs, double noteMs, double stepMs) {
+    return core_editorHoldDurationFromCursorMs(cursorMs, noteMs, stepMs);
+}
+
+int64_t editorReplaceNote(int64_t oldId, double position, double duration,
+    int index, int type, int lane) {
+    return core_editorReplaceNote(oldId, position, duration, index, type, lane);
+}
+
+int editorNoteType(int64_t id) {
+    return core_editorNoteType(id);
+}
+
 int64_t timeId(void) {
     return core_timeId();
 }

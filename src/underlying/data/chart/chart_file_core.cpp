@@ -42,6 +42,9 @@ extern "C" {
 #pragma warning(pop)
 #endif
 
+// Current chart format: FVC7, uncompressed incremental structure-of-arrays.
+#include "./include/chart_format.h"
+
 #ifndef CHART_FILE_NO_TRANSPILER
 #include "./include/rapidjson/document.h"
 #include "./include/rapidjson/istreamwrapper.h"
@@ -220,6 +223,23 @@ static inline ChartNote packNote(double position, double duration, uint32_t inde
 	n.idx = index;
 	n.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
 	return n;
+}
+
+// ChartNote -> FVC7 note adapter (the codec itself lives in chart_format.h).
+static inline fvc7::Note fvc7FromChartNote(const ChartNote& cn) {
+	fvc7::Note n;
+	n.pos = cn.pos;
+	n.dur = cn.dur;
+	n.idx = cn.idx;
+	n.type = chart_typeOf(cn);
+	n.lane = chart_laneOf(cn);
+	return n;
+}
+static bool encodeFvc7FromChartNotes(const std::vector<ChartNote>& notes, std::vector<uint8_t>& out) {
+	std::vector<fvc7::Note> conv;
+	conv.reserve(notes.size());
+	for (const ChartNote& cn : notes) conv.push_back(fvc7FromChartNote(cn));
+	return fvc7::encodeFile(conv, out);
 }
 
 // ---- the ROUTER scale: an integer key domain for ordering/sharding ----
@@ -7348,6 +7368,10 @@ public:
 		if (id >= totalNotes) return add(cn);
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return add(cn);
+		// The id's unit can be gone (the last note of a single-note shard
+		// was removed, e.g. undo/redo) or belong to another second; never
+		// insert a note into a unit of the wrong second — route by position.
+		if (units[ui].sec != secondOf(cn.pos)) return add(cn);
 		if (!ensureOpen(ui)) return add(cn);
 		Unit& u = units[ui];
 		size_t slot = (size_t)(id - u.baseId);
@@ -7427,6 +7451,42 @@ public:
 		rebuildTotals();
 	}
 
+	// Note-tool replace: swaps the note at `id` in its OWN unit under one
+	// lock. Same-position replacements (hold duration, retype) keep the
+	// exact id; a position in another second removes + re-adds by position.
+	int64_t replaceAtId(int64_t id, const ChartNote& cn) {
+		if (id < 0 || id >= totalNotes) return -1;
+		const size_t ui = unitById(id);
+		if (ui >= units.size() || !ensureOpen(ui)) return -1;
+		Unit& u = units[ui];
+		const size_t local = (size_t)(id - u.baseId);
+		if (local >= u.notes.size()) return -1;
+		if (secondOf(cn.pos) != u.sec) {
+			remove(id);
+			return add(cn);
+		}
+		size_t slot = local;
+		if (cn.pos == u.notes[local].pos) {
+			u.notes[local] = cn;
+		} else {
+			u.notes.erase(u.notes.begin() + (long)local);
+			const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), cn.pos,
+				[](double v, const ChartNote& n) { return v < n.pos; });
+			slot = (size_t)(it - u.notes.begin());
+			u.notes.insert(it, cn);
+			if (u.bitsInit) {
+				u.judge.eraseBlock(local, 1); u.hit.eraseBlock(local, 1);
+				u.judge.insertBlock(slot, 1); u.hit.insertBlock(slot, 1);
+			}
+		}
+		u.dirty = true;
+		u.noteCount = u.notes.size();
+		u.firstPos = u.notes.front().pos;
+		u.lastPos = u.notes.back().pos;
+		rebuildTotals();
+		return units[ui].baseId + (int64_t)slot;
+	}
+
 	void postRemoveOpenShards() { rebuildTotals(); }
 
 	// ---- judgement state ----
@@ -7480,99 +7540,18 @@ public:
 	}
 
 	// ---- snapshot / write ----
+	// Writes the live store as an FVC7 file (uncompressed incremental SoA,
+	// exact doubles). fvc7::encodeFile owns the container assembly: it sorts
+	// the notes and derives each per-second shard from their positions.
 	bool snapshotTo(std::vector<uint8_t>& out) {
 		out.clear();
-		struct OutShard {
-			int64_t sec = 0;
-			uint64_t count = 0;
-			double firstPos = 0.0, lastPos = 0.0;
-			std::vector<uint8_t> bytes;
-		};
-		struct SnapJob { size_t ui = 0; size_t b = 0; const ChartNote* notes = nullptr; size_t count = 0; };
-		std::vector<OutShard> rawShards(units.size());
-		std::vector<std::vector<EncodeBlockRange>> plans(units.size());
-		std::vector<std::vector<std::vector<uint8_t>>> blockData(units.size());
-		std::vector<uint8_t> mode(units.size(), 0); // 1 raw copy, 2 parallel encode
-		std::vector<SnapJob> jobs;
+		std::vector<fvc7::Note> all;
 		for (size_t ui = 0; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
-			OutShard& s = rawShards[ui];
-			s.sec = u.sec;
-			const bool useRaw = !u.dirty && u.hasRaw && rawShardData(u) != nullptr;
-			if (useRaw) {
-				const uint8_t* p = rawShardData(u);
-				s.count = u.noteCount;
-				s.firstPos = u.firstPos;
-				s.lastPos = u.lastPos;
-				s.bytes.assign(p, p + u.rawBytes);
-				mode[ui] = 1;
-				continue;
-			}
-			if (!u.open && !ensureOpen(ui)) return false;
+			if (!units[ui].open && !ensureOpen(ui)) return false;
 			Unit& uo = units[ui];
-			if (uo.notes.empty()) continue;
-			s.count = uo.notes.size();
-			s.firstPos = uo.notes.front().pos;
-			s.lastPos = uo.notes.back().pos;
-			plans[ui] = planShardBlocks(uo.notes.data(), uo.notes.size());
-			blockData[ui].resize(plans[ui].size());
-			mode[ui] = 2;
-			for (size_t b = 0; b < plans[ui].size(); ++b)
-				jobs.push_back({ ui, b, uo.notes.data(), uo.notes.size() });
+			for (const ChartNote& cn : uo.notes) all.push_back(fvc7FromChartNote(cn));
 		}
-		if (!jobs.empty()) {
-			const int T = fvc6_all_threads();
-			const int outer = (int)std::min<size_t>((size_t)T, jobs.size());
-			const int inner = std::max(1, T / outer);
-			fvc6_parallel_for(jobs.size(), outer, [&](size_t j) {
-				const SnapJob job = jobs[j];
-				const EncodeBlockRange& rg = plans[job.ui][job.b];
-				blockData[job.ui][job.b] = encodeBlock(job.notes + rg.begin, rg.count, inner);
-			});
-		}
-		std::vector<OutShard> shards;
-		shards.reserve(units.size());
-		uint64_t total = 0;
-		for (size_t ui = 0; ui < units.size(); ++ui) {
-			if (mode[ui] == 2) {
-				Unit& uo = units[ui];
-				rawShards[ui].bytes = assembleShardPayload(uo.notes.data(), uo.notes.size(),
-					plans[ui], blockData[ui]);
-			}
-			if (mode[ui] == 0 || rawShards[ui].count == 0 || rawShards[ui].bytes.empty()) continue;
-			total += rawShards[ui].count;
-			shards.push_back(std::move(rawShards[ui]));
-		}
-		ByteWriter w;
-		w.put32((uint32_t)'F' | ((uint32_t)'V' << 8) | ((uint32_t)'C' << 16) | ((uint32_t)'6' << 24));
-		w.put16(2);
-		w.put16((uint16_t)kFileHeaderBytes);
-		w.put32(0);
-		w.put32((uint32_t)shards.size());
-		w.put64(total);
-		w.put64(kFileHeaderBytes);
-		const uint64_t dataOffset = kFileHeaderBytes + (uint64_t)shards.size() * kFileDirEntryBytes;
-		w.put64(dataOffset);
-		uint64_t totalBytes = dataOffset;
-		for (const auto& s : shards) totalBytes += s.bytes.size();
-		w.put64(totalBytes);
-		w.put32(kMaxBlockNotes);
-		w.put32(0);
-		w.put64(0);
-		uint64_t off = dataOffset;
-		for (const auto& s : shards) {
-			w.put64((uint64_t)s.sec);
-			w.put64(s.count);
-			w.put64(off);
-			w.putF64(s.firstPos);
-			w.putF64(s.lastPos);
-			w.put32((uint32_t)s.bytes.size());
-			w.put32(0);
-			off += s.bytes.size();
-		}
-		for (const auto& s : shards) w.putBytes(s.bytes.data(), s.bytes.size());
-		out.swap(w.b);
-		return true;
+		return fvc7::encodeFile(all, out);
 	}
 
 	bool writeTo(const char* path) {
@@ -8109,10 +8088,10 @@ private:
 			return;
 		}
 
-		// FVC6 output: per-second shards, varint tick-delta positions and
-		// NaN-tagged 4-element SOA field commands.
+		// FVC7 output: uncompressed incremental SoA, one shard per second.
 		{
-			const std::vector<uint8_t> file = fvc6::encodeFile(collected);
+			std::vector<uint8_t> file;
+			if (!encodeFvc7FromChartNotes(collected, file)) return;
 			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
 		}
 		out.close();
@@ -8150,7 +8129,21 @@ private:
 		if (in.gcount() != fileSize) return false;
 		in.close();
 
-		// FVC6 (current format).
+		// FVC7 (current format): uncompressed incremental SoA.
+		if (std::memcmp(bytes.data(), "FVC7", 4) == 0) {
+			std::vector<fvc7::Note> decoded;
+			if (!fvc7::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
+			std::vector<ChartNote> notes;
+			notes.reserve(decoded.size());
+			for (const fvc7::Note& n : decoded) {
+				notes.push_back(packNote(n.pos, n.dur, n.idx, n.type, n.lane));
+			}
+			chart_router_reset();
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			return store.adoptDecoded(std::move(notes));
+		}
+
+		// Legacy FVC6 (compressed) files: decode to memory, next save writes FVC7.
 		if (std::memcmp(bytes.data(), "FVC6", 4) == 0) {
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			return store.adoptFvc6(std::move(bytes));
@@ -8249,7 +8242,13 @@ public:
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
 					char magic[4] = { 0, 0, 0, 0 };
 					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4) {
-						if (std::memcmp(magic, "FVC5", 4) == 0) fvcIsCurrent = true;
+						if (std::memcmp(magic, "FVC7", 4) == 0) {
+							unsigned char ver[2] = { 0, 0 };
+							if (fvcHead.read(reinterpret_cast<char*>(ver), 2) && fvcHead.gcount() == 2)
+								fvcIsCurrent = (ver[0] == (unsigned char)(fvc7::kVersion & 0xFF)
+									&& ver[1] == (unsigned char)((fvc7::kVersion >> 8) & 0xFF));
+						}
+						else if (std::memcmp(magic, "FVC5", 4) == 0) fvcIsCurrent = true;
 						else if (std::memcmp(magic, "FVC6", 4) == 0) {
 							unsigned char ver[2] = { 0, 0 };
 							if (fvcHead.read(reinterpret_cast<char*>(ver), 2) && fvcHead.gcount() == 2)
@@ -8386,6 +8385,20 @@ public:
 		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
 		store.remove(id);
 		dirty = true;
+	}
+
+	// Note-tool replace: removes the note and re-inserts its replacement at
+	// the SAME global id under ONE lock, so a hold-duration or retype edit
+	// never moves any later id. Returns the new id, or -1 on a bad id.
+	int64_t replaceNoteAtId(int64_t id, double position, double duration,
+		uint32_t index, uint32_t type, uint32_t lane) {
+		if (id < 0 || id >= store.size()) return -1;
+		const ChartNote cn = packNote(position, duration, index, type, lane);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		if (id < 0 || id >= store.size()) return -1;
+		const int64_t got = store.replaceAtId(id, cn);
+		if (got >= 0) dirty = true;
+		return got;
 	}
 
 	bool getJudgement(int64_t index) {
@@ -9373,6 +9386,68 @@ int64_t core_getNoteFields3(int64_t index) {
 }
 double core_getNoteFieldsPos() { return gNoteScratchPos; }
 double core_getNoteFieldsDur() { return gNoteScratchDur; }
+
+// === Chart format note-field helpers (moved out of Haxe) ===
+// The kind word is the chart format's note element: (idx:32 << 32) |
+// (type:24 << 8) | lane:8. packNoteKind also applies the legacy lane
+// default: lane < 0 routes type 0 to strumline 0 and every other type to 1.
+int64_t core_packNoteKind(int32_t index, int32_t type, int32_t lane) {
+	const uint32_t laneVal = lane < 0 ? (type == 0 ? 0u : 1u) : (uint32_t)lane;
+	return (int64_t)(((uint64_t)(uint32_t)index << 32)
+		| (((uint64_t)(uint32_t)type & 0xFFFFFFull) << 8)
+		| (uint64_t)(laneVal & 0xFFu));
+}
+int32_t core_kindIndex(int64_t kind) { return (int32_t)((uint64_t)kind >> 32); }
+int32_t core_kindType(int64_t kind) { return (int32_t)(((uint64_t)kind >> 8) & 0xFFFFFFu); }
+int32_t core_kindLane(int64_t kind) { return (int32_t)((uint64_t)kind & 0xFFu); }
+
+// Chart time conversions (song time is milliseconds, the chart stores seconds).
+double core_msToNotePosition(double ms) { return ms / 1000.0; }
+double core_notePositionToMs(double pos) { return pos * 1000.0; }
+double core_msToNoteDuration(double ms) { return ms / 1000.0; }
+double core_noteDurationToMs(double dur) { return dur * 1000.0; }
+
+// Position-only note read for search/scan probes (no scratch round-trip).
+double core_getNotePosition(int64_t index) {
+	if (!gReader) return 0.0;
+	double p = 0.0, d = 0.0;
+	uint64_t k = 0;
+	if (!gReader->getNoteFields(index, p, d, k)) return 0.0;
+	return p;
+}
+
+// === Chart editor note tool (moved out of Haxe) ===
+// Haxe Math.round semantics: halves round toward +infinity.
+static inline double chart_round_like_haxe(double v) { return std::floor(v + 0.5); }
+double core_editorSnapTimeMs(double timeMs, double stepMs) {
+	if (!(stepMs > 0.0)) return timeMs;
+	return chart_round_like_haxe(timeMs / stepMs) * stepMs;
+}
+double core_editorClampHoldDurationMs(double durMs, double stepMs) {
+	if (stepMs > 0.0) durMs = chart_round_like_haxe(durMs / stepMs) * stepMs;
+	if (!(durMs > 0.0)) durMs = 0.0;
+	if (durMs > 16777215.0) durMs = 16777215.0; // 24-bit duration field ceiling
+	return durMs;
+}
+double core_editorHoldDurationFromCursorMs(double cursorMs, double noteMs, double stepMs) {
+	const double endMs = core_editorSnapTimeMs(cursorMs, stepMs);
+	double dur = endMs - noteMs;
+	if (!(dur > 0.0)) dur = 0.0;
+	return core_editorClampHoldDurationMs(dur, stepMs);
+}
+int64_t core_editorReplaceNote(int64_t oldId, double position, double duration,
+	int32_t index, int32_t type, int32_t lane) {
+	if (!gReader) return -1;
+	return gReader->replaceNoteAtId(oldId, position, duration,
+		(uint32_t)index, (uint32_t)type, (uint32_t)lane);
+}
+int32_t core_editorNoteType(int64_t id) {
+	if (!gReader) return -1;
+	double p = 0.0, d = 0.0;
+	uint64_t k = 0;
+	if (!gReader->getNoteFields(id, p, d, k)) return -1;
+	return core_kindType((int64_t)k);
+}
 
 int64_t core_addNote(double position, double duration, int index, int type, int lane) {
 	if (!gReader) {

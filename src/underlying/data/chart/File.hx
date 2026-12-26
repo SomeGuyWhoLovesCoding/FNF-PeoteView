@@ -43,10 +43,34 @@ extern class File {
 		out.setFields(_getNoteFieldsPos(), _getNoteFieldsDur(), kind);
 	}
 	/** Position-only read for search/scan probes — no MetaNote allocation. */
-	@:runtime inline static function getNotePosition(atIndex:Int64):Float {
-		_getNoteFields3(atIndex); // fills the shared pos/dur slots
-		return _getNoteFieldsPos();
-	}
+	@:native("getNotePosition") static function getNotePosition(atIndex:Int64):Float;
+
+	// === Chart format note-field helpers (native; no Haxe format logic) ===
+	/** Packs a note kind word: (idx << 32) | (type << 8) | lane. Lane < 0 applies the default route (type 0 -> 0, else 1). */
+	@:native("packNoteKind") static function packNoteKind(index:Int, type:Int, lane:Int):Int64;
+	@:native("kindIndex") static function kindIndex(kind:Int64):Int;
+	@:native("kindType") static function kindType(kind:Int64):Int;
+	@:native("kindLane") static function kindLane(kind:Int64):Int;
+	/** Song time (ms) -> note position (seconds). */
+	@:native("msToNotePosition") static function msToNotePosition(ms:Float):Float;
+	/** Note position (seconds) -> song time (ms). */
+	@:native("notePositionToMs") static function notePositionToMs(position:Float):Float;
+	/** Sustain ms -> note duration (seconds). */
+	@:native("msToNoteDuration") static function msToNoteDuration(ms:Float):Float;
+	/** Note duration (seconds) -> sustain ms. */
+	@:native("noteDurationToMs") static function noteDurationToMs(duration:Float):Float;
+
+	// === Chart editor note tool (native) ===
+	/** Snaps a song time (ms) to the step grid (step <= 0 leaves it unchanged). */
+	@:native("editorSnapTimeMs") static function editorSnapTimeMs(timeMs:Float, stepMs:Float):Float;
+	/** Snaps a hold duration (ms) to the step grid and clamps it to [0, 16777215]. */
+	@:native("editorClampHoldDurationMs") static function editorClampHoldDurationMs(durMs:Float, stepMs:Float):Float;
+	/** Hold-edit duration (ms): snap the cursor time, subtract the note head, snap and clamp. */
+	@:native("editorHoldDurationFromCursorMs") static function editorHoldDurationFromCursorMs(cursorMs:Float, noteMs:Float, stepMs:Float):Float;
+	/** Removes the note at oldId and re-inserts these fields at the SAME id (one lock). Returns the new id or -1. */
+	@:native("editorReplaceNote") static function editorReplaceNote(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	/** Note type of the note at id, or -1 when out of range. */
+	@:native("editorNoteType") static function editorNoteType(id:Int64):Int;
 	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/**
@@ -296,9 +320,76 @@ class File {
 	}
 
 	/** Position-only read for search/scan probes — no MetaNote allocation. */
+	@:hlNative("chart_file", "getNotePosition")
 	public static function getNotePosition(atIndex:hl.I64):Float {
-		getNoteFields3(atIndex);
-		return getNoteFieldsPos();
+		return 0.0;
+	}
+
+	// === Chart format note-field helpers (native) ===
+	@:hlNative("chart_file", "packNoteKind")
+	public static function packNoteKind(index:Int, type:Int, lane:Int):hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "kindIndex")
+	public static function kindIndex(kind:hl.I64):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "kindType")
+	public static function kindType(kind:hl.I64):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "kindLane")
+	public static function kindLane(kind:hl.I64):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "msToNotePosition")
+	public static function msToNotePosition(ms:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "notePositionToMs")
+	public static function notePositionToMs(position:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "msToNoteDuration")
+	public static function msToNoteDuration(ms:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "noteDurationToMs")
+	public static function noteDurationToMs(duration:Float):Float {
+		return 0.0;
+	}
+
+	// === Chart editor note tool (native) ===
+	@:hlNative("chart_file", "editorSnapTimeMs")
+	public static function editorSnapTimeMs(timeMs:Float, stepMs:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "editorClampHoldDurationMs")
+	public static function editorClampHoldDurationMs(durMs:Float, stepMs:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "editorHoldDurationFromCursorMs")
+	public static function editorHoldDurationFromCursorMs(cursorMs:Float, noteMs:Float, stepMs:Float):Float {
+		return 0.0;
+	}
+
+	@:hlNative("chart_file", "editorReplaceNote")
+	public static function editorReplaceNote(oldId:hl.I64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "editorNoteType")
+	public static function editorNoteType(id:hl.I64):Int {
+		return -1;
 	}
 
 	@:hlNative("chart_file", "getNoteFields3")

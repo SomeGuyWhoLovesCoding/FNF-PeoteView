@@ -2,7 +2,9 @@ package underlying.data.chart;
 
 /**
  * This is the source of the single note element at the chart format.
- * It's that small. 24 byte chart format (192 bits — three 64-bit lanes):
+ * The on-disk FVC7 format is an uncompressed incremental structure of
+ * arrays over 64-bit float elements (see include/chart_format.h); in RAM
+ * the note stays this 24-byte record (192 bits — three 64-bit lanes):
  *   [0..63]   position (float64 seconds, the exact source double)
  *   [64..127] duration (float64 seconds, the exact source double; 0 = tap)
  *   [128..159] index (column within the strumline, 32-bit)
@@ -18,23 +20,14 @@ package underlying.data.chart;
  */
 @:publicFields
 abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
-	// Kind word layout: (idx:32 << 32) | (type:24 << 8) | lane:8
-	static var IDX_SHIFT:Int = 32;
-	static var TYPE_SHIFT:Int = 8;
-	static var LANE_MASK:Int64 = Int64.ofInt(0xFF);
-	static var TYPE_MASK:Int64 = Int64.ofInt(0xFFFFFF);
-	static var IDX_MASK:Int64 = Int64.make(0xFFFFFFFF, 0); // high 32 bits
+	// Kind word layout: (idx:32 << 32) | (type:24 << 8) | lane:8.
+	// The packing and decoding live in the C++ chart extern (File).
 
 	// Constructor
 	inline function new(position:Float, duration:Float, index:Int, type:Int, lane:Int = -1) {
-		// lane defaults to the routing the type implies (type 0 ->
-		// strumline 0 opponent, else 1 player) — callers that KNOW the
-		// lane pass it explicitly.
-		var laneVal:Int = (lane < 0) ? (type == 0 ? 0 : 1) : lane;
-		this = new MetaNoteImpl(position, duration,
-			(Int64.ofInt(index) << IDX_SHIFT)
-			| (Int64.ofInt(type & 0xFFFFFF) << TYPE_SHIFT)
-			| Int64.ofInt(laneVal & 0xFF));
+		// lane < 0 lets the extern apply the default routing (type 0 ->
+		// strumline 0 opponent, else 1 player).
+		this = new MetaNoteImpl(position, duration, File.packNoteKind(index, type, lane));
 	}
 
 	/**
@@ -106,45 +99,41 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	}
 
 	// Static decoders, shared with MetaNoteCmd so the kind word has ONE
-	// definition. Mask the HIGH 32 bits FIRST, then shift them down:
-	// masking after the shift erased every index.
+	// definition. The bit work lives in the C++ chart extern (File).
 	inline static function kindIndex(kind:Int64):Int {
-		return Int64.toInt((kind & IDX_MASK) >> IDX_SHIFT);
+		return File.kindIndex(kind);
 	}
 
 	inline static function kindType(kind:Int64):Int {
-		return Int64.toInt((kind >> TYPE_SHIFT) & TYPE_MASK);
+		return File.kindType(kind);
 	}
 
 	inline static function kindLane(kind:Int64):Int {
-		return Int64.toInt(kind & LANE_MASK);
+		return File.kindLane(kind);
 	}
 
 	// Time conversion — units are SECONDS on the wire now.
-	// The four legacy-named helpers keep their call sites valid:
-	//   floatToMetaNotePosition(f): song-position Float (ms) -> note position (seconds)
-	//   metaNotePositionToSongTime(pos): note position (seconds) -> song-position Float (ms)
-	//   intToMetaNoteDuration(i): sustain ms -> note duration (seconds)
-	//   floatDurationToInt(f): note duration (seconds) -> sustain ms
+	// The four legacy-named helpers keep their call sites valid; the
+	// arithmetic lives in the C++ chart extern (File).
 	static var MS_PER_SECOND:Float = 1000.0;
 
-	// Convert song time (ms) to note position (seconds) — exact division
+	// Convert song time (ms) to note position (seconds)
 	inline static function floatToMetaNotePosition(f:Float):Float {
-		return f / MS_PER_SECOND;
+		return File.msToNotePosition(f);
 	}
 
 	// Convert note position (seconds) to song time (ms)
 	inline static function metaNotePositionToSongTime(pos:Float):Float {
-		return pos * MS_PER_SECOND;
+		return File.notePositionToMs(pos);
 	}
 
 	// duration is seconds now — convert to/from ms accordingly
 	inline static function intToMetaNoteDuration(i:Float):Float {
-		return i / MS_PER_SECOND;
+		return File.msToNoteDuration(i);
 	}
 
 	inline static function floatDurationToInt(i:Float):Float {
-		return i * MS_PER_SECOND;
+		return File.noteDurationToMs(i);
 	}
 }
 

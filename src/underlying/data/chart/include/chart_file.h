@@ -222,4 +222,25 @@ double timePos(void);
 double timeDur(void);
 int64_t timeKind(void);
 int64_t timeId(void);
+// === Chart format note-field helpers (moved out of Haxe) ===
+// The kind word is (idx:32 << 32) | (type:24 << 8) | lane:8. packNoteKind
+// applies the default lane routing when lane < 0 (type 0 -> 0, else 1).
+int64_t packNoteKind(int index, int type, int lane);
+int kindIndex(int64_t kind);
+int kindType(int64_t kind);
+int kindLane(int64_t kind);
+// Song time is milliseconds; the chart stores seconds.
+double msToNotePosition(double ms);
+double notePositionToMs(double position);
+double msToNoteDuration(double ms);
+double noteDurationToMs(double duration);
+double getNotePosition(int64_t atIndex);
+
+// === Chart editor note tool (moved out of Haxe) ===
+double editorSnapTimeMs(double timeMs, double stepMs);
+double editorClampHoldDurationMs(double durMs, double stepMs);
+double editorHoldDurationFromCursorMs(double cursorMs, double noteMs, double stepMs);
+int64_t editorReplaceNote(int64_t oldId, double position, double duration,
+    int index, int type, int lane);
+int editorNoteType(int64_t id);
 #endif /* CHART_FILE_H */

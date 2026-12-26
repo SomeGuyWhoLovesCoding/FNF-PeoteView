@@ -206,6 +206,35 @@ DEFINE_PRIM(_I64,  addNote, _I64 _I32 _I32 _I32 _I32)
 DEFINE_PRIM(_VOID,  insertNote, _I64 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  insertNoteAtId, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_VOID, removeNote, _I64)
+// === Chart format note-field helpers (moved out of Haxe) ===
+HL_PRIM int64_t HL_NAME(packNoteKind)(int index, int type, int lane) {
+    return core_packNoteKind(index, type, lane);
+}
+HL_PRIM int HL_NAME(kindIndex)(int64_t kind) { return core_kindIndex(kind); }
+HL_PRIM int HL_NAME(kindType)(int64_t kind) { return core_kindType(kind); }
+HL_PRIM int HL_NAME(kindLane)(int64_t kind) { return core_kindLane(kind); }
+HL_PRIM double HL_NAME(msToNotePosition)(double ms) { return core_msToNotePosition(ms); }
+HL_PRIM double HL_NAME(notePositionToMs)(double position) { return core_notePositionToMs(position); }
+HL_PRIM double HL_NAME(msToNoteDuration)(double ms) { return core_msToNoteDuration(ms); }
+HL_PRIM double HL_NAME(noteDurationToMs)(double duration) { return core_noteDurationToMs(duration); }
+HL_PRIM double HL_NAME(getNotePosition)(int64_t atIndex) { return core_getNotePosition(atIndex); }
+
+// === Chart editor note tool (moved out of Haxe) ===
+HL_PRIM double HL_NAME(editorSnapTimeMs)(double timeMs, double stepMs) {
+    return core_editorSnapTimeMs(timeMs, stepMs);
+}
+HL_PRIM double HL_NAME(editorClampHoldDurationMs)(double durMs, double stepMs) {
+    return core_editorClampHoldDurationMs(durMs, stepMs);
+}
+HL_PRIM double HL_NAME(editorHoldDurationFromCursorMs)(double cursorMs, double noteMs, double stepMs) {
+    return core_editorHoldDurationFromCursorMs(cursorMs, noteMs, stepMs);
+}
+HL_PRIM int64_t HL_NAME(editorReplaceNote)(int64_t oldId, double position, double duration,
+    int index, int type, int lane) {
+    return core_editorReplaceNote(oldId, position, duration, index, type, lane);
+}
+HL_PRIM int HL_NAME(editorNoteType)(int64_t id) { return core_editorNoteType(id); }
+
 DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
 DEFINE_PRIM(_I64,  getLength, _NO_ARG)
 DEFINE_PRIM(_VOID, destroyChart, _NO_ARG)
@@ -236,3 +265,17 @@ DEFINE_PRIM(_F64,  timePos, _NO_ARG)
 DEFINE_PRIM(_F64,  timeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  timeId, _NO_ARG)
+DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
+DEFINE_PRIM(_I32,  kindIndex, _I64)
+DEFINE_PRIM(_I32,  kindType, _I64)
+DEFINE_PRIM(_I32,  kindLane, _I64)
+DEFINE_PRIM(_F64,  msToNotePosition, _F64)
+DEFINE_PRIM(_F64,  notePositionToMs, _F64)
+DEFINE_PRIM(_F64,  msToNoteDuration, _F64)
+DEFINE_PRIM(_F64,  noteDurationToMs, _F64)
+DEFINE_PRIM(_F64,  getNotePosition, _I64)
+DEFINE_PRIM(_F64,  editorSnapTimeMs, _F64 _F64)
+DEFINE_PRIM(_F64,  editorClampHoldDurationMs, _F64 _F64)
+DEFINE_PRIM(_F64,  editorHoldDurationFromCursorMs, _F64 _F64 _F64)
+DEFINE_PRIM(_I64,  editorReplaceNote, _I64 _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_I32,  editorNoteType, _I64)

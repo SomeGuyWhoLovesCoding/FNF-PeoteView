@@ -574,12 +574,10 @@ class EditorEditSystem {
 			return -1;
 		var before = readNoteData(oldId);
 		var wasSelected = isSelected(oldId);
-		File.removeNote(oldId);
-		remapForRemove(oldId);
-		// The replacement takes the REMOVED note's id (not the end of the
-		// tie group), so no id after it moves and every recorded range stays
-		// valid for the rest of the history.
-		var newId = silentInsertAt(oldId, new EditNoteData(position, duration, index, type, lane));
+		// The note-tool replace is one native call: remove + re-insert at
+		// the SAME id under one lock, so no id after it moves and every
+		// recorded range stays valid for the rest of the history.
+		var newId = File.editorReplaceNote(oldId, position, duration, index, type, lane);
 		if (newId < 0)
 			return -1;
 		if (wasSelected && !isSelected(newId))
