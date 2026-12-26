@@ -279,3 +279,83 @@ DEFINE_PRIM(_F64,  editorClampHoldDurationMs, _F64 _F64)
 DEFINE_PRIM(_F64,  editorHoldDurationFromCursorMs, _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  editorReplaceNote, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  editorNoteType, _I64)
+// === Chart editor note tool: native selection / history / commands ===
+HL_PRIM void HL_NAME(editorClearSelection)(_NO_ARG) { core_editorClearSelection(); }
+HL_PRIM bool HL_NAME(editorHasSelection)(_NO_ARG) { return core_editorHasSelection(); }
+HL_PRIM int64_t HL_NAME(editorSelectionSize)(_NO_ARG) { return core_editorSelectionSize(); }
+HL_PRIM void HL_NAME(editorSelectAll)(_NO_ARG) { core_editorSelectAll(); }
+HL_PRIM bool HL_NAME(editorToggleSelected)(int64_t id) { return core_editorToggleSelected(id); }
+HL_PRIM bool HL_NAME(editorIsSelected)(int64_t id) { return core_editorIsSelected(id); }
+HL_PRIM void HL_NAME(editorStageSelectionRange)(int64_t lo, int64_t hi) { core_editorStageSelectionRange(lo, hi); }
+HL_PRIM void HL_NAME(editorClearSelectionStage)(_NO_ARG) { core_editorClearSelectionStage(); }
+HL_PRIM void HL_NAME(editorSelectStaged)(_NO_ARG) { core_editorSelectStaged(); }
+HL_PRIM void HL_NAME(editorAddStagedToSelection)(_NO_ARG) { core_editorAddStagedToSelection(); }
+HL_PRIM int HL_NAME(editorSelectionRangeCount)(_NO_ARG) { return core_editorSelectionRangeCount(); }
+HL_PRIM int64_t HL_NAME(editorSelectionRangeLo)(int at) { return core_editorSelectionRangeLo(at); }
+HL_PRIM int64_t HL_NAME(editorSelectionRangeHi)(int at) { return core_editorSelectionRangeHi(at); }
+HL_PRIM int64_t HL_NAME(editorAdd)(double position, double duration, int index, int type, int lane) {
+    return core_editorAdd(position, duration, index, type, lane);
+}
+HL_PRIM bool HL_NAME(editorRemove)(int64_t id) { return core_editorRemove(id); }
+HL_PRIM int64_t HL_NAME(editorRemoveStagedRanges)(_NO_ARG) { return core_editorRemoveStagedRanges(); }
+HL_PRIM int64_t HL_NAME(editorReplace)(int64_t oldId, double position, double duration, int index, int type, int lane) {
+    return core_editorReplace(oldId, position, duration, index, type, lane);
+}
+HL_PRIM bool HL_NAME(editorCopy)(_NO_ARG) { return core_editorCopy(); }
+HL_PRIM bool HL_NAME(editorCut)(_NO_ARG) { return core_editorCut(); }
+HL_PRIM bool HL_NAME(editorPaste)(double anchorPos, int originIndex, int originLane, int mania, int strumlineCount) {
+    return core_editorPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
+}
+HL_PRIM bool HL_NAME(editorMirrorSelection)(_NO_ARG) { return core_editorMirrorSelection(); }
+HL_PRIM bool HL_NAME(editorShiftSelection)(int dIndex, int dLane, int mania, int strumlineCount) {
+    return core_editorShiftSelection(dIndex, dLane, mania, strumlineCount);
+}
+HL_PRIM bool HL_NAME(editorDeleteSelection)(_NO_ARG) { return core_editorDeleteSelection(); }
+HL_PRIM bool HL_NAME(editorUndo)(_NO_ARG) { return core_editorUndo(); }
+HL_PRIM bool HL_NAME(editorRedo)(_NO_ARG) { return core_editorRedo(); }
+HL_PRIM bool HL_NAME(editorCanUndo)(_NO_ARG) { return core_editorCanUndo(); }
+HL_PRIM bool HL_NAME(editorCanRedo)(_NO_ARG) { return core_editorCanRedo(); }
+HL_PRIM int64_t HL_NAME(editorSetHoldDurationMs)(int64_t id, double durMs, double stepMs) {
+    return core_editorSetHoldDurationMs(id, durMs, stepMs);
+}
+HL_PRIM int64_t HL_NAME(editorRetypeHeld)(int64_t id, int penType) { return core_editorRetypeHeld(id, penType); }
+
+DEFINE_PRIM(_VOID, editorClearSelection, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorHasSelection, _NO_ARG)
+DEFINE_PRIM(_I64,  editorSelectionSize, _NO_ARG)
+DEFINE_PRIM(_VOID, editorSelectAll, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorToggleSelected, _I64)
+DEFINE_PRIM(_BOOL, editorIsSelected, _I64)
+DEFINE_PRIM(_VOID, editorStageSelectionRange, _I64 _I64)
+DEFINE_PRIM(_VOID, editorClearSelectionStage, _NO_ARG)
+DEFINE_PRIM(_VOID, editorSelectStaged, _NO_ARG)
+DEFINE_PRIM(_VOID, editorAddStagedToSelection, _NO_ARG)
+DEFINE_PRIM(_I32,  editorSelectionRangeCount, _NO_ARG)
+DEFINE_PRIM(_I64,  editorSelectionRangeLo, _I32)
+DEFINE_PRIM(_I64,  editorSelectionRangeHi, _I32)
+DEFINE_PRIM(_I64,  editorAdd, _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorRemove, _I64)
+DEFINE_PRIM(_I64,  editorRemoveStagedRanges, _NO_ARG)
+DEFINE_PRIM(_I64,  editorReplace, _I64 _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorCopy, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorCut, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorPaste, _F64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorMirrorSelection, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorShiftSelection, _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorDeleteSelection, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorUndo, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorRedo, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorCanUndo, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorCanRedo, _NO_ARG)
+DEFINE_PRIM(_I64,  editorSetHoldDurationMs, _I64 _F64 _F64)
+DEFINE_PRIM(_I64,  editorRetypeHeld, _I64 _I32)
+
+HL_PRIM int64_t HL_NAME(editorFindNoteByData)(double position, double duration, int index, int type, int lane) {
+    return core_editorFindNoteByData(position, duration, index, type, lane);
+}
+DEFINE_PRIM(_I64, editorFindNoteByData, _F64 _F64 _I32 _I32 _I32)
+
+HL_PRIM bool HL_NAME(noteFieldsEqual)(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB) {
+    return core_noteFieldsEqual(posA, durA, kindA, posB, durB, kindB);
+}
+DEFINE_PRIM(_BOOL, noteFieldsEqual, _F64 _F64 _I64 _F64 _F64 _I64)

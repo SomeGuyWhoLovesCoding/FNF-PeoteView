@@ -7,7 +7,11 @@
 //   * ms <-> seconds note-position and note-duration conversions;
 //   * editor snap / hold-duration clamp / hold-from-cursor math;
 //   * editorReplaceNote and editorNoteType note-tool operations;
-//   * the whole chart loop through the new uncompressed FVC7 save/load path.
+//   * the whole chart loop through the FVC8 save/load path (pure float64
+//     note elements [position (sign bit = duration)][duration] + shard varints);
+//   * the native editor note tool moved out of EditorEditSystem.hx:
+//     selection ranges, undo/redo history, add/remove/replace, copy/cut/paste,
+//     mirror, shift, delete-selection, hold-duration and retype.
 #define _CRT_SECURE_NO_WARNINGS
 #define CHART_FILE_NO_TRANSPILER
 #define CHART_FILE_TEST
@@ -27,8 +31,8 @@ static int gChecks = 0;
 static int gFailures = 0;
 #define CHECK(cond) do { ++gChecks; if (!(cond)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); ++gFailures; } } while (0)
 
-static fvc7::Note mk(double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
-	fvc7::Note n;
+static fvc8::Note mk(double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
+	fvc8::Note n;
 	n.pos = pos; n.dur = dur; n.idx = idx; n.type = type; n.lane = lane;
 	return n;
 }
@@ -119,7 +123,7 @@ static void testHoldMath() {
 }
 
 // ---------------------------------------------------------------------------
-// Chart loop through the FVC7 save/load path + note tool operations
+// Chart loop through the FVC8 save/load path + note tool operations
 // ---------------------------------------------------------------------------
 struct Rec {
 	double pos = 0.0, dur = 0.0;
@@ -161,19 +165,19 @@ static std::vector<uint8_t> readFileBytes(const std::string& path) {
 
 static void testChartLoopAndNoteTools() {
 	namespace fs = std::filesystem;
-	const fs::path tmpPath = fs::temp_directory_path() / "fvc7_sendoff_note_tools.fvc";
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_note_tools.fvc";
 	const std::string path = tmpPath.string();
 	std::error_code ec;
 	fs::remove(tmpPath, ec);
 
-	// Seed notes through the FVC7 file container (the format's only source).
-	std::vector<fvc7::Note> seed;
+	// Seed notes through the FVC8 file container (the format's only source).
+	std::vector<fvc8::Note> seed;
 	seed.push_back(mk(0.125, 0.0, 0, 0, 0));
 	seed.push_back(mk(0.25, 0.5, 1, 1, 1));
 	seed.push_back(mk(0.25, 0.0, 2, 0, 0));
 	seed.push_back(mk(1.5, 0.0, 1, 0, 0));
 	std::vector<uint8_t> bytes;
-	CHECK(fvc7::encodeFile(seed, bytes));
+	CHECK(fvc8::encodeFile(seed, bytes));
 	{
 		std::ofstream out(path, std::ios::binary | std::ios::trunc);
 		out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
@@ -242,24 +246,24 @@ static void testChartLoopAndNoteTools() {
 		all = readAll();
 	}
 
-	// Add / remove still work on the FVC7-loaded store.
+	// Add / remove still work on the FVC8-loaded store.
 	const int64_t added = core_addNote(core_msToNotePosition(2000.0), 0.0, 3, 0, 0);
 	CHECK(added == 4);
 	CHECK(core_getLength() == 5);
 	core_removeNote(4);
 	CHECK(core_getLength() == 4);
 
-	// Save writes FVC7, uncompressed, and reloads bit-exact.
+	// Save writes FVC8, uncompressed, and reloads bit-exact.
 	CHECK(core_saveChart());
 	const std::vector<uint8_t> saved = readFileBytes(path);
-	CHECK(saved.size() >= fvc7::kHeaderBytes);
-	CHECK(std::memcmp(saved.data(), "FVC7", 4) == 0);
+	CHECK(saved.size() >= fvc8::kHeaderBytes);
+	CHECK(std::memcmp(saved.data(), "FVC8", 4) == 0);
 	{
 		const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 		CHECK(std::search(saved.begin(), saved.end(), zstdMagic, zstdMagic + 4) == saved.end());
 	}
-	std::vector<fvc7::Note> decoded;
-	CHECK(fvc7::decodeFile(saved.data(), saved.size(), decoded));
+	std::vector<fvc8::Note> decoded;
+	CHECK(fvc8::decodeFile(saved.data(), saved.size(), decoded));
 	CHECK(decoded.size() == 4);
 	for (size_t i = 0; i < 4 && i < decoded.size(); ++i) {
 		CHECK(decoded[i].pos == all[i].pos);
@@ -276,7 +280,7 @@ static void testChartLoopAndNoteTools() {
 
 	// Garbage / truncated files are rejected by the loader.
 	{
-		const fs::path badPath = fs::temp_directory_path() / "fvc7_sendoff_bad.fvc";
+		const fs::path badPath = fs::temp_directory_path() / "fvc8_sendoff_bad.fvc";
 		std::vector<uint8_t> bad = saved;
 		bad.resize(bad.size() / 2);
 		{
@@ -292,23 +296,23 @@ static void testChartLoopAndNoteTools() {
 }
 
 // Replace / retype on charts whose shards each hold ONE note. The replaced
-// note must stay in its own second's shard and the saved FVC7 file must
+// note must stay in its own second's shard and the saved FVC8 file must
 // still reload (an old remove+insertAtId replace could move the note into
 // the next shard and corrupt the save).
 static void testSparseShardReplace() {
 	namespace fs = std::filesystem;
-	const fs::path tmpPath = fs::temp_directory_path() / "fvc7_sendoff_sparse.fvc";
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_sparse.fvc";
 	const std::string path = tmpPath.string();
 	std::error_code ec;
 	fs::remove(tmpPath, ec);
 
-	std::vector<fvc7::Note> seed;
+	std::vector<fvc8::Note> seed;
 	seed.push_back(mk(0.5, 0.0, 1, 0, 0));   // second 0: the only note
 	seed.push_back(mk(1.5, 0.25, 2, 3, 1));  // second 1: the only note
 	seed.push_back(mk(2.5, 0.0, 0, 0, 0));   // second 2: the only note
 	seed.push_back(mk(3.5, 0.0, 1, 0, 0));   // second 3: the only note
 	std::vector<uint8_t> bytes;
-	CHECK(fvc7::encodeFile(seed, bytes));
+	CHECK(fvc8::encodeFile(seed, bytes));
 	{
 		std::ofstream out(path, std::ios::binary | std::ios::trunc);
 		out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
@@ -332,12 +336,12 @@ static void testSparseShardReplace() {
 	CHECK(readRec(2, r) && r.pos == 2.5 && r.dur == 0.0 && r.idx == 0 && r.type == 0 && r.lane == 0);
 	CHECK(readRec(3, r) && r.pos == 3.5 && r.dur == 0.5 && r.idx == 1 && r.type == 0 && r.lane == 0);
 
-	// Save -> the FVC7 container decodes and reloads cleanly.
+	// Save -> the FVC8 container decodes and reloads cleanly.
 	CHECK(core_saveChart());
 	const std::vector<uint8_t> saved = readFileBytes(path);
-	CHECK(saved.size() >= fvc7::kHeaderBytes && std::memcmp(saved.data(), "FVC7", 4) == 0);
-	std::vector<fvc7::Note> decoded;
-	CHECK(fvc7::decodeFile(saved.data(), saved.size(), decoded));
+	CHECK(saved.size() >= fvc8::kHeaderBytes && std::memcmp(saved.data(), "FVC8", 4) == 0);
+	std::vector<fvc8::Note> decoded;
+	CHECK(fvc8::decodeFile(saved.data(), saved.size(), decoded));
 	CHECK(decoded.size() == 4);
 	if (decoded.size() == 4) {
 		CHECK(decoded[0].pos == 0.75 && decoded[0].dur == 0.75 && decoded[0].type == 2);
@@ -347,7 +351,7 @@ static void testSparseShardReplace() {
 	}
 	uint32_t shardCount = 0;
 	uint64_t totalNotes = 0;
-	CHECK(fvc7::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
+	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
 	CHECK(shardCount == 4 && totalNotes == 4);
 	core_destroyChart();
 	core_loadChart(path.c_str());
@@ -359,6 +363,294 @@ static void testSparseShardReplace() {
 	fs::remove(tmpPath, ec);
 }
 
+// ---------------------------------------------------------------------------
+// Native chart-editor note tool (EditorEditSystem.hx moved into the extern):
+// selection ranges, undo/redo, add/remove/replace, copy/cut/paste, mirror,
+// shift, delete-selection, hold-duration and retype.
+// ---------------------------------------------------------------------------
+static bool selectionIs(int64_t a, int64_t b) {
+	return core_editorSelectionRangeCount() == 1 && core_editorSelectionRangeLo(0) == a && core_editorSelectionRangeHi(0) == b;
+}
+
+static void loadSeedChart(const std::string& path, const std::vector<fvc8::Note>& seed) {
+	std::vector<uint8_t> bytes;
+	CHECK(fvc8::encodeFile(seed, bytes));
+	{
+		std::ofstream out(path, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+	}
+	core_loadChart(path.c_str());
+}
+
+static void testNativeEditorTool() {
+	namespace fs = std::filesystem;
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_editor_tool.fvc";
+	const std::string path = tmpPath.string();
+	std::error_code ec;
+	fs::remove(tmpPath, ec);
+
+	std::vector<fvc8::Note> seed;
+	seed.push_back(mk(0.125, 0.0, 0, 0, 0)); // A id 0
+	seed.push_back(mk(0.25, 0.5, 1, 1, 1));  // B id 1
+	seed.push_back(mk(0.25, 0.0, 2, 0, 0));  // C id 2
+	seed.push_back(mk(1.5, 0.0, 1, 0, 0));   // D id 3
+	loadSeedChart(path, seed);
+	CHECK(core_getLength() == 4);
+
+	// ---- selection basics ----
+	CHECK(!core_editorHasSelection());
+	CHECK(core_editorSelectionSize() == 0);
+	core_editorSelectAll();
+	CHECK(core_editorHasSelection() && selectionIs(0, 3));
+	CHECK(core_editorSelectionSize() == 4);
+	core_editorClearSelection();
+	CHECK(!core_editorHasSelection());
+
+	CHECK(core_editorToggleSelected(2) == true);
+	CHECK(core_editorIsSelected(2));
+	CHECK(core_editorToggleSelected(1) == true);
+	CHECK(core_editorToggleSelected(3) == true);
+	CHECK(selectionIs(1, 3));
+	CHECK(core_editorSelectionSize() == 3);
+	// Toggling the middle id out splits the span into two.
+	CHECK(core_editorToggleSelected(2) == false);
+	CHECK(core_editorSelectionRangeCount() == 2);
+	CHECK(core_editorSelectionRangeLo(0) == 1 && core_editorSelectionRangeHi(0) == 1);
+	CHECK(core_editorSelectionRangeLo(1) == 3 && core_editorSelectionRangeHi(1) == 3);
+	CHECK(core_editorToggleSelected(99) == false); // invalid id
+	CHECK(core_editorToggleSelected(-1) == false);
+
+	// Staged selection: replace, then union-add.
+	core_editorClearSelectionStage();
+	core_editorStageSelectionRange(0, 0);
+	core_editorStageSelectionRange(2, 2);
+	core_editorSelectStaged();
+	CHECK(core_editorSelectionRangeCount() == 2);
+	CHECK(core_editorIsSelected(0) && core_editorIsSelected(2));
+	core_editorStageSelectionRange(1, 1);
+	core_editorAddStagedToSelection();
+	CHECK(selectionIs(0, 2));
+	CHECK(core_editorSelectionSize() == 3);
+	// Staging an out-of-range range is clamped/dropped natively.
+	core_editorStageSelectionRange(50, 60);
+	core_editorStageSelectionRange(-5, 0);
+	core_editorSelectStaged();
+	CHECK(selectionIs(0, 0));
+
+	// ---- add with undo/redo and selection remap ----
+	core_editorSelectAll();
+	const int64_t added = core_editorAdd(2.0, 0.0, 3, 0, 0);
+	CHECK(added == 4);
+	CHECK(core_getLength() == 5);
+	CHECK(core_editorCanUndo() && !core_editorCanRedo());
+	// Inserting at id 4 does not move ids 0..3: selection stays 0..3.
+	CHECK(selectionIs(0, 3));
+	// A new note at 0.125 lands before the existing tie -> id 0, everything
+	// after it shifts up by one, and the selection remaps with it.
+	core_editorClearSelection();
+	core_editorStageSelectionRange(2, 2);
+	core_editorSelectStaged();
+	const int64_t head = core_editorAdd(0.125, 0.0, 0, 0, 0);
+	CHECK(head == 0);
+	CHECK(core_getLength() == 6);
+	CHECK(core_editorIsSelected(3) && !core_editorIsSelected(2));
+	Rec r;
+	CHECK(readRec(0, r) && r.pos == 0.125 && r.idx == 0 && r.type == 0 && r.lane == 0);
+	CHECK(readRec(1, r) && r.pos == 0.125 && r.dur == 0.0); // old A shifted to id 1
+	// Undo removes exactly the added id 0 and remaps the selection back.
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 5);
+	CHECK(core_editorIsSelected(2) && !core_editorIsSelected(3));
+	CHECK(readRec(0, r) && r.pos == 0.125 && r.idx == 0);
+	CHECK(core_editorCanRedo());
+	// Redo re-inserts at the SAME id 0 and selects it.
+	CHECK(core_editorRedo());
+	CHECK(core_getLength() == 6);
+	CHECK(selectionIs(0, 0));
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 5);
+
+	// ---- remove with undo/redo ----
+	core_editorClearSelection();
+	core_editorStageSelectionRange(1, 2);
+	core_editorSelectStaged();
+	CHECK(core_editorRemove(4)); // the 2.0s note
+	CHECK(core_getLength() == 4);
+	CHECK(selectionIs(1, 2));
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 5);
+	CHECK(selectionIs(4, 4)); // the restored note is selected at its exact id
+	CHECK(readRec(4, r) && r.pos == 2.0);
+	CHECK(core_editorRedo());
+	CHECK(core_getLength() == 4);
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 5);
+	CHECK(core_editorRemove(-1) == false);
+	CHECK(core_editorRemove(99) == false);
+
+	// ---- batch remove by ids is ONE undo command ----
+	{
+		core_editorClearSelectionStage();
+		core_editorStageSelectionRange(3, 3);
+		core_editorStageSelectionRange(4, 4);
+		CHECK(core_editorRemoveStagedRanges() == 2);
+		CHECK(core_getLength() == 3);
+		CHECK(core_editorUndo());
+		CHECK(core_getLength() == 5);
+		// Snapshot replay restores the notes and selects them.
+		CHECK(core_editorSelectionSize() == 2);
+		CHECK(readRec(3, r) && r.pos == 1.5);
+		CHECK(readRec(4, r) && r.pos == 2.0);
+		CHECK(core_editorRedo());
+		CHECK(core_getLength() == 3);
+		CHECK(core_editorUndo());
+		CHECK(core_getLength() == 5);
+	}
+
+	// ---- held-duration + retype note tools (one recorded replace each) ----
+	const int64_t holdId = core_editorSetHoldDurationMs(1, 750.0, 50.0);
+	CHECK(holdId == 1);
+	CHECK(readRec(1, r) && r.dur == 0.75 && r.type == 1 && r.lane == 1);
+	CHECK(core_editorUndo());
+	CHECK(readRec(1, r) && r.dur == 0.5);
+	CHECK(core_editorRedo());
+	CHECK(readRec(1, r) && r.dur == 0.75);
+	// Same duration: no change, no error, id unchanged.
+	CHECK(core_editorSetHoldDurationMs(1, 750.0, 50.0) == 1);
+	// Clamps negative to a tap and drops the duration.
+	CHECK(core_editorSetHoldDurationMs(1, -100.0, 50.0) == 1);
+	CHECK(readRec(1, r) && r.dur == 0.0);
+	CHECK(core_editorUndo());
+	CHECK(readRec(1, r) && r.dur == 0.75);
+	const int64_t retyped = core_editorRetypeHeld(1, 7);
+	CHECK(retyped == 1);
+	CHECK(readRec(1, r) && r.type == 7 && r.dur == 0.75 && r.lane == 1 && r.idx == 1);
+	CHECK(core_editorRetypeHeld(1, 7) == 1); // same type: no-op
+	CHECK(core_editorUndo());
+	CHECK(readRec(1, r) && r.type == 1);
+	CHECK(core_editorRedo());
+	CHECK(readRec(1, r) && r.type == 7);
+	CHECK(core_editorSetHoldDurationMs(-1, 100.0, 50.0) == -1);
+	CHECK(core_editorSetHoldDurationMs(99, 100.0, 50.0) == -1);
+	CHECK(core_editorRetypeHeld(-1, 3) == -1);
+	CHECK(core_editorRetypeHeld(99, 3) == -1);
+
+	// ---- recorded replace / findNoteByData ----
+	CHECK(core_editorFindNoteByData(0.125, 0.0, 0, 0, 0) == 0);
+	CHECK(core_editorFindNoteByData(0.25, 0.0, 2, 0, 0) == 2);
+	CHECK(core_editorFindNoteByData(0.125, 0.5, 0, 0, 0) == -1);
+	{
+		const Rec a = [&] { Rec t; readRec(0, t); return t; }();
+		CHECK(core_editorReplace(0, a.pos, 0.5, a.idx, a.type, a.lane) == 0);
+		CHECK(readRec(0, r) && r.dur == 0.5);
+		CHECK(core_editorUndo());
+		CHECK(readRec(0, r) && r.dur == 0.0);
+		CHECK(core_editorRedo());
+		CHECK(readRec(0, r) && r.dur == 0.5);
+		CHECK(core_editorReplace(-1, 0.0, 0.0, 0, 0, 0) == -1);
+		CHECK(core_editorReplace(99, 0.0, 0.0, 0, 0, 0) == -1);
+	}
+	CHECK(core_noteFieldsEqual(1.0, 0.5, core_packNoteKind(3, 4, 1), 1.0, 0.5, core_packNoteKind(3, 4, 1)));
+	CHECK(!core_noteFieldsEqual(1.0, 0.5, core_packNoteKind(3, 4, 1), 1.0, 0.5, core_packNoteKind(3, 4, 0)));
+	CHECK(!core_noteFieldsEqual(1.0, 0.5, core_packNoteKind(3, 4, 1), 1.0, 0.25, core_packNoteKind(3, 4, 1)));
+	CHECK(!core_noteFieldsEqual(1.0, 0.5, core_packNoteKind(3, 4, 1), 2.0, 0.5, core_packNoteKind(3, 4, 1)));
+
+	// ---- delete-selection / undo / redo ----
+	core_destroyChart();
+	loadSeedChart(path, seed);
+	core_editorSelectAll();
+	CHECK(core_editorDeleteSelection());
+	CHECK(core_getLength() == 0);
+	CHECK(!core_editorHasSelection());
+	CHECK(!core_editorDeleteSelection()); // empty selection is a no-op
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 4);
+	CHECK(selectionIs(0, 3)); // snapshot replay selects the restored notes
+	CHECK(core_editorRedo());
+	CHECK(core_getLength() == 0);
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 4);
+
+	// ---- copy / cut / paste ----
+	core_editorClearSelection();
+	core_editorStageSelectionRange(1, 2); // B (0.25,0.5,idx1,type1,lane1) + C (0.25,0,idx2,type0,lane0)
+	core_editorSelectStaged();
+	CHECK(core_editorCopy());
+	CHECK(core_clipboardHas() && core_clipboardCount() == 2);
+	// Paste at anchor 3.0 from origin (0,0), mania 4, 2 strumlines.
+	CHECK(core_editorPaste(3.0, 0, 0, 4, 2));
+	CHECK(core_getLength() == 6);
+	// The pasted notes are selected (their added ranges).
+	CHECK(core_editorSelectionSize() == 2);
+	CHECK(readRec(4, r) && r.pos == 3.0 && r.dur == 0.5 && r.idx == 0 && r.lane == 0);
+	CHECK(readRec(5, r) && r.pos == 3.0 && r.dur == 0.0 && r.idx == 1 && r.lane == 1);
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 4);
+	CHECK(core_editorRedo());
+	CHECK(core_getLength() == 6);
+	CHECK(readRec(4, r) && r.pos == 3.0 && r.idx == 0);
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 4);
+
+	// Cut the selection: copy + delete = one undo entry restoring + selecting it.
+	core_editorClearSelection();
+	core_editorStageSelectionRange(0, 0);
+	core_editorSelectStaged();
+	CHECK(core_editorCut());
+	CHECK(core_getLength() == 3);
+	CHECK(!core_editorHasSelection());
+	CHECK(core_clipboardCount() == 1);
+	CHECK(core_editorUndo());
+	CHECK(core_getLength() == 4);
+	CHECK(selectionIs(0, 0));
+	CHECK(readRec(0, r) && r.pos == 0.125);
+
+	// ---- mirror (involutive undo) + shift (inverse delta undo) ----
+	core_destroyChart();
+	loadSeedChart(path, seed);
+	core_editorClearSelection();
+	core_editorStageSelectionRange(1, 3); // B idx1, C idx2, D idx1
+	core_editorSelectStaged();
+	CHECK(core_editorMirrorSelection());
+	CHECK(readRec(1, r) && r.idx == 2);
+	CHECK(readRec(2, r) && r.idx == 1);
+	CHECK(readRec(3, r) && r.idx == 2);
+	CHECK(selectionIs(1, 3)); // ids never move
+	CHECK(core_editorUndo());
+	CHECK(readRec(1, r) && r.idx == 1);
+	CHECK(readRec(2, r) && r.idx == 2);
+	CHECK(readRec(3, r) && r.idx == 1);
+	CHECK(core_editorRedo());
+	CHECK(readRec(1, r) && r.idx == 2 && readRec(2, r) && r.idx == 1);
+	CHECK(core_editorUndo());
+	// Shift columns +1 (mod 4) and lanes -1 (mod 2).
+	CHECK(core_editorShiftSelection(1, -1, 4, 2));
+	CHECK(readRec(1, r) && r.idx == 2 && r.lane == 0);
+	CHECK(readRec(2, r) && r.idx == 3 && r.lane == 1);
+	CHECK(readRec(3, r) && r.idx == 2 && r.lane == 1);
+	CHECK(selectionIs(1, 3));
+	CHECK(core_editorUndo());
+	CHECK(readRec(1, r) && r.idx == 1 && r.lane == 1);
+	CHECK(readRec(2, r) && r.idx == 2 && r.lane == 0);
+	CHECK(readRec(3, r) && r.idx == 1 && r.lane == 0);
+	CHECK(core_editorRedo());
+	CHECK(readRec(1, r) && r.idx == 2 && r.lane == 0);
+	CHECK(core_editorUndo());
+	CHECK(!core_editorShiftSelection(0, 0, 4, 2));
+	CHECK(selectionIs(1, 3));
+
+	// ---- history is per chart; a fresh load starts clean ----
+	core_destroyChart();
+	loadSeedChart(path, seed);
+	CHECK(!core_editorCanUndo() && !core_editorCanRedo());
+	CHECK(!core_editorHasSelection());
+	CHECK(core_editorUndo() == false);
+	CHECK(core_editorRedo() == false);
+
+	core_destroyChart();
+	fs::remove(tmpPath, ec);
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	testKindPacking();
@@ -366,6 +658,7 @@ int main() {
 	testHoldMath();
 	testChartLoopAndNoteTools();
 	testSparseShardReplace();
+	testNativeEditorTool();
 	std::printf("test_note_tools: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

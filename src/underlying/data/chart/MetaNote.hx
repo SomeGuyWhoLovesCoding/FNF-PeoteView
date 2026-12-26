@@ -1,9 +1,10 @@
 package underlying.data.chart;
 
 /**
- * This is the source of the single note element at the chart format.
- * The on-disk FVC7 format is an uncompressed incremental structure of
- * arrays over 64-bit float elements (see include/chart_format.h); in RAM
+ * This is the in-RAM form of a chart note. The on-disk FVC8 format stores
+ * the note element itself as pure float64s — [float64 position (sign bit
+ * = duration follows)][float64 duration] — while the lane/type/index
+ * "varint stuff" lives in the shard (see include/chart_format.h). In RAM
  * the note stays this 24-byte record (192 bits — three 64-bit lanes):
  *   [0..63]   position (float64 seconds, the exact source double)
  *   [64..127] duration (float64 seconds, the exact source double; 0 = tap)
@@ -15,7 +16,7 @@ package underlying.data.chart;
  * AVX-256 load, and the codec encodes/decodes whole segments on
  * 2/4 threads. Positions and durations are the EXACT doubles the
  * source chart carried (the JSON's ms/1000.0) — preserved bit-exact
- * through the FVC5 codec end to end.
+ * through the FVC8 format end to end.
  * @since Development
  */
 @:publicFields
@@ -48,15 +49,12 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 	 * recycled the whole window.
 	 */
 	inline static function sameNote(a:MetaNote, b:MetaNote):Bool {
-		return sameFields(a, b.position, b.duration, b.index, b.type, b.lane);
+		return File.noteFieldsEqual(a.position, a.duration, a.kindWord, b.position, b.duration, b.kindWord);
 	}
 
 	inline static function sameFields(a:MetaNote, pos:Float, dur:Float, idx:Int, typ:Int, lane:Int):Bool {
-		return a.position == pos
-			&& a.duration == dur
-			&& a.index == idx
-			&& a.type == typ
-			&& a.lane == lane;
+		// Field comparison lives in the C++ chart extern (File).
+		return File.noteFieldsEqual(a.position, a.duration, a.kindWord, pos, dur, File.packNoteKind(idx, typ, lane));
 	}
 
 	/**

@@ -194,7 +194,7 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
 
 // === Position bound queries (v4.6) ===
 // The editor's visible-window searches (selection bounds, marquee) and
-// every slot query used to binary-search GLOBAL ids. On a cold FVC5
+// every slot query used to binary-search GLOBAL ids. On a cold legacy
 // chart that decoded one whole segment per probe — hundreds of ms per
 // hover on a 2.36M-note chart. These search through the segment
 // directory first (router keys, no decode), so at most the ONE segment
@@ -243,4 +243,47 @@ double editorHoldDurationFromCursorMs(double cursorMs, double noteMs, double ste
 int64_t editorReplaceNote(int64_t oldId, double position, double duration,
     int index, int type, int lane);
 int editorNoteType(int64_t id);
+// === Chart editor note tool: native selection, history and commands ===
+// The edit state machine lives in the extern: selection ranges, the
+// undo/redo stacks and every recorded note-tool command. Selection ranges
+// are inclusive [lo..hi] global note-id spans.
+void editorClearSelection(void);
+bool editorHasSelection(void);
+int64_t editorSelectionSize(void);
+void editorSelectAll(void);
+bool editorToggleSelected(int64_t id);
+bool editorIsSelected(int64_t id);
+// Stage selection ranges (the marquee / selection box), then replace the
+// selection with them or add them to it.
+void editorStageSelectionRange(int64_t lo, int64_t hi);
+void editorClearSelectionStage(void);
+void editorSelectStaged(void);
+void editorAddStagedToSelection(void);
+int32_t editorSelectionRangeCount(void);
+int64_t editorSelectionRangeLo(int32_t at);
+int64_t editorSelectionRangeHi(int32_t at);
+// Recorded commands: each returns the new note id (add/replace), the count
+// removed (remove ids), or true when the chart changed. Every command is
+// one undo entry and keeps the selection coherent.
+int64_t editorAdd(double position, double duration, int32_t index, int32_t type, int32_t lane);
+bool editorRemove(int64_t id);
+int64_t editorRemoveStagedRanges(void);
+int64_t editorReplace(int64_t oldId, double position, double duration, int32_t index, int32_t type, int32_t lane);
+bool editorCopy(void);
+bool editorCut(void);
+bool editorPaste(double anchorPos, int32_t originIndex, int32_t originLane, int32_t mania, int32_t strumlineCount);
+bool editorMirrorSelection(void);
+bool editorShiftSelection(int32_t dIndex, int32_t dLane, int32_t mania, int32_t strumlineCount);
+bool editorDeleteSelection(void);
+bool editorUndo(void);
+bool editorRedo(void);
+bool editorCanUndo(void);
+bool editorCanRedo(void);
+// Hold-duration and retype note tools: clamp/replace at the same id as one
+// recorded undo entry. Return the note's (same) id, or -1 on a bad id.
+int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs);
+int64_t editorRetypeHeld(int64_t id, int32_t penType);
+int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane);
+// Full note field equality (positions/durations exact, kind words by field).
+bool noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB);
 #endif /* CHART_FILE_H */

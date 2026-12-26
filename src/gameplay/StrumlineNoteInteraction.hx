@@ -475,10 +475,8 @@ class StrumlineNoteInteraction {
 
 	/** Snap a song time (ms) to the editor step grid. */
 	inline function snapTime(timeMs:Float):Float {
-		var step = parent.editorMode.snapMs;
-		if (step <= 0)
-			return timeMs;
-		return Math.round(timeMs / step) * step;
+		// Native grid snap (step <= 0 leaves the time unchanged).
+		return File.editorSnapTimeMs(timeMs, parent.editorMode.snapMs);
 	}
 
 	/**
@@ -874,9 +872,12 @@ class StrumlineNoteInteraction {
 		// One reusable feed record for the whole walk (a per-frame
 		// allocation otherwise).
 		var cmd = selReadCmd;
-		for (r in edits.selected) {
-			var lo = r.lo < loIdx ? loIdx : r.lo;
-			var hi = r.hi >= hiEndIdx ? hiEndIdx - 1 : r.hi;
+		final selRangeCount = File.editorSelectionRangeCount();
+		for (rangeIdx in 0...selRangeCount) {
+			final rLo = File.editorSelectionRangeLo(rangeIdx);
+			final rHi = File.editorSelectionRangeHi(rangeIdx);
+			var lo = rLo < loIdx ? loIdx : rLo;
+			var hi = rHi >= hiEndIdx ? hiEndIdx - 1 : rHi;
 			if (lo > hi)
 				continue;
 			var count = Int64.toInt(hi - lo) + 1;
@@ -1322,21 +1323,19 @@ class StrumlineNoteInteraction {
 		if (dur == holdDurationMs)
 			return; // no change — don't churn the chart
 
-		var old = File.getNote(downNoteId);
-		if (old == null)
+		if (File.editorNoteType(downNoteId) < 0)
 			return;
-		var newDur = File.msToNoteDuration(dur);
-		if (newDur == old.duration)
+		if (File.noteDurationToMs(File.getNote(downNoteId).duration) == dur) {
+			holdDurationMs = dur;
 			return;
-		var position = old.position;
-		var index = old.index;
-		var type = old.type;
-		var lane = old.lane; // the stored lane rides along unchanged
+		}
 
-		// One recorded replace: remove + re-add as a single undo entry.
-		downNoteId = parent.editorMode.edits.replaceNote(downNoteId, position, newDur, index, type, lane);
-		if (downNoteId < 0)
+		// Native hold-duration note tool: clamps, replaces the note at the
+		// SAME id and records one undo entry in the extern.
+		final newId = parent.editorMode.edits.setHoldDurationMs(downNoteId, dur, parent.editorMode.snapMs);
+		if (newId < 0)
 			return; // write failed — stop editing
+		downNoteId = newId;
 
 		holdDurationMs = dur;
 		parent.editorMode.onChartEdited();
@@ -1366,22 +1365,16 @@ class StrumlineNoteInteraction {
 		if (!holdEditing || downNoteId < 0)
 			return penType;
 
-		var old = File.getNote(downNoteId);
-		if (old == null)
+		if (penType == File.editorNoteType(downNoteId))
 			return penType;
-
-		if (penType != File.editorNoteType(downNoteId)) {
-			var position = old.position;
-			var duration = old.duration;
-			var index = old.index;
-			var lane = old.lane; // unchanged — retyping never moves sides
-			// One recorded replace: remove + re-add as a single undo entry.
-			downNoteId = parent.editorMode.edits.replaceNote(downNoteId, position, duration, index, penType, lane);
-			if (downNoteId < 0)
-				return penType; // write failed — pen unchanged, stop editing
-			Main.current.playScrollSound();
-			parent.editorMode.onChartEdited();
-		}
+		// Native retype note tool: changes only the type at the SAME id and
+		// records one undo entry in the extern.
+		final newId = parent.editorMode.edits.retypeHeld(downNoteId, penType);
+		if (newId < 0)
+			return penType; // write failed — pen unchanged, stop editing
+		downNoteId = newId;
+		Main.current.playScrollSound();
+		parent.editorMode.onChartEdited();
 		return penType;
 	}
 

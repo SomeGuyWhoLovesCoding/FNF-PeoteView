@@ -71,6 +71,42 @@ extern class File {
 	@:native("editorReplaceNote") static function editorReplaceNote(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/** Note type of the note at id, or -1 when out of range. */
 	@:native("editorNoteType") static function editorNoteType(id:Int64):Int;
+
+	// === Chart editor note tool: native selection / history / commands ===
+	// The edit state machine (selection ranges, undo/redo stacks and every
+	// recorded note-tool command) lives in the C++ extern.
+	@:native("editorClearSelection") static function editorClearSelection():Void;
+	@:native("editorHasSelection") static function editorHasSelection():Bool;
+	@:native("editorSelectionSize") static function editorSelectionSize():Int64;
+	@:native("editorSelectAll") static function editorSelectAll():Void;
+	@:native("editorToggleSelected") static function editorToggleSelected(id:Int64):Bool;
+	@:native("editorIsSelected") static function editorIsSelected(id:Int64):Bool;
+	@:native("editorStageSelectionRange") static function editorStageSelectionRange(lo:Int64, hi:Int64):Void;
+	@:native("editorClearSelectionStage") static function editorClearSelectionStage():Void;
+	@:native("editorSelectStaged") static function editorSelectStaged():Void;
+	@:native("editorAddStagedToSelection") static function editorAddStagedToSelection():Void;
+	@:native("editorSelectionRangeCount") static function editorSelectionRangeCount():Int;
+	@:native("editorSelectionRangeLo") static function editorSelectionRangeLo(at:Int):Int64;
+	@:native("editorSelectionRangeHi") static function editorSelectionRangeHi(at:Int):Int64;
+	@:native("editorAdd") static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	@:native("editorRemove") static function editorRemove(id:Int64):Bool;
+	@:native("editorRemoveStagedRanges") static function editorRemoveStagedRanges():Int64;
+	@:native("editorReplace") static function editorReplace(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	@:native("editorCopy") static function editorCopy():Bool;
+	@:native("editorCut") static function editorCut():Bool;
+	@:native("editorPaste") static function editorPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Bool;
+	@:native("editorMirrorSelection") static function editorMirrorSelection():Bool;
+	@:native("editorShiftSelection") static function editorShiftSelection(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Bool;
+	@:native("editorDeleteSelection") static function editorDeleteSelection():Bool;
+	@:native("editorUndo") static function editorUndo():Bool;
+	@:native("editorRedo") static function editorRedo():Bool;
+	@:native("editorCanUndo") static function editorCanUndo():Bool;
+	@:native("editorCanRedo") static function editorCanRedo():Bool;
+	@:native("editorSetHoldDurationMs") static function editorSetHoldDurationMs(id:Int64, durMs:Float, stepMs:Float):Int64;
+	@:native("editorRetypeHeld") static function editorRetypeHeld(id:Int64, penType:Int):Int64;
+	@:native("editorFindNoteByData") static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
+	/** Full note field equality (MetaNote.sameNote / sameFields). */
+	@:native("noteFieldsEqual") static function noteFieldsEqual(posA:Float, durA:Float, kindA:Int64, posB:Float, durB:Float, kindB:Int64):Bool;
 	@:native("insertNote") static function insertNote(atGlobalPosition:Float, duration:Float, index:Int, type:Int):Void;
 	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	/**
@@ -391,6 +427,70 @@ class File {
 	public static function editorNoteType(id:hl.I64):Int {
 		return -1;
 	}
+
+	// === Chart editor note tool: native selection / history / commands ===
+	@:hlNative("chart_file", "editorClearSelection")
+	public static function editorClearSelection():Void {}
+	@:hlNative("chart_file", "editorHasSelection")
+	public static function editorHasSelection():Bool { return false; }
+	@:hlNative("chart_file", "editorSelectionSize")
+	public static function editorSelectionSize():hl.I64 { return 0; }
+	@:hlNative("chart_file", "editorSelectAll")
+	public static function editorSelectAll():Void {}
+	@:hlNative("chart_file", "editorToggleSelected")
+	public static function editorToggleSelected(id:hl.I64):Bool { return false; }
+	@:hlNative("chart_file", "editorIsSelected")
+	public static function editorIsSelected(id:hl.I64):Bool { return false; }
+	@:hlNative("chart_file", "editorStageSelectionRange")
+	public static function editorStageSelectionRange(lo:hl.I64, hi:hl.I64):Void {}
+	@:hlNative("chart_file", "editorClearSelectionStage")
+	public static function editorClearSelectionStage():Void {}
+	@:hlNative("chart_file", "editorSelectStaged")
+	public static function editorSelectStaged():Void {}
+	@:hlNative("chart_file", "editorAddStagedToSelection")
+	public static function editorAddStagedToSelection():Void {}
+	@:hlNative("chart_file", "editorSelectionRangeCount")
+	public static function editorSelectionRangeCount():Int { return 0; }
+	@:hlNative("chart_file", "editorSelectionRangeLo")
+	public static function editorSelectionRangeLo(at:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorSelectionRangeHi")
+	public static function editorSelectionRangeHi(at:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorAdd")
+	public static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorRemove")
+	public static function editorRemove(id:hl.I64):Bool { return false; }
+	@:hlNative("chart_file", "editorRemoveStagedRanges")
+	public static function editorRemoveStagedRanges():hl.I64 { return 0; }
+	@:hlNative("chart_file", "editorReplace")
+	public static function editorReplace(oldId:hl.I64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorCopy")
+	public static function editorCopy():Bool { return false; }
+	@:hlNative("chart_file", "editorCut")
+	public static function editorCut():Bool { return false; }
+	@:hlNative("chart_file", "editorPaste")
+	public static function editorPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Bool { return false; }
+	@:hlNative("chart_file", "editorMirrorSelection")
+	public static function editorMirrorSelection():Bool { return false; }
+	@:hlNative("chart_file", "editorShiftSelection")
+	public static function editorShiftSelection(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Bool { return false; }
+	@:hlNative("chart_file", "editorDeleteSelection")
+	public static function editorDeleteSelection():Bool { return false; }
+	@:hlNative("chart_file", "editorUndo")
+	public static function editorUndo():Bool { return false; }
+	@:hlNative("chart_file", "editorRedo")
+	public static function editorRedo():Bool { return false; }
+	@:hlNative("chart_file", "editorCanUndo")
+	public static function editorCanUndo():Bool { return false; }
+	@:hlNative("chart_file", "editorCanRedo")
+	public static function editorCanRedo():Bool { return false; }
+	@:hlNative("chart_file", "editorSetHoldDurationMs")
+	public static function editorSetHoldDurationMs(id:hl.I64, durMs:Float, stepMs:Float):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorRetypeHeld")
+	public static function editorRetypeHeld(id:hl.I64, penType:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorFindNoteByData")
+	public static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "noteFieldsEqual")
+	public static function noteFieldsEqual(posA:Float, durA:Float, kindA:hl.I64, posB:Float, durB:Float, kindB:hl.I64):Bool { return false; }
 
 	@:hlNative("chart_file", "getNoteFields3")
 	public static function getNoteFields3(atIndex:hl.I64):hl.I64 {

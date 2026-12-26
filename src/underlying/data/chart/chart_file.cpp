@@ -323,3 +323,53 @@ int editorNoteType(int64_t id) {
 int64_t timeId(void) {
     return core_timeId();
 }
+// === Chart editor note tool (native selection / history / commands) ===
+void editorClearSelection(void) { core_editorClearSelection(); }
+bool editorHasSelection(void) { return core_editorHasSelection(); }
+int64_t editorSelectionSize(void) { return core_editorSelectionSize(); }
+void editorSelectAll(void) { core_editorSelectAll(); }
+bool editorToggleSelected(int64_t id) { return core_editorToggleSelected(id); }
+bool editorIsSelected(int64_t id) { return core_editorIsSelected(id); }
+void editorStageSelectionRange(int64_t lo, int64_t hi) { core_editorStageSelectionRange(lo, hi); }
+void editorClearSelectionStage(void) { core_editorClearSelectionStage(); }
+void editorSelectStaged(void) { core_editorSelectStaged(); }
+void editorAddStagedToSelection(void) { core_editorAddStagedToSelection(); }
+int32_t editorSelectionRangeCount(void) { return core_editorSelectionRangeCount(); }
+int64_t editorSelectionRangeLo(int32_t at) { return core_editorSelectionRangeLo(at); }
+int64_t editorSelectionRangeHi(int32_t at) { return core_editorSelectionRangeHi(at); }
+int64_t editorAdd(double position, double duration, int32_t index, int32_t type, int32_t lane) {
+    return core_editorAdd(position, duration, index, type, lane);
+}
+bool editorRemove(int64_t id) { return core_editorRemove(id); }
+int64_t editorRemoveStagedRanges(void) { return core_editorRemoveStagedRanges(); }
+int64_t editorReplace(int64_t oldId, double position, double duration, int32_t index, int32_t type, int32_t lane) {
+    return core_editorReplace(oldId, position, duration, index, type, lane);
+}
+bool editorCopy(void) { return core_editorCopy(); }
+bool editorCut(void) { return core_editorCut(); }
+bool editorPaste(double anchorPos, int32_t originIndex, int32_t originLane, int32_t mania, int32_t strumlineCount) {
+    return core_editorPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
+}
+bool editorMirrorSelection(void) { return core_editorMirrorSelection(); }
+bool editorShiftSelection(int32_t dIndex, int32_t dLane, int32_t mania, int32_t strumlineCount) {
+    return core_editorShiftSelection(dIndex, dLane, mania, strumlineCount);
+}
+bool editorDeleteSelection(void) { return core_editorDeleteSelection(); }
+bool editorUndo(void) { return core_editorUndo(); }
+bool editorRedo(void) { return core_editorRedo(); }
+bool editorCanUndo(void) { return core_editorCanUndo(); }
+bool editorCanRedo(void) { return core_editorCanRedo(); }
+int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs) {
+    return core_editorSetHoldDurationMs(id, durMs, stepMs);
+}
+int64_t editorRetypeHeld(int64_t id, int32_t penType) {
+    return core_editorRetypeHeld(id, penType);
+}
+
+int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane) {
+    return core_editorFindNoteByData(position, duration, index, type, lane);
+}
+
+bool noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB) {
+    return core_noteFieldsEqual(posA, durA, kindA, posB, durB, kindB);
+}

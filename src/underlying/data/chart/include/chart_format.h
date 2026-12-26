@@ -2,48 +2,78 @@
 #define CHART_FORMAT_H
 
 // ============================================================================
-// FVC7 — the uncompressed incremental structure-of-arrays chart format.
+// FVC8 — the uncompressed 64-bit-float chart format.
 //
-// There is NO compression in this format. Every shard payload is a flat array
-// of little-endian 64-bit floating point elements ("varints"):
+// There is NO compression in this format. A chart file is a container of
+// per-second shards. Every shard is two separate sections of little-endian
+// 64-bit float elements:
 //
-//   Varint IDs (64-bit floats, written as [high 32 bits][low 32 bits]):
-//     lane  increment = [INF][INF] = 0x7FF00000_7FF00000
-//     type  increment = [INF][0]   = 0x7FF00000_00000000  (+INF)
-//     index increment = [0][INF]   = 0x00000000_7FF00000
+//   1. THE NOTE ELEMENT STREAM (the chart notes themselves). It is pure
+//      float64s and never contains field ids or other bookkeeping:
 //
-//   The decoder keeps three temporary values — lane, type and index — that
-//   start at zero at the beginning of every shard's note loop. Each time one
-//   of the three varint IDs is hit, the corresponding value is incremented by
-//   one; the increment wraps modulo that field's actual range in the shard
-//   (range = max value + 1, counted from 0). So a field with range 1 never
-//   changes, a lane with range 2 toggles on every hit, an index with range 4
-//   cycles 0 -> 1 -> 2 -> 3 -> 0.
+//          [float64 position][float64 duration]
 //
-//   A position element ends a field run and emits one note:
-//     - the position is a non-negative finite double (always positive, so its
-//       sign bit is free);
-//     - the sign bit of the position is 1 when a duration value follows, and
-//       0 for a tap note (duration 0);
-//     - when set, the next element is the positive duration double.
+//      - The position is a non-negative finite double. Its sign bit is the
+//        "has duration" flag: sign bit 1 means the duration float64 comes
+//        right after the position, and then the next note's position (whose
+//        sign bit is again 0 or 1).
+//      - Sign bit 0 means a tap note: the next float64 is already the next
+//        note's position. A tap note element is therefore ONE float64 =
+//        64 bits (8 bytes); a hold note element is two float64s = 128 bits.
 //
-//   The stream is therefore an incremental structure of arrays: the logical
-//   arrays are lane[], type[], index[], position[] and duration[], encoded as
-//   the field increment hits followed by the position (and duration) value.
+//   2. THE VARINT STUFF (held by the shard, before the note elements):
+//
+//        a) Hit-count table: one bit-packed entry per note, the number of
+//           increments that note needs for each field. The bit width of a
+//           count is taken from the actual field range in the shard
+//           (width = bits needed to hold range - 1, so range 1 uses 0 bits):
+//             entry = laneHits:countBitsLane
+//                     typeHits:countBitsType
+//                     indexHits:countBitsIndex
+//           Bits are little-endian (bit 0 of byte 0 first); the table is
+//           zero-padded to a whole 64-bit element.
+//        b) Varint ID elements: laneHits summed across all notes copies of
+//           the lane ID, then all type IDs, then all index IDs (each ID is
+//           a 64-bit float, written [high 32 bits][low 32 bits]):
+//             lane  increment = [INF][INF] = 0x7FF00000_7FF00000
+//             type  increment = [INF][0]   = 0x7FF00000_00000000  (+INF)
+//             index increment = [0][INF]   = 0x00000000_7FF00000
+//
+//      Every note loop resets its temporary lane, type and index to 0 (once
+//      per shard). Each time one of the three varint IDs is hit, the
+//      corresponding temporary value is incremented by one, wrapping modulo
+//      that field's actual range in the shard (range = maximum value + 1,
+//      counted from 0). So a field with range 1 never changes, a lane with
+//      range 2 toggles on every hit, and an index with range 4 counts
+//      0 -> 1 -> 2 -> 3 -> 0. The ID hits for note n set that note's
+//      lane/type/index.
 //
 // Shard payload (little-endian):
-//   0  uint32 elemCount
-//   4  uint32 noteCount
-//   8  uint32 laneRange   (maxLane + 1, >= 1)
-//   12 uint32 typeRange   (maxType + 1, >= 1)
-//   16 uint32 indexRange  (maxIndex + 1, >= 1)
-//   20 uint32 reserved (0)
-//   24 double firstPos
-//   32 double lastPos
-//   40 uint8  elements[elemCount * 8]   (40-byte header)
+//   0  uint32 elemCount        (float64 elements after this 56-byte header)
+//   4  uint32 noteCount        (number of note elements)
+//   8  uint32 laneRange        (maxLane + 1, >= 1)
+//   12 uint32 typeRange        (maxType + 1, >= 1)
+//   16 uint32 indexRange       (maxIndex + 1, >= 1)
+//   20 uint32 varintCount      (varint ID elements in the varint section)
+//   24 uint32 noteElemCount    (float64s in the note element section)
+//   28 uint32 countBitsLane    (bits per note in the hit-count table)
+//   32 uint32 countBitsType
+//   36 uint32 countBitsIndex
+//   40 double firstPos
+//   48 double lastPos
+//   56 uint8  elements[elemCount * 8]
+//        Section 1 (varint stuff): countTableElems float64s of bit-packed
+//          hit counts, then varintCount float64 varint IDs (lane IDs, type
+//          IDs, index IDs).
+//        Section 2 (note elements): noteElemCount float64s, in note order:
+//          [float64 position (sign bit = duration follows)]
+//          [float64 duration if sign bit is 1]
+//        elemCount = countTableElems + varintCount + noteElemCount, where
+//        countTableElems = ceil(noteCount * (countBitsLane + countBitsType
+//        + countBitsIndex) / 64).
 //
 // File container (little-endian):
-//   0  char[4] "FVC7"
+//   0  char[4] "FVC8"
 //   4  uint16  version (1)
 //   6  uint16  headerBytes (48)
 //   8  uint32  flags (0)
@@ -68,13 +98,13 @@
 #include <vector>
 #include <algorithm>
 
-namespace fvc7 {
+namespace fvc8 {
 
-static constexpr char kMagic[4] = { 'F', 'V', 'C', '7' };
+static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
 static constexpr uint16_t kVersion = 1;
 static constexpr uint32_t kHeaderBytes = 48;
 static constexpr uint32_t kDirEntryBytes = 48;
-static constexpr uint32_t kShardHeaderBytes = 40;
+static constexpr uint32_t kShardHeaderBytes = 56;
 
 // The free sign bit of a position element means "a duration element follows".
 static constexpr uint64_t kPosSignBit = 0x8000000000000000ull;
@@ -101,12 +131,21 @@ struct Note {
 struct ShardStats {
 	uint32_t noteCount = 0;
 	uint32_t elemCount = 0;
+	uint32_t varintCount = 0;
+	uint32_t noteElemCount = 0;
+	uint32_t countTableElems = 0;
 	uint32_t laneRange = 1;
 	uint32_t typeRange = 1;
 	uint32_t indexRange = 1;
+	uint32_t hitBitsLane = 0;
+	uint32_t hitBitsType = 0;
+	uint32_t hitBitsIndex = 0;
 	double firstPos = 0.0;
 	double lastPos = 0.0;
 };
+static inline uint32_t noteElemCount(const ShardStats& st) {
+	return st.noteElemCount;
+}
 
 struct DirEntry {
 	int64_t sec = 0;
@@ -156,6 +195,7 @@ static inline void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v) {
 // Normalized position/duration values used by the format.
 static inline double normPos(double pos) {
 	if (!(pos > 0.0)) return 0.0; // negatives, -0.0 and NaN clamp to 0
+	if (!std::isfinite(pos)) return 0.0;
 	return pos;
 }
 static inline double normDur(double dur) {
@@ -178,8 +218,22 @@ static inline uint32_t incHits(uint32_t cur, uint32_t target, uint32_t range) {
 	return (t + r - c) % r;
 }
 
-static inline void pushId(std::vector<uint8_t>& out, uint64_t idBits, uint32_t hits) {
-	for (uint32_t k = 0; k < hits; ++k) putF64(out, bitsDbl(idBits));
+// Bits needed to hold a hit count in [0..maxVal]: the count width comes from
+// the actual range of the field (range 1 -> maxVal 0 -> zero bits).
+static inline uint32_t bitsNeeded(uint32_t maxVal) {
+	uint32_t b = 0;
+	while (maxVal) { ++b; maxVal >>= 1u; }
+	return b;
+}
+
+static inline uint64_t countTableElems(uint32_t noteCount, uint32_t bitsLane,
+		uint32_t bitsType, uint32_t bitsIndex) {
+	const uint64_t bitsPerNote = (uint64_t)bitsLane + bitsType + bitsIndex;
+	return ((uint64_t)noteCount * bitsPerNote + 63ull) / 64ull;
+}
+
+static inline void putId(std::vector<uint8_t>& out, uint64_t idBits) {
+	putU64(out, idBits);
 }
 
 // Encodes one shard payload. `notes` may be in any order; positions are
@@ -195,7 +249,6 @@ static inline bool encodeShard(const Note* notes, size_t count, std::vector<uint
 		n.dur = normDur(n.dur);
 		n.lane &= kMaxLane;
 		n.type &= kMaxType;
-		if (!std::isfinite(n.pos)) n.pos = 0.0;
 		// The range is a 32-bit count from 0: index 0xFFFFFFFF cannot be
 		// expressed as max+1 and is rejected instead of silently changed.
 		if (n.idx == 0xFFFFFFFFu) return false;
@@ -205,44 +258,78 @@ static inline bool encodeShard(const Note* notes, size_t count, std::vector<uint
 		sorted.push_back(n);
 	}
 	std::stable_sort(sorted.begin(), sorted.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
-	// The format is incremental: fields advance by +1 per ID hit with a wrap
-	// at the shard's actual range, so the range must cover exactly the values
-	// present in the shard.
+
+	const uint32_t bitsLane = bitsNeeded(laneRange - 1u);
+	const uint32_t bitsType = bitsNeeded(typeRange - 1u);
+	const uint32_t bitsIndex = bitsNeeded(indexRange - 1u);
+	const uint64_t tableElems = countTableElems((uint32_t)sorted.size(), bitsLane, bitsType, bitsIndex);
+
+	// First pass: the per-note increment counts (the format is incremental:
+	// fields advance by +1 per ID hit with a wrap at the shard's actual range).
+	std::vector<uint32_t> laneHits(sorted.size());
+	std::vector<uint32_t> typeHits(sorted.size());
+	std::vector<uint32_t> indexHits(sorted.size());
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
-	uint64_t elemCount = 0;
+	uint64_t varintCount = 0, noteElems = 0;
 	for (size_t i = 0; i < sorted.size(); ++i) {
 		const Note& n = sorted[i];
-		elemCount += incHits(curLane, n.lane, laneRange);
-		elemCount += incHits(curType, n.type, typeRange);
-		elemCount += incHits(curIdx, n.idx, indexRange);
-		elemCount += 1u; // position
-		if (n.dur > 0.0) elemCount += 1u; // duration
+		laneHits[i] = incHits(curLane, n.lane, laneRange);
+		typeHits[i] = incHits(curType, n.type, typeRange);
+		indexHits[i] = incHits(curIdx, n.idx, indexRange);
+		varintCount += (uint64_t)laneHits[i] + (uint64_t)typeHits[i] + (uint64_t)indexHits[i];
+		noteElems += 1u;                    // position float64
+		if (n.dur > 0.0) noteElems += 1u;   // duration float64
 		curLane = laneRange > 1u ? n.lane % laneRange : 0u;
 		curType = typeRange > 1u ? n.type % typeRange : 0u;
 		curIdx = indexRange > 1u ? n.idx % indexRange : 0u;
-		if (elemCount > kMaxShardElems) return false; // too big to encode safely
 	}
+	const uint64_t elemCount = tableElems + varintCount + noteElems;
+	if (elemCount > kMaxShardElems) return false; // too big to encode safely
+	if (varintCount > 0xFFFFFFFFull || elemCount > 0xFFFFFFFFull) return false;
+	if (tableElems > 0xFFFFFFFFull || noteElems > 0xFFFFFFFFull) return false;
+
 	out.reserve(kShardHeaderBytes + (size_t)elemCount * 8u);
 	putU32(out, (uint32_t)elemCount);
 	putU32(out, (uint32_t)sorted.size());
 	putU32(out, laneRange);
 	putU32(out, typeRange);
 	putU32(out, indexRange);
-	putU32(out, 0u);
+	putU32(out, (uint32_t)varintCount);
+	putU32(out, (uint32_t)noteElems);
+	putU32(out, bitsLane);
+	putU32(out, bitsType);
+	putU32(out, bitsIndex);
 	putF64(out, sorted.empty() ? 0.0 : sorted.front().pos);
 	putF64(out, sorted.empty() ? 0.0 : sorted.back().pos);
-	curLane = curType = curIdx = 0;
+
+	// ---- Section 1a: the bit-packed hit-count table (little-endian bits) ----
+	std::vector<uint8_t> table((size_t)tableElems * 8u, 0);
+	uint64_t bitPos = 0;
+	auto writeBits = [&](uint32_t value, uint32_t width) {
+		for (uint32_t b = 0; b < width; ++b) {
+			if ((value >> b) & 1u) table[(size_t)(bitPos >> 3u)] |= (uint8_t)(1u << (bitPos & 7u));
+			++bitPos;
+		}
+	};
+	for (size_t i = 0; i < sorted.size(); ++i) {
+		writeBits(laneHits[i], bitsLane);
+		writeBits(typeHits[i], bitsType);
+		writeBits(indexHits[i], bitsIndex);
+	}
+	out.insert(out.end(), table.begin(), table.end());
+
+	// ---- Section 1b: the varint ID elements (lane IDs, type IDs, index IDs) ----
+	for (size_t i = 0; i < sorted.size(); ++i)
+		for (uint32_t k = 0; k < laneHits[i]; ++k) putId(out, kVarintLaneId);
+	for (size_t i = 0; i < sorted.size(); ++i)
+		for (uint32_t k = 0; k < typeHits[i]; ++k) putId(out, kVarintTypeId);
+	for (size_t i = 0; i < sorted.size(); ++i)
+		for (uint32_t k = 0; k < indexHits[i]; ++k) putId(out, kVarintIndexId);
+
+	// ---- Section 2: the pure note element stream ----
+	// [float64 position][float64 duration if sign bit is 1].
 	for (size_t i = 0; i < sorted.size(); ++i) {
 		const Note& n = sorted[i];
-		const uint32_t laneHits = incHits(curLane, n.lane, laneRange);
-		pushId(out, kVarintLaneId, laneHits);
-		if (laneRange > 1u) curLane = n.lane % laneRange;
-		const uint32_t typeHits = incHits(curType, n.type, typeRange);
-		pushId(out, kVarintTypeId, typeHits);
-		if (typeRange > 1u) curType = n.type % typeRange;
-		const uint32_t idxHits = incHits(curIdx, n.idx, indexRange);
-		pushId(out, kVarintIndexId, idxHits);
-		if (indexRange > 1u) curIdx = n.idx % indexRange;
 		uint64_t pbits = dblBits(n.pos);
 		if (n.dur > 0.0) pbits |= kPosSignBit;
 		putU64(out, pbits);
@@ -258,65 +345,105 @@ static inline bool parseShardHeader(const uint8_t* data, size_t size, ShardStats
 	st.laneRange = getU32(data + 8);
 	st.typeRange = getU32(data + 12);
 	st.indexRange = getU32(data + 16);
-	const uint32_t reserved = getU32(data + 20);
-	st.firstPos = getF64(data + 24);
-	st.lastPos = getF64(data + 32);
-	if (reserved != 0u) return false;
+	st.varintCount = getU32(data + 20);
+	st.noteElemCount = getU32(data + 24);
+	st.hitBitsLane = getU32(data + 28);
+	st.hitBitsType = getU32(data + 32);
+	st.hitBitsIndex = getU32(data + 36);
+	st.firstPos = getF64(data + 40);
+	st.lastPos = getF64(data + 48);
 	if (st.laneRange < 1u || st.laneRange > kMaxLane + 1u) return false;
 	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
 	if (st.indexRange < 1u) return false;
+	// The count widths are fully determined by the field ranges.
+	if (st.hitBitsLane != bitsNeeded(st.laneRange - 1u)) return false;
+	if (st.hitBitsType != bitsNeeded(st.typeRange - 1u)) return false;
+	if (st.hitBitsIndex != bitsNeeded(st.indexRange - 1u)) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	if (st.noteCount > st.elemCount) return false;
+	const uint64_t tableElems = countTableElems(st.noteCount, st.hitBitsLane, st.hitBitsType, st.hitBitsIndex);
+	if (tableElems > 0xFFFFFFFFull) return false;
+	st.countTableElems = (uint32_t)tableElems;
+	if (tableElems + st.varintCount + st.noteElemCount != (uint64_t)st.elemCount) return false;
+	if (st.noteCount > st.noteElemCount) return false; // every note has >= 1 position float64
 	return true;
 }
 
-// Decodes one shard payload. The decoder's temporary lane/type/index values
-// start at zero and increment on every varint ID hit, wrapping at the shard's
-// range. A position element emits one note.
+// Decodes one shard payload. The two sections are read separately: the
+// varint stuff (hit counts + IDs) first, then the pure note element stream.
 static inline bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 		ShardStats* statsOut = nullptr) {
 	out.clear();
 	ShardStats st;
 	if (!parseShardHeader(data, size, st)) return false;
-	const uint8_t* elems = data + kShardHeaderBytes;
-	const uint32_t n = st.elemCount;
-	uint32_t curLane = 0, curType = 0, curIdx = 0;
+	const uint8_t* payload = data + kShardHeaderBytes;
+	const uint8_t* table = payload;
+	const uint8_t* ids = payload + (size_t)st.countTableElems * 8u;
+	const uint8_t* noteSec = ids + (size_t)st.varintCount * 8u;
+
+	// ---- Section 1a: hit-count table ----
+	std::vector<uint32_t> laneHits(st.noteCount);
+	std::vector<uint32_t> typeHits(st.noteCount);
+	std::vector<uint32_t> indexHits(st.noteCount);
+	uint64_t bitPos = 0;
+	auto readBits = [&](uint32_t width) -> uint32_t {
+		uint32_t v = 0;
+		for (uint32_t b = 0; b < width; ++b) {
+			if (table[(size_t)(bitPos >> 3u)] & (uint8_t)(1u << (bitPos & 7u))) v |= (1u << b);
+			++bitPos;
+		}
+		return v;
+	};
+	uint64_t totalLane = 0, totalType = 0, totalIndex = 0;
+	for (uint32_t n = 0; n < st.noteCount; ++n) {
+		laneHits[n] = readBits(st.hitBitsLane);
+		typeHits[n] = readBits(st.hitBitsType);
+		indexHits[n] = readBits(st.hitBitsIndex);
+		if (laneHits[n] > st.laneRange - 1u) return false;
+		if (typeHits[n] > st.typeRange - 1u) return false;
+		if (indexHits[n] > st.indexRange - 1u) return false;
+		totalLane += laneHits[n];
+		totalType += typeHits[n];
+		totalIndex += indexHits[n];
+	}
+	if (totalLane + totalType + totalIndex != (uint64_t)st.varintCount) return false;
+
+	// ---- Section 1b: varint ID elements ----
+	for (uint64_t k = 0; k < totalLane; ++k)
+		if (getU64(ids + (size_t)k * 8u) != kVarintLaneId) return false;
+	for (uint64_t k = 0; k < totalType; ++k)
+		if (getU64(ids + (size_t)(totalLane + k) * 8u) != kVarintTypeId) return false;
+	for (uint64_t k = 0; k < totalIndex; ++k)
+		if (getU64(ids + (size_t)(totalLane + totalType + k) * 8u) != kVarintIndexId) return false;
+
+	// ---- Section 2: pure note elements ----
 	out.reserve(st.noteCount);
-	uint32_t i = 0;
+	uint32_t curLane = 0, curType = 0, curIdx = 0;
+	uint64_t i = 0;
 	double prevPos = 0.0;
 	bool havePos = false;
-	while (i < n) {
-		const uint64_t bits = getU64(elems + (size_t)i * 8u);
-		if (bits == kVarintLaneId) {
-			curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
-			++i;
-			continue;
-		}
-		if (bits == kVarintTypeId) {
-			curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
-			++i;
-			continue;
-		}
-		if (bits == kVarintIndexId) {
-			curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
-			++i;
-			continue;
-		}
+	const uint64_t nElem = st.noteElemCount;
+	for (uint32_t n = 0; n < st.noteCount; ++n) {
+		if (i >= nElem) return false;
+		const uint64_t bits = getU64(noteSec + (size_t)i * 8u);
+		++i;
 		const bool hasDur = (bits & kPosSignBit) != 0ull;
 		const double pos = bitsDbl(bits & kPosBitsMask);
 		if (!std::isfinite(pos) || pos < 0.0) return false;
 		if (havePos && pos < prevPos) return false;
 		prevPos = pos;
 		havePos = true;
-		++i;
 		double dur = 0.0;
 		if (hasDur) {
-			if (i >= n) return false;
-			dur = getF64(elems + (size_t)i * 8u);
-			if (!std::isfinite(dur) || !(dur > 0.0)) return false;
+			if (i >= nElem) return false;
+			const uint64_t dbits = getU64(noteSec + (size_t)i * 8u);
 			++i;
+			if ((dbits & kPosSignBit) != 0ull) return false; // duration is positive
+			dur = bitsDbl(dbits);
+			if (!std::isfinite(dur) || !(dur > 0.0)) return false;
 		}
-		if (out.size() >= st.noteCount) return false;
+		if (laneHits[n]) curLane = (uint32_t)(((uint64_t)curLane + laneHits[n]) % st.laneRange);
+		if (typeHits[n]) curType = (uint32_t)(((uint64_t)curType + typeHits[n]) % st.typeRange);
+		if (indexHits[n]) curIdx = (uint32_t)(((uint64_t)curIdx + indexHits[n]) % st.indexRange);
 		Note note;
 		note.pos = pos;
 		note.dur = dur;
@@ -325,7 +452,7 @@ static inline bool decodeShard(const uint8_t* data, size_t size, std::vector<Not
 		note.lane = curLane;
 		out.push_back(note);
 	}
-	if (out.size() != st.noteCount) return false;
+	if (i != nElem) return false;
 	if (!out.empty()) {
 		if (st.firstPos != out.front().pos || st.lastPos != out.back().pos) return false;
 	}
@@ -349,7 +476,7 @@ static inline void putFileHeader(std::vector<uint8_t>& out, uint32_t shardCount,
 	putU64(out, totalBytes);
 }
 
-// Builds a whole FVC7 file from notes: one shard per whole second, notes
+// Builds a whole FVC8 file from notes: one shard per whole second, notes
 // sorted by position. Empty input yields a valid empty chart.
 static inline bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	out.clear();
@@ -476,6 +603,6 @@ static inline bool decodeFile(const uint8_t* data, size_t size, std::vector<Note
 	return true;
 }
 
-} // namespace fvc7
+} // namespace fvc8
 
 #endif // CHART_FORMAT_H
