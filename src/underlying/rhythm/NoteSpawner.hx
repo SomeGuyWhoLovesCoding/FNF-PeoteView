@@ -40,6 +40,19 @@ class NoteSpawner {
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
+	// === Sustain-aware window floor ===
+	// A sustain note must stay in the window until its TAIL passes the
+	// despawn edge (pos - despawnDist), not just its head: a held sustain
+	// renders anchored at the receptor until it completes, and an unheld
+	// one still scrolls out with its trail. The old index cull checked
+	// (head + duration) against the edge; these lists restore that rule
+	// for the time-window stream. Keys are global note ids (Int, the same
+	// truncation the note pool's slot arrays already rely on).
+	var holdKeys:Array<Int> = [];
+	var holdIndex:haxe.ds.IntMap<Int> = new haxe.ds.IntMap<Int>();
+	var holdHeads:Array<Float> = [];   // head time (ms)
+	var holdEnds:Array<Float> = [];    // tail time = head + duration (ms)
+
 	var curTopNote(default, null):MetaNote;
 	var curBottomNote(default, null):MetaNote;
 
@@ -80,6 +93,61 @@ class NoteSpawner {
 
 	inline function toSec(ms:Float):Float {
 		return ms / MetaNote.MS_PER_SECOND;
+	}
+
+	/**
+	 * Lowest head time (ms) that must stay inside the window at `pos`:
+	 * `pos - despawnDist`, pulled back to the earliest sustain whose tail
+	 * has not despawned yet. Holds whose tail is past the edge are dropped
+	 * here (swap-pop, keeping holdIndex in sync).
+	 */
+	function holdFloor(pos:Float):Float {
+		var bottom = pos - despawnDist;
+		var floorMs = bottom;
+		var i = 0;
+		while (i < holdKeys.length) {
+			if (holdEnds[i] >= bottom) {
+				if (holdHeads[i] < floorMs)
+					floorMs = holdHeads[i];
+				++i;
+			} else {
+				var last = holdKeys.length - 1;
+				holdIndex.remove(holdKeys[i]);
+				if (i != last) {
+					var movedKey = holdKeys[last];
+					holdKeys[i] = movedKey;
+					holdHeads[i] = holdHeads[last];
+					holdEnds[i] = holdEnds[last];
+					holdIndex.set(movedKey, i);
+				}
+				holdKeys.pop();
+				holdHeads.pop();
+				holdEnds.pop();
+			}
+		}
+		return floorMs;
+	}
+
+	inline function trackHold(id:Int64, headMs:Float, durMs:Float) {
+		var key = Int64.toInt(id);
+		var endMs = headMs + durMs;
+		var i = holdIndex.get(key);
+		if (i != null) {
+			holdHeads[i] = headMs;
+			holdEnds[i] = endMs;
+			return;
+		}
+		holdIndex.set(key, holdKeys.length);
+		holdKeys.push(key);
+		holdHeads.push(headMs);
+		holdEnds.push(endMs);
+	}
+
+	function clearHolds() {
+		holdKeys.resize(0);
+		holdIndex.clear();
+		holdHeads.resize(0);
+		holdEnds.resize(0);
 	}
 
 	function update(pos:Float) {
@@ -144,6 +212,13 @@ class NoteSpawner {
 			var k = File.timeKind();
 			var id = File.timeId();
 			cmd.setFields(p, d, k);
+			// Sustains whose head has reached the playhead stay pinned in the
+			// window until their tail despawns (see holdFloor).
+			if (d > 0) {
+				var headMs = MetaNote.metaNotePositionToSongTime(p);
+				if (headMs <= pos)
+					trackHold(id, headMs, d * MetaNote.MS_PER_SECOND);
+			}
 			var lane = cmd.lane;
 			if (lane < 0)
 				lane = 0;
@@ -170,6 +245,9 @@ class NoteSpawner {
 	 */
 	function cullTimes(pos:Float) {
 		var newBottom = pos - despawnDist;
+		var floorMs = holdFloor(pos);
+		if (floorMs < newBottom)
+			newBottom = floorMs;
 		var newTop = pos + spawnDist;
 		if (newBottom == bottomTime && newTop == topTime)
 			return;
@@ -200,6 +278,9 @@ class NoteSpawner {
 	**/
 	function syncEditorWindow(pos:Float) {
 		var newBottom = pos - despawnDist;
+		var floorMs = holdFloor(pos);
+		if (floorMs < newBottom)
+			newBottom = floorMs;
 		var newTop = pos + spawnDist;
 		if (newBottom == bottomTime && newTop == topTime)
 			return;
@@ -233,6 +314,7 @@ class NoteSpawner {
 	}
 
 	function jumpWindow(newBottom:Float, newTop:Float, probeBottom:Int64, probeTop:Int64) {
+		clearHolds();
 		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
 		bottomTime = newBottom;
 		topTime = newTop;
@@ -256,6 +338,8 @@ class NoteSpawner {
 		var pf = parent.parent;
 		if (pf.disposed || pf.died)
 			return;
+
+		clearHolds();
 
 		if (!lightReset)
 			parent.notePool.reset();
