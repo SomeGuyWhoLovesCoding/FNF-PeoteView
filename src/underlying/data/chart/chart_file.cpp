@@ -1,4 +1,4 @@
-// Include the core implementation. 
+// Include the core implementation.
 #include "chart_file_core.cpp"
 
 // ============================================================================
@@ -43,7 +43,7 @@ int64_t getNoteFields3(int64_t index) { return core_getNoteFields3(index); }
 double getNoteFieldsPos(void) { return core_getNoteFieldsPos(); }
 double getNoteFieldsDur(void) { return core_getNoteFieldsDur(); }
 
-// v4: position and duration are SECONDS (float64) — stored bit-exact.
+// position is seconds, duration is milliseconds (float64) — stored bit-exact.
 int64_t addNote(double position, double duration, int index, int type, int lane) {
     return core_addNote(position, duration, index, type, lane);
 }

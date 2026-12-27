@@ -156,7 +156,7 @@ class ChartConverter {
 						if (note.index % (mania * 2) > mania) lane = lane == 1 ? 0 : 1;
 						var newNote = new MetaNote(
 							note.position / MetaNote.MS_PER_SECOND,
-							note.duration / MetaNote.MS_PER_SECOND,
+							note.duration,
 							note.index % mania,
 							lane
 						);

@@ -55,9 +55,9 @@ extern class File {
 	@:native("msToNotePosition") static function msToNotePosition(ms:Float):Float;
 	/** Note position (seconds) -> song time (ms). */
 	@:native("notePositionToMs") static function notePositionToMs(position:Float):Float;
-	/** Sustain ms -> note duration (seconds). */
+	/** Sustain ms -> note duration (milliseconds; same value, kept for callers). */
 	@:native("msToNoteDuration") static function msToNoteDuration(ms:Float):Float;
-	/** Note duration (seconds) -> sustain ms. */
+	/** Note duration (milliseconds) -> sustain ms (same value, kept for callers). */
 	@:native("noteDurationToMs") static function noteDurationToMs(duration:Float):Float;
 
 	// === Chart editor note tool (native) ===
@@ -111,7 +111,7 @@ extern class File {
 	/**
 	 * Adds a note from its raw fields — the editor-facing API.
 	 *   position: seconds (float64 — the exact double is stored on the note)
-	 *   duration: seconds (float64; 0 = no duration; negatives clamp to 0)
+	 *   duration: milliseconds (float64; 0 = no duration; negatives clamp to 0)
 	 *   index:    column index within the strumline (full 32-bit field)
 	 *   type:     notetype — a pure skin/behavior id (NoteSystem.typeToHandle);
 	 *             it does NOT decide where the note draws (24-bit field)
@@ -391,11 +391,13 @@ class File {
 		return 0.0;
 	}
 
+	/** Sustain ms -> note duration (milliseconds; same value, kept for callers). */
 	@:hlNative("chart_file", "msToNoteDuration")
 	public static function msToNoteDuration(ms:Float):Float {
 		return 0.0;
 	}
 
+	/** Note duration (milliseconds) -> sustain ms (same value, kept for callers). */
 	@:hlNative("chart_file", "noteDurationToMs")
 	public static function noteDurationToMs(duration:Float):Float {
 		return 0.0;

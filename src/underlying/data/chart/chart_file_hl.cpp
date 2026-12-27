@@ -14,7 +14,7 @@ HL_PRIM void HL_NAME(loadChart)(vstring* inFile) {
     core_loadChart(path);
 }
 
-// v4: 24-byte notes — position/duration are seconds (float64, exact).
+// 24-byte notes — position is seconds, duration is milliseconds (float64, exact).
 HL_PRIM double HL_NAME(getNote_pos)(int64_t atIndex) {
     return core_getNote_pos(atIndex);
 }

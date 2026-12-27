@@ -875,7 +875,7 @@ class PlayField {
 		// One note, one judgement: the ambient-occlusion overlap folding is
 		// render-only, so every note fires this on its own timing and the
 		// combo counts each of them — no notesInOne multiplicity anymore.
-		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		var noteDurMs = note.duration;
 		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
 			return;
 		}
@@ -963,14 +963,14 @@ class PlayField {
 	}
 
 	function postHitNote(notePos:Float, note:MetaNote, timing:Float) {
-		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		var noteDurMs = note.duration;
 		luaCall('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane); // alternative syntax
 	}
 
 	function missNote(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		var noteDurMs = note.duration;
 		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
 			return;
 		}
@@ -1004,7 +1004,7 @@ class PlayField {
 
 	function completeSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		var noteDurMs = note.duration;
 		luaCall('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		// Stored lane — same rule as hitNote (the type is a free skin id).
@@ -1037,7 +1037,7 @@ class PlayField {
 
 	inline function releaseSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		var noteDurMs = note.duration * MetaNote.MS_PER_SECOND;
+		var noteDurMs = note.duration;
 		luaCall('releaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		combo = 0;

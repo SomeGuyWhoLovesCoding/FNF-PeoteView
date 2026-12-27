@@ -24,7 +24,7 @@
 	// Staging buffers (editor-thread only — the commits take the lock).
 	struct StagedNote {
 		double position;    // seconds
-		double duration;   // seconds
+		double duration;    // milliseconds
 		uint32_t index, type, lane;
 	};
 	std::vector<StagedNote> stagedNotes;
@@ -352,7 +352,7 @@
 
 	struct EdNote {
 		double pos = 0.0;   // seconds
-		double dur = 0.0;   // seconds
+		double dur = 0.0;   // milliseconds
 		int64_t idx = 0;    // stored 32-bit column (unsigned bits)
 		int64_t type = 0;   // stored 24-bit type
 		int64_t lane = 0;   // stored 8-bit strumline
@@ -599,7 +599,7 @@
 		if (durMs > 16777215.0) durMs = 16777215.0;
 		EdNote old;
 		if (!edReadNote(id, old)) return -1;
-		const double newDur = durMs / 1000.0;
+		const double newDur = durMs;
 		if (newDur == old.dur) return id;
 		return edReplace(id, old.pos, newDur, (int32_t)(uint32_t)old.idx,
 			(int32_t)(uint32_t)old.type, (int32_t)(uint32_t)old.lane);

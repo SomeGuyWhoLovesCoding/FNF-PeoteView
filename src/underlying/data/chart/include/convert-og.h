@@ -155,9 +155,9 @@
 		ofs.close();
 	}
 
-	// v4 writeNote: positions and durations are EXACT source doubles — the
-	// JSON's ms values divided by 1000.0 land bit-exact in the float64
-	// lanes, and the FVC8 format preserves them losslessly.
+	// writeNote: positions are the JSON ms values divided by 1000.0 (seconds,
+	// exact double), durations stay in milliseconds (the JSON's own unit).
+	// The FVC8 format preserves both losslessly.
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns) {
 		if (lane < 0) return false;
 		int strumline;
@@ -174,7 +174,7 @@
 		const int index = lane % totalColumns;
 		const int type = strumline;
 		const double pos = time_ms / 1000.0;             // exact seconds double
-		const double dur = sustain_ms > 0.0 ? sustain_ms / 1000.0 : 0.0; // clamp rule
+		const double dur = sustain_ms > 0.0 ? sustain_ms : 0.0; // milliseconds, clamp rule
 		outNote = packNote(pos, dur, (uint32_t)index, (uint32_t)type, (uint32_t)strumline);
 		return true;
 	}

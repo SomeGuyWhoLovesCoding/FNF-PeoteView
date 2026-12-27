@@ -1325,7 +1325,7 @@ class StrumlineNoteInteraction {
 
 		if (File.editorNoteType(downNoteId) < 0)
 			return;
-		if (File.noteDurationToMs(File.getNote(downNoteId).duration) == dur) {
+		if (File.getNote(downNoteId).duration == dur) {
 			holdDurationMs = dur;
 			return;
 		}
@@ -1541,8 +1541,8 @@ class StrumlineNoteInteraction {
 			// edit (wheel/UI-key edits are always live).
 			holdDragArmed = false;
 			if (holdEditing) {
-				// The chart stores duration in seconds; the editor works in ms.
-				holdDurationMs = File.noteDurationToMs(File.getNote(downNoteId).duration);
+				// The chart stores duration in milliseconds; the editor works in ms.
+				holdDurationMs = File.getNote(downNoteId).duration;
 			} else if (!downOnGrid) {
 				// BACKGROUND press: no slot, no note — this gesture is a
 				// PAN. A grab while the transport is playing STOPS it

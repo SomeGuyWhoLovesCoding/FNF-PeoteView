@@ -778,7 +778,7 @@ class NoteSystem {
 
 	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64):VirtualNote {
 		var index = cmd.index;
-		var duration:Float = cmd.duration * MetaNote.MS_PER_SECOND;   // ms
+		var duration:Float = cmd.duration;   // ms
 		var position:Float = MetaNote.metaNotePositionToSongTime(cmd.position); // ms (real)
 		// The passed diff is the RENDER row (ghost overlap can put a note on
 		// its head's row). Judgement keeps the real chart time.

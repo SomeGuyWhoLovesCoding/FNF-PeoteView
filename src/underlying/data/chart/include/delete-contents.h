@@ -78,7 +78,7 @@
 	struct UndoNote {
 		int64_t id;        // the id the note held BEFORE the removal
 		double position;   // seconds, ABSOLUTE (the clipboard is relative)
-		double duration;   // seconds
+		double duration;   // milliseconds
 		uint64_t kind;     // (idx:32 << 32) | (type:24 << 8) | lane:8
 	};
 	std::unordered_map<int32_t, std::vector<UndoNote>> removalSnapshots;

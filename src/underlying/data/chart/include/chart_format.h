@@ -13,7 +13,7 @@
 //   1. THE NOTE ELEMENT (the chart note itself). It is pure float64s and
 //      never contains field ids or other bookkeeping:
 //
-//          [float64 position][float64 duration]
+//          [float64 position][float64 duration (milliseconds)]
 //
 //      - The position is a non-negative finite double. Its sign bit is the
 //        "has duration" flag: sign bit 1 means the duration float64 comes
@@ -90,7 +90,7 @@
 //
 // File container (little-endian):
 //   0  char[4] "FVC8"
-//   4  uint16  version (3; the only version this build reads and writes)
+//   4  uint16  version (4; the only version this build reads and writes)
 //   6  uint16  headerBytes (48)
 //   8  uint32  flags (0)
 //   12 uint32  shardCount
@@ -121,7 +121,7 @@ static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
 // notes (which may span seconds) in increment-sweep order. Note order inside
 // a shard is free on decode; files are always written as kVersion. Older
 // versions are not read (no backwards compatibility).
-static constexpr uint16_t kVersion = 3;
+static constexpr uint16_t kVersion = 4;
 // Target notes per shard in a written file (a chord that straddles a shard
 // boundary stays whole, so a shard can hold a few notes more): makes the
 // per-shard increment markers and shard header/directory cost negligible.
@@ -147,7 +147,7 @@ static constexpr uint64_t kMaxShardElems = 16ull * 1024ull * 1024ull;
 
 struct Note {
 	double pos = 0.0;   // seconds, always >= 0 in the format
-	double dur = 0.0;   // seconds, 0 = no duration
+	double dur = 0.0;   // milliseconds, 0 = no duration
 	uint32_t idx = 0;
 	uint32_t type = 0;
 	uint32_t lane = 0;

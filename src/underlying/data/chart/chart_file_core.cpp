@@ -191,7 +191,7 @@ public:
 // THE IN-MEMORY NOTE RECORD — 24 bytes = 192 bits = three
 // 64-bit lanes:
 //   lane 0: position  float64 seconds — the EXACT source double
-//   lane 1: duration  float64 seconds — the EXACT source double
+//   lane 1: duration  float64 milliseconds — the EXACT source value
 //            (0 = no duration; negatives clamp to 0 on ingest)
 //   lane 2: idx:32 | type:24 | lane:8  (kindLo word)
 // Full 32-bit column index, 24-bit semantic type, full 8-bit
@@ -202,7 +202,7 @@ public:
 #pragma pack(push, 1)
 struct ChartNote {
 	double   pos;      // seconds — exact source double
-	double   dur;      // seconds — exact double, 0 = no duration
+	double   dur;      // milliseconds — exact double, 0 = no duration
 	uint32_t idx;      // column index, full 32 bits
 	uint32_t kindLo;   // (type:24 << 8) | lane:8
 };
@@ -1203,8 +1203,8 @@ public:
 		return store.getNoteFields(index, pos, dur, kind);
 	}
 
-	// v4 addNote: position AND duration are seconds (float64) — the exact
-	// doubles become the note's lanes 0/1 verbatim (negatives clamp to 0).
+	// addNote: position is seconds, duration is milliseconds (float64) — the
+	// exact doubles become the note's lanes 0/1 verbatim (negatives clamp to 0).
 	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
@@ -1560,11 +1560,12 @@ int32_t core_kindIndex(int64_t kind) { return (int32_t)((uint64_t)kind >> 32); }
 int32_t core_kindType(int64_t kind) { return (int32_t)(((uint64_t)kind >> 8) & 0xFFFFFFu); }
 int32_t core_kindLane(int64_t kind) { return (int32_t)((uint64_t)kind & 0xFFu); }
 
-// Chart time conversions (song time is milliseconds, the chart stores seconds).
+// Chart time conversions (song time is milliseconds; the chart stores
+// positions in seconds and durations in milliseconds).
 double core_msToNotePosition(double ms) { return ms / 1000.0; }
 double core_notePositionToMs(double pos) { return pos * 1000.0; }
-double core_msToNoteDuration(double ms) { return ms / 1000.0; }
-double core_noteDurationToMs(double dur) { return dur * 1000.0; }
+double core_msToNoteDuration(double ms) { return ms; }
+double core_noteDurationToMs(double dur) { return dur; }
 
 // Position-only note read for search/scan probes (no scratch round-trip).
 double core_getNotePosition(int64_t index) {

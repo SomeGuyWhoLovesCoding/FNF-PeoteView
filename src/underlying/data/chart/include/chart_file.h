@@ -5,7 +5,7 @@
 #include <cstdint>
 
 void loadChart(const char* inFile);
-// Note fields: pos:float64 seconds (exact source double) | dur:float64 seconds
+// Note fields: pos:float64 seconds (exact source double) | dur:float64 milliseconds
 // (exact double, 0 = no duration) | idx:32 | type:24 | lane:8.
 // getNote_kind returns the kind word packed as (idx << 32) | (type << 8) | lane.
 double getNote_pos(int64_t atIndex);
@@ -23,7 +23,7 @@ int64_t getLength(void);
 void destroyChart();
 // Primary add API: addNote(position, duration, index, type, lane).
 //   position: seconds (float64; the exact double becomes the note's lane 0)
-//   duration: seconds (float64; 0 = no duration; negatives clamp to 0)
+//   duration: milliseconds (float64; 0 = no duration; negatives clamp to 0)
 //   index:    column index within the strumline (full 32-bit field)
 //   type:     note type (24-bit field, still routed through the skin table)
 //   lane:     strumline id stored ON the note (full 8-bit field)
@@ -230,7 +230,8 @@ int64_t packNoteKind(int index, int type, int lane);
 int kindIndex(int64_t kind);
 int kindType(int64_t kind);
 int kindLane(int64_t kind);
-// Song time is milliseconds; the chart stores seconds.
+// Song time is milliseconds; the chart stores positions in seconds and
+// durations in milliseconds.
 double msToNotePosition(double ms);
 double notePositionToMs(double position);
 double msToNoteDuration(double ms);

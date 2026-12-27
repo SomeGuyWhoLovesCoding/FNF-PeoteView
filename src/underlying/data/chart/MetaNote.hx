@@ -7,16 +7,16 @@ package underlying.data.chart;
  * increment markers live in the shard (see include/chart_format.h). In RAM
  * the note stays this 24-byte record (192 bits — three 64-bit lanes):
  *   [0..63]   position (float64 seconds, the exact source double)
- *   [64..127] duration (float64 seconds, the exact source double; 0 = no duration)
+ *   [64..127] duration (float64 milliseconds, the exact source double; 0 = no duration)
  *   [128..159] index (column within the strumline, 32-bit)
  *   [160..183] type (notetype, 24-bit)
  *   [184..191] lane (strumline id, 8-bit)
  * The lane is stored ON the note — the chart editor needs a per-note
  * lane property. The three-lane layout is CPU-shaped: one note is one
  * AVX-256 load, and the codec encodes/decodes whole segments on
- * 2/4 threads. Positions and durations are the EXACT doubles the
- * source chart carried (the JSON's ms/1000.0) — preserved bit-exact
- * through the FVC8 format end to end.
+ * 2/4 threads. Positions are seconds (the JSON's ms/1000.0) and
+ * durations are milliseconds (the JSON's ms); both are the EXACT doubles
+ * the source chart carried — preserved bit-exact through FVC8 end to end.
  * @since Development
  */
 @:publicFields
@@ -70,7 +70,7 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 
 	// Immutable core fields
 	var position(get, never):Float;   // SECONDS (float64, exact)
-	var duration(get, never):Float;   // SECONDS (float64, exact)
+	var duration(get, never):Float;   // MILLISECONDS (float64, exact)
 	var index(get, never):Int;
 	var type(get, never):Int;
 	var lane(get, never):Int;
@@ -110,7 +110,7 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 		return File.kindLane(kind);
 	}
 
-	// Time conversion — units are SECONDS on the wire now.
+	// Time conversion — positions are seconds, durations are milliseconds.
 	// The four helpers keep their call sites valid; the arithmetic lives
 	// in the C++ chart extern (File).
 	static var MS_PER_SECOND:Float = 1000.0;
@@ -125,7 +125,7 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 		return File.notePositionToMs(pos);
 	}
 
-	// duration is seconds now — convert to/from ms accordingly
+	// duration is milliseconds (same unit on both sides; helpers stay identity)
 	inline static function intToMetaNoteDuration(i:Float):Float {
 		return File.msToNoteDuration(i);
 	}
@@ -145,7 +145,7 @@ abstract MetaNote(MetaNoteImpl) from MetaNoteImpl to MetaNoteImpl {
 @:struct
 class MetaNoteImpl {
 	public var pos:Float;   // seconds — exact source double
-	public var dur:Float;   // seconds — exact double (0 = no duration)
+	public var dur:Float;   // milliseconds — exact double (0 = no duration)
 	public var kind:Int64;  // (idx:32 << 32) | (type:24 << 8) | lane:8
 
 	public inline function new(pos, dur, kind) {

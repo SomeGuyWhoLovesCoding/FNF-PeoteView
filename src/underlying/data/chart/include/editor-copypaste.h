@@ -18,7 +18,7 @@
 	// (one MetaNote allocation per note per hover frame).
 	struct ClipNote {
 		double position;   // seconds, relative to the earliest copied note
-		double duration;   // seconds
+		double duration;   // milliseconds
 		uint32_t index, type, lane;
 	};
 	std::vector<ClipNote> clipboard;

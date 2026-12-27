@@ -217,7 +217,7 @@ class NoteSpawner {
 			if (d > 0) {
 				var headMs = MetaNote.metaNotePositionToSongTime(p);
 				if (headMs <= pos)
-					trackHold(id, headMs, d * MetaNote.MS_PER_SECOND);
+					trackHold(id, headMs, d);
 			}
 			var lane = cmd.lane;
 			if (lane < 0)

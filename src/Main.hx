@@ -96,7 +96,7 @@ class Main extends Application {
 				var stamp2 = haxe.Timer.stamp();
 				for (i in 0...20) {
 					var pos:Float = 0.0 + 200.0 * i;   // seconds
-					var dur:Float = 0.2;               // seconds
+					var dur:Float = 200.0;             // milliseconds
 					var ind = i % 9;
 					var typ = 1;
 					File.addNote(pos, dur, ind, typ, typ == 0 ? 0 : 1);
