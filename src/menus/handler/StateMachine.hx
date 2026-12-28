@@ -97,6 +97,7 @@ class StateMachine {
 	**/
 	public function beginFrame():Bool {
 		if (disposed) return false;
+		if (queued.length == 0 && !focusPending) return false;
 
 		var transitions = queued;
 		queued = [];

@@ -31,7 +31,12 @@ class FunkinMainLoop {
 		Sys.println('[ System ] Framerate set to $frameRate with uncapped mode set to ${uncappedModeStr} and vsync set to ${vsync}');
 		Application.current.window.frameRate = FRAMERATE = frameRate;
 		#if LIME_840
-		Application.current.configureFrameTiming(FrameProfile.PRECISION, FRAMEOPTS, vsync ? VSyncMode.ADAPTIVE : VSyncMode.OFF);
+		// Use BALANCED, not PRECISION: the PRECISION profile makes Lime's native
+		// loop busy-wait (spin) for the rest of every frame on Windows instead of
+		// waiting on the OS timer, which burns a large part of a CPU core even at
+		// 60 fps. timePrecision is still HIGH_RESOLUTION, and uncapped capture
+		// (UncapMode.SOFT) still runs unthrottled whatever the profile.
+		Application.current.configureFrameTiming(FrameProfile.BALANCED, FRAMEOPTS, vsync ? VSyncMode.ADAPTIVE : VSyncMode.OFF);
 		#end
 	}
 }

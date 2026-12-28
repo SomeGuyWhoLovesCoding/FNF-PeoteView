@@ -385,7 +385,9 @@ class RenderingMode {
 		freeList = [];
 		frameQueue = [];
 
-		FunkinMainLoop.run(SaveData.state.graphics.frameRate, false);
+		// Restore the saved vsync setting too: run(..., false) alone would force
+		// vsync OFF after rendering mode even when the player had it enabled.
+		FunkinMainLoop.run(SaveData.state.graphics.frameRate, false, SaveData.state.graphics.vsync);
 		Application.current.window.resizable = true;
 		
 		cleanupLock = false;

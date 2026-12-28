@@ -246,6 +246,9 @@ class Main extends Application {
 		window.onMouseDown.add((x, y, button) -> trace('onMouseDown $x $y $button ' + Date.now()));*/
 
 		peoteView = new PeoteView(window);
+		// No program uses z-index/depth testing, so skip the per-frame depth-buffer
+		// clear in PeoteView.render (saves a GL clear and state work every frame).
+		peoteView.clearDepth = false;
 		TextureSystem.processQueue();
 
 		controls = new Controls();
@@ -508,8 +511,6 @@ class Main extends Application {
 		}
 
 		simulatedDeltaTime = haxe.Timer.stamp();
-
-		var lastTitle = Application.current.window.title;
 
 		// Safe point: apply queued state transitions and input-focus changes
 		// before anything else runs this frame. Textures created during a state
