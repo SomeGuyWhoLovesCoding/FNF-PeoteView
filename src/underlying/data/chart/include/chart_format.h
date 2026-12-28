@@ -10,14 +10,14 @@
 namespace fvc8 {
 
 static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-static constexpr uint16_t kVersion = 5;
+static constexpr uint16_t kVersion = 6;
 static constexpr size_t kShardNoteBudget = 4096;
 static constexpr uint32_t kHeaderBytes = 48;
 static constexpr uint32_t kDirEntryBytes = 48;
 static constexpr uint32_t kShardHeaderBytes = 40;
 
 static constexpr uint64_t kSignBit = 0x8000000000000000ull;
-static constexpr uint64_t kNotePosMarker = 0x7FF0000000000000ull;
+static constexpr uint64_t kNotePosMarker = 0x7FF0000000000001ull;
 static constexpr uint64_t kNoteDurMarker = 0xFFF0000000000000ull;
 static constexpr uint64_t kLaneIncrementMarker  = 0x7FF000007FF00000ull;
 static constexpr uint64_t kTypeIncrementMarker  = 0x7FF0000000000000ull;

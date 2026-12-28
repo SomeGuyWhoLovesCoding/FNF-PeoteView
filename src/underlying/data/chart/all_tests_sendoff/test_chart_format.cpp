@@ -92,13 +92,16 @@ static void testIncrementMarkerIds() {
 	CHECK(fvc8::kIndexIncrementMarker == 0x000000007FF00000ull);
 	CHECK((fvc8::kIndexIncrementMarker >> 32) == 0u);
 	CHECK((fvc8::kIndexIncrementMarker & 0xFFFFFFFFull) == 0x7FF00000ull);
-	CHECK(fvc8::kNotePosMarker == 0x7FF0000000000000ull);
+	CHECK(fvc8::kNotePosMarker == 0x7FF0000000000001ull);
 	CHECK((fvc8::kNotePosMarker >> 32) == 0x7FF00000ull);
-	CHECK((fvc8::kNotePosMarker & 0xFFFFFFFFull) == 0u);
+	CHECK((fvc8::kNotePosMarker & 0xFFFFFFFFull) == 1u);
 	CHECK(fvc8::kNoteDurMarker == 0xFFF0000000000000ull);
 	CHECK((fvc8::kNoteDurMarker >> 32) == 0xFFF00000ull);
 	CHECK((fvc8::kNoteDurMarker & 0xFFFFFFFFull) == 0u);
 	CHECK(fvc8::kNotePosMarker != fvc8::kNoteDurMarker);
+	CHECK(fvc8::kNotePosMarker != fvc8::kLaneIncrementMarker);
+	CHECK(fvc8::kNotePosMarker != fvc8::kTypeIncrementMarker);
+	CHECK(fvc8::kNotePosMarker != fvc8::kIndexIncrementMarker);
 	CHECK(fvc8::kLaneIncrementMarker != fvc8::kTypeIncrementMarker);
 	CHECK(fvc8::kLaneIncrementMarker != fvc8::kIndexIncrementMarker);
 	CHECK(fvc8::kTypeIncrementMarker != fvc8::kIndexIncrementMarker);
@@ -113,7 +116,7 @@ static void testIncrementMarkerIds() {
 	CHECK(fvc8::bitsDbl(fvc8::kIndexIncrementMarker) > 0.0);
 	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kNotePosMarker)));
 	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kNoteDurMarker)));
-	CHECK(fvc8::bitsDbl(fvc8::kNotePosMarker) > 0.0);
+	CHECK(std::isnan(fvc8::bitsDbl(fvc8::kNotePosMarker)));
 	CHECK(fvc8::bitsDbl(fvc8::kNoteDurMarker) < 0.0);
 }
 
@@ -656,16 +659,20 @@ static void testCorruptionRejected() {
 	}
 	corruptElem(0, 0ull);
 	corruptElem(0, L);
+	corruptElem(0, T);
+	corruptElem(0, I);
 	corruptElem(0, D);
 	corruptElem(0, fvc8::dblBits(1.0));
 	corruptElem(6, 0ull);
 	corruptElem(6, P);
 	corruptElem(6, L);
+	corruptElem(6, T);
+	corruptElem(6, I);
 	corruptElem(6, fvc8::dblBits(0.0));
 	corruptElem(1, fvc8::kSignBit);
 	corruptElem(1, fvc8::dblBits(-1.0));
 	corruptElem(1, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
-	corruptElem(1, 0x7FF0000000000001ull);
+	corruptElem(1, P);
 	corruptElem(1, fvc8::dblBits(std::numeric_limits<double>::infinity()));
 	corruptElem(1, D);
 	corruptElem(1, I);
@@ -727,7 +734,7 @@ static void testCorruptionRejected() {
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, 0x7FF0000000000001ull, D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, P, D, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
