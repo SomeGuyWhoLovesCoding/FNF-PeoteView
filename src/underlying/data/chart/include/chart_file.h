@@ -247,22 +247,26 @@ int64_t timeSkipHi(void);
 // followers were marked (0 when the note owns no skipped run). Call it with
 // state 1 when the head is hit (add the returned count to combo) and with
 // state 3 when the head is missed, so folded followers can never be hit,
-// missed or counted a second time. findPlayerHitNote() ignores notes inside
-// a currently skipped range, so a press can only hit the head.
-int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
+// missed or counted a second time. noteSystemFindPlayerHitNote() ignores notes
+// inside a currently skipped range, so a press can only hit the head.
+int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
 
 // === Native note-system scans (moved out of Haxe hot paths) ===
-// holdThreshold: dynamic receptor hold threshold for the note at `id`
-// (the native form of NoteSystem.computeDynamicHoldThreshold). Times in ms.
-double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+// The noteSystem* prefix avoids a C++ name collision: these are global
+// native functions, and NoteSystem has methods with the same short names
+// (findPlayerHitNote, resolveSkipFollowers) — an unqualified generated call
+// would bind to the member instead of the native function.
+// noteSystemHoldThreshold: dynamic receptor hold threshold for the note at
+// `id` (the native form of NoteSystem.computeDynamicHoldThreshold). Times in ms.
+double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor);
-// findPlayerHitNote: best hittable note on (lane, index) inside the hit
-// window [posMs - hitboxMs, posMs + hitboxMs], clamped to the spawner window
-// [winLoMs, winHiMs]. Lane is clamped like NoteSystem.clampLane. Notes that
-// the stream's skipper skipped after a head (folded followers) and notes
+// noteSystemFindPlayerHitNote: best hittable note on (lane, index) inside the
+// hit window [posMs - hitboxMs, posMs + hitboxMs], clamped to the spawner
+// window [winLoMs, winHiMs]. Lane is clamped like NoteSystem.clampLane. Notes
+// that the stream's skipper skipped after a head (folded followers) and notes
 // already judged are ignored. Returns the global id, or -1 when no note
 // qualifies.
-int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+int64_t noteSystemFindPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
     double winLoMs, double winHiMs, int32_t strumlineCount);
 // === Chart format note-field helpers (moved out of Haxe) ===
 // The kind word is (idx:32 << 32) | (type:24 << 8) | lane:8. packNoteKind

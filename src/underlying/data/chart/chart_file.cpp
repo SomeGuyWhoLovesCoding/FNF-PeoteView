@@ -332,16 +332,19 @@ int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }
 
-int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
+// The noteSystem* names avoid the same C++ name collision as editorFind*
+// above: NoteSystem has methods named resolveSkipFollowers and
+// findPlayerHitNote, so unprefixed calls would bind to those members.
+int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
 
-double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
 }
 
-int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+int64_t noteSystemFindPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
     double winLoMs, double winHiMs, int32_t strumlineCount) {
     return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
 }

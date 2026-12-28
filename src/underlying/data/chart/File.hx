@@ -141,7 +141,7 @@ extern class File {
 	 * `globalIndex`: marks them with `state` (1 = hit, 3 = missed) and
 	 * returns how many were marked (0 when the note owns no skipped run).
 	 */
-	@:native("resolveSkipFollowers") static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
+	@:native("noteSystemResolveSkipFollowers") static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	// === Streaming time window for the note spawner ===
@@ -170,10 +170,14 @@ extern class File {
 	@:native("timeSkipHi") static function timeSkipHi():Int64;
 
 	// === Native note-system scans ===
+	// The cpp natives are prefixed (noteSystem*) because Haxe emits extern
+	// calls as unqualified C++ calls, and NoteSystem has methods with the
+	// same names (findPlayerHitNote, resolveSkipFollowers); holdThreshold
+	// follows the same prefix for consistency.
 	/** Dynamic receptor hold threshold (native computeDynamicHoldThreshold). Times in ms. */
-	@:native("holdThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
+	@:native("noteSystemHoldThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
 	/** Best hittable note on (lane, index) inside the hit window around posMs, clamped to the spawner window. -1 if none. */
-	@:native("findPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
+	@:native("noteSystemFindPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
 
 	// === Judgement state (per-shard, in-RAM, flat) ===
 	// Every chart shard owns its own flat judgement bit array inside the
