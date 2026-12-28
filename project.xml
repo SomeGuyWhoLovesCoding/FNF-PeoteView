@@ -58,6 +58,7 @@
 			<haxedef name="HXCPP_STACK_TRACE" if="release" />
 
 			<haxedef name="HXCPP_CPP17" />
+			<haxedef name="LIME_840" if="${lime > 8.4.0}" />
 
 
 	<!-- Pre and Post-Compile -->
