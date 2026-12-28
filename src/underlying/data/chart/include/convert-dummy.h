@@ -1,9 +1,3 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// convert-dummy.h — the dummy chart path: converts only the song's non-chart
-// files (header.txt and eventList.json) from a chart JSON, and creates a new
-// empty (dummy) chart file.
 
 	bool ends_with(const std::string& str, const std::string& suffix) {
 		if (suffix.size() > str.size()) return false;
@@ -38,12 +32,12 @@
 		writeHeaderFile(songDir, doc, totalColumns);
 		generateEventJson(songDir, doc);
 	}
-#endif // CHART_FILE_NO_TRANSPILER
+#endif
 
 public:
 	void createNew(const char* path, int64_t initialCapacity = 4096) {
 		(void)initialCapacity;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.clear();
 		filename = path;
 		dirty = false;

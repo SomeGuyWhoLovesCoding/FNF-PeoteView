@@ -4,13 +4,6 @@ import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import underlying.overlay.OptionsSubDisplay;
 
-/**
-	Handles the display and interaction for the controls options in the options menu.
-	Uses the shared FreeplayAlphabet instance. ENTER starts the key listen for the
-	selected row (mania binding on the Mania row); TAB is owned by OptionsMenu and
-	switches categories (the "tab" sprite at the top-right corner hints at it).
-	@since 0.94
-**/
 @:publicFields
 class ControlsDisplay extends OptionsSubDisplay {
 	public static var controlLabels(default, null):Array<String> = [
@@ -40,8 +33,8 @@ class ControlsDisplay extends OptionsSubDisplay {
 
 	var parent(default, null):OptionsMenu;
 	var options(default, null):Array<OptionsSprite> = [];
-	var alphabet(default, null):FreeplayAlphabet; // shared instance
-	var infoText(default, null):Text; // shared description/instruction text
+	var alphabet(default, null):FreeplayAlphabet;
+	var infoText(default, null):Text;
 
 	var bindingIndex:Int = -1;
 	var binding:Bool = false;
@@ -65,18 +58,13 @@ class ControlsDisplay extends OptionsSubDisplay {
 	var maniaSubBindNum(default, null):Int = 0;
 	var lastBindingTime:Float = 0;
 
-	// Deep copy of every mania's keybind slots, taken when mania binding mode
-	// is entered. Cancelling the session (the ui.back keybind or ESC) restores
-	// it, so an aborted session leaves the old keybind settings that were in
-	// use for the mania untouched; committing (TAB, the ENTER toggle, or
-	// filling the last slot) discards it.
 	var maniaBindingSnapshot:Array<Array<Array<KeyCode>>> = null;
 
 	var alertDupebind:Bool = false;
 	var alertDupebindKeyName:String = "";
 	var alertDupebindConflictName:String = "";
 
-	var _lastInfoText:String = null; // last string pushed to the shared infoText
+	var _lastInfoText:String = null;
 
 	var closed:Bool;
 
@@ -85,7 +73,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		this.alphabet = alphabet;
 		this.infoText = infoText;
 
-		// Set marker pairs on the shared infoText (only needed once)
 		var subBindMarkup = [
 			new TextFormatMarkerPair('#M1#', Color.CYAN),
 			new TextFormatMarkerPair('#M2#', 0xFF5353FF),
@@ -119,11 +106,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		alphaLerp = 0.0;
 	}
 
-	/**
-		TAB while mania binding is active: exit mania binding. (TAB is owned
-		by OptionsMenu everywhere else — it switches categories; the "tab"
-		sprite at the top-right corner hints at it.)
-	**/
 	function tab() {
 		if (binding || processingBinding || closed)
 			return;
@@ -131,20 +113,11 @@ class ControlsDisplay extends OptionsSubDisplay {
 			bindingMania = false;
 			maniaBindNum = 0;
 			maniaSubBindNum = 0;
-			// TAB exits with the changes kept — the snapshot is only for a
-			// cancelled session.
 			maniaBindingSnapshot = null;
 			Main.current.playCancelSound();
 		}
 	}
 
-	/**
-		ENTER on the controls list: starts the key listen for the selected
-		control row. On the Mania row it toggles mania binding mode — the
-		whole options display goes half-transparent to make room for the
-		mania input readout (only the current mania key and the key number
-		are colored in it).
-	**/
 	function enter() {
 		if (closed || binding || processingBinding)
 			return;
@@ -153,9 +126,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 			bindingMania = !bindingMania;
 			maniaBindNum = 0;
 			maniaSubBindNum = 0;
-			// Entering the session snapshots every mania's keybinds (the
-			// session can switch manias with ui.left/right); toggling it off
-			// with ENTER keeps the changes, like TAB does.
 			maniaBindingSnapshot = bindingMania ? snapshotManiaKeybinds() : null;
 			Main.current.playScrollSound();
 		} else if (selected >= 0 && selected < controlFields.length) {
@@ -178,19 +148,8 @@ class ControlsDisplay extends OptionsSubDisplay {
 		curSelectedLerp = Tools.lerp(curSelectedLerp, curSelectedTarget, ratio);
 		xLerp = 20 - (curSelectedLerp * 20);
 
-		// The whole options display goes half-transparent while the player
-		// edits mania bindings (the tab hint dims along with it — see
-		// OptionsMenu.update); the mania readout below is the one thing that
-		// stays at full strength.
 		alphaMultiplier = bindingMania ? 0.5 : 1.0;
 
-		// The shared infoText only ever shows the mania input readout and the
-		// binding alerts — no browsing descriptions (the "tab" sprite replaced
-		// the old instruction texts). In the mania readout the current mania
-		// key (#M1#) and the key number (#M2#) are colored; the bottom line is
-		// the red (#M3#) cancel hint, naming the configured cancel keybind
-		// (ui.back — the UI_BACK action OptionsMenu routes to cancelBinding(),
-		// BACKSPACE by default) rather than a hard-coded key.
 		var combined = "";
 		if (bindingMania) {
 			var keybindsArr = maniaKeybindArray(curManiaNum);
@@ -209,9 +168,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		if (combined != _lastInfoText) {
 			_lastInfoText = combined;
 
-			// The mania readout is a big centered block: real line breaks
-			// (multiline), double size, centered lines (the Text class's
-			// alignment), centered on the screen.
 			infoText.multiline = true;
 			infoText.scale = 2;
 			infoText.alignment = CENTER;
@@ -243,19 +199,11 @@ class ControlsDisplay extends OptionsSubDisplay {
 			maniaBindNum = 0;
 			maniaSubBindNum = 0;
 			removeEvents = true;
-			// Cancelling resets back to the old keybind settings that were in
-			// use before the session started: restore the entry snapshot (it
-			// covers every mania, since ui.left/right can switch the target
-			// mania mid-session).
 			if (maniaBindingSnapshot != null) {
 				SaveData.state.controls.game.keybindArray = [
 					for (mania in maniaBindingSnapshot) mania == null ? null : [for (slot in mania) slot == null ? null : slot.copy()]
 				];
 				maniaBindingSnapshot = null;
-				// Same refresh the mania completion path does: reload the
-				// action bindings, re-focus the menu's actions onto the fresh
-				// handle, and refresh any live strumlines so they drop the
-				// half-bound session keys.
 				Main.current.controls.reload();
 				if (parent != null && parent.opened) {
 					Main.current.stateMachine.setFocus(parent);
@@ -285,18 +233,9 @@ class ControlsDisplay extends OptionsSubDisplay {
 		}
 
 		if (bindingMania) {
-			// TAB and ESC stay reserved (they exit / cancel). The ui.back
-			// keybind — the cancel key named in the readout's bottom line —
-			// cancels the session through the menu's UI_BACK action
-			// (OptionsMenu routes it to cancelBinding()), so it must never
-			// register as a mania key either.
 			if (keyCode == BIND_KEY || keyCode == KeyCode.ESCAPE || keyCode == SaveData.state.controls.ui.back)
 				return;
 
-			// Use the configured UI binds, not hard-coded keycodes. The accept
-			// key is what toggles mania binding on/off (see enter()), so it must
-			// never register as a mania keybind — otherwise the very ENTER that
-			// opened the listen would bind itself to the first slot.
 			var ui = SaveData.state.controls.ui;
 			if (keyCode == ui.accept)
 				return;
@@ -332,10 +271,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		}
 	}
 
-	/**
-		Returns the mania keybind slot list for `maniaId`, or an empty list when the
-		loaded save file predates / omits that mania so callers never dereference null.
-	**/
 	function maniaKeybindArray(maniaId:Int):Array<Array<KeyCode>> {
 		var all = SaveData.state.controls.game.keybindArray;
 		if (all == null || maniaId < 0 || maniaId >= all.length || all[maniaId] == null)
@@ -343,10 +278,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		return all[maniaId];
 	}
 
-	/**
-		Deep copy of every mania's keybind slots — the "old keybind settings"
-		that cancelling a mania binding session resets back to.
-	**/
 	function snapshotManiaKeybinds():Array<Array<Array<KeyCode>>> {
 		var all = SaveData.state.controls.game.keybindArray;
 		if (all == null)
@@ -356,11 +287,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		];
 	}
 
-	/**
-		Refresh any live playfield strumlines after mania keybinds changed
-		underneath them — a key pressed mid-binding, or the snapshot restored
-		on cancel — so live notes answer to the current binds.
-	**/
 	function refreshLiveStrumlines() {
 		var playField = Main.current.playField;
 		if (playField == null)
@@ -467,9 +393,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 			alphabet.buffer.update();
 		}
 
-		// controls.reload() replaces the input2action handle the state machine
-		// bound to, so re-request focus to re-bind the menu's actions to the
-		// fresh handle.
 		if (parent != null && parent.opened) {
 			Main.current.stateMachine.setFocus(parent);
 		}
@@ -508,14 +431,10 @@ class ControlsDisplay extends OptionsSubDisplay {
 		var keybindsArr = maniaKeybindArray(id);
 		var keybindArr = keybindsArr[maniaBindNum];
 		if (keybindArr == null) {
-			// No slot list for this mania in the loaded save file; nothing to bind.
 			Main.current.playCancelSound();
 			return;
 		}
 
-		// (The ui.back keybind used to reset the mania to factory defaults
-		// here; it now cancels the session instead — see the exclusion in
-		// onKeyDown and the snapshot restore in cancelBinding().)
 		if (keyCode == controls.game.reset && maniaSubBindNum == 1) {
 			keybindArr[maniaSubBindNum] = KeyCode.UNKNOWN;
 		} else {
@@ -563,7 +482,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 		SaveData.save();
 		Main.current.controls.reload();
 
-		// Re-bind the menu's actions to the fresh controls handle.
 		if (parent != null && parent.opened) {
 			Main.current.stateMachine.setFocus(parent);
 		}
@@ -600,7 +518,6 @@ class ControlsDisplay extends OptionsSubDisplay {
 
 	function dispose() {
 		destroyOptions();
-		// Do not dispose infoText or alphabet – they are shared.
 	}
 
 	override function alphabetListLength():Int {

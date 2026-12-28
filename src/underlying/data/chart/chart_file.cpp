@@ -1,9 +1,5 @@
-// Include the core implementation.
 #include "chart_file_core.cpp"
 
-// ============================================================================
-// Global API (C++ interface)
-// ============================================================================
 
 void loadChart(const char* path) {
     core_loadChart(path);
@@ -25,8 +21,6 @@ int64_t getNote_kind(int64_t index) {
     return (int64_t)core_getNote_kind(index);
 }
 
-// v4.1: the fast read — all three lanes in ONE call (one lock, one route,
-// one flat fetch). Returns false for out-of-range (fields zeroed).
 bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind) {
     double p_, d_;
     uint64_t k_;
@@ -37,13 +31,10 @@ bool getNoteFields(int64_t index, double* pos, double* dur, int64_t* kind) {
     return ok;
 }
 
-// v4.1 FFI triplet for Haxe: one read call + two field getters.
-// (Single-threaded caller: the engine reads notes on the game thread.)
 int64_t getNoteFields3(int64_t index) { return core_getNoteFields3(index); }
 double getNoteFieldsPos(void) { return core_getNoteFieldsPos(); }
 double getNoteFieldsDur(void) { return core_getNoteFieldsDur(); }
 
-// position is seconds, duration is milliseconds (float64) — stored bit-exact.
 int64_t addNote(double position, double duration, int index, int type, int lane) {
     return core_addNote(position, duration, index, type, lane);
 }
@@ -85,13 +76,11 @@ void setEditorMode(bool value) {
     core_setEditorMode(value);
 }
 
-// === Judgement state (per-shard, in-RAM, flat) — see chart_file.h ===
 
 void clearJudgements(void) {
     core_clearJudgements();
 }
 
-// === getNotesFromRange (persistent result block + custom length) ===
 
 int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
     int64_t fromIndex, int64_t toIndex) {
@@ -102,8 +91,6 @@ int64_t getRangeNoteAt(int32_t at) {
     return core_getRangeNoteAt(at);
 }
 
-// === Bulk edit API (v3.5) — stage notes/ranges, then commit once ===
-// See chart_file.h for the contract (the exact-index guarantee of addNotes).
 
 void stageNote(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
@@ -121,7 +108,6 @@ int64_t removeNotesFromRangeArray(void) {
     return core_removeNotesFromRangeArray();
 }
 
-// === Mirror API (v3.7) — in-place column flip, undo = same call again ===
 
 void stageMirrorRange(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
@@ -131,7 +117,6 @@ int64_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
 
-// === Shift API (v3.8) — in-place column/lane move (Alt+arrows) ===
 
 void stageShiftRange(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
@@ -158,7 +143,6 @@ int64_t getAddedRangeHi(int32_t at) {
     return core_getAddedRangeHi(at);
 }
 
-// === Native editor clipboard (v4.4) ===
 
 void stageClipboardRange(int64_t lo, int64_t hi) {
     core_stageClipboardRange(lo, hi);
@@ -185,7 +169,6 @@ void clipboardClear(void) {
     core_clipboardClear();
 }
 
-// === Native removal undo snapshot (v4.5) ===
 
 int32_t captureRemovalSnapshot(void) {
     return core_captureRemovalSnapshot();
@@ -199,13 +182,7 @@ void dropRemovalSnapshot(int32_t id) {
     core_dropRemovalSnapshot(id);
 }
 
-// === Native slot queries (v4.4) ===
 
-// The editorFind* names avoid a C++ name collision: these are global
-// native functions, and the Haxe classes that call them have methods
-// with the same short names (findNoteAt, findNoteNear, findNotesNear,
-// findNoteAtSlot) — an unqualified generated call would bind to the
-// member instead of the native function.
 int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
     return core_findNoteAt(index, lane, position, strumlineCount);
 }
@@ -222,7 +199,6 @@ int64_t editorFindNotesNear(int32_t index, int32_t lane, double position, double
     return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
 
-// === Position bound queries (v4.6) — see chart_file.h ===
 int64_t lowerBoundPos(double position) {
     return core_lowerBoundPos(position);
 }
@@ -231,7 +207,6 @@ int64_t upperBoundPos(double position) {
     return core_upperBoundPos(position);
 }
 
-// === Judgement state word ===
 int getJudgeState(int64_t globalIndex) {
     return core_getJudgeState(globalIndex);
 }
@@ -240,7 +215,6 @@ void setJudgeState(int64_t globalIndex, int state) {
     core_setJudgeState(globalIndex, state);
 }
 
-// === Streaming time window ===
 int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
     return core_timePrepare(fromSec, toSec, skipGapSec);
 }
@@ -261,7 +235,6 @@ int64_t timeKind(void) {
     return core_timeKind();
 }
 
-// === Chart format note-field helpers (moved out of Haxe) ===
 int64_t packNoteKind(int index, int type, int lane) {
     return core_packNoteKind(index, type, lane);
 }
@@ -298,7 +271,6 @@ double getNotePosition(int64_t atIndex) {
     return core_getNotePosition(atIndex);
 }
 
-// === Chart editor note tool (moved out of Haxe) ===
 double editorSnapTimeMs(double timeMs, double stepMs) {
     return core_editorSnapTimeMs(timeMs, stepMs);
 }
@@ -332,9 +304,6 @@ int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }
 
-// The noteSystem* names avoid the same C++ name collision as editorFind*
-// above: NoteSystem has methods named resolveSkipFollowers and
-// findPlayerHitNote, so unprefixed calls would bind to those members.
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
@@ -348,7 +317,6 @@ int64_t noteSystemFindPlayerHitNote(int32_t lane, int32_t index, double posMs, d
     double winLoMs, double winHiMs, int32_t strumlineCount) {
     return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
 }
-// === Chart editor note tool (native selection / history / commands) ===
 void editorClearSelection(void) { core_editorClearSelection(); }
 bool editorHasSelection(void) { return core_editorHasSelection(); }
 int64_t editorSelectionSize(void) { return core_editorSelectionSize(); }

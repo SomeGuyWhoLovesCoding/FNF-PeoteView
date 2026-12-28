@@ -3,61 +3,29 @@ package gameplay;
 import lime.ui.KeyCode;
 import lime.app.Event;
 
-/**
-	The home of the gameplay state.
-	This is the main class that handles the playfield and all of its components.
-	It is responsible for initializing the playfield, updating it, and disposing of it when the game is over.
-	This class is used in the Main class to handle the gameplay state.
 
-	=== Editor mode ===
 
-	When `editorModeNext` was set before the state switch, create() builds
-	the editor subset ONLY (see PlayFieldEditorMode): HUD, note system,
-	song system (Mixer), pause menu — plus the stepped strumline input.
-	The frontend (PlayFieldFrontEnd: stage/actors, countdown, lua),
-	EventSystem and InputSystem are NEVER CONSTRUCTED in editor mode, so
-	`frontend`, `eventSystem` and `inputSystem` are null there and every
-	path that touches them already null-guards.
 
-	@since Development
-**/
 @:publicFields
 class PlayField {
 	var roof(default, null):CustomDisplay;
 	var display(default, null):CustomDisplay;
 	var view(default, null):CustomDisplay;
 
-	/**
-		Set by the editor entry points (EditorMenu, DeveloperStuff debug
-		key) before the state switch; consumed by create() to build the
-		playfield in editor mode. Toggling routes through
-		Main.switchState(GAMEPLAY), whose dispose + recreate IS the song
-		restart.
-	**/
 	static var editorModeNext:Bool = false;
 
-	/** True when this playfield is the chart editor. */
 	var playfieldEditorMode(default, null):Bool = false;
 
-	/** The editor-mode subsystem; non-null only in playfieldEditorMode. */
 	var editorMode(default, null):PlayFieldEditorMode;
 
-	/**
-		The gameplay frontend (stage/actors, countdown, lua). NEVER built
-		in editor mode — `frontend` is null there, and the `field`,
-		`countdownDisp` and `funkinviewlua` accessors below return null
-		with it. All gameplay call sites null-guard these.
-	**/
 	var frontend(default, null):PlayFieldFrontEnd;
 
-	/** The stage/characters — null in editor mode (no frontend). */
 	var field(get, never):Field;
 
 	inline function get_field():Field {
 		return frontend != null ? frontend.field : null;
 	}
 
-	/** The countdown display — null in editor mode (no frontend). */
 	var countdownDisp(get, never):CountdownDisplay;
 
 	inline function get_countdownDisp():CountdownDisplay {
@@ -65,7 +33,6 @@ class PlayField {
 	}
 
 	#if linc_luajit_funkinview
-	/** The lua VM — null in editor mode (no frontend). */
 	var funkinviewlua(get, never):FunkinViewLua;
 
 	inline function get_funkinviewlua():FunkinViewLua {
@@ -73,7 +40,6 @@ class PlayField {
 	}
 	#end
 
-	/** Fire-and-forget lua dispatch; no-op in editor mode. */
 	inline function luaCall(fname:String, args:haxe.Rest<Dynamic>) {
 		#if linc_luajit_funkinview
 		if (frontend != null)
@@ -81,7 +47,6 @@ class PlayField {
 		#end
 	}
 
-	/** Lua dispatch whose Function_Stop result matters; false without a frontend. */
 	inline function luaCallStop(fname:String, args:haxe.Rest<Dynamic>):Bool {
 		#if linc_luajit_funkinview
 		if (frontend != null)
@@ -92,14 +57,6 @@ class PlayField {
 
 	private var chartPath(default, null):String;
 
-	/**
-		Editor-only accessor for the private chartPath — the editor's
-		event lane needs the folder that holds eventList.json (same
-		folder EventSystem scans). Same pass-in spirit as
-		PlayFieldFrontEnd.build(chartPath), but the editor subsystem is
-		built from the playfield itself, so an accessor is the honest
-		minimal surface.
-	**/
 	function chartPathForEditor():String {
 		return chartPath;
 	}
@@ -126,37 +83,24 @@ class PlayField {
 	static var onRestartingForBackwardTimeSetting(default, null):Bool = false;
 	static var timeForRestartingBackwardTime(default, null):Float = 0;
 
-	// https://github.com/ShadowMario/FNF-PsychEngine/blob/main/source/backend/Rating.hx#L29
 	var ratingJudgementList:Array<Judgement> = [
 		[
-			1.0 - 0.67, // target
-			0, // id
-			1, // accuracy
-			400 // score
+			1.0 - 0.67,
+			0,
+			1,
+			400
 		],
 		[1.0 - 0.34, 1, 0.8, 200],
 		[1.0, 2, 0.675, 100],
 		[Math.POSITIVE_INFINITY, 3, 0.5, 50]
-	]; // how this new modifiable system works: you simply just set this array to a new selection of ratings, however you want it.
+	];
 
-	// === Flat rating tables (rebuilt only when the rating list changes) ===
-	// The per-note-hit path used to walk the Judgement rows and convert the
-	// accuracy factor to an Int64 (Int64Helper.fromFloat) for every hit.
-	// These parallel arrays hold the same data precomputed: one array read
-	// per hit instead of a row walk, a Float→Int64 conversion and an
-	// Int128 multiply.
 	var ratingThresholds:Array<Float> = [];
 	var ratingIDs:Array<Int> = [];
 	var ratingScores:Array<Int> = [];
 	var ratingAccDeltas:Array<Int64> = [];
 	var ratingRows:Array<Judgement> = null;
 
-	/**
-		Rebuilds the flat rating tables from ratingJudgementList. Cheap to
-		call per hit: it compares the list reference and length and returns
-		immediately unless the list was replaced (the documented way to
-		change the rating set).
-	**/
 	function refreshRatingTables() {
 		var rows = ratingJudgementList;
 		var count = rows == null ? 0 : rows.length;
@@ -172,8 +116,6 @@ class PlayField {
 			ratingThresholds[i] = row[0];
 			ratingIDs[i] = Std.int(row[1]);
 			ratingScores[i] = Std.int(row[3]);
-			// Accuracy.earned units: percentage scale (x10000) times the
-			// per-note weight (x10000).
 			ratingAccDeltas[i] = Int64.mul(haxe.Int64Helper.fromFloat(row[2] * 10000), Int64.ofInt(10000));
 		}
 	}
@@ -190,9 +132,6 @@ class PlayField {
 
 	var latencyCompensation:Int;
 
-	// songPosition is ALWAYS raw audio time — never mutated for latency.
-	// noteTime = songPosition - noteLatency is the latency-corrected time
-	// used for all note processing, conductor, and receptor timing.
 	var noteTime:Float = 0;
 	var noteLatency(default, null):Float = 0;
 
@@ -203,7 +142,6 @@ class PlayField {
 	var dispShake:Vec2 = {x: 0, y: 0};
 	var viewShake:Vec2 = {x: 0, y: 0};
 
-	// For Screen Shake event
 	var additiveDispShake:Point = {x: 0, y: 0, isSmooth: true};
 	var additiveViewShake:Point = {x: 0, y: 0, isSmooth: true};
 
@@ -221,7 +159,7 @@ class PlayField {
 		downScroll = value;
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = t;   // ms (NoteSystem domain)
+			var pos = t;
 			noteSystem.resetStrumlines(false);
 			noteSystem.update(pos);
 			noteSystem.renderNotes(pos);
@@ -242,12 +180,6 @@ class PlayField {
 	var died(default, null):Bool;
 	var botplay(default, set):Bool;
 
-	/**
-		Editor-only write access: PlayFieldEditorMode.togglePlayback stops
-		playback by dropping songStarted (switches Mixer.update to the
-		frozen-clock branch). startSong's own writes go through the class
-		itself.
-	**/
 	@:allow(gameplay.PlayFieldEditorMode)
 	function set_songStarted(value:Bool):Bool {
 		return songStarted = value;
@@ -256,16 +188,13 @@ class PlayField {
 	function set_botplay(value:Bool) {
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = t;   // ms (NoteSystem domain)
+			var pos = t;
 			noteSystem.resetPlayerStrumlines();
 			noteSystem.update(pos);
 		}
 		return botplay = value;
 	}
 
-	/**
-		Does not start at zero.
-	**/
 	@:isVar var mania(get, set):Int = 0;
 
 	inline function get_mania() {
@@ -309,17 +238,7 @@ class PlayField {
 		if (disposed || songEnded || paused || died)
 			return;
 
-		// EDITOR MODE: the base setTime's backwards-seek branch is a full
-		// song restart (pause + switchState + recreate) because judged
-		// gameplay state cannot be un-judged. The editor has no judged
-		// state — its render path is pure — so ALL editor seeks, backwards
-		// included, take the light path: seek the PCM transport, snap the
-		// editor-owned position, reset+redraw the note system.
 		if (playfieldEditorMode) {
-			// Frozen editor with no playback: seekTo() is the only mover
-			// (base setTime is a no-op there). While ENTER playback is on,
-			// external setters (DeveloperStuff PERIOD/COMMA) take the
-			// same light seek path.
 			if (!songStarted && (editorMode == null || !editorMode.playing))
 				return;
 			if (value < 0)
@@ -329,7 +248,7 @@ class PlayField {
 			Mixer.setTime(Math.max(value, 0.0), this);
 			songPosition = value;
 			if (noteSystem != null) {
-				var pos = value;   // ms (NoteSystem domain)
+				var pos = value;
 				noteSystem.onSongPositionJump(pos, pushToOffset);
 			}
 			return;
@@ -347,7 +266,7 @@ class PlayField {
 			timeForRestartingBackwardTime = value;
 
 			if (eventSystem != null)
-				eventSystem.clearEventTimers(); // immediately clear out any event timers to prevent them flooding the rest of the song through
+				eventSystem.clearEventTimers();
 
 			luaCall('preTimeChange', timeForRestartingBackwardTime, Chart.header);
 
@@ -366,7 +285,7 @@ class PlayField {
 			hud.hideRatingPopup();
 
 		if (noteSystem != null) {
-			var pos = value;   // ms (NoteSystem domain)
+			var pos = value;
 			noteSystem.onSongPositionJump(pos, pushToOffset);
 		}
 
@@ -376,12 +295,6 @@ class PlayField {
 
 	var songPosition:Float;
 
-	/**
-	 * Creates the playfield.
-	 * @param roof The top display you want the playfield's pause screen to go to.
-	 * @param display The ui display you want the playfield's countdown display and hud to go to.
-	 * @param initialMania The amount of keys you want for your fnf song. (up to 256 supported) (This is configured by the song's header)
-	 */
 	function create(roof:CustomDisplay, display:CustomDisplay, initialMania:Int = 4) {
 		mania = initialMania;
 		playfieldEditorMode = editorModeNext;
@@ -410,17 +323,13 @@ class PlayField {
 		onDeath.add(gameOver);
 
 		var conductor = Main.conductor;
-		conductor.offset = 0; // latency is now handled via noteTime, not conductor.offset
+		conductor.offset = 0;
 		songPosition = -conductor.crochet * 4.5;
 
 		HUD.init();
 		if (!SaveData.state.preferences.hideHUD)
 			hud = new HUD(display, this);
 
-		// InputSystem's constructor attaches the gameplay keybind handlers
-		// to the window — the editor (StrumlineNoteInteraction + its own
-		// key handler) must never have them, so it is not constructed at
-		// all in editor mode instead of being disposed after the fact.
 		if (!playfieldEditorMode)
 			inputSystem = new InputSystem(initialMania, this);
 
@@ -429,17 +338,9 @@ class PlayField {
 
 		Mixer.init(Chart.header);
 
-		// EventSystem scans and dispatches the song's scripted events —
-		// a pure gameplay concern; the editor chart carries no runtime
-		// events and must never trigger them.
 		if (!playfieldEditorMode)
 			eventSystem = new EventSystem(this);
 
-		// The pause MENU is a gameplay construct. The editor's pause is a
-		// bare pause(false) — the frozen-flag freeze, no menu, no ticking
-		// (Main skips update+render while paused, both modes) — so the
-		// screen is never constructed there and every access below is
-		// null-guarded.
 		if (!playfieldEditorMode) {
 			PauseScreen.init(roof);
 			pauseScreen = new PauseScreen(Chart.header.difficulty);
@@ -447,35 +348,20 @@ class PlayField {
 
 		scrollSpeed = Chart.header.speed;
 
-		// ----------------------------------------------------------------
-		// EDITOR MODE: build the editor subset and STOP here. The frontend
-		// (stage/actors, countdown, lua), InputSystem and EventSystem are
-		// never constructed, so `field`, `countdownDisp`, `funkinviewlua`,
-		// `inputSystem` and `eventSystem` are all null by construction.
-		// ----------------------------------------------------------------
 		if (playfieldEditorMode) {
 			editorMode = new PlayFieldEditorMode(this);
 			editorMode.build();
 			startedCountdown = false;
 
-			// The playfield-owned debug-key window listener (see
-			// attachDebugKey) covers both modes for the playfield's whole
-			// lifetime — running, paused, gameplay and editor.
 			attachDebugKey();
 			return;
 		}
 
-		// ----------------------------------------------------------------
-		// GAMEPLAY: build the frontend (stage, countdown, lua) on top of
-		// the shared subsystems above.
-		// ----------------------------------------------------------------
 		frontend = new PlayFieldFrontEnd(this);
 		frontend.build(chartPath);
 
-		// Debug key active in gameplay too (see attachDebugKey).
 		attachDebugKey();
 
-		// Attach countdown-specific handler (drives countdownDisp and triggers onStartSong)
 		countdownDisp.conductor.onBeatUnoffsetted.add(countdownBeatHit);
 
 		if (RenderingMode.enabled) {
@@ -484,9 +370,6 @@ class PlayField {
 
 		startedCountdown = !onRestartingForBackwardTimeSetting;
 
-		// A script returning Function_Stop cancels the automatic countdown
-		// (the script starts the song itself); anything else — including
-		// no frontend at all — keeps the engine countdown.
 		if (luaCallStop('startCountdown', formatCustomSongName(Chart.header.title), Chart.header.difficulty))
 			startedCountdown = true;
 		luaCall('createPost', null);
@@ -498,15 +381,6 @@ class PlayField {
 
 			songPosition = timeForRestartingBackwardTime;
 
-			// The restart branch forces startedCountdown false above to skip
-			// the 4-beat countdown display — but every song-clock gate keys
-			// off the same flag: update() only runs Mixer.update (the sole
-			// driver of songPosition), computes noteTime, and feeds the note
-			// system / conductor while startedCountdown is true. startSong
-			// starts the audio without ever flipping it, so after a
-			// backwards seek the music played on while the note system never
-			// updated. The countdown is over by definition here — the song
-			// is already running — so flip the flag back on.
 			startedCountdown = true;
 
 			luaCall('postTimeChange', timeForRestartingBackwardTime, Chart.header);
@@ -515,11 +389,7 @@ class PlayField {
 		}
 	}
 
-	/**
-		Reests the playfield's HUD.
-	**/
 	function resetHUD() {
-		// dispose first then re-render since that's the easiest way out
 		if (hud != null) {
 			hud.dispose();
 			hud = null;
@@ -535,9 +405,6 @@ class PlayField {
 		}
 	}
 
-	/**
-		Scans the song for an event file.
-	**/
 	function scanForEventFile(e:EventSystem) {
 		var eventsPath = '$chartPath/eventList.json';
 		if (!sys.FileSystem.exists(eventsPath)) {
@@ -560,9 +427,6 @@ class PlayField {
 		return true;
 	}
 
-	/**
-		Updates the playfield.
-	**/
 	var eventTimers:Array<EventTimer> = [];
 
 	function update(deltaTime:Float) {
@@ -589,13 +453,6 @@ class PlayField {
 		additiveViewShake.y = 0;
 
 		if (playfieldEditorMode) {
-			// ============================================================
-			// EDITOR MODE — update ONLY the song system, HUD, note system
-			// and the stepped strumline input. No frontend (stage/countdown/
-			// lua never exist), no EventSystem, no InputSystem. The
-			// songPosition is editor-owned: frozen while silent, driven by
-			// the real audio clock while ENTER playback is on.
-			// ============================================================
 			Mixer.update(this, deltaTime);
 			updateNoteLatency();
 			noteTime = songPosition - noteLatency;
@@ -604,24 +461,14 @@ class PlayField {
 			if (hud != null)
 				hud.update(deltaTime);
 
-			// Smooth scroll: the note window/conductor run on the
-			// SMOOTHED render position (a fast lerp toward songPosition
-			// while silent — wheel/arrow seeks glide instead of
-			// teleporting; exact while playing). songPosition itself
-			// stays the exact seek target for the readout and edit math.
 			var renderPos = editorMode != null ? editorMode.advanceSmoothScroll(deltaTime) : songPosition;
-			var pos = renderPos;   // ms (NoteSystem domain)
+			var pos = renderPos;
 			if (noteSystem != null)
 				noteSystem.update(pos);
 
-			// AFTER hud.update (whose updateScoreText is overwritten) and
-			// AFTER noteSystem.update (so the cull window is this frame's
-			// live value, not last frame's).
 			if (editorMode != null)
 				editorMode.updateReadout();
 
-			// Autosave: every 10 s, and ONLY when the chart is dirty (the
-			// single boolean check happens before any encode/write work).
 			if (editorMode != null)
 				editorMode.tickAutosave();
 
@@ -657,7 +504,6 @@ class PlayField {
 			if (startedCountdown) {
 				Mixer.update(this, deltaTime);
 
-				// songPosition stays raw — compute noteTime once
 				updateNoteLatency();
 				noteTime = songPosition - noteLatency;
 
@@ -676,44 +522,18 @@ class PlayField {
 
 			Main.conductor.time = t;
 
-			var pos = t;   // ms (NoteSystem domain)
+			var pos = t;
 
 			if (noteSystem != null) {
 				noteSystem.update(pos);
 			}
 
 			luaCall('updatePost', deltaTime);
-			luaCall('postUpdate', deltaTime); // alternative syntax
+			luaCall('postUpdate', deltaTime);
 
 			return;
 		}
 
-		// DIED: the game-over screen now OWNS the frame. Field.gameOver()
-		// (via frontend.update above) just started the death sequence —
-		// the death actor animates, its music/sfx play, InputSystem's
-		// gameCondition branch routes keys to endGameOver, and mouse
-		// clicks go through Main.mouseDown to the same place. All of
-		// that needs the frontend (Field) and the input system to STAY
-		// ALIVE.
-		//
-		// The notes and the HUD, though, are DEAD the moment the death
-		// callback fires: gameOver() schedules
-		// disposeNoteSystemAndHUD() (deferred one tick — it can fire
-		// from inside NoteSystem's own update loop), and this branch
-		// runs it directly as the belt-and-suspenders path (whichever
-		// gets there first; the second call no-ops on nulls). What
-		// remains on screen: the stage fading to black, the death actor
-		// — the classic bare game-over look.
-		//
-		// (The OLD code also disposed the FRONTEND here, same frame,
-		// which destroyed the death screen the instant it appeared —
-		// frontend.dispose() nulls PlayField.field, so InputSystem
-		// bailed on every key: black screen, no input, no state switch.
-		// The frontend stays; teardown happens through endGameOver →
-		// switchState → stateDestroy → dispose().)
-		//
-		// Keep only the pause menu from intercepting input mid-death:
-		// its ESC handler would pause a dead playfield.
 		disposeNoteSystemAndHUD();
 		if (pauseScreen != null) {
 			pauseScreen.dispose();
@@ -721,23 +541,12 @@ class PlayField {
 		}
 	}
 
-	/**
-		There is mainly nothing in this render function except a couple extra things.
-	**/
 	function render() {
-		// EDITOR MODE: notes + HUD only, at the editor-owned position
-		// (startedCountdown is always false there — but keep the split
-		// explicit anyway). The StrumlineNoteInteraction square's program
-		// was added AFTER notesProg, so it draws on top of the note
-		// system render automatically.
 		if (playfieldEditorMode) {
 			var noteSystem = noteSystem;
 			if (noteSystem != null) {
-				// Render at the SAME smoothed position update() advanced
-				// the window to — otherwise renderNotes' own cull pass
-				// fights the lerp and the notes jitter.
 				var renderPos = editorMode != null ? editorMode.smoothPosition : songPosition;
-				noteSystem.renderNotes(renderPos);   // ms
+				noteSystem.renderNotes(renderPos);
 			}
 			if (hud != null) {
 				hud.render();
@@ -746,8 +555,6 @@ class PlayField {
 			return;
 		}
 
-		// GAMEPLAY: baseline order — lua render, rendering-mode tick,
-		// notes, stage, HUD.
 		luaCall('render', null);
 
 		var renderingModeEnabled = RenderingMode.enabled;
@@ -756,7 +563,7 @@ class PlayField {
 		var noteSystem = noteSystem;
 		if (noteSystem != null) {
 			var t = startedCountdown ? noteTime : songPosition;
-			var pos = t;   // ms (NoteSystem domain)
+			var pos = t;
 			noteSystem.renderNotes(pos);
 		}
 
@@ -769,10 +576,6 @@ class PlayField {
 		if (hud != null) {
 			hud.render();
 
-			// (The old debug lines here dereferenced
-			// noteSystem.noteSpawner — a guaranteed NPE after the
-			// game-over dispose, which kills the note system while the
-			// HUD still renders one last frame.)
 
 			hud.updateBuffers();
 		}
@@ -781,12 +584,9 @@ class PlayField {
 			RenderingMode.pipeFrame();
 
 		luaCall('renderPost', null);
-		luaCall('postRender', null); // alternative syntax
+		luaCall('postRender', null);
 	}
 
-	/**
-		Pauses the playfield.
-	**/
 	function pause(showpausescreen:Bool = true) {
 		if (disposed || paused || died || RenderingMode.enabled)
 			return;
@@ -799,7 +599,7 @@ class PlayField {
 		if (songStarted)
 			Mixer.stopMusic();
 		if (noteSystem != null) {
-			var pos = songPosition;   // ms (NoteSystem domain)
+			var pos = songPosition;
 			noteSystem.resetStrumlines();
 		}
 		if (!playfieldEditorMode && inputSystem != null)
@@ -811,12 +611,9 @@ class PlayField {
 			Main.current.playScrollSound();
 
 		luaCall('pausePost', null);
-		luaCall('postPause', null); // alternative syntax
+		luaCall('postPause', null);
 	}
 
-	/**
-		Resumes the playfield.
-	**/
 	function resume() {
 		if (disposed || !paused || died)
 			return;
@@ -834,7 +631,7 @@ class PlayField {
 		paused = false;
 
 		luaCall('resumePost', null);
-		luaCall('postResume', null); // alternative syntax
+		luaCall('postResume', null);
 	}
 
 	function countdownBeatHit(beat:Float) {
@@ -846,7 +643,6 @@ class PlayField {
 		}
 
 		if (beat < 0) {
-			// Countdown visuals: maps beats -4..-1 to 3..0
 			countdownDisp.countdownTick(Math.floor(4 + beat));
 		}
 	}
@@ -870,19 +666,11 @@ class PlayField {
 
 	function hitNote(note:MetaNote, timing:Float, _i:Int64, skipFollowers:Int = 0) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
-		// Lane (stored on the note) goes LAST in the Lua arg lists, after
-		// the type — old scripts that destructure a prefix keep working.
-		// One note, one judgement: the ambient-occlusion overlap folding is
-		// render-only, so every note fires this on its own timing and the
-		// combo counts each of them — no notesInOne multiplicity anymore.
 		var noteDurMs = note.duration;
 		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
 			return;
 		}
 
-		// The strumline comes from the note's STORED lane — never from
-		// the notetype (the type is a free 0..255 skin id now; using it
-		// here would index strumlines out of bounds).
 		var lane = noteSystem != null ? NoteSystem.clampLane(note.lane, noteSystem.strumlines.length) : note.lane;
 
 		var index = 1 + lane;
@@ -891,11 +679,6 @@ class PlayField {
 		if (index > 0 && index <= Mixer.trackCount)
 			Mixer.changeTrackVolume(index, 1);
 
-		// During create() the NoteSystem constructor itself draws the
-		// spawn window (editor mode starts at songPosition 0) and calls
-		// back into here before `noteSystem` has been assigned. No note
-		// system → nothing is playable → opponent-style health-only
-		// handling.
 		var playable = noteSystem != null && noteSystem.strumlines[lane].playable;
 
 		if (!playable) {
@@ -907,11 +690,6 @@ class PlayField {
 		}
 
 		combo += 1;
-		// The core's 0.05 ms note skipper drops dense-run notes from the
-		// spawn stream and folded them into this head note. The caller
-		// resolved that exact skip range in the core (resolveSkipFollowers)
-		// and passes how many followers were marked with the head's state;
-		// credit them here so combo still counts every skipped note.
 		if (skipFollowers > 0)
 			combo += skipFollowers;
 
@@ -929,11 +707,6 @@ class PlayField {
 
 		var absTiming = Math.abs(timing);
 
-		// Precomputed rating rows: the first row whose target is above the
-		// timing wins; the last row (a POSITIVE_INFINITY target, a "bad"
-		// bucket) wins when the timing is at or past the second-to-last
-		// target. The `!(absTiming >= ...)` test keeps the old behaviour
-		// for a NaN timing: no row matched, so nothing was scored.
 		refreshRatingTables();
 		var last = ratingThresholds.length - 1;
 		var rating = last;
@@ -959,11 +732,6 @@ class PlayField {
 		postHitNote(notePos, note, timing);
 	}
 
-	/**
-		Plays the cached hitsound on every Sick (0) or Good (1) hit when
-		the Audio > Toggle Hitsound option is enabled.  The sound itself
-		is preloaded inside Main alongside the menu sounds.
-	**/
 	inline function playJudgementHitsound(judgementID:Int) {
 		if (SaveData.state.audio.hitsound && judgementID <= 1)
 			Main.current.playHitsound();
@@ -972,7 +740,7 @@ class PlayField {
 	function postHitNote(notePos:Float, note:MetaNote, timing:Float) {
 		var noteDurMs = note.duration;
 		luaCall('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
-		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane); // alternative syntax
+		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 	}
 
 	function missNote(note:MetaNote, _i:Int64) {
@@ -986,7 +754,6 @@ class PlayField {
 			health = 0.05;
 		}
 
-		// Stored lane — same rule as hitNote (the type is a free skin id).
 		var lane = noteSystem != null ? NoteSystem.clampLane(note.lane, noteSystem.strumlines.length) : note.lane;
 
 		var index = 1 + lane;
@@ -1006,7 +773,7 @@ class PlayField {
 			onDeath.dispatch(Chart.header, lane);
 
 		luaCall('missNotePost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postMissNote', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
+		luaCall('postMissNote', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
 	function completeSustain(note:MetaNote, _i:Int64) {
@@ -1014,14 +781,11 @@ class PlayField {
 		var noteDurMs = note.duration;
 		luaCall('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
-		// Stored lane — same rule as hitNote (the type is a free skin id).
 		var lane = noteSystem != null ? NoteSystem.clampLane(note.lane, noteSystem.strumlines.length) : note.lane;
 
 		if (noteSystem != null && noteSystem.strumlines[lane].confirmed(note.index))
 			return;
 
-		// Same create()-time guard as hitNote: the NoteSystem ctor can
-		// call back into here before `noteSystem` is assigned.
 		var playable = noteSystem != null && noteSystem.strumlines[lane].playable;
 
 		if (!playable) {
@@ -1039,7 +803,7 @@ class PlayField {
 		}
 
 		luaCall('completeSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postCompleteSustain', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
+		luaCall('postCompleteSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
 	inline function releaseSustain(note:MetaNote, _i:Int64) {
@@ -1050,10 +814,10 @@ class PlayField {
 		combo = 0;
 
 		luaCall('releaseSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postReleaseSustain', notePos, note.index, noteDurMs, note.type, note.lane); // alternative syntax
+		luaCall('postReleaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
-	var songStartTime:Float = 0.0; // Hardware timestamp when the song actually started
+	var songStartTime:Float = 0.0;
 
 	function startSong(header:Header) {
 		luaCall('startSong', formatCustomSongName(header.title), header.difficulty);
@@ -1068,10 +832,6 @@ class PlayField {
 		songEnded = false;
 
 		var conductor = Main.conductor;
-		// Idempotent hook-up: lime's Event.add does NOT dedupe, and the
-		// editor's ENTER toggle dispatches onStartSong repeatedly
-		// (start→stop→start cycles) — remove-first keeps the listeners
-		// from stacking one copy per playback cycle.
 		conductor.onStep.remove(stepHit);
 		conductor.onBeat.remove(beatHit);
 		conductor.onMeasure.remove(measureHit);
@@ -1085,7 +845,7 @@ class PlayField {
 		}
 
 		luaCall('startSongPost', formatCustomSongName(header.title), header.difficulty);
-		luaCall('postStartSong', formatCustomSongName(header.title), header.difficulty); // alternative syntax
+		luaCall('postStartSong', formatCustomSongName(header.title), header.difficulty);
 	}
 
 	function stopSong(header:Header) {
@@ -1105,11 +865,8 @@ class PlayField {
 		Mixer.setTime(0, null);
 
 		luaCall('stopSongPost', formatCustomSongName(header.title), header.difficulty);
-		luaCall('postStopSong', formatCustomSongName(header.title), header.difficulty); // alternative syntax
+		luaCall('postStopSong', formatCustomSongName(header.title), header.difficulty);
 
-		// Returns to whatever menu this song session was started from —
-		// the main menu for gameplay picks, the editor menu when the chart
-		// editor was entered through EditorMenu (Main.songExitState).
 		Main.switchState(Main.songExitState);
 	}
 
@@ -1118,7 +875,7 @@ class PlayField {
 
 		if (inputSystem != null) {
 			inputSystem.removeEvents();
-			haxe.Timer.delay(inputSystem.addEvents, 2000); // prevent instant end gameover
+			haxe.Timer.delay(inputSystem.addEvents, 2000);
 		}
 
 		onDeath.remove(gameOver);
@@ -1142,7 +899,6 @@ class PlayField {
 
 		Mixer.setTime(0, null);
 
-		// The frontend (stage/actors) never exists in editor mode.
 		if (field != null) {
 			var char = field.actors[lane + field.numSpectators];
 			if (char == null)
@@ -1151,30 +907,14 @@ class PlayField {
 			field.actorOnGameOver = char;
 		}
 
-		// The death screen owns the frame from here: the note system
-		// (notes + strumlines + receptors) and the ENTIRE HUD are torn
-		// down, leaving only the stage, the death actors and the death
-		// flow. DEFERRED one tick (Tools.forSync) because this callback
-		// can fire from INSIDE NoteSystem's own update loop
-		// (missNote → onDeath.dispatch) — disposing it right here would
-		// yank the strumlines out from under the running loop. The
-		// deferred dispose is still the same frame-ish (1ms), so the
-		// player never sees a post-death note or HUD element.
 		Tools.forSync(disposeNoteSystemAndHUD);
 
 		luaCall('gameOverPost', null);
-		luaCall('postGameOverPost', null); // alternative syntax
+		luaCall('postGameOverPost', null);
 
 		deathCounter++;
 	}
 
-	/**
-		Game-over teardown for the note system and the whole HUD. Also
-		called from the death branch of update() — whichever runs first
-		wins, the second call finds nulls and does nothing. Kept
-		null-safe because it runs on a timer: the playfield may have
-		been disposed (endGameOver → stateDestroy) in between.
-	**/
 	function disposeNoteSystemAndHUD() {
 		if (disposed)
 			return;
@@ -1192,14 +932,12 @@ class PlayField {
 
 	var customSongName = "";
 
-	// helper function made for playfield
 	inline function formatCustomSongName(title:String) {
 		return customSongName == "" ? title : customSongName;
 	}
 
 	var customStage = "";
 
-	// helper function made for playfield
 	inline function formatCustomStage(stage:String) {
 		return customStage == "" ? stage : customStage;
 	}
@@ -1208,26 +946,10 @@ class PlayField {
 		luaCall('onChangeStage', stage);
 	}
 
-	// -------------------------------------------------------------------
-	// Debug key (playfield-owned window listener)
-	// -------------------------------------------------------------------
 
 	var debugKeysActive:Bool = false;
 
-	/**
-		The debug key (controls.game.debug) toggles playfieldEditorMode:
-		it flips the `editorModeNext` static and routes through
-		Main.switchState(GAMEPLAY, true) — the state machine's dispose +
-		recreate IS the song restart, rebuilding the playfield in the
-		other mode (frontend-less editor subset, or the full gameplay
-		stack).
 
-		The listener is attached at the WINDOW level for the playfield's
-		whole lifetime — gameplay AND editor mode, running AND paused —
-		because InputSystem (gameplay) and PlayFieldEditorMode's handler
-		(editor) are both detached while the pause menu is open. It is
-		removed in dispose(), before any subsystem teardown.
-	**/
 	function attachDebugKey() {
 		if (debugKeysActive || disposed)
 			return;
@@ -1252,28 +974,14 @@ class PlayField {
 		if (code != SaveData.state.controls.game.debug)
 			return;
 
-		// Dead while the game's pause screen is up: the pause menu (and
-		// the controls-rebind "listening..." capture inside it) owns all
-		// keys then — a debug press there must not flip modes and rip
-		// the playfield out from under the menu. It stays live while
-		// RUNNING in both modes, and in the editor's silent state.
 		if (paused)
 			return;
 
 		toggleEditorMode();
 	}
 
-	/**
-		The editor ⇄ gameplay toggle, shared by the debug key and the
-		editor's exit popup: flips `editorModeNext`, syncs File's editor
-		flag, then routes through the state machine's dispose + recreate
-		cycle (which IS the song restart).
-	**/
 	function toggleEditorMode() {
 		#if linc_luajit_funkinview
-		// Gameplay → editor: let the script know it is about to lose
-		// control until the toggle back. (Editor → gameplay fires nothing:
-		// there is no lua in the editor.)
 		if (!playfieldEditorMode) {
 			luaCall('toggleEditorMode', formatCustomSongName(Chart.header.title), Chart.header.difficulty, Chart.header.artist);
 		}
@@ -1283,11 +991,6 @@ class PlayField {
 		File.setEditorMode(editorModeNext);
 		Sys.println('  [ Developer ] playfieldEditorMode ${editorModeNext ? "ON" : "OFF"} — restarting song.');
 
-		// Same teardown the backwards-seek restart does: stop the music
-		// and unhook input BEFORE the dispose + recreate cycle, so the
-		// playfield is never disposed while its audio clock is still
-		// running (which would leave the mixer state machine mid-flight
-		// for the next Mixer.init/startMusic).
 		if (!paused)
 			pause(false);
 		Tools.forSync(() -> {
@@ -1295,17 +998,12 @@ class PlayField {
 		});
 	}
 
-	/**
-		Disposes the playfield.
-	**/
 	function dispose() {
 		ready = false;
 		disposed = true;
 
 		luaCall('dispose', null);
 
-		// The playfield-owned debug-key window listener goes first —
-		// nothing after this point may receive input.
 		detachDebugKey();
 
 		var conductor = Main.conductor;
@@ -1313,7 +1011,6 @@ class PlayField {
 		conductor.onStep.remove(stepHit);
 		conductor.onBeat.remove(beatHit);
 
-		// Editor-only subsystem first (it owns window events + programs).
 		if (editorMode != null) {
 			editorMode.dispose();
 			editorMode = null;
@@ -1378,6 +1075,6 @@ class PlayField {
 		}
 
 		luaCall('disposePost', null);
-		luaCall('postDispose', null); // alternative syntax
+		luaCall('postDispose', null);
 	}
 }

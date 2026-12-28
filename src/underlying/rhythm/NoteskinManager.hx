@@ -5,33 +5,15 @@ import tooling.fun.TextureSystem;
 
 using StringTools;
 
-/**
-	Noteskin manager. Owns the shared `textureCache:Array<Texture>` bound to
-	programs via `setMultiTexture`. Each NoteskinHandle's index in this array
-	becomes its `texUnit` (the per-element selector Note/Sustain use to sample
-	the right skin). Textures also live in `TextureSystem.pool` under
-	`'noteskin_<skinName>'` (folder-name-keyed) for disposal. MAX_CACHED_NOTESKINS
-	caps simultaneous loaded textures; extras are parked (handle exists, not loaded).
 
-	⚠ WIP! NEED A WAY TO EFFECTIVELY MAKE MY OWN TEXTURE UNIT-SLOT ISSUE THAT DOESN'T CONSUME
-	ALL OF THE RAM LIKE PEOTEVIEW TEXTURECACHE DOES. WILL BE BACK LATER.
- * @since 0.94
-**/
 @:publicFields
 class NoteskinManager {
-	/** Hard cap on simultaneously-loaded skin textures. 15 leaves one texture
-		unit free for UI/framebuffer out of the typical 16 GL_MAX_TEXTURE_IMAGE_UNITS. **/
 	static var MAX_CACHED_NOTESKINS:Int = 15;
 
-	/** Shared multi-texture cache. Indices are the `texUnit` values Note/Sustain
-		elements use to select which skin to sample. Null until init(). **/
 	static var textureCache:Array<Texture> = null;
 
 	static var currentLoadedNoteskins:FakeStringMap<NoteskinHandle> = new FakeStringMap<NoteskinHandle>();
 
-	/** Scan `assets/images/noteskins/`, create a handle for every skin folder,
-		and loadTexture() the first MAX_CACHED_NOTESKINS. Extras are parked.
-		Idempotent — call disposeAll() first for a clean slate. **/
 	static function init() {
 		if (textureCache != null || currentLoadedNoteskins.keys.length > 0) {
 			disposeAll();
@@ -45,15 +27,11 @@ class NoteskinManager {
 		var skinNames:Array<String> = [];
 		for (dir in skinFolderFolders) {
 			var subfolder = '$skinFolder/$dir';
-			// trace(subfolder);
 			if (subfolder.endsWith(".png") || subfolder.endsWith(".xml") || subfolder.endsWith(".txt"))
 				continue;
 			if (!FileSystem.isDirectory(subfolder))
 				continue;
 
-			// Pick up any folder with data.json OR a sheet PNG. NoteskinHandle
-			// falls back to DEFAULT_DATA (sparrowImg="sheet.png") when data.json
-			// is missing, so newly-created folders are switchable immediately.
 			var folderFiles = FileSystem.readDirectory(subfolder);
 			var hasDataJson = folderFiles.contains("data.json");
 			var hasAnyPng = false;
@@ -74,7 +52,6 @@ class NoteskinManager {
 				+ 'First $MAX_CACHED_NOTESKINS get textures; ${totalSkins - MAX_CACHED_NOTESKINS} parked.');
 		}
 
-		//BOTTLENECK: low init() synchronously loadTexture()s up to MAX_CACHED_NOTESKINS full sheets (PNG decode + premultiply on main thread) — multi-hundred-ms stall at startup/editor entry | FIX: lazy-load the active skin first, queue the rest
 		for (i => skinName in skinNames) {
 			var handle = new NoteskinHandle(skinName);
 			if (i < MAX_CACHED_NOTESKINS) {
@@ -101,7 +78,6 @@ class NoteskinManager {
 		}
 	}
 
-	/** Append a Texture to textureCache and return its index (the handle's texUnit). **/
 	static function registerTexture(texture:Texture):Int {
 		if (textureCache == null)
 			textureCache = [];
@@ -109,8 +85,6 @@ class NoteskinManager {
 		return textureCache.length - 1;
 	}
 
-	/** Get a loaded handle by name. Returns null if not found. Parked skins
-		return with loaded=false — caller should check before binding. **/
 	static function get(skinName:String):NoteskinHandle {
 		var handle = currentLoadedNoteskins.get(skinName);
 		if (handle == null)
@@ -122,7 +96,6 @@ class NoteskinManager {
 		return handle;
 	}
 
-	/** Free every cached texture via TextureSystem.disposeTexture and clear all state. **/
 	static function disposeAll() {
 		if (currentLoadedNoteskins != null) {
 			for (name in currentLoadedNoteskins.keys) {
@@ -140,8 +113,6 @@ class NoteskinManager {
 		trace('NoteskinManager.disposeAll: dropped all skins + textures + textureCache');
 	}
 
-	/** Dispose a single skin. Does NOT remove the slot from textureCache (would
-		shift other handles' texUnit); just frees GPU memory and marks unloaded. **/
 	static function disposeSkin(skinName:String) {
 		var handle = currentLoadedNoteskins.get(skinName);
 		if (handle == null)

@@ -4,13 +4,6 @@ import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
 
-/**
-	The input system for the playfield.
-	This class handles the input for the playfield, including key presses, releases, and mouse clicks.
-	It maps key codes to receptor IDs and manages the strumline for different mania modes.
-	But! It is very important to note that this class is integrated onto the playfield.
-	@since Development
-**/
 @:publicFields
 class InputSystem {
 	var parent:PlayField;
@@ -21,10 +14,6 @@ class InputSystem {
 	}
 
 	function addEvents() {
-		// This can be re-invoked by a delayed haxe.Timer after dispose
-		// (PlayField.gameOver schedules addEvents 2 seconds ahead). Re-attaching
-		// stale handlers would route key events to a dead playfield and crash on
-		// the first press, so bail out when the owner is gone.
 		if (parent == null || parent.disposed)
 			return;
 		var window = lime.app.Application.current.window;
@@ -79,9 +68,6 @@ class InputSystem {
 	}
 
 	function press(code:KeyCode, mod:KeyModifier) {
-		// A stale handler (see addEvents) can fire after the playfield was
-		// disposed; parent.field is nulled on dispose, so dereferencing it here
-		// would be a null crash. Guard before touching anything.
 		if (parent == null || parent.disposed || parent.field == null)
 			return;
 		var field = parent.field;
@@ -119,7 +105,7 @@ class InputSystem {
 
 		#if linc_luajit_funkinview
 		parent.funkinviewlua.callFunction('keyPressPost', _index, _lane);
-		parent.funkinviewlua.callFunction('postKeyPress', _index, _lane); // alternative syntax
+		parent.funkinviewlua.callFunction('postKeyPress', _index, _lane);
 		#end
 	}
 
@@ -152,7 +138,7 @@ class InputSystem {
 
 		#if linc_luajit_funkinview
 		parent.funkinviewlua.callFunction('keyReleasePost', _index, _lane);
-		parent.funkinviewlua.callFunction('postKeyRelease', _index, _lane); // alternative syntax
+		parent.funkinviewlua.callFunction('postKeyRelease', _index, _lane);
 		#end
 	}
 

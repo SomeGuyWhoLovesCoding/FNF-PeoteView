@@ -1,21 +1,11 @@
 package underlying.rhythm;
 
-/**
- * Represents a single receptor/lane, consolidating all per-index state
- * previously held in parallel arrays within Strumline.
- * @since 0.94
-**/
 @:publicFields
 class Receptor {
 	var note:Note;
 
 	var noteToHit:MetaNote;
 	var noteToHit_sprite:Note;
-	// F9: the notePool.noteGeneration value the sprite above was cached
-	// under. Strumline.press() refuses to write through the sprite when the
-	// pool's generation has moved on (the element was released to the free
-	// stack and re-acquired by an unrelated note between the render pass
-	// that cached it and the press — same object, wrong note).
 	var noteToHit_spriteGen:Int = -1;
 	var noteToHit_index:Int64;
 

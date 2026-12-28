@@ -1,8 +1,3 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// editor-delete.h — the editor's recorded delete commands: remove by id,
-// remove-by-ids, delete-selection and remove-staged-ranges.
 
 	int64_t edBulkRemoveRanges(const std::vector<EdRange>& ranges, bool captureUndo) {
 		if (ranges.empty()) return 0;
@@ -92,7 +87,6 @@
 		return true;
 	}
 
-	// Recorded removal of the current staged selection ranges.
 	int64_t edRemoveStagedRanges() {
 		const std::vector<EdRange> spans = edNormalizedStage();
 		edClearSelectionStage();

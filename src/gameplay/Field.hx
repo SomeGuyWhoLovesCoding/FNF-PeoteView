@@ -6,13 +6,6 @@ import lime.ui.KeyCode;
 import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
 
-/**
-	The field of the gameplay state.
-	This is an internal structure and should only be used inside of the playfield NOT to be touched with.
-	It is responsible for managing the actors in the game, such as the player, opponent, and spectator.
-	It also handles the game over logic and camera movement.
-	@since Development
-**/
 @:publicFields
 class Field {
 	var actors:Array<Actor>;
@@ -53,9 +46,6 @@ class Field {
 	static var singPoses:Array<String> = ["singLEFT", "singDOWN", "singUP", "singRIGHT"];
 	static var missPoses:Array<String> = ["singLEFTmiss", "singDOWNmiss", "singUPmiss", "singRIGHTmiss"];
 
-	// The character trio every song uses. Single source of truth — the
-	// editor HUD (HealthBar.actorDataAt) mirrors these names so the
-	// editor's health icons/palette match gameplay by construction.
 	static var SPECTATOR_NAME:String = "gf";
 	static var OPPONENT_NAME:String = "dad";
 	static var PLAYER_NAME:String = "bfSgwlfnf";
@@ -103,10 +93,6 @@ class Field {
 			return;
 		for (actor in actors) {
 			if (actor.singAnimationRunning) {
-				// actor.singStepElapsed++;
-				// ok yea this is it
-				// this is how psych did its sustain note play
-				//
 				if (actor.shake)
 					actor.singDurationElapsed = 0;
 			}
@@ -209,8 +195,6 @@ class Field {
 	inline function hitNote(note:MetaNote, timing:Float) {
 		sing(note.index, (note.lane == 0 ? opponent : player), false, note.duration > NoteSystem.SHORT_SUSTAIN_MAX_MS && timing < parent.hitbox * 0.5);
 
-		// defaults to when you want to implement your own custom camera logic
-		// whether you want to replicate the logic of vanilla's or if you just want some mid-song cutscene camera
 		if (turnoncustomcamera)
 			return;
 
@@ -225,7 +209,6 @@ class Field {
 
 	inline function completeSustain(note:MetaNote) {
 		var char = charFromNoteLane(note.lane);
-		// char.singAnimationFinished = true;
 		sing(note.index, char, false, false, true);
 	}
 
@@ -244,12 +227,6 @@ class Field {
 		Main.conductor.onStep.remove(stepHit);
 		Main.conductor.onBeat.remove(beatHit);
 
-		// Death audio: a game-over still running when the playfield
-		// tears down (endGameOver's delayed switchState, or a mid-death
-		// state switch) must not leak its loop/sfx into the next state.
-		// Invalidation happens BEFORE the stop calls: a pending
-		// haxe.Timer from endGameOver firing after dispose would
-		// otherwise restart state on a dead Field.
 		_gameover_end_call = null;
 		Main.current.mouseDown = null;
 		if (gameOverMusic >= 0) {
@@ -267,7 +244,6 @@ class Field {
 		isInGameOver = false;
 	}
 
-	// GAME OVER IMPL
 	var isInGameOver:Bool;
 	var gameOverSound:Int = -1;
 	var gameOverMusic:Int = -1;
@@ -284,7 +260,6 @@ class Field {
 		var theme = gameOverMeta.theme;
 		var bpm = gameOverMeta.bpm;
 
-		//BOTTLENECK: low [synchronous main-thread disk load + decode of 3 death audio assets mid-gameplay] | FIX: [preload death music/sfx/confirm at song load]
 		gameOverMusic = MiniAudio.loadBackgroundTrack('assets/death/fnf_loss_music-${theme}.ogg');
 
 		gameOverSound = MiniAudio.loadSoundEffect('assets/death/fnf_loss_sfx-${theme}.ogg');
@@ -313,8 +288,6 @@ class Field {
 
 		if (goBack) {
 			isInGameOver = false;
-			// Back to the menu this song session was started from
-			// (main menu normally, editor menu for editor-flow picks).
 			Main.switchState(Main.songExitState);
 			return;
 		}
@@ -332,10 +305,6 @@ class Field {
 		gameOverConfirmed = true;
 
 		haxe.Timer.delay(() -> {
-			// A state switch (or another death) may have torn the
-			// playfield down while this timer was pending — dispose()
-			// cleared the end call and the audio handles; nothing left
-			// to do on a dead Field.
 			if (parent.disposed || gameOverConfirm < 0)
 				return;
 
@@ -355,6 +324,5 @@ class Field {
 		}
 	}
 
-	// to fix the stupid shit that can't be fixed anywhere else
 	var _gameover_end_call:(Float, Float, MouseButton) -> Void;
 }

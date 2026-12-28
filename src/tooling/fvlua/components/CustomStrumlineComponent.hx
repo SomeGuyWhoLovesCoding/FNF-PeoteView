@@ -6,87 +6,30 @@ import llua.Lua;
 
 using StringTools;
 
-/**
-	A strumline manipulation component instance for Funkin' View.
 
-Adds a strumline-focused Lua API on top of the note system:
-- mid-song mania changes (changeStrumlineMania, ceiling = the chart's absolute mania)
-- strumline position / gap / scale get + set
-- per-arrow offsets (x, y and local rotation)
-- extra strumlines at runtime (addStrumline), auto-hit like the opponent's
 
-Everything lives in this one file - no engine classes are modified.
 
-NOTE ROUTING: since the v2 chart format, the strumline a note belongs
-to is stored ON the note (the 6-bit lane field) — written at placement
-(hovered strumline) or by the transpiler (source-chart side), read at
-every draw/judge/spawn site. There is no type→strumline routing table
-anymore; the notetype is purely a skin/behavior id, freely adjustable.
 
-Position / gap / offset numbers are FLOATS at the Lua boundary. The
-stock engine stores strumline x/y/gap and Note x/y as Int, so on an
-unpatched engine fractional values simply truncate to whole pixels.
-INTEGRATION.md Patch 7 widens those engine fields to Float, which
-makes every position sub-pixel precise — the component compiles and
-runs correctly against BOTH (see the dual-mode helpers getF/setF).
 
-	Pause survival: PlayField.pause() runs NoteSystem.resetStrumlines(),
-	which re-slots every strumline by the vanilla formula — anything past
-	strumline 1 gets flung off-screen, and PlayField.update() (whose
-	updateVariablesList would put it back) early-returns while paused.
-	This component installs a 'pausePost' hook into any script that
-	doesn't define one of its own, re-asserting Lua-added strumline
-	positions right after the engine reset. INTEGRATION.md Patch 6 does
-	the same job engine-side if you prefer that.
 
-	Why the mania/strumline callbacks poke at `NoteSystem.notesBuf` at all:
-	receptor arrow sprites are persistent GPU elements - the engine adds each
-	one to the buffer exactly once at playfield creation and never touches the
-	membership again. Shrinking a strumline's receptor array would leave the
-	dropped arrows rendering as ghosts, and growing it would mint invisible new
-	ones. So every receptor gained or lost is paired with an addElement /
-	removeElement (that is the "GPU buffer management") plus a buffer update
-	flush so the change shows up immediately.
 
-	@since 0.94
-**/
 @:publicFields
 class CustomStrumlineComponent extends LuaComponentObject {
 
 	#if linc_luajit_funkinview
 
-	// Intended x/y of Lua-added strumlines. Engine resets (seeks, downscroll
-	// toggles, pauses) reposition strumlines by the vanilla slot formula,
-	// which flings anything past strumline 1 off-screen -
-	// reassertCustomPositions puts Lua-added strumlines back where the
-	// script asked for them.
 	var customStrumlineX:Array<Float> = new Array<Float>();
 	var customStrumlineY:Array<Float> = new Array<Float>();
 
 	public function new(_parent:FunkinViewLua) {
 		super(_parent);
 
-		// Statics survive between songs - start each song with a clean
-		// table. NoteSystem.init() already resets the routing table;
-		// the position arrays are ours alone.
 		for (i in 0...1 << 8) {
 			customStrumlineX[i] = -9999;
 			customStrumlineY[i] = -9999;
 		}
 	}
 
-	// ------------------------------------------------------------------
-	// Dual-mode engine access (INTEGRATION.md Patch 7).
-	// Stock engine: Strumline.x/y/gap and Note.x/y are Int; with Patch 7
-	// they are Float and every position becomes sub-pixel precise. This
-	// component must compile against BOTH, so position writes/reads go
-	// through Reflect: on a stock engine the property setter truncates to
-	// whole pixels (identical to passing Ints), on a patched engine the
-	// full float lands on the GPU. Reflect honours the custom setters
-	// (Strumline.set_x relayouts its receptors; Note's @set("properties")
-	// flags the element for the next buffer update), so nothing bypasses
-	// the engine's own machinery.
-	// ------------------------------------------------------------------
 	static inline function getF(obj:Dynamic, field:String):Float {
 		return Reflect.getProperty(obj, field);
 	}
@@ -96,9 +39,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 	}
 
 	override public function addCallbacksList(vm:FunkinViewLuaScript):Void {
-		// =============================================================
-		// Mania
-		// =============================================================
 		vm.addCallback('changeStrumlineMania', function(id:Int, mania:Int) {
 			var strumline = resolveStrumline(id);
 			if (strumline == null)
@@ -115,16 +55,11 @@ class CustomStrumlineComponent extends LuaComponentObject {
 				return FunkinViewLua.Function_Continue;
 
 			if (mania < oldMania) {
-				// The receptor sprites that are about to be dropped would
-				// otherwise keep rendering from inside notesBuf as ghosts.
 				for (i in mania...oldMania)
 					NoteSystem.notesBuf.removeElement(strumline.receptors[i].note);
 				strumline.length = mania;
 			} else {
 				strumline.length = mania;
-				// Fresh receptors are minted bare (scale 1, clip-lookup mania 4,
-				// parked at the base position) - dress them up so they match the
-				// rest of the strumline, then put them into the buffer.
 				for (i in oldMania...mania) {
 					var note = strumline.receptors[i].note;
 					note.scale = strumline.scale;
@@ -162,10 +97,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			return ns.strumlines.length;
 		});
 
-		// =============================================================
-		// Position (floats: sub-pixel precise with INTEGRATION.md Patch 7,
-		// truncated to whole pixels on a stock engine)
-		// =============================================================
 		vm.addCallback('setStrumlinePos', function(id:Int, x:Float, y:Float) {
 			var strumline = resolveStrumline(id);
 			if (strumline == null)
@@ -174,8 +105,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			setF(strumline, "x", x);
 			setF(strumline, "y", y);
 
-			// Lua-added strumlines: remember the position so engine resets
-			// (seeks / pauses / downscroll toggles) can't fling it off-screen.
 			if (customStrumlineX[id] == -9999 || customStrumlineY[id] == -999) {
 				customStrumlineX[id] = x;
 				customStrumlineY[id] = y;
@@ -199,9 +128,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			return getF(strumline, "y");
 		});
 
-		// =============================================================
-		// Gap + Scale
-		// =============================================================
 		vm.addCallback('getStrumlineGap', function(id:Int) {
 			var strumline = resolveStrumline(id);
 			if (strumline == null)
@@ -235,17 +161,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			return FunkinViewLua.Function_Continue;
 		});
 
-		// =============================================================
-		// Per-arrow offsets (relative to the arrow's layout slot)
-		//
-		// The layout position of arrow `index` is
-		//     x: strumline.x + gap * index + offsetX
-		//     y: strumline.y + offsetY
-		// Offsets are transient deltas on top of that: anything that
-		// re-layouts the strumline (moving/rescaling it, gap changes, noteskin
-		// swaps, engine resets) clears them - scripts that animate arrows just
-		// re-apply them every frame, which is exactly what the setters are for.
-		// =============================================================
 		vm.addCallback('getStrumlineArrowOffsetX', function(id:Int, index:Int) {
 			var strumline = resolveStrumline(id);
 			if (strumline == null)
@@ -318,8 +233,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			return FunkinViewLua.Function_Continue;
 		});
 
-		// Local rotation of an individual arrow, in degrees. This rotates the
-		// receptor sprite itself (on top of whatever the noteskin baked in).
 		vm.addCallback('getStrumlineArrowOffsetRot', function(id:Int, index:Int) {
 			var strumline = resolveStrumline(id);
 			if (strumline == null)
@@ -342,34 +255,7 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			return FunkinViewLua.Function_Continue;
 		});
 
-		// =============================================================
-		// NOTE ROUTING: removed. Since the v2 chart format the strumline
-		// is STORED on every note (the 6-bit lane field) — written at
-		// placement / by the transpiler, read at every draw/judge/spawn
-		// site — so there is no type→strumline table to remap. The
-		// notetype is purely a skin/behavior id (see typeToHandle /
-		// setNotetypeSkin).
-		// =============================================================
 
-		// =============================================================
-		// Pause survival, zero-engine-patch edition.
-		//
-		// PlayField.pause() calls NoteSystem.resetStrumlines(), which
-		// re-slots every strumline by the vanilla formula
-		// (x = 50 + INITIAL_WIDTH * id * 0.5) - strumline 2 lands ~1330px
-		// out, off-screen. PlayField.update() would put it back via
-		// updateVariablesList, but it early-returns while paused, so the
-		// strumline stays gone for the whole pause (render() still runs,
-		// which is why it's "invisible" rather than "frozen").
-		//
-		// The engine dispatches 'pausePost' to the script VMs right after
-		// resetStrumlines - so if THIS script doesn't define its own
-		// pausePost, register one that re-asserts the scripted positions.
-		// Scripts that DO define pausePost keep full control (they can
-		// re-assert themselves - see third_strumline_demo.lua).
-		// INTEGRATION.md Patch 6 is the engine-side equivalent for every
-		// script, patched or not.
-		// =============================================================
 		Lua.getglobal(vm.vm, 'pausePost');
 		var scriptOwnsPausePost = (Lua.type(vm.vm, -1) == Lua.LUA_TFUNCTION);
 		Lua.pop(vm.vm, 1);
@@ -381,9 +267,6 @@ class CustomStrumlineComponent extends LuaComponentObject {
 		}
 	}
 
-	// ------------------------------------------------------------------
-	// Helpers
-	// ------------------------------------------------------------------
 	function resolveStrumline(id:Int):Strumline {
 		var ns = playField.noteSystem;
 		if (ns == null || ns.strumlines == null) {
@@ -415,21 +298,14 @@ class CustomStrumlineComponent extends LuaComponentObject {
 		return receptor.note;
 	}
 
-	// Where the strumline layout would put arrow `index` (mirrors Strumline.set_x
-	// for both engine flavours: exact once Patch 7 drops its Math.floor,
-	// identical for integer values on a stock engine).
 	inline function arrowLayoutX(strumline:Strumline, index:Int):Float {
 		return getF(strumline, "x") + getF(strumline, "gap") * index + strumline.offsetX;
 	}
 
-	// Mirrors Strumline.set_y.
 	inline function arrowLayoutY(strumline:Strumline):Float {
 		return getF(strumline, "y") + strumline.offsetY;
 	}
 
-	// ------------------------------------------------------------------
-	// Position re-assertion (engine resets: seeks, pauses, downscroll)
-	// ------------------------------------------------------------------
 	function reassertCustomPositions(rebuildLUTs:Bool):Void {
 		if (customStrumlineX == null || customStrumlineY == null)
 			return;
@@ -456,33 +332,15 @@ class CustomStrumlineComponent extends LuaComponentObject {
 			}
 		}
 
-		// Receptor positions get baked into movement LUTs when a custom
-		// note formula is active - refresh them so mid-air notes aim at
-		// the re-asserted position instead of where the reset flung it.
 		if (moved && rebuildLUTs)
 			ns.rebuildMovementLUTs();
 	}
 
-	// ------------------------------------------------------------------
-	// Per-frame upkeep
-	// ------------------------------------------------------------------
 	override public function updateVariablesList(vm:FunkinViewLuaScript):Void {
-		// Engine resets (seeks, downscroll toggles) reposition every strumline
-		// by the vanilla slot formula, which shoves anything past strumline 1
-		// off-screen. Re-assert the positions scripts asked for. (During a
-		// pause this never runs - PlayField.update() early-returns - which is
-		// exactly why the pausePost guard above / Patch 6 exist.)
 		reassertCustomPositions(true);
 	}
 
 	override public function dispose():Void {
-		// The routing table now lives on NoteSystem and is reset by
-		// NoteSystem.init() at every song start — nothing to clean here.
-		// (The old code reset a local table here; the position arrays
-		// below are still ours. The old write order — nulling before
-		// writing -9999 — was a Null Object Reference thrown out of
-		// FunkinViewLua.dispose and swallowed by StateMachine.safe,
-		// which also skipped closing every Lua VM below it.)
 		if (customStrumlineX != null) {
 			while (customStrumlineX.length != 0) customStrumlineX.pop();
 			customStrumlineX = null;

@@ -1,8 +1,3 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// editor-select-contents.h — the editor's selection of chart contents: the
-// inclusive id ranges, staging, normalization and id remapping.
 
 	struct EdRange { int64_t lo = 0; int64_t hi = 0; };
 
@@ -30,8 +25,6 @@
 	}
 	bool edHasSelection() const { return !edSelection.empty(); }
 
-	// In-place coalesce: drops empty spans and merges touching/overlapping
-	// ones while keeping the vector's capacity (no allocation per remap).
 	void edCoalesce() {
 		size_t w = 0;
 		for (size_t r = 0; r < edSelection.size(); ++r) {
@@ -76,8 +69,6 @@
 			} else if (r.hi == id) {
 				r.hi = id - 1;
 			} else {
-				// Split into [lo..id-1] and [id+1..hi]. The insert may reallocate,
-				// so re-index the vector after it instead of using the reference.
 				const int64_t oldHi = r.hi;
 				edSelection[(size_t)(i - 1)].hi = id - 1;
 				EdRange tail; tail.lo = id + 1; tail.hi = oldHi;
@@ -107,7 +98,6 @@
 
 	void edClearSelectionStage() { edStageRanges.clear(); }
 
-	// Normalizes staged ranges: sorted, merged-touching, clamped to the store.
 	std::vector<EdRange> edNormalizedStage() const {
 		std::vector<EdRange> in = edStageRanges;
 		std::sort(in.begin(), in.end(), [](const EdRange& a, const EdRange& b) {
@@ -130,13 +120,11 @@
 		return out;
 	}
 
-	// Replaces the selection with exactly the staged ranges (clamped/merged).
 	void edSelectStaged() {
 		edSelection = edNormalizedStage();
 		edStageRanges.clear();
 	}
 
-	// Adds the staged ranges to the selection (union of normalized spans).
 	void edAddStagedToSelection() {
 		std::vector<EdRange> incoming = edNormalizedStage();
 		edStageRanges.clear();
@@ -187,8 +175,6 @@
 		return edSelection[(size_t)at].hi;
 	}
 
-	// Selection remap for an insert: every selected endpoint at or after the
-	// insert point moves up. (lo <= hi, so both endpoints test the same way.)
 	void edRemapForInsert(int64_t at) {
 		if (edSelection.empty()) return;
 		for (EdRange& r : edSelection) {
@@ -226,10 +212,6 @@
 		edCoalesce();
 	}
 
-	// Selection remap for removing [lo..hi]: ids below stay, ids above shift
-	// down by count, and a selected range that straddles the removed span
-	// keeps BOTH surviving sides as one range [.. lo-1] + [lo .. hi-count]
-	// = [lo' .. hi-count]. A range wholly inside the removed span disappears.
 	void edRemapForRemoveSpan(int64_t lo, int64_t hi) {
 		if (edSelection.empty() || lo > hi) return;
 		const int64_t count = hi - lo + 1;

@@ -1,13 +1,8 @@
 package menus;
 
-// ============================================================================
-// Imports
-// ============================================================================
-// Standard library
 import haxe.Json;
 import sys.io.File as Sys_Fili;
 import sys.FileSystem;
-// Lime
 import lime.app.Application;
 import lime.math.Vector2;
 import lime.ui.KeyCode;
@@ -15,7 +10,6 @@ import lime.ui.KeyModifier;
 import lime.ui.MouseButton;
 import lime.ui.MouseCursor;
 import lime.ui.MouseWheelMode;
-// Project
 import underlying.rhythm.NoteskinHandle.BasicNoteskinClip;
 import underlying.rhythm.NoteskinHandle.NoteskinConfig;
 import underlying.rhythm.NoteskinHandle.NoteskinData;
@@ -25,9 +19,6 @@ import underlying.rhythm.NoteskinRuntimeHelper;
 
 using StringTools;
 
-// ============================================================================
-// Enums
-// ============================================================================
 
 private enum abstract EditState(Int) from Int to Int {
 	var IDLE;
@@ -55,9 +46,6 @@ private enum abstract ConfirmationPopupType(Int) from Int to Int {
 	var EXIT;
 }
 
-// ============================================================================
-// GUI Atlas Frame -- parsed from gui_buttons.xml (Adobe Animate export).
-// ============================================================================
 
 typedef GuiAtlasFrame = {
 	var name:String;
@@ -71,11 +59,6 @@ typedef GuiAtlasFrame = {
 	var frameHeight:Int;
 };
 
-// ============================================================================
-// NoteskinGUISprite -- lightweight sprite for GUI button labels.
-// Uses frame data parsed from gui_buttons.xml (1024x512 atlas, 25 frames).
-// Each frame is rendered at its native pixel dimensions -- NO stretching.
-// ============================================================================
 
 @:publicFields
 class NoteskinGUISprite implements Element {
@@ -131,12 +114,9 @@ class NoteskinGUISprite implements Element {
 
 	var OPTIONS = {texRepeatX: false, texRepeatY: false, blend: true};
 
-	// Atlas dimensions (1024x512)
 	static inline var ATLAS_W:Int = 1024;
 	static inline var ATLAS_H:Int = 512;
 
-	// Frame data parsed from gui_buttons.xml -- 25 frames total.
-	// 8 frames are 191x97 (wide), 17 frames are ~101x97 (square/trimmed).
 	public static var ATLAS_FRAMES:Array<GuiAtlasFrame> = [
 		{
 			name: "instance 10000",
@@ -436,18 +416,12 @@ class NoteskinGUISprite implements Element {
 
 	function new() {}
 
-	/**
-		Set this sprite to display frame `id` (0-17).
-		Uses ATLAS_FRAMES for all UV and size data -- pixel-perfect, no stretching.
-	 */
 	inline function changeID(id:Int) {
 		if (id < 0)
 			id = 0;
 		if (id >= ATLAS_FRAMES.length)
 			id = ATLAS_FRAMES.length - 1;
 		var f = ATLAS_FRAMES[id];
-		// Inset UV rectangle by 1px on each edge to prevent adjacent-frame
-		// bleeding caused by GPU texel interpolation at subpixel boundaries.
 		clipX = f.x + 1;
 		clipY = f.y + 1;
 		clipWidth = f.width - 2;
@@ -460,12 +434,6 @@ class NoteskinGUISprite implements Element {
 	}
 }
 
-// ============================================================================
-// GridBackgroundSprite -- square sprite for the scrolling grid background.
-// Uses texture repeat (texRepeatX/Y = true) to tile a grid pattern infinitely.
-// Sprite x/y positions (Float) are shifted for smooth diagonal scrolling.
-// Four squares in a 2x2 arrangement cover the viewport seamlessly.
-// ============================================================================
 
 @:publicFields
 class GridBackgroundSprite implements Element {
@@ -488,7 +456,6 @@ class GridBackgroundSprite implements Element {
 
 	var OPTIONS = {texRepeatX: true, texRepeatY: true, blend: false};
 
-	// Size of one grid tile (64x64 = 2x2 checkerboard duplicated 32x32).
 	static inline var TILE_SIZE:Int = 64;
 
 	static function init(program:CustomProgram, name:String, texture:Texture) {
@@ -513,9 +480,6 @@ class GridBackgroundSprite implements Element {
 	function new() {}
 }
 
-// ============================================================================
-// Clip Editor — per-clip value editing, selection, and spritesheet toggling
-// ============================================================================
 
 @:publicFields
 private class NoteskinEditorClipEditor {
@@ -527,7 +491,6 @@ private class NoteskinEditorClipEditor {
 		this.state = state;
 	}
 
-	/** Shared default receptor properties. Used everywhere a placeholder clip is needed. */
 	static function defaultClip():NoteskinReceptorProperties {
 		return {
 			idle: {
@@ -537,7 +500,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 111,
 				offsX: 0,
 				offsY: 0
-			}, // arrow left0000
+			},
 			press: {
 				clipX: 546,
 				clipY: 301,
@@ -545,7 +508,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 100,
 				offsX: 0,
 				offsY: 0
-			}, // left press0000
+			},
 			color: {
 				clipX: 226,
 				clipY: 384,
@@ -553,7 +516,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 110,
 				offsX: 0,
 				offsY: 0
-			}, // purple0000
+			},
 			confirm: {
 				clipX: 1,
 				clipY: 1,
@@ -561,7 +524,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 243,
 				offsX: 0,
 				offsY: 0
-			}, // left confirm0000
+			},
 			holdBody: {
 				clipX: 145,
 				clipY: 467,
@@ -569,7 +532,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 31,
 				offsX: 0,
 				offsY: 0
-			}, // purple hold piece0000
+			},
 			holdTail: {
 				clipX: 73,
 				clipY: 467,
@@ -577,7 +540,7 @@ private class NoteskinEditorClipEditor {
 				clipH: 45,
 				offsX: 0,
 				offsY: 0
-			} // pruple end hold0000
+			}
 		};
 	}
 
@@ -593,7 +556,6 @@ private class NoteskinEditorClipEditor {
 		}
 	}
 
-	/** Get the indexes array for a given edit state. */
 	function getIndexesForState(editState:EditState):Array<Int> {
 		var cfg = state.currentConfig;
 		return switch (editState) {
@@ -645,7 +607,6 @@ private class NoteskinEditorClipEditor {
 		}
 	}
 
-	// for one purpose, to actually see
 	function getClipValue(clip:BasicNoteskinClip):Int {
 		switch (state.selectedProperty) {
 			case "clipX":
@@ -677,11 +638,9 @@ private class NoteskinEditorClipEditor {
 		if (state.spriteSheetMode)
 			return;
 
-		// Block property modifications when the selected receptor is off-screen.
 		if (!isReceptorOnScreen(state.selectedIndex))
 			return;
 
-		// Disallow clipIndex edits while in preview-clips mania — would produce garbage renders.
 		if (state.selectedProperty == "clipIndex" && state.currentManiaIndex >= state.availableManiaConfigs.length) {
 			trace('CLIPINDEX: Please back out of preview clip mania first, so that way you don\'t get a garbage render from it.');
 			return;
@@ -733,11 +692,9 @@ private class NoteskinEditorClipEditor {
 				if (idxArr[state.selectedIndex] < 0) {
 					idxArr[state.selectedIndex] = 0;
 				}
-				// Auto-create new clips if the index exceeds the current clip count.
 				while (state.noteskinData.clip.length <= idxArr[state.selectedIndex] && state.noteskinData.clip.length < MAX_KEYS) {
 					state.noteskinData.clip.push(defaultClip());
 				}
-				// Update maxReceptors if we're in preview mode.
 				if (state.currentManiaIndex == state.availableManiaConfigs.length) {
 					state.maxReceptors = state.noteskinData.clip.length;
 					var fillIdx = [for (i in 0...state.noteskinData.clip.length) i];
@@ -852,7 +809,6 @@ private class NoteskinEditorClipEditor {
 
 	function toggleState(increment:Int) {
 		if (state.spriteSheetMode) {
-			// In spritesheet mode, left/right controls the selected receptor index instead.
 			if (increment > 0)
 				selectNextIndex();
 			else
@@ -897,7 +853,6 @@ private class NoteskinEditorClipEditor {
 
 		state.editMode = (state.editMode + 1) % 5;
 
-		// Reset global transform sub-mode when leaving GLOBAL_TRANSFORM.
 		if (state.editMode != GLOBAL_TRANSFORM) {
 			state.globalScaleMode = false;
 		}
@@ -927,10 +882,6 @@ private class NoteskinEditorClipEditor {
 		state.ui.updateInstructionsText();
 	}
 
-	/** Jump directly to a specific edit mode (used by ALT+1..4 keybinds).
-		Mirrors toggleEditMode's bookkeeping: clears globalScaleMode when
-		leaving GLOBAL_TRANSFORM, runs checkInvalidClipIDPlace, and resets
-		selectedProperty to the new mode's default. **/
 	function setEditMode(idx:Int) {
 		if (state.spriteSheetMode)
 			return;
@@ -943,8 +894,6 @@ private class NoteskinEditorClipEditor {
 		}
 		checkInvalidClipIDPlace();
 
-		// Reset selectedProperty to the new mode's default so the
-		// arrow-key editor lands on a sensible axis immediately.
 		switch (state.editMode) {
 			case CLIP_POS:
 				state.selectedProperty = "clipX";
@@ -962,7 +911,6 @@ private class NoteskinEditorClipEditor {
 	}
 
 	function checkInvalidClipIDPlace() {
-		// Bump out of CLIP_ID when entering preview-clips mania — would render garbage data.
 		if (state.editMode == CLIP_ID && state.currentManiaIndex >= state.availableManiaConfigs.length) {
 			trace('CLIPINDEX: Please back out of preview clip mania first for this mode, that way you don\'t render garbage data.');
 			state.editMode = GLOBAL_TRANSFORM;
@@ -1004,10 +952,6 @@ private class NoteskinEditorClipEditor {
 		return getBasicClipForState(clip, state.currentState);
 	}
 
-	/** Cycle the rotation of hold body and hold tail clips.
-		direction > 0 = next, direction < 0 = prev.
-		Always targets holdBody + holdTail since the Sustain shader
-		applies a single texRotation to both body and tail sampling. */
 	function rotateCurrentClip(direction:Int) {
 		if (state.spriteSheetMode)
 			return;
@@ -1026,21 +970,18 @@ private class NoteskinEditorClipEditor {
 		state.ui.updateInstructionsText();
 	}
 
-	/** Adjust the visual rotation (r) of a sustain sprite by the given degrees. */
 	function rotateSustainSprite(receptorIndex:Int, degrees:Float) {
 		if (state.spriteSheetMode)
 			return;
 		if (receptorIndex < 0 || receptorIndex >= state.maxReceptors)
 			return;
 
-		// Ensure the array is large enough
 		while (state.sustainRotations.length <= receptorIndex) {
 			state.sustainRotations.push(0.0);
 		}
 
 		state.sustainRotations[receptorIndex] += degrees;
 
-		// Apply to the actual sustain sprite if it exists
 		if (receptorIndex < state.sustainSprites.length) {
 			var s = state.sustainSprites[receptorIndex];
 			if (s != null) {
@@ -1055,11 +996,6 @@ private class NoteskinEditorClipEditor {
 		state.ui.updateInstructionsText();
 	}
 
-	/**
-		Returns the index of the receptor whose sprite contains the given
-		screen coordinates, or -1 if no receptor is hit. Uses the same bounds
-		logic as `handleMouseDown` (note.x/y/w/h, no offset).
-	**/
 	function findReceptorAt(mouseX:Float, mouseY:Float):Int {
 		if (state.strumline == null)
 			return -1;
@@ -1079,9 +1015,6 @@ private class NoteskinEditorClipEditor {
 		return -1;
 	}
 
-	/** Returns true if the receptor at the given index is at least
-		partially visible on screen.  Returns false when the entire
-		sprite rectangle is outside the viewport. */
 	function isReceptorOnScreen(index:Int):Bool {
 		if (state.strumline == null || index < 0 || index >= state.strumline.length)
 			return false;
@@ -1107,9 +1040,6 @@ private class NoteskinEditorClipEditor {
 	}
 }
 
-// ============================================================================
-// Mania Manager — loading noteskins, switching/creating manias, gap adjusting
-// ============================================================================
 
 @:publicFields
 private class NoteskinEditorManiaManager {
@@ -1119,8 +1049,6 @@ private class NoteskinEditorManiaManager {
 		this.state = state;
 	}
 
-	/** Create a standard NoteskinConfig for the given key count.
-		All index arrays are initialized to [0, 1, ..., keyCount-1]. */
 	static function makeManiaConfig(keyCount:Int, gap:Int = 112, scale:Float = 1.0):NoteskinConfig {
 		var idx = [for (i in 0...keyCount) i];
 		return {
@@ -1137,7 +1065,6 @@ private class NoteskinEditorManiaManager {
 		};
 	}
 
-	/** Ensure at least `minCount` clips exist, filling with defaults. */
 	function ensureClipsForReceptors(minCount:Int) {
 		var clips = state.noteskinData.clip;
 		while (clips.length < minCount) {
@@ -1145,8 +1072,6 @@ private class NoteskinEditorManiaManager {
 		}
 	}
 
-	/** Common finalization logic shared by importFromAtlas and importFromAtlas18K.
-		Fills missing manias, sorts, selects the imported config, refreshes visuals. */
 	function finalizeImport(foundConfig:NoteskinConfig, keyCount:Int, entries:Array<{
 		group:String,
 		clipType:String,
@@ -1184,7 +1109,6 @@ private class NoteskinEditorManiaManager {
 		trace('$label import complete: ${entries.length} entries, $keyCount receptors (${receptorNames.join(", ")})');
 	}
 
-	/** Assign a parsed clip data struct into the correct slot of a NoteskinReceptorProperties. */
 	static function applyClipTypeData(clip:NoteskinReceptorProperties, clipType:String, clipData:BasicNoteskinClip) {
 		switch (clipType) {
 			case "idle":
@@ -1203,8 +1127,6 @@ private class NoteskinEditorManiaManager {
 		}
 	}
 
-	/** Parse a SubTexture XML element into structured data.
-		Returns null if the element is invalid or missing required attributes. */
 	static function parseSubTextureElement(elem:Xml):{
 		x:Int,
 		y:Int,
@@ -1232,7 +1154,6 @@ private class NoteskinEditorManiaManager {
 		};
 	}
 
-	/** Trim the Sparrow frame number suffix (e.g. "0000") and trailing space from a name. */
 	static function trimSparrowFrameSuffix(name:String):String {
 		var trimmed = name.toLowerCase();
 		if (trimmed.length > 4)
@@ -1247,20 +1168,13 @@ private class NoteskinEditorManiaManager {
 		var skinFolder = 'assets/images/noteskins/$skinName';
 
 		try {
-			// Create data.json if missing.
 			var dataPath = Paths.asset('$skinFolder/data.json');
 			if (!FileSystem.exists(dataPath)) {
 				createDefaultDataJson(skinFolder);
 			}
 
-			// Fetch the handle from NoteskinManager (reuses the manager's
-			// canonical handle). Fall back to `new NoteskinHandle()` only for
-			// unmanaged skins (brand-new, unsaved, or added after init()).
 			var managerHandle = NoteskinManager.get(skinName);
 			if (managerHandle != null) {
-				// Retry loadTexture() if init() failed (sheet missing at startup,
-				// file added after init, etc.). An unloaded handle has texUnit=0
-				// (first bucket's slot), so switching to it would visually no-op.
 				var wasLoaded = managerHandle.loaded;
 				if (!wasLoaded) {
 					trace('loadNoteskin: handle for "$skinName" not loaded — retrying');
@@ -1268,10 +1182,6 @@ private class NoteskinEditorManiaManager {
 				}
 				state.noteskinHandle = managerHandle;
 
-				// If loadTexture transitioned loaded false->true, the handle
-				// now has a fresh (texUnit, texSlot) pair in the cache.
-				// Re-bind both programs so peote-view picks up the new slot —
-				// setMultiTexture snapshots slot state at bind time.
 				if (managerHandle.loaded && !wasLoaded) {
 					trace('loadNoteskin: "$skinName" now loaded -> unit=${managerHandle.texUnit}, slot=${managerHandle.texSlot} — re-binding');
 					if (NoteskinEditor.noteProg != null)
@@ -1297,22 +1207,14 @@ private class NoteskinEditorManiaManager {
 			}
 			state.noteskinData = state.noteskinHandle.data;
 
-			// Store all mania configs.
 			state.availableManiaConfigs = state.noteskinData.configMania != null ? state.noteskinData.configMania.copy() : [];
 
-			// Generate default 1K-4K configs if none exist.
 			if (state.availableManiaConfigs.length == 0) {
 				for (k in 1...5) {
 					state.availableManiaConfigs.push(makeManiaConfig(k));
 				}
 			}
 
-			// Ensure the 1K-NK mania range exists and enough clips are present.
-			// IMPORTANT: preserve already-loaded configs (their offsetX, offsetY,
-			// gap, scale, and per-type indexes) - only fill in default configs
-			// for key counts that are missing. Previously this block wiped the
-			// entire array and recreated every config from defaults, which
-			// silently discarded the saved global transform offset/scale.
 			var clips = state.noteskinData.clip;
 			var totalClips = clips != null ? clips.length : 0;
 			var highestManiaKeys = 0;
@@ -1326,28 +1228,17 @@ private class NoteskinEditorManiaManager {
 			}
 			var targetKeys = Std.int(Math.max(totalClips, highestManiaKeys));
 			if (targetKeys > 0) {
-				// Fill in any missing manias from 1K through targetKeys-K,
-				// leaving existing (loaded) configs untouched.
 				for (k in 1...targetKeys + 1) {
 					if (existingKeyCounts.indexOf(k) == -1) {
 						state.availableManiaConfigs.push(makeManiaConfig(k));
 					}
 				}
 				sortManiasByKeyCount();
-				// Ensure clips exist for every index the highest mania references.
 				while (clips.length < targetKeys) {
 					clips.push(NoteskinEditorClipEditor.defaultClip());
 				}
 			}
 
-			// Clamp currentManiaIndex to the new skin's valid range.
-			// Using Math.min (NOT Math.max) so an out-of-range index from the
-			// previous skin — e.g. preview-all-clips mode sets it to
-			// `availableManiaConfigs.length`, which can be > the new skin's
-			// last valid index — gets clamped DOWN to the new last index
-			// instead of being kept above the range (which made
-			// `availableManiaConfigs[currentManiaIndex]` return null and
-			// crash `updateMaxReceptorsFromConfig()` with Null Object Reference).
 			state.currentManiaIndex = Std.int(Math.min(state.currentManiaIndex, state.availableManiaConfigs.length - 1));
 			if (state.currentManiaIndex < 0)
 				state.currentManiaIndex = 0;
@@ -1364,10 +1255,6 @@ private class NoteskinEditorManiaManager {
 		}
 	}
 
-	/** Switch to the next noteskin in NoteskinManager's key list (wraps around).
-		Rebuilds handle/data/receptors/sustains/GUI. Multi-texture: no program
-		re-binding needed — createReceptors() calls setHandle() which propagates
-		the new texUnit/texSlot to each element. */
 	function switchNoteskin() {
 		var skinNames = NoteskinManager.currentLoadedNoteskins.keys;
 		if (skinNames == null || skinNames.length == 0) {
@@ -1390,15 +1277,12 @@ private class NoteskinEditorManiaManager {
 
 		state.noteskinHandle = null;
 
-		// 1. Rebuild the handle + data + mania configs for the new skin.
 		loadNoteskin(nextSkin);
 
-		// Diagnostic: confirm texUnit before createReceptors builds new Note elements.
 		if (state.noteskinHandle != null) {
 			trace('SWITCH_NOTESKIN: about to createReceptors with texUnit=${state.noteskinHandle.texUnit}, loaded=${state.noteskinHandle.loaded}');
 		}
 
-		// 2. Reset transient editor state for the new skin.
 		state.spriteSheetMode = false;
 		state.spritesheetSelectedIndex = -1;
 		state.showSustainPreview = false;
@@ -1411,10 +1295,6 @@ private class NoteskinEditorManiaManager {
 		state.selectedProperty = "clipX";
 		state.globalScaleMode = false;
 
-		// 3. Rebuild receptors + sustains + grid + GUI. createReceptors()
-		//    constructs new Note elements whose constructors call setHandle(),
-		//    and updateReceptorVisuals()/updateSustainVisuals() re-stamp the
-		//    texUnit/texSlot on every existing element.
 		state.renderer.createReceptors();
 		state.renderer.updateReceptorVisuals();
 		if (state.showSustainPreview)
@@ -1426,7 +1306,6 @@ private class NoteskinEditorManiaManager {
 
 	function createDefaultDataJson(skinFolder:String) {
 		try {
-			// Default data.json with 4 receptors using actual texture coords from the XML.
 			var defaultData = {
 				name: "default",
 				sparrowImg: "sheet.png",
@@ -1654,15 +1533,12 @@ private class NoteskinEditorManiaManager {
 	}
 
 	function generateManiaFromClips():NoteskinConfig {
-		// Preview mania — one index per clip. Uses gap=114 for visual distinction.
 		var clipCount = state.noteskinData.clip != null ? state.noteskinData.clip.length : 0;
 		return makeManiaConfig(clipCount, 114);
 	}
 
-	/** Save the current noteskin data back to data.json, overwriting the file. */
 	function saveNoteskin() {
 		try {
-			// Sync the current mania config back into the data.
 			state.noteskinData.configMania = state.availableManiaConfigs;
 
 			var skinFolder = 'assets/images/noteskins/${state.currentSkinName}';
@@ -1680,7 +1556,7 @@ private class NoteskinEditorManiaManager {
 		if (state.availableManiaConfigs.length == 0)
 			return;
 
-		var totalManias = state.availableManiaConfigs.length + 1; // +1 for preview mania
+		var totalManias = state.availableManiaConfigs.length + 1;
 		var newIndex = state.currentManiaIndex + direction;
 		if (newIndex < 0)
 			newIndex = totalManias - 1;
@@ -1689,7 +1565,6 @@ private class NoteskinEditorManiaManager {
 
 		state.currentManiaIndex = newIndex;
 
-		// Reset preview scroll when switching manias
 		state.previewScrollOffset = 0;
 		state.isPreviewScrolling = false;
 
@@ -1701,7 +1576,6 @@ private class NoteskinEditorManiaManager {
 
 		updateMaxReceptorsFromConfig();
 
-		// Ensure clips exist for all receptors.
 		ensureClipsForReceptors(state.maxReceptors);
 
 		if (state.selectedIndex >= state.maxReceptors) {
@@ -1718,7 +1592,6 @@ private class NoteskinEditorManiaManager {
 		var modeName = state.currentManiaIndex >= state.availableManiaConfigs.length ? "Preview All Clips" : '${state.maxReceptors}K';
 	}
 
-	/** Remove the popup background overlay from the grid buffer. */
 	function removePopupBackground() {
 		if (state.popupBackground != null) {
 			NoteskinEditor.gridBuf.removeElement(state.popupBackground);
@@ -1726,7 +1599,6 @@ private class NoteskinEditorManiaManager {
 		}
 	}
 
-	/** Hide the instructions background overlay. */
 	function removeInstructionsBackground() {
 		if (state.instructionsBackground != null) {
 			NoteskinEditor.gridBuf.removeElement(state.instructionsBackground);
@@ -1742,22 +1614,13 @@ private class NoteskinEditorManiaManager {
 
 		Main.current.playScrollSound();
 
-		// Remove any stale popup backgrounds.
 		removePopupBackground();
 		removeInstructionsBackground();
 	}
 
 	function createDefaultNoteskin() {
-		// Use the shared in-memory DEFAULT_DATA template from NoteskinHandle
-		// (deep-copied via defaultData() so this state can be mutated safely).
-		// This makes NoteskinHandle.DEFAULT_DATA the single source of truth
-		// for "what a default noteskin looks like" — both the on-disk
-		// createDefaultDataJson() and this in-memory fallback ultimately
-		// mirror the same template.
 		state.noteskinData = NoteskinHandle.defaultData();
 		state.availableManiaConfigs = state.noteskinData.configMania.copy();
-		// Clamp currentManiaIndex DOWN to the valid range (Math.min, NOT
-		// Math.max — see loadNoteskin() for the rationale).
 		state.currentManiaIndex = Std.int(Math.min(state.currentManiaIndex, state.availableManiaConfigs.length - 1));
 		if (state.currentManiaIndex < 0)
 			state.currentManiaIndex = 0;
@@ -1774,7 +1637,6 @@ private class NoteskinEditorManiaManager {
 			return;
 		}
 
-		// Reject duplicates.
 		for (config in state.availableManiaConfigs) {
 			if (config.idleIndexes != null && config.idleIndexes.length == keyCount) {
 				state.createManiaError = 'Mania with $keyCount keys already exists!';
@@ -1804,7 +1666,6 @@ private class NoteskinEditorManiaManager {
 
 		Main.current.playCancelSound();
 
-		// Close popup.
 		state.createManiaPopupActive = false;
 		state.createManiaInput = "";
 		state.createManiaError = "";
@@ -1822,7 +1683,6 @@ private class NoteskinEditorManiaManager {
 	}
 
 	function fillMissingManias(maxKeys:Int) {
-		// Track which key counts already exist.
 		var existingKeyCounts:Array<Int> = [];
 		for (config in state.availableManiaConfigs) {
 			if (config.idleIndexes != null) {
@@ -1830,10 +1690,6 @@ private class NoteskinEditorManiaManager {
 			}
 		}
 
-		// Fill in missing manias from 1 to maxKeys.
-		// Each filled mania goes through the same setup as confirmCreateMania:
-		// sort, select, update maxReceptors, ensure clips, rebuild receptors,
-		// refresh visuals/instructions, and trace.
 		for (i in 1...maxKeys) {
 			if (existingKeyCounts.indexOf(i) != -1)
 				continue;
@@ -1866,7 +1722,6 @@ private class NoteskinEditorManiaManager {
 
 		Main.current.playScrollSound();
 
-		// Hide the popup text and remove the popup overlay.
 		if (NoteskinEditor.instructionsText != null) {
 			NoteskinEditor.instructionsText.alpha = 0;
 		}
@@ -1877,7 +1732,6 @@ private class NoteskinEditorManiaManager {
 	function openConfirmationPopup(type:ConfirmationPopupType) {
 		state.confirmationPopupType = type;
 
-		// Remove any stale popup backgrounds.
 		removePopupBackground();
 		removeInstructionsBackground();
 
@@ -1892,7 +1746,6 @@ private class NoteskinEditorManiaManager {
 	}
 
 	function confirmConfirmationPopup() {
-		// Execute the action associated with the current popup type.
 		switch (state.confirmationPopupType) {
 			case SAVE:
 				saveNoteskin();
@@ -1950,7 +1803,6 @@ private class NoteskinEditorManiaManager {
 	}
 
 	function sortManiasByKeyCount() {
-		// Dedupe by key count, then sort ascending.
 		var seenKeyCounts:Array<Int> = [];
 		var uniqueManias:Array<NoteskinConfig> = [];
 
@@ -1986,22 +1838,8 @@ private class NoteskinEditorManiaManager {
 		state.ui.updateInstructionsText();
 	}
 
-	/** Import clip data from a vanilla FNF-style Sparrow/Starling texture atlas XML.
 
-		Naming convention (case-insensitive, only first frame kept):
-		  - `arrow{DIR}0000`              -> idle       (e.g. "arrowLEFT0000")
-		  - `{DIR} press0000`             -> press      (e.g. "left press0000")
-		  - `{DIR} confirm0000`           -> confirm    (e.g. "left confirm0000")
-		  - `{COLOR}0000`                 -> color      (e.g. "purple0000")
-		  - `{COLOR} hold piece0000`      -> holdBody   (e.g. "purple hold piece0000")
-		  - `{COLOR} hold end0000`        -> holdTail   (e.g. "purple hold end0000")
-		  - `{COLOR} end hold0000`        -> holdTail   (typo variant)
 
-		Directions assigned receptors in FNF standard order: left, down, up, right.
-		Colors map to directions via vanilla FNF mapping:
-		  purple -> left, blue -> down, green -> up, red -> right.
-	**/
-	/** Returns true if every term in `terms` is found (case-insensitive) in `haystack`, regardless of order. */
 	static function allTermsPresent(haystack:String, terms:Array<String>):Bool {
 		var lower = haystack.toLowerCase();
 		for (t in terms) {
@@ -2032,10 +1870,8 @@ private class NoteskinEditorManiaManager {
 				return;
 			}
 
-			// Vanilla FNF direction order (left, down, up, right).
 			var vanillaDirOrder = ["left", "down", "up", "right"];
 
-			// Vanilla FNF color -> direction mapping.
 			var colorToDir = new Map<String, String>();
 			colorToDir.set("purple", "left");
 			colorToDir.set("blue", "down");
@@ -2045,7 +1881,6 @@ private class NoteskinEditorManiaManager {
 			var knownColors = ["purple", "blue", "green", "red", "yellow", "pink", "orange", "cyan", "white"];
 			var knownDirs = ["left", "down", "up", "right"];
 
-			// --- Pass 1: classify every SubTexture, only keep first frame ---
 
 			var entries:Array<{
 				group:String,
@@ -2075,12 +1910,10 @@ private class NoteskinEditorManiaManager {
 				if (trimmed.length == 0)
 					continue;
 
-				// --- Clip type detection (vanilla FNF format) ---
 
 				var clipType:String = null;
 				var groupKeyword:String = null;
 
-				// "arrow{DIR}" camelCase or "arrow {DIR}" -> idle
 				if (trimmed.startsWith("arrow")) {
 					var dirPart = trimmed.substring(5);
 					if (dirPart.startsWith(" "))
@@ -2095,7 +1928,6 @@ private class NoteskinEditorManiaManager {
 				}
 
 				if (clipType == null) {
-					// "{DIR} confirm" -> confirm
 					for (d in knownDirs) {
 						if (allTermsPresent(trimmed, [d, "confirm"])) {
 							clipType = "confirm";
@@ -2106,7 +1938,6 @@ private class NoteskinEditorManiaManager {
 				}
 
 				if (clipType == null) {
-					// "{DIR} press" -> press
 					for (d in knownDirs) {
 						if (allTermsPresent(trimmed, [d, "press"])) {
 							clipType = "press";
@@ -2117,7 +1948,6 @@ private class NoteskinEditorManiaManager {
 				}
 
 				if (clipType == null) {
-					// Color-based entries
 					var foundColor:String = null;
 					for (c in knownColors) {
 						if (trimmed.indexOf(c) != -1) {
@@ -2145,11 +1975,9 @@ private class NoteskinEditorManiaManager {
 				if (clipType == null || groupKeyword == null)
 					continue;
 
-				// Normalize typo "pruple" -> "purple"
 				if (groupKeyword == "pruple")
 					groupKeyword = "purple";
 
-				// Dedup: only keep first frame per (group, clipType).
 				var dedupKey = groupKeyword + ":" + clipType;
 				if (seenKeys.exists(dedupKey))
 					continue;
@@ -2172,9 +2000,7 @@ private class NoteskinEditorManiaManager {
 				return;
 			}
 
-			// --- Pass 2: determine receptors, map groups, assign clips ---
 
-			// Collect direction groups in vanilla order.
 			var dirGroupsFound:Array<String> = [];
 			for (d in vanillaDirOrder) {
 				for (e in entries) {
@@ -2185,7 +2011,6 @@ private class NoteskinEditorManiaManager {
 				}
 			}
 
-			// Collect color groups in known order.
 			var colorGroupsFound:Array<String> = [];
 			for (c in knownColors) {
 				for (e in entries) {
@@ -2196,7 +2021,6 @@ private class NoteskinEditorManiaManager {
 				}
 			}
 
-			// Use direction groups as receptors (standard vanilla order).
 			var receptorNames = dirGroupsFound.length > 0 ? dirGroupsFound : colorGroupsFound;
 
 			var keyCount = receptorNames.length;
@@ -2205,17 +2029,14 @@ private class NoteskinEditorManiaManager {
 				return;
 			}
 
-			// Clear ALL existing clips and create exactly keyCount new ones.
 			state.noteskinData.clip = [];
 			ensureClipsForReceptors(keyCount);
 			var clips = state.noteskinData.clip;
 
-			// Build group -> receptor index map.
 			var groupToReceptor = new Map<String, Int>();
 			for (i in 0...receptorNames.length)
 				groupToReceptor.set(receptorNames[i], i);
 
-			// Map color groups to receptors via vanilla color->direction mapping.
 			var colorToReceptor = new Map<String, Int>();
 			for (c in colorGroupsFound) {
 				var targetDir = colorToDir.get(c);
@@ -2226,7 +2047,6 @@ private class NoteskinEditorManiaManager {
 				}
 			}
 
-			// Assign entries into clip slots.
 			for (entry in entries) {
 				var receptorIndex = groupToReceptor.get(entry.group);
 				if (receptorIndex == null)
@@ -2264,7 +2084,6 @@ private class NoteskinEditorManiaManager {
 				trace('Imported: ${entry.group} ${entry.clipType} [receptor $receptorIndex] (${entry.x}, ${entry.y}, ${entry.w}, ${entry.h}) offs(${entry.offsX}, ${entry.offsY})');
 			}
 
-			// Ensure a mania config exists for this key count.
 			var configs = state.noteskinData.configMania;
 			var foundConfig:NoteskinConfig = null;
 			for (cfg in configs) {
@@ -2279,9 +2098,6 @@ private class NoteskinEditorManiaManager {
 				trace('Created new mania config for $keyCount keys');
 			}
 
-			// Mirror confirmCreateMania: after ensuring the keyCount config
-			// exists, fill in 1K..(NK-1)K so the mania bar shows the full
-			// 1K-NK range with NK active (e.g. [4/4 - 4K]).
 			finalizeImport(foundConfig, keyCount, entries, receptorNames, 'Vanilla');
 			if (dirGroupsFound.length > 0) {
 				trace('Direction groups: ${dirGroupsFound.join(", ")}');
@@ -2295,21 +2111,8 @@ private class NoteskinEditorManiaManager {
 		}
 	}
 
-	/** Import clip data from an 18K+ letter-based Sparrow/Starling atlas XML.
 
-		Naming convention (case-insensitive):
-		  - `{L}0000`              -> idle        (e.g. "A0000")
-		  - `{L} press0000`       -> press       (e.g. "A press0000")
-		  - `{L} confirm0000`     -> confirm     (e.g. "A confirm0000")
-		  - `{L} hold0000`        -> holdBody    (e.g. "A hold0000")
-		  - `{L} tail0000`        -> holdTail    (e.g. "A tail0000")
 
-		`{L}` is a single uppercase letter (A-Z).  Each unique letter
-		becomes one receptor, sorted alphabetically (A=0, B=1, ...).
-		Animation frames beyond 0000 are skipped (first frame kept).
-		Entries whose group is not a single letter (arrow*, kill, live, etc.)
-		are ignored.
-	**/
 	function importFromAtlas18K() {
 		var skinFolder = 'assets/images/noteskins/${state.currentSkinName}';
 		var pngName = state.noteskinData.sparrowImg;
@@ -2331,7 +2134,6 @@ private class NoteskinEditorManiaManager {
 				return;
 			}
 
-			// --- Pass 1: classify every SubTexture into (group, clipType) ---
 
 			var entries:Array<{
 				group:String,
@@ -2361,22 +2163,18 @@ private class NoteskinEditorManiaManager {
 				if (trimmed.length == 0)
 					continue;
 
-				// Group: first character must be a single letter a-z.
-				// Reject multi-word names where the first word is longer than 1 char
-				// (e.g. "arrowcircle", "kill", "live").
 				var firstChar = trimmed.charAt(0);
 				if (firstChar < 'a' || firstChar > 'z')
 					continue;
 
 				var sp = trimmed.indexOf(" ");
 				if (sp == -1 && trimmed.length > 1)
-					continue; // no space, >1 char = skip
+					continue;
 				if (sp != -1 && sp != 1)
-					continue; // first word >1 char = skip
+					continue;
 
 				var group = firstChar;
 
-				// Determine clip type from the keyword after the group letter.
 				var rest = (sp != -1) ? trimmed.substring(sp + 1) : "";
 				var clipType:String;
 				if (rest == "confirm")
@@ -2390,7 +2188,6 @@ private class NoteskinEditorManiaManager {
 				else
 					clipType = "idle";
 
-				// Deduplicate: only keep first occurrence (frame 0000).
 				var dedupeKey = group + ":" + clipType;
 				if (seen.exists(dedupeKey))
 					continue;
@@ -2413,9 +2210,7 @@ private class NoteskinEditorManiaManager {
 				return;
 			}
 
-			// --- Pass 2: clear ALL clips, determine receptors, create only what's needed ---
 
-			// Collect unique groups, sorted alphabetically (A=0, B=1, ...).
 			var groupSet = new Map<String, Bool>();
 			for (e in entries)
 				groupSet.set(e.group, true);
@@ -2430,17 +2225,14 @@ private class NoteskinEditorManiaManager {
 
 			var keyCount = receptorNames.length;
 
-			// --- Clear ALL existing clips and create exactly keyCount new ones ---
 			state.noteskinData.clip = [];
 			ensureClipsForReceptors(keyCount);
 			var clips = state.noteskinData.clip;
 
-			// Build group -> receptor index map.
 			var groupToReceptor = new Map<String, Int>();
 			for (i in 0...receptorNames.length)
 				groupToReceptor.set(receptorNames[i], i);
 
-			// Assign entries into clip slots.
 			for (entry in entries) {
 				var receptorIndex = groupToReceptor.get(entry.group);
 				if (receptorIndex == null)
@@ -2461,7 +2253,6 @@ private class NoteskinEditorManiaManager {
 				trace('Imported: ${entry.group} ${entry.clipType} [receptor $receptorIndex] (${entry.x}, ${entry.y}, ${entry.w}, ${entry.h}) offs(${entry.offsX}, ${entry.offsY})');
 			}
 
-			// --- Ensure a mania config exists for this key count ---
 			var configs = state.noteskinData.configMania;
 			var foundConfig:NoteskinConfig = null;
 			for (cfg in configs) {
@@ -2483,18 +2274,11 @@ private class NoteskinEditorManiaManager {
 	}
 }
 
-// ============================================================================
-// Renderer — texture loading, receptor/grid creation, visual updates
-// ============================================================================
 
 @:publicFields
 private class NoteskinEditorRenderer {
 	var state:NoteskinEditor;
 
-	// Dirty-flag caches for updateReceptorVisuals / updateSustainVisuals
-	// (see the //BOTTLENECK markers at lines 3256 and 3401). These let the
-	// per-frame visual updates skip the expensive setHandle + clip re-apply +
-	// updateElement restamps when nothing actually changed.
 	var receptorPosScratch:{x:Float, y:Float} = {x: 0.0, y: 0.0};
 	var lastReceptorStrumline:Strumline;
 	var lastReceptorHandle:NoteskinHandle;
@@ -2517,12 +2301,7 @@ private class NoteskinEditorRenderer {
 		this.state = state;
 	}
 
-	// ========================================================================
-	// Static cache-warming — call these from preInit() without an instance.
-	// ========================================================================
 
-	/** Create all static buffers, programs and the checkerboard texture.
-		Null-guarded so repeated calls are no-ops. */
 	static function initStaticBuffers() {
 		try {
 			if (NoteskinEditor.backgroundBuf == null) {
@@ -2579,8 +2358,6 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Create note + sustain buffers/programs and compile their shaders.
-		Requires a loaded NoteskinHandle for texture binding and shader injection. */
 	static function initStaticRendering(handle:NoteskinHandle) {
 		if (NoteskinManager.textureCache == null) {
 			NoteskinManager.init();
@@ -2609,7 +2386,6 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Create the GUI sprite buffer/program and load the button atlas. */
 	static function initStaticGUISprites() {
 		if (NoteskinEditor.guiTextureLoaded)
 			return;
@@ -2641,8 +2417,6 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Populate the 4 background checkerboard sprites into the static backgroundBuf.
-		Called from preInit() — no instance needed. Guarded so repeated calls are no-ops. */
 	static function initStaticGridSprites() {
 		if (NoteskinEditor.backgroundSprites.length > 0)
 			return;
@@ -2672,39 +2446,31 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Pre-warm all 6 static Text objects so the first editor open is instant.
-		Each Text is created with alpha=0 and added to the display immediately.
-		dispose() only calls removeProgram(); it never destroys the Text objects. */
 	static function initStaticTexts(display:Display) {
-		// Save button label
 		if (NoteskinEditor.saveButtonText == null) {
 			NoteskinEditor.saveButtonText = new Text("SAVE_NOTESKIN_BTN", 0, 0, display, "SAVE NOTESKIN", "vcr");
 			NoteskinEditor.saveButtonText.scale = 0.5;
 			NoteskinEditor.saveButtonText.alpha = 0;
 		}
 
-		// Import vanilla XML button label
 		if (NoteskinEditor.importButtonText == null) {
 			NoteskinEditor.importButtonText = new Text("IMPORT_ATLAS_BTN", 0, 0, display, "IMPORT VANILLA XML", "vcr");
 			NoteskinEditor.importButtonText.scale = 0.5;
 			NoteskinEditor.importButtonText.alpha = 0;
 		}
 
-		// Import lettered XML button label
 		if (NoteskinEditor.importButton18KText == null) {
 			NoteskinEditor.importButton18KText = new Text("IMPORT_ATLAS_18K_BTN", 0, 0, display, "IMPORT LETTERED XML", "vcr");
 			NoteskinEditor.importButton18KText.scale = 0.5;
 			NoteskinEditor.importButton18KText.alpha = 0;
 		}
 
-		// Switch noteskin button label
 		if (NoteskinEditor.switchNoteskinButtonText == null) {
 			NoteskinEditor.switchNoteskinButtonText = new Text("SWITCH_NOTESKIN_BTN", 0, 0, display, "SWITCH NOTESKIN", "vcr");
 			NoteskinEditor.switchNoteskinButtonText.scale = 0.5;
 			NoteskinEditor.switchNoteskinButtonText.alpha = 0;
 		}
 
-		// GUI state readout (right-side panel info)
 		if (NoteskinEditor.guiStateText == null) {
 			NoteskinEditor.guiStateText = new Text("GUI_STATE_READOUT", 0, 0, display, "", "vcr");
 			NoteskinEditor.guiStateText.scale = NoteskinEditorUI.STATE_SCALE;
@@ -2717,7 +2483,6 @@ private class NoteskinEditorRenderer {
 			NoteskinEditor.guiStateText.setMarkerPairs(NoteskinEditorUI.MARKERS);
 		}
 
-		// Instructions / popup text
 		if (NoteskinEditor.instructionsText == null) {
 			NoteskinEditor.instructionsText = new Text("NOTESKIN_EDITOR_INSTRUCTIONS", 0, 0, display, "", "vcr");
 			NoteskinEditor.instructionsText.scale = 0.7;
@@ -2731,10 +2496,7 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Create receptors (Strumline + notes + sustains) using instance state.
-		Static function that takes the editor state as a parameter. */
 	static function initStaticReceptors(state:NoteskinEditor) {
-		// Remove old notes from buffer
 		if (state.strumline != null) {
 			for (i in 0...state.strumline.length) {
 				NoteskinEditor.noteBuf.removeElement(state.strumline.receptors[i].note);
@@ -2747,10 +2509,6 @@ private class NoteskinEditorRenderer {
 		var scale = state.currentConfig.scale;
 		var pos = state.renderer.getReceptorPosition(0, gap, offsetX, offsetY);
 
-		// Ensure data.configMania has the right config at the right index so
-		// NoteskinRuntimeHelper.getConfigForLane() can find it. We do NOT set
-		// handle.mania — mania_for_clipruntimehelper on each Note resolves
-		// clips independently, so mutating the shared handle is unnecessary.
 		var inPreviewMode = state.currentManiaIndex >= state.availableManiaConfigs.length;
 		if (inPreviewMode) {
 			var previewCfg = state.currentConfig;
@@ -2763,10 +2521,6 @@ private class NoteskinEditorRenderer {
 
 		state.strumline = new Strumline(Std.int(pos.x), Std.int(pos.y), state.noteskinHandle, gap, scale, state.maxReceptors, null);
 
-		// In preview-clips mode we skip applyNoteskinProperties because the
-		// Strumline was already constructed with the correct gap/scale/length,
-		// and positions are set manually below. Calling it with a normal mania
-		// index would override length to `mania + 1`, collapsing all receptors to one.
 		if (!inPreviewMode) {
 			var maniaIdx = state.currentManiaIndex;
 			if (state.noteskinHandle.data.configMania != null && maniaIdx < state.noteskinHandle.data.configMania.length) {
@@ -2780,9 +2534,6 @@ private class NoteskinEditorRenderer {
 			note.x = Std.int(notePos.x);
 			note.y = Std.int(notePos.y);
 
-			// mania_for_clipruntimehelper is already set by Strumline.set_length(),
-			// so we can call the Note state methods directly — they resolve the
-			// correct clip via NoteskinRuntimeHelper without needing handle.mania.
 			state.renderer.applyClipToNote(note, state.currentState);
 
 			if (state.currentManiaIndex >= state.availableManiaConfigs.length) {
@@ -2794,11 +2545,7 @@ private class NoteskinEditorRenderer {
 		state.renderer.createSustains();
 	}
 
-	// ========================================================================
-	// Static program show / hide
-	// ========================================================================
 
-	/** Add all static programs to a display in z-order. */
 	static function showPrograms(display:CustomDisplay) {
 		if (NoteskinEditor.backgroundProg != null && !NoteskinEditor.backgroundProg.isIn(display))
 			display.addProgram(NoteskinEditor.backgroundProg);
@@ -2814,7 +2561,6 @@ private class NoteskinEditorRenderer {
 			display.addProgram(NoteskinEditor.guiSpriteProg);
 	}
 
-	/** Remove all static programs from a display. */
 	static function hidePrograms(display:CustomDisplay) {
 		if (NoteskinEditor.backgroundProg != null && NoteskinEditor.backgroundProg.isIn(display))
 			display.removeProgram(NoteskinEditor.backgroundProg);
@@ -2830,21 +2576,14 @@ private class NoteskinEditorRenderer {
 			display.removeProgram(NoteskinEditor.guiSpriteProg);
 	}
 
-	// ========================================================================
-	// Instance methods
-	// ========================================================================
 
 	function createGrid() {
 		try {
-			// --- Scrolling grid background (bottommost layer) ---
 			if (NoteskinEditor.backgroundBuf == null) {
 				NoteskinEditor.backgroundBuf = new Buffer<GridBackgroundSprite>(4, 4, true);
 			}
 			if (NoteskinEditor.backgroundProg == null) {
 				NoteskinEditor.backgroundProg = new CustomProgram(NoteskinEditor.backgroundBuf);
-				// Generate a 64x64 checkerboard tile texture procedurally.
-				// The 2x2 pattern (dark/light, light/dark) is duplicated 32x32
-				// times to fill the full 64x64 tile.
 				var tileSize = GridBackgroundSprite.TILE_SIZE;
 				var darkR = 18, darkG = 18, darkB = 24;
 				var lightR = 35, lightG = 35, lightB = 48;
@@ -2852,8 +2591,6 @@ private class NoteskinEditorRenderer {
 				for (py in 0...tileSize) {
 					for (px in 0...tileSize) {
 						var idx = (py * tileSize + px) * 4;
-						// Standard checkerboard: matches the 2x2 pattern
-						// [dark][light] / [light][dark] tiled 32x32.
 						var isDark = ((px & 1) + (py & 1)) != 1;
 						var r = isDark ? darkR : lightR;
 						var g = isDark ? darkG : lightG;
@@ -2880,12 +2617,7 @@ private class NoteskinEditorRenderer {
 				GridBackgroundSprite.init(NoteskinEditor.backgroundProg, NoteskinEditor.BACKGROUND_TEXTURE_NAME, gridTex);
 			}
 
-			// Create 4 square sprites in a 2x2 arrangement for seamless 2D scrolling.
-			// Each square is max(screenW, screenH) so the 2x2 block always covers the viewport.
-			// NOTE: backgroundSprites is now static — populated by initStaticGridSprites()
-			// in preInit. This code only runs if somehow the static sprites are missing.
 
-			// --- Receptor grid overlay (above background, below receptors) ---
 			if (NoteskinEditor.receptorGridBuf == null) {
 				NoteskinEditor.receptorGridBuf = new Buffer<RepeatSprite>(16, 16, true);
 			}
@@ -2893,7 +2625,6 @@ private class NoteskinEditorRenderer {
 				NoteskinEditor.receptorGridProg = new CustomProgram(NoteskinEditor.receptorGridBuf);
 			}
 
-			// --- GUI overlay (above receptors, below guiSprite labels) ---
 			if (NoteskinEditor.gridBuf == null) {
 				NoteskinEditor.gridBuf = new Buffer<RepeatSprite>(16, 16, true);
 			}
@@ -2905,16 +2636,12 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	//BOTTLENECK: high updateGridPosition removes + re-creates every grid RepeatSprite (1 new alloc per receptor + buffer add/remove) on every visual update; called from updateReceptorVisuals on every drag-frame, so preview mania (~64 clips) churns 64 allocations per mouse move | FIX: pool grid sprites and updateElement x/y/w/h in place instead of re-creating
 	function updateGridPosition() {
 		var gap = state.currentConfig.gap != 0 ? state.currentConfig.gap : 112;
 		var offsetX = state.currentConfig.offsetX;
 		var offsetY = state.currentConfig.offsetY;
 		var scale = state.currentConfig.scale;
 
-		// Pool grid sprites: reuse existing RepeatSprites and updateElement
-		// x/y/w/h in place instead of removing + re-creating (1 alloc + buffer
-		// add/remove per receptor per call).
 		var pooled = state.gridSprites;
 		var buf = NoteskinEditor.receptorGridBuf;
 		var count = 0;
@@ -2956,8 +2683,6 @@ private class NoteskinEditorRenderer {
 			count++;
 		}
 
-		// Shrink the pool when the receptor count dropped so stale sprites
-		// don't linger in the buffer.
 		while (pooled.length > count) {
 			buf.removeElement(pooled.pop());
 		}
@@ -2966,7 +2691,6 @@ private class NoteskinEditorRenderer {
 	}
 
 	function initRendering() {
-		// Lazily init NoteskinManager if the host app hasn't already.
 		if (NoteskinManager.textureCache == null) {
 			NoteskinManager.init();
 		}
@@ -2979,14 +2703,10 @@ private class NoteskinEditorRenderer {
 		if (NoteskinEditor.noteProg == null) {
 			NoteskinEditor.noteProg = new CustomProgram(NoteskinEditor.noteBuf);
 			Note.init(NoteskinEditor.noteProg);
-			// Bind all cached skin textures at once. Switching skins is then
-			// just a matter of each Note's @texUnit/@texSlot (set via setHandle).
 			state.noteskinHandle.setProgramsTexture(NoteskinEditor.noteProg);
-			// Shader references noteTexV2_ID — MUST come after setProgramsTexture.
 			state.noteskinHandle.setProgramsNoteShader(NoteskinEditor.noteProg);
 		}
 
-		// Sustain preview
 		if (NoteskinEditor.sustainBuf == null) {
 			NoteskinEditor.sustainBuf = new Buffer<Sustain>(16, 16, true);
 		}
@@ -2994,8 +2714,6 @@ private class NoteskinEditorRenderer {
 			NoteskinEditor.sustainProg = new CustomProgram(NoteskinEditor.sustainBuf);
 			Sustain.init(NoteskinEditor.sustainProg);
 			state.noteskinHandle.setProgramsTexture(NoteskinEditor.sustainProg);
-			// Shader bakes 1/texW and 1/texH from the first cached skin's
-			// dimensions — see NoteskinHandle.setProgramsSustainShader caveat.
 			state.noteskinHandle.setProgramsSustainShader(NoteskinEditor.sustainProg);
 		}
 	}
@@ -3011,8 +2729,6 @@ private class NoteskinEditorRenderer {
 				trace('GUI buttons texture not found, skipping GUI sprites');
 				return;
 			}
-			// TextureSystem.createTexture handles Image loading, premultiplication,
-			// and Texture creation internally.
 			TextureSystem.createTexture(NoteskinEditor.GUI_TEXTURE_NAME, guiTexPath, false, true);
 			var guiTex = TextureSystem.getTexture(NoteskinEditor.GUI_TEXTURE_NAME);
 			if (guiTex == null) {
@@ -3025,10 +2741,8 @@ private class NoteskinEditorRenderer {
 			NoteskinEditor.guiSpriteProg = new CustomProgram(NoteskinEditor.guiSpriteBuf);
 			NoteskinGUISprite.init(NoteskinEditor.guiSpriteProg, NoteskinEditor.GUI_TEXTURE_NAME, guiTex);
 
-			// Note: programs are added to view in init() in the correct z-order.
 
 			NoteskinEditor.guiTextureLoaded = true;
-			// trace('GUI sprite buffer initialized (${guiTex.width}x${guiTex.height})');
 		} catch (e) {
 			trace('Failed to init GUI sprites: $e');
 		}
@@ -3043,66 +2757,52 @@ private class NoteskinEditorRenderer {
 		var totalW = btnSaveW + 4 + btn4W + 4 + btn18W + 4 + btnSwitchW;
 		var margin = 4;
 
-		// Position at bottom-left, next to the left button panel
 		var btnY = Main.INITIAL_HEIGHT - btnH - margin;
-		var rowX = 4 + margin; // aligned with left panel
+		var rowX = 4 + margin;
 
-		// Save noteskin button (dark blue)
 		var btnSaveX = rowX;
 		state.saveButtonBox = new RepeatSprite(btnSaveX, btnY, btnSaveW, btnH);
 		state.saveButtonBox.c = 0x000088FF;
 		state.saveButtonBox.c.aF = 0.85;
 		NoteskinEditor.gridBuf.addElement(state.saveButtonBox);
 
-		// Text object pre-warmed in initStaticTexts; just position and re-add to display.
 		NoteskinEditor.saveButtonText.x = btnSaveX + 6;
 		NoteskinEditor.saveButtonText.y = btnY + 9;
 		NoteskinEditor.saveButtonText.addProgram();
 
-		// Vanilla import button
 		var btn4X = rowX + btnSaveW + 4;
 		state.importButtonBox = new RepeatSprite(btn4X, btnY, btn4W, btnH);
 		state.importButtonBox.c = 0x000000FF;
 		state.importButtonBox.c.aF = 0.75;
 		NoteskinEditor.gridBuf.addElement(state.importButtonBox);
 
-		// Text object pre-warmed in initStaticTexts; just position and re-add to display.
 		NoteskinEditor.importButtonText.x = btn4X + 6;
 		NoteskinEditor.importButtonText.y = btnY + 9;
 		NoteskinEditor.importButtonText.addProgram();
 
-		// 18K import button
 		var btn18X = rowX + btnSaveW + 4 + btn4W + 4;
 		state.importButton18KBox = new RepeatSprite(btn18X, btnY, btn18W, btnH);
 		state.importButton18KBox.c = 0x000000FF;
 		state.importButton18KBox.c.aF = 0.75;
 		NoteskinEditor.gridBuf.addElement(state.importButton18KBox);
 
-		// Text object pre-warmed in initStaticTexts; just position and re-add to display.
 		NoteskinEditor.importButton18KText.x = btn18X + 6;
 		NoteskinEditor.importButton18KText.y = btnY + 9;
 		NoteskinEditor.importButton18KText.addProgram();
 
-		// Switch noteskin button (purple-ish) — cycles through every noteskin
-		// currently loaded in NoteskinManager and reloads the entire editor
-		// so the new skin's texture, clips, and manias are reflected on-screen.
 		var btnSwitchX = rowX + btnSaveW + 4 + btn4W + 4 + btn18W + 4;
 		state.switchNoteskinButtonBox = new RepeatSprite(btnSwitchX, btnY, btnSwitchW, btnH);
 		state.switchNoteskinButtonBox.c = 0x220044FF;
 		state.switchNoteskinButtonBox.c.aF = 0.85;
 		NoteskinEditor.gridBuf.addElement(state.switchNoteskinButtonBox);
 
-		// Text object pre-warmed in initStaticTexts; just position and re-add to display.
 		NoteskinEditor.switchNoteskinButtonText.x = btnSwitchX + 6;
 		NoteskinEditor.switchNoteskinButtonText.y = btnY + 9;
 		NoteskinEditor.switchNoteskinButtonText.addProgram();
 	}
 
-	// Preview-clips mode lays receptors out in rows of PREVIEW_COLS so a noteskin
-	// with dozens of clips stays readable. Normal manias keep the single-row layout.
 	static inline var PREVIEW_COLS:Int = 6;
 
-	/** Clamp previewScrollOffset so content stays reachable vertically. */
 	function clampPreviewScroll() {
 		if (!isPreviewMania() || state.maxReceptors == 0) {
 			state.previewScrollOffset = 0;
@@ -3113,15 +2813,9 @@ private class NoteskinEditorRenderer {
 		var centerY = Main.INITIAL_HEIGHT / 2.36;
 		var halfContent = ((totalRows - 1) / 2.0) * gap;
 
-		// At offset=0 the block is centered around centerY.
-		// Positive offset pushes content down (reveals top rows).
-		// Negative offset pushes content up (reveals bottom rows).
-		// Allow top row center to reach gap/2 from screen top:
 		var maxScroll = halfContent - centerY + (gap * 0.5);
-		// Allow bottom row center to reach gap*1.7 from screen bottom:
 		var minScroll = Main.INITIAL_HEIGHT - centerY - halfContent - (gap * 1.7);
 
-		// If content fits on screen, don't allow any scrolling.
 		if (maxScroll < 0)
 			maxScroll = 0;
 		if (minScroll > 0)
@@ -3138,19 +2832,14 @@ private class NoteskinEditorRenderer {
 	}
 
 	function getReceptorPosition(i:Int, gap:Float, offsetX:Float, offsetY:Float):{x:Float, y:Float} {
-		// Reuses a scratch object instead of allocating a fresh {x,y} per call.
-		// Callers must consume the result before the next call — all current
-		// callers do (positions are read immediately).
 		if (isPreviewMania()) {
 			var col = i % PREVIEW_COLS;
 			var row = Math.floor(i / PREVIEW_COLS);
 			var totalRows = Math.ceil(state.maxReceptors / PREVIEW_COLS);
-			// Each row is centered independently so a short final row doesn't sit flush-left.
 			var receptorsInThisRow = Math.min(PREVIEW_COLS, state.maxReceptors - row * PREVIEW_COLS);
 			var startX = (Main.INITIAL_WIDTH - (receptorsInThisRow * gap)) / 2 + offsetX;
-			// Vertically center the whole block of rows around the usual y baseline.
 			var centerY = Main.INITIAL_HEIGHT / 2.36 + offsetY;
-			var rowHeight = gap; // square grid
+			var rowHeight = gap;
 			receptorPosScratch.x = startX + (col * gap);
 			receptorPosScratch.y = centerY + (row - (totalRows - 1) / 2) * rowHeight + state.previewScrollOffset;
 		} else {
@@ -3162,7 +2851,6 @@ private class NoteskinEditorRenderer {
 	}
 
 	function createReceptors() {
-		// Remove old notes from buffer
 		if (state.strumline != null) {
 			for (i in 0...state.strumline.length) {
 				NoteskinEditor.noteBuf.removeElement(state.strumline.receptors[i].note);
@@ -3175,21 +2863,6 @@ private class NoteskinEditorRenderer {
 		var scale = state.currentConfig.scale;
 		var pos = getReceptorPosition(0, gap, offsetX, offsetY);
 
-		// Ensure data.configMania has the right config at the right index so
-		// NoteskinRuntimeHelper.getConfigForLane() can find it via
-		// mania_for_clipruntimehelper. We do NOT set handle.mania — the state
-		// methods (reset/toNote/press/confirm) on Note now resolve clips via
-		// mania_for_clipruntimehelper, not handle.mania, so mutating the shared
-		// handle's mania field is both unnecessary and harmful (it corrupts the
-		// handle for other Strumlines that share it).
-		//
-		// In preview-clips mode, the editor uses a generated identity config
-		// that isn't part of `data.configMania`. We rebuild `data.configMania`
-		// from `availableManiaConfigs` + the preview config so that
-		// getConfigForLane() can find it. This also prunes any stale preview
-		// configs from previous sessions, and gets wiped on save (saveNoteskin
-		// overwrites configMania with availableManiaConfigs), so it doesn't
-		// leak into the file.
 		var inPreviewMode = state.currentManiaIndex >= state.availableManiaConfigs.length;
 		if (inPreviewMode) {
 			var previewCfg = state.currentConfig;
@@ -3197,17 +2870,11 @@ private class NoteskinEditorRenderer {
 			freshConfigs.push(previewCfg);
 			state.noteskinHandle.data.configMania = freshConfigs;
 		} else {
-			// Keep data.configMania in sync with availableManiaConfigs in case
-			// any configs were added/removed since loadNoteskin.
 			state.noteskinHandle.data.configMania = state.availableManiaConfigs.copy();
 		}
 
 		state.strumline = new Strumline(Std.int(pos.x), Std.int(pos.y), state.noteskinHandle, gap, scale, state.maxReceptors, null);
 
-		// In preview-clips mode we skip applyNoteskinProperties because the
-		// Strumline was already constructed with the correct gap/scale/length,
-		// and positions are set manually below. Calling it with a normal mania
-		// index would override length to `mania + 1`, collapsing all receptors to one.
 		if (!inPreviewMode) {
 			var maniaIdx = state.currentManiaIndex;
 			if (state.noteskinHandle.data.configMania != null && maniaIdx < state.noteskinHandle.data.configMania.length) {
@@ -3215,21 +2882,12 @@ private class NoteskinEditorRenderer {
 			}
 		}
 
-		// Position each note using the editor's custom layout and apply the
-		// clip for the current edit state. Strumline's constructor already
-		// set `note.id = i` (the lane index) via `note.changeID(i)` inside
-		// set_length, so we deliberately do NOT call `note.changeID(clipIndex)`
-		// here — keeping `note.id = lane` is what lets Note.reset()/toNote()/
-		// press()/confirm() resolve the right clip via NoteskinRuntimeHelper.
 		for (i in 0...state.strumline.length) {
 			var notePos = getReceptorPosition(i, gap, offsetX, offsetY);
 			var note = state.strumline.receptors[i].note;
 			note.x = Std.int(notePos.x);
 			note.y = Std.int(notePos.y);
 
-			// mania_for_clipruntimehelper is already set by Strumline.set_length(),
-			// so calling the Note state methods directly will resolve the correct
-			// clip via NoteskinRuntimeHelper — no need to pass clip data manually.
 			applyClipToNote(note, state.currentState);
 
 			if (state.currentManiaIndex >= state.availableManiaConfigs.length) {
@@ -3237,23 +2895,13 @@ private class NoteskinEditorRenderer {
 			}
 		}
 
-		// Add all notes to the render buffer
 		state.strumline.draw(NoteskinEditor.noteBuf);
 
 		createSustains();
 	}
 
-	/** Apply the clip for the given edit state to a Note.
 
-		For IDLE / COLOR / PRESS / CONFIRM, this simply calls the
-		corresponding Note state method (reset / toNote / press / confirm).
-		The state methods resolve the correct clip internally via
-		`note.id` (lane index) and `mania_for_clipruntimehelper`, which
-		was set by Strumline.set_length() — no external clip lookup needed.
 
-		For HOLD_BODY / HOLD_TAIL, Note has no corresponding state method
-		(those clips live on the Sustain sprite, not the Note itself), so
-		we fall back to direct clip field writes for visual reference. */
 	function applyClipToNote(note:Note, editState:EditState) {
 		var scale = state.currentConfig.scale;
 
@@ -3267,7 +2915,6 @@ private class NoteskinEditorRenderer {
 			case CONFIRM:
 				note.confirm();
 			case HOLD_BODY, HOLD_TAIL:
-				// No Note state method for hold clips — write fields directly.
 				var clipIndex = state.clipEditor.getClipIndexForReceptor(note.id);
 				var clip = state.clipEditor.getClipForIndex(clipIndex);
 				var basicClip = state.clipEditor.getBasicClipForState(clip, editState);
@@ -3280,18 +2927,11 @@ private class NoteskinEditorRenderer {
 				note.ox = basicClip.offsX;
 				note.oy = basicClip.offsY;
 			default:
-				// No-op — keep whatever state the note is currently in.
 		}
 
-		// Note.applyClip() does not set `scale` (it's a separate varying
-		// property), so make sure the editor's per-config scale is applied
-		// regardless of which path we took above.
 		note.scale = scale;
 	}
 
-	/** Resolve the BasicNoteskinClip a Note would render for the current edit
-		state — mirrors applyClipToNote / Note's state methods exactly so the
-		dirty-check in updateReceptorVisuals can't drift from what's applied. */
 	function resolveNoteClip(note:Note):BasicNoteskinClip {
 		return switch (state.currentState) {
 			case IDLE: NoteskinRuntimeHelper.getIdleClip(state.noteskinHandle, note.id, note.mania_for_clipruntimehelper);
@@ -3306,8 +2946,6 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	/** Mirror of Note.applyClipIfChanged: true when re-applying the clip would
-		change any of the note's texture/geometry fields. */
 	function noteClipChanged(note:Note, clip:BasicNoteskinClip):Bool {
 		if (clip == null)
 			return false;
@@ -3322,7 +2960,6 @@ private class NoteskinEditorRenderer {
 		state.ui.updateInstructionsText();
 	}
 
-	//BOTTLENECK: high updateReceptorVisuals full re-stamps every receptor (setHandle + applyClipToNote + getReceptorPosition alloc + noteBuf.updateElement) then always runs updateSustainVisuals + updateGridPosition + updateInstructionsText; invoked per-frame during preview-scroll lerp and per mousemove while dragging/scroll-dragging | FIX: dirty-flag per note and only restamp when state/clip actually changed; avoid per-note {x,y} allocation in getReceptorPosition
 	function updateReceptorVisuals() {
 		if (state.strumline == null)
 			return;
@@ -3332,11 +2969,6 @@ private class NoteskinEditorRenderer {
 		var offsetY = state.currentConfig.offsetY;
 		var scale = state.currentConfig.scale;
 
-		// Dirty flags keyed on the inputs that change receptor visuals: the
-		// noteskin handle (+ its tex slot), the clip index / clip values, and
-		// the current clip state. When nothing changed we skip the expensive
-		// setHandle + clip re-apply + noteBuf.updateElement for that receptor
-		// and only refresh its position (drag / preview-scroll).
 		var handle = state.noteskinHandle;
 		var rebuilt = lastReceptorStrumline != state.strumline;
 		var texChanged = rebuilt
@@ -3349,9 +2981,6 @@ private class NoteskinEditorRenderer {
 		for (i in 0...state.strumline.length) {
 			var note = state.strumline.receptors[i].note;
 
-			// Position changes always apply — Note x/y are @set("properties"),
-			// so plain writes auto-flag the buffer upload (flushed by the
-			// noteBuf.update() below).
 			var pos = getReceptorPosition(i, gap, offsetX, offsetY);
 			note.x = Std.int(pos.x);
 			note.y = Std.int(pos.y);
@@ -3362,17 +2991,10 @@ private class NoteskinEditorRenderer {
 			var restamp = texChanged || stateChanged || scaleChanged || sheetModeChanged || colorChanged;
 
 			if (!restamp) {
-				// Clip edits mutate state.noteskinData.clip in place without
-				// changing the flags above, so compare against what a re-apply
-				// would write (mirror of Note.applyClipIfChanged).
 				restamp = noteClipChanged(note, resolveNoteClip(note));
 			}
 
 			if (restamp) {
-				// Propagate the current handle's texUnit/texSlot on every
-				// restamp — this is what makes noteskin switching actually
-				// switch the texture on screen (the @texUnit attribute selects
-				// which slot of the multi-texture the shader samples from).
 				note.setHandle(handle);
 
 				if (isSheetSel) {
@@ -3383,11 +3005,6 @@ private class NoteskinEditorRenderer {
 					note.c = 0xFF66FFFF;
 					note.initialAlpha = 0.5;
 
-					// Spritesheet mode: override clip properties to show the full
-					// texture around the selected clip region.
-					// Uses image.width/image.height — the handle's source Image
-					// (the actual sheet dimensions; the cache's master texture is
-					// sized to the BUCKET, which may be bigger than this image).
 					var sheetW = state.noteskinHandle.texture.width;
 					var sheetH = state.noteskinHandle.texture.height;
 					note.clipX = basicClip.clipX - NoteskinEditor.SPRITESHEET_VIEW_OFFSET;
@@ -3407,9 +3024,6 @@ private class NoteskinEditorRenderer {
 						note.c = 0xFFFFFFFF;
 					}
 					note.initialAlpha = 1.0;
-					// Apply the clip via Note's state methods (reset/toNote/press/
-					// confirm) for IDLE/COLOR/PRESS/CONFIRM, or direct field
-					// writes for HOLD_BODY/HOLD_TAIL. See applyClipToNote.
 					applyClipToNote(note, state.currentState);
 				}
 
@@ -3435,8 +3049,6 @@ private class NoteskinEditorRenderer {
 	}
 
 	function createSustains() {
-		// F6: release the previous batch into the free list instead of
-		// dropping them for the GC — they get re-added and re-stamped below.
 		for (s in state.sustainSprites) {
 			if (s != null)
 				NoteskinEditor.sustainBuf.removeElement(s);
@@ -3452,33 +3064,25 @@ private class NoteskinEditorRenderer {
 
 		for (i in 0...state.maxReceptors) {
 			var pos = getReceptorPosition(i, gap, offsetX, offsetY);
-			// Use per-state indexes: body from holdBodyIndexes, tail from holdTailIndexes.
 			var bodyIdxArr = state.clipEditor.getIndexesForState(HOLD_BODY);
 			var tailIdxArr = state.clipEditor.getIndexesForState(HOLD_TAIL);
 			var bodyClip = state.clipEditor.getClipForIndex(bodyIdxArr[i]);
 			var tailClip = state.clipEditor.getClipForIndex(tailIdxArr[i]);
 
-			var sustain = NoteskinEditor.sustainPool.pop(); // F6: reuse a released preview element
+			var sustain = NoteskinEditor.sustainPool.pop();
 			if (sustain == null)
 				sustain = new Sustain(Std.int(pos.x), Std.int(pos.y), 100, 30, state.noteskinHandle, -90, 1.0, 1.0, 0);
 			else {
-				sustain.setHandle(state.noteskinHandle); // re-bind to the current skin's texture slot
-				// Absolute reset — the += xOffset below is relative, so a
-				// pooled element must start from this receptor's position,
-				// not wherever its previous life left it.
+				sustain.setHandle(state.noteskinHandle);
 				sustain.x = Std.int(pos.x);
 				sustain.y = Std.int(pos.y);
 			}
 			sustain.mania_for_clipruntimehelper = state.maxReceptors;
 
-			// Center sustain on the receptor's visual center so it
-			// pokes out of the middle of the receptor (growing upward).
-			// xOffset centers horizontally, yOffset centers vertically.
 			var idleIdxArr = state.clipEditor.getIndexesForState(IDLE);
 			var idleClip = state.clipEditor.getClipForIndex(idleIdxArr[i]).idle;
 			var idleDrawnW = idleClip.clipW * scale;
 			var idleDrawnH = idleClip.clipH * scale;
-			// NoteVB.hx followNote approach: place sustain at receptor center.
 			var xOffset = Std.int(idleClip.offsX * scale + idleDrawnW / 2);
 			var yOffset = Std.int(idleClip.offsY * scale + idleDrawnH / 2);
 
@@ -3497,7 +3101,6 @@ private class NoteskinEditorRenderer {
 
 			sustain.texRotation = bodyClip.holdBody.rotation.toDegrees();
 
-			// Apply stored visual rotation for this receptor
 			if (i < state.sustainRotations.length) {
 				sustain.r = state.sustainRotations[i];
 			} else {
@@ -3512,7 +3115,6 @@ private class NoteskinEditorRenderer {
 		}
 	}
 
-	//BOTTLENECK: mid updateSustainVisuals recomputes every clip lookup + setHandle + updateElement for all sustains on every visual update even when only scroll position changed, doubling updateReceptorVisuals' work per frame | FIX: skip unchanged sustains or do a position-only pass during scroll
 	function updateSustainVisuals() {
 		var gap = state.currentConfig.gap != 0 ? state.currentConfig.gap : 112;
 		var offsetX = state.currentConfig.offsetX;
@@ -3523,11 +3125,6 @@ private class NoteskinEditorRenderer {
 		var tailIdxArr = state.clipEditor.getIndexesForState(HOLD_TAIL);
 		var idleIdxArr = state.clipEditor.getIndexesForState(IDLE);
 
-		// Dirty flags keyed on the same inputs as updateReceptorVisuals: the
-		// noteskin handle (+ tex slot / sheet dims for invTile scaling), the
-		// clip values, and the current clip state. When nothing changed we
-		// skip the setHandle + clip re-write + updateElement for that sustain
-		// and only refresh its position (preview-scroll).
 		var handle = state.noteskinHandle;
 		var rebuilt = lastSustainArray != state.sustainSprites;
 		var texChanged = rebuilt
@@ -3546,23 +3143,16 @@ private class NoteskinEditorRenderer {
 			if (sustain == null)
 				continue;
 
-			// Use per-state indexes: body from holdBodyIndexes, tail from holdTailIndexes.
 			var bodyClip = state.clipEditor.getClipForIndex(bodyIdxArr[i]);
 			var tailClip = state.clipEditor.getClipForIndex(tailIdxArr[i]);
 
 			if (texChanged || previewChanged) {
-				// Propagate the current handle's texUnit/texSlot (same rationale
-				// as updateReceptorVisuals — keeps the sustain's sampler in sync
-				// with the current skin after a switch) and refresh the preview
-				// alpha. These aren't @set("properties") fields, so they need an
-				// explicit updateElement.
 				sustain.setHandle(handle);
 				sustain.c.aF = state.showSustainPreview ? 0.5 : 0.0;
 				sustain.c.luminanceF = state.showSustainPreview ? 0.5 : 0.0;
 				NoteskinEditor.sustainBuf.updateElement(sustain);
 			}
 
-			// Only re-apply clip-derived properties when their values changed.
 			var texRot = bodyClip.holdBody.rotation.toDegrees();
 			var sustainR = i < state.sustainRotations.length ? state.sustainRotations[i] : -90.0;
 			if (sustain.bodyX != bodyClip.holdBody.clipX
@@ -3589,15 +3179,10 @@ private class NoteskinEditorRenderer {
 				sustain.r = sustainR;
 			}
 
-			// Position (center on the receptor's visual center). Always
-			// recompute so preview-scroll shifts the sustain even when no other
-			// input changed. x/y are @set("properties") — writes auto-flag the
-			// upload flushed by sustainBuf.update() below.
 			var pos = getReceptorPosition(i, gap, offsetX, offsetY);
 			var idleClip = state.clipEditor.getClipForIndex(idleIdxArr[i]).idle;
 			var idleDrawnW = idleClip.clipW * scale;
 			var idleDrawnH = idleClip.clipH * scale;
-			// NoteVB.hx followNote approach: place sustain at receptor center.
 			var xOffset = Std.int(idleClip.offsX * scale + idleDrawnW / 2);
 			var yOffset = Std.int(idleClip.offsY * scale + idleDrawnH / 2);
 			var newX = Std.int(pos.x) + xOffset;
@@ -3630,19 +3215,16 @@ private class NoteskinEditorRenderer {
 	}
 }
 
-// ============================================================================
 
 @:publicFields
 private class NoteskinEditorUI {
 	var state:NoteskinEditor;
 
-	// Layout constants
 	static inline var BTN_GAP:Int = 3;
 	static inline var PANEL_PAD:Int = 5;
 	static inline var STATE_SCALE:Float = 0.8;
 	static inline var BTN_SCALE:Float = 0.84;
 
-	// Section colors
 	static inline var COL_STATE_BG:Int = 0x002244FF;
 	static inline var COL_STATE_ACT:Int = 0x004488FF;
 	static inline var COL_MODE_BG:Int = 0x332200FF;
@@ -3653,7 +3235,6 @@ private class NoteskinEditorUI {
 	static inline var COL_DANGER_ACT:Int = 0x880000FF;
 	static inline var COL_INFO_BG:Int = 0x222233FF;
 
-	// Marker pairs shared by state readout text and popups
 	static var MARKERS(get, null):Array<TextFormatMarkerPair>;
 
 	static function get_MARKERS():Array<TextFormatMarkerPair> {
@@ -3680,12 +3261,6 @@ private class NoteskinEditorUI {
 		this.state = state;
 	}
 
-	// --- Frame assignment: each action maps 1:1 to its XML frame index ---
-	// #1=Position  #2=Size  #3=Offset  #4=ClipID  #5=GlobalTransform
-	// #6=ToggleSustain  #7=+90sustTexRot  #8=-90sustTexRot
-	// #9=+90sustRot  #10=-90sustRot  #11=+1gap  #12=-1gap
-	// #13=+10gap  #14=-10gap  #15=switchMania  #16=spritesheetMode
-	// #17=openInstructions  #18=createMania
 
 	static function getSpriteFrame(action:String):Int {
 		return switch (action) {
@@ -3718,7 +3293,6 @@ private class NoteskinEditorUI {
 		};
 	}
 
-	// --- Background color for a button action ---
 
 	static function getBgColor(action:String):Int {
 		if (action.startsWith("mode_"))
@@ -3733,7 +3307,6 @@ private class NoteskinEditorUI {
 		return COL_ACTION_BG;
 	}
 
-	// --- Display size for a frame at 80% scale ---
 
 	static function displayW(frameID:Int):Int {
 		var f = NoteskinGUISprite.ATLAS_FRAMES[frameID];
@@ -3745,7 +3318,6 @@ private class NoteskinEditorUI {
 		return Math.round(f.height * BTN_SCALE);
 	}
 
-	// --- Button factories ---
 
 	function makeSpriteButton(x:Int, y:Int, action:String, frameID:Int, bgCol:Int):{box:RepeatSprite, sprite:NoteskinGUISprite, action:String} {
 		var dw = displayW(frameID);
@@ -3779,42 +3351,35 @@ private class NoteskinEditorUI {
 		return {box: box, sprite: null, action: action};
 	}
 
-	// --- Build GUI panels (two separate panels: left=square, right=wide) ---
 
 	function buildGUIPanel() {
-		// 25 buttons total: 8 wide (191px, right) + 17 square (~101px, left)
-		// Edit state buttons listed first so they appear at the top of the left panel.
 		var allActions:Array<String> = [
-			// Edit state buttons (square, top of left panel)
-			"switch_state_idle", // frame 19 — switch anim state #1
-			"switch_state_color", // frame 20 — switch anim state #2
-			"switch_state_press", // frame 21 — switch anim state #3
-			"switch_state_confirm", // frame 22 — switch anim state #4
-			"switch_state_holdbody", // frame 23 — switch anim state #5
-			"switch_state_holdtail", // frame 24 — switch anim state #6
-			// Adjustment buttons (square, below edit states)
-			"sust_texrot_p90", // frame 6  — +90 deg sustain tex coord rotation
-			"sust_texrot_m90", // frame 7  — -90 deg sustain tex coord rotation
-			"sust_rot_p45", // frame 8  — +90 deg regular sustain rotation
-			"sust_rot_m45", // frame 9  — -90 deg regular sustain rotation
-			"gap_p1", // frame 10 — +1 gap adjustment
-			"gap_m1", // frame 11 — -1 gap adjustment
-			"gap_p10", // frame 12 — +10 gap adjustment
-			"gap_m10", // frame 13 — -10 gap adjustment
-			"mania_switch_p1", // frame 14 — +1 switch mania
-			"mania_switch_m1", // frame 15 — -1 switch mania
-			// Wide buttons (right panel, 1 per row)
-			"mode_clippos", // frame 0  — Position
-			"mode_clipsize", // frame 1  — Size
-			"mode_offset", // frame 2  — Offset
-			"mode_clipid", // frame 3  — Clip ID
-			"mode_global", // frame 4  — Global Transform
-			"sustain_toggle", // frame 5  — Toggle Sustain
-			"show_instructions", // frame 17 — open instructions menu
-			"mania_create", // frame 18 — create new mania
+			"switch_state_idle",
+			"switch_state_color",
+			"switch_state_press",
+			"switch_state_confirm",
+			"switch_state_holdbody",
+			"switch_state_holdtail",
+			"sust_texrot_p90",
+			"sust_texrot_m90",
+			"sust_rot_p45",
+			"sust_rot_m45",
+			"gap_p1",
+			"gap_m1",
+			"gap_p10",
+			"gap_m10",
+			"mania_switch_p1",
+			"mania_switch_m1",
+			"mode_clippos",
+			"mode_clipsize",
+			"mode_offset",
+			"mode_clipid",
+			"mode_global",
+			"sustain_toggle",
+			"show_instructions",
+			"mania_create",
 		];
 
-		// Separate into square (<150px) and wide (191px) groups
 		var squareDefs:Array<{
 			action:String,
 			w:Int,
@@ -3848,7 +3413,6 @@ private class NoteskinEditorUI {
 
 		var pad = PANEL_PAD;
 
-		// === Left panel: square buttons, 2 per row, at top-left ===
 		var sqW = squareDefs.length > 0 ? squareDefs[0].w : 0;
 		var sqH = squareDefs.length > 0 ? squareDefs[0].h : 0;
 		var leftColW = (sqW > 0) ? (sqW * 2 + BTN_GAP) : 0;
@@ -3872,7 +3436,6 @@ private class NoteskinEditorUI {
 			NoteskinEditor.gridBuf.updateElement(state.guiLeftBackground);
 		}
 
-		// Place square buttons in left panel
 		var lx = 0;
 		var ly = 0;
 		for (i in 0...squareDefs.length) {
@@ -3888,7 +3451,6 @@ private class NoteskinEditorUI {
 			}
 		}
 
-		// === Right panel: wide buttons, 1 per row, at top-right ===
 		var wdW = wideDefs.length > 0 ? wideDefs[0].w : 0;
 		var wdH = wideDefs.length > 0 ? wideDefs[0].h : 0;
 		var rightColW = (wdW > 0) ? wdW : 0;
@@ -3912,7 +3474,6 @@ private class NoteskinEditorUI {
 			NoteskinEditor.gridBuf.updateElement(state.guiBackground);
 		}
 
-		// Place wide buttons in right panel (1 per row)
 		var ry = 0;
 		for (i in 0...wideDefs.length) {
 			var d = wideDefs[i];
@@ -3923,17 +3484,14 @@ private class NoteskinEditorUI {
 			ry += d.h + BTN_GAP;
 		}
 
-		// Update the GUI sprite buffer after adding all sprites
 		if (NoteskinEditor.guiSpriteBuf != null) {
 			NoteskinEditor.guiSpriteBuf.update();
 		}
 
-		// --- State readout Text (to the left of the right panel) ---
-		var readoutX = rightPanelX - pad - 180; // left-aligned, 180px wide area
+		var readoutX = rightPanelX - pad - 180;
 		if (readoutX < leftPanelX + leftPanelW + 8)
 			readoutX = leftPanelX + leftPanelW + 8;
 		var readoutY = rightPanelY;
-		// Text object pre-warmed in initStaticTexts; just position and re-add to display.
 		NoteskinEditor.guiStateText.x = readoutX;
 		NoteskinEditor.guiStateText.y = readoutY;
 		NoteskinEditor.guiStateText.addProgram();
@@ -3942,7 +3500,6 @@ private class NoteskinEditorUI {
 		NoteskinEditor.guiStateText.refresh();
 	}
 
-	// --- State readout ---
 
 	function buildStateReadoutText():String {
 		if (state.createManiaPopupActive)
@@ -4015,7 +3572,6 @@ private class NoteskinEditorUI {
 	function updateStateReadout() {
 		if (NoteskinEditor.guiStateText == null)
 			return;
-		// Anchor right edge of text to the left of the right black box.
 		var pad = PANEL_PAD;
 		NoteskinEditor.guiStateText.refresh();
 		var readoutX = state.guiBackground.x - pad - NoteskinEditor.guiStateText.width;
@@ -4034,7 +3590,6 @@ private class NoteskinEditorUI {
 		NoteskinEditor.guiStateText.x = Main.INITIAL_WIDTH - NoteskinEditor.guiStateText.width - 4;
 	}
 
-	// --- Highlight active buttons ---
 
 	function updateButtonHighlights() {
 		for (btn in state.guiButtons) {
@@ -4066,7 +3621,6 @@ private class NoteskinEditorUI {
 			}
 			NoteskinEditor.gridBuf.updateElement(btn.box);
 
-			// Also bump the GUI sprite alpha for active buttons
 			if (btn.sprite != null) {
 				btn.sprite.alpha = isActive ? 1.0 : 0.85;
 				if (NoteskinEditor.guiSpriteBuf != null) {
@@ -4076,7 +3630,6 @@ private class NoteskinEditorUI {
 		}
 	}
 
-	// --- Instructions popup ---
 
 	function buildInstructionsPopupText():String {
 		return "#M1#KEYBOARD / MOUSE INSTRUCTIONS#M1#\n\n"
@@ -4106,7 +3659,6 @@ private class NoteskinEditorUI {
 	}
 
 	function ensureInstructionsText() {
-		// Text object pre-warmed in initStaticTexts; just re-add to display.
 		NoteskinEditor.instructionsText.addProgram();
 	}
 
@@ -4157,7 +3709,6 @@ private class NoteskinEditorUI {
 		state.ui.updateButtonHighlights();
 	}
 
-	// --- Init / Update ---
 
 	function initInstructionsText() {
 		buildGUIPanel();
@@ -4189,7 +3740,6 @@ private class NoteskinEditorUI {
 	}
 
 	function positionInstructionsTextBottomRight() {
-		// No-op
 	}
 
 	function renderCreateManiaPopup() {
@@ -4301,9 +3851,6 @@ private class NoteskinEditorUI {
 	}
 }
 
-// ============================================================================
-// Input Handler — keyboard and mouse event routing
-// ============================================================================
 
 @:publicFields
 private class NoteskinEditorInputHandler {
@@ -4313,7 +3860,6 @@ private class NoteskinEditorInputHandler {
 		this.state = state;
 	}
 
-	/** Test whether the mouse coordinates are inside a RepeatSprite's bounding box. */
 	static function hitTestBox(box:RepeatSprite, mx:Float, my:Float):Bool {
 		return mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h;
 	}
@@ -4349,7 +3895,6 @@ private class NoteskinEditorInputHandler {
 		}
 	}
 
-	// --- Key Handling ---
 
 	public function handleKeyDown(key:KeyCode, modifier:KeyModifier) {
 		state.isCtrlPressed = (modifier & KeyModifier.CTRL) != 0;
@@ -4395,11 +3940,9 @@ private class NoteskinEditorInputHandler {
 		if (!state.showEditor)
 			return;
 
-		// Block all other input while instructions popup is open
 		if (state.showInstructionsPopup)
 			return;
 
-		// --- CTRL+R combination (rotation keybinds) ---
 		if (state.isCtrlPressed) {
 			switch (key) {
 				case KeyCode.R:
@@ -4413,7 +3956,6 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// CTRL+SPACE toggles global transform sub-mode (Offset vs Scale).
 		if (key == KeyCode.SPACE) {
 			if (state.editMode == GLOBAL_TRANSFORM) {
 				state.globalScaleMode = !state.globalScaleMode;
@@ -4424,8 +3966,6 @@ private class NoteskinEditorInputHandler {
 			return;
 		}
 
-		// CTRL+1..6: jump directly to an edit state.
-		// 1=IDLE, 2=COLOR, 3=PRESS, 4=CONFIRM, 5=HOLD_BODY, 6=HOLD_TAIL.
 		if (!state.spriteSheetMode && !state.isAltPressed) {
 			var newStateIdx:Int = switch (key) {
 				case KeyCode.NUMBER_1 | KeyCode.NUMPAD_1: 0;
@@ -4442,8 +3982,6 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// ALT+1..5: jump directly to an edit mode.
-		// 1=CLIP_POS, 2=CLIP_SIZE, 3=OFFSET, 4=CLIP_ID, 5=GLOBAL_TRANSFORM.
 		if (!state.spriteSheetMode && state.isAltPressed) {
 			var newModeIdx:Int = switch (key) {
 				case KeyCode.NUMBER_1 | KeyCode.NUMPAD_1: 0;
@@ -4591,9 +4129,8 @@ private class NoteskinEditorInputHandler {
 			default:
 		}
 
-		// Numeric input (regular + numpad).
-		var num = key - 0x30; // '0' key
-		var num2 = key - 0x40000059; // Numpad keys
+		var num = key - 0x30;
+		var num2 = key - 0x40000059;
 		if (((num >= 0 && num < 10) || (num2 >= 0 && num2 < 10)) && state.createManiaInput.length < 2) {
 			var digit = num >= 0 && num < 10 ? num : num2;
 			state.createManiaInput += Std.string(digit);
@@ -4615,11 +4152,9 @@ private class NoteskinEditorInputHandler {
 		}
 	}
 
-	// --- Mouse Handling ---
 
 	function handleGUIAction(action:String) {
 		switch (action) {
-			// Edit mode
 			case "mode_clippos":
 				state.clipEditor.setEditMode(0);
 			case "mode_clipsize":
@@ -4630,22 +4165,18 @@ private class NoteskinEditorInputHandler {
 				state.clipEditor.setEditMode(3);
 			case "mode_global":
 				state.clipEditor.setEditMode(4);
-			// Sustain
 			case "sustain_toggle":
 				Main.current.playScrollSound();
 				state.showSustainPreview = !state.showSustainPreview;
 				state.renderer.updateSustainVisuals();
-			// Sustain texture coord rotation (cycles TextureRotation enum on holdBody+holdTail)
 			case "sust_texrot_m90":
 				state.clipEditor.rotateCurrentClip(1);
 			case "sust_texrot_p90":
 				state.clipEditor.rotateCurrentClip(-1);
-			// Regular sustain sprite rotation (adjusts visual r on sustain sprites)
 			case "sust_rot_m45":
 				state.clipEditor.rotateSustainSprite(state.selectedIndex, 45);
 			case "sust_rot_p45":
 				state.clipEditor.rotateSustainSprite(state.selectedIndex, -45);
-			// Gap
 			case "gap_m10":
 				state.maniaManager.adjustGap(-10);
 			case "gap_m1":
@@ -4654,7 +4185,6 @@ private class NoteskinEditorInputHandler {
 				state.maniaManager.adjustGap(1);
 			case "gap_p10":
 				state.maniaManager.adjustGap(10);
-			// Mania
 			case "mania_switch_p1":
 				Main.current.playScrollSound();
 				state.maniaManager.switchMania(1);
@@ -4668,7 +4198,6 @@ private class NoteskinEditorInputHandler {
 					state.maniaManager.cancelCreateMania();
 				else
 					state.maniaManager.createNewMania();
-			// Toggles
 			case "show_instructions":
 				Main.current.playScrollSound();
 				state.showInstructionsPopup = true;
@@ -4702,51 +4231,39 @@ private class NoteskinEditorInputHandler {
 		if (Application.current.window == null)
 			return;
 
-		// If create-mania popup is active, clicking on it confirms, clicking outside cancels.
 		if (state.createManiaPopupActive) {
 			if (state.popupBackground != null) {
 				if (hitTestBox(state.popupBackground, mouseX, mouseY)) {
-					// Clicked on the popup — confirm.
 					state.maniaManager.confirmCreateMania();
 				} else {
-					// Clicked outside — cancel.
 					state.maniaManager.cancelCreateMania();
 				}
 			} else {
-				// No popup background rendered yet — cancel.
 				state.maniaManager.cancelCreateMania();
 			}
 			state.ui.updateInstructionsText();
 			return;
 		}
 
-		// If a confirmation popup is active, clicking on it confirms, clicking outside cancels.
 		if (state.confirmationPopupType != NONE) {
 			if (state.popupBackground != null) {
 				if (hitTestBox(state.popupBackground, mouseX, mouseY)) {
-					// Clicked on the popup — confirm.
 					state.maniaManager.confirmConfirmationPopup();
 				} else {
-					// Clicked outside — cancel.
 					state.maniaManager.cancelConfirmationPopup();
 				}
 			} else {
-				// No popup background rendered yet — cancel.
 				state.maniaManager.cancelConfirmationPopup();
 			}
 			state.ui.updateInstructionsText();
 			return;
 		}
 
-		// If instructions popup is showing, ESC closes it (handled in keydown),
-		// but clicking anywhere outside the popup also closes it.
 		if (state.showInstructionsPopup) {
 			state.ui.hideInstructionsPopup();
 			return;
 		}
 
-		// --- GUI panel button clicks (check BEFORE scroll so buttons
-		//     always work even in preview-clips mania). ---
 		for (btn in state.guiButtons) {
 			if (btn.box == null)
 				continue;
@@ -4756,7 +4273,6 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// Save noteskin button click.
 		if (state.saveButtonBox != null && hitTestBox(state.saveButtonBox, mouseX, mouseY)) {
 			if (state.confirmationPopupType == SAVE)
 				state.maniaManager.cancelConfirmationPopup();
@@ -4765,7 +4281,6 @@ private class NoteskinEditorInputHandler {
 			return;
 		}
 
-		// Import vanilla atlas button click.
 		if (state.importButtonBox != null && hitTestBox(state.importButtonBox, mouseX, mouseY)) {
 			if (state.confirmationPopupType == IMPORT_VANILLA)
 				state.maniaManager.cancelConfirmationPopup();
@@ -4774,7 +4289,6 @@ private class NoteskinEditorInputHandler {
 			return;
 		}
 
-		// Import lettered atlas button click.
 		if (state.importButton18KBox != null && hitTestBox(state.importButton18KBox, mouseX, mouseY)) {
 			if (state.confirmationPopupType == IMPORT_LETTERED)
 				state.maniaManager.cancelConfirmationPopup();
@@ -4783,8 +4297,6 @@ private class NoteskinEditorInputHandler {
 			return;
 		}
 
-		// Switch noteskin button click — cycles to the next loaded noteskin
-		// in NoteskinManager and reloads the entire editor.
 		if (state.switchNoteskinButtonBox != null && hitTestBox(state.switchNoteskinButtonBox, mouseX, mouseY)) {
 			if (state.confirmationPopupType == SWITCH_NOTESKIN)
 				state.maniaManager.cancelConfirmationPopup();
@@ -4793,19 +4305,16 @@ private class NoteskinEditorInputHandler {
 			return;
 		}
 
-		// --- Preview mode vertical scroll (100px zones next to GUI panels) ---
 		if (state.renderer.isPreviewMania() && !state.spriteSheetMode) {
 			var hitIndex = state.clipEditor.findReceptorAt(mouseX, mouseY);
 			if (hitIndex == -1) {
 				var scrollZoneWidth:Float = 100.0;
-				// Left scroll zone: 100px starting right after the left black box
 				var leftScrollLeft = 0.0;
 				var leftScrollRight = 0.0;
 				if (state.guiLeftBackground != null) {
 					leftScrollLeft = state.guiLeftBackground.x + state.guiLeftBackground.w;
 					leftScrollRight = leftScrollLeft + scrollZoneWidth;
 				}
-				// Right scroll zone: 100px ending at the left edge of the right black box
 				var rightScrollRight = 0.0;
 				var rightScrollLeft = 0.0;
 				if (state.guiBackground != null) {
@@ -4823,21 +4332,16 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// Debug: click the top of a sustain to cycle its rotation.
-		// The sustain grows upward from its anchor (sustain.x, sustain.y),
-		// so the "top" (tail tip) is at approximately sustain.y - sustainLength * scale.
 		if (state.showSustainPreview && !state.spriteSheetMode) {
 			var sustainLength = 100;
-			var hitMargin = 15; // px tolerance for the click zone
+			var hitMargin = 15;
 			for (si in 0...state.sustainSprites.length) {
 				var s = state.sustainSprites[si];
 				if (s == null)
 					continue;
 				var sScale = s.scale != 0 ? s.scale : 1;
 				var topY = s.y - sustainLength * sScale;
-				// Hit zone: a horizontal band at the sustain's top
 				if (mouseX >= s.x - hitMargin && mouseX <= s.x + hitMargin && mouseY >= topY - hitMargin && mouseY <= topY + hitMargin) {
-					// Select this receptor and cycle rotation
 					if (si != state.selectedIndex) {
 						state.selectedIndex = si;
 						state.renderer.updateReceptorVisuals();
@@ -4848,10 +4352,6 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// Click-to-select: if the click landed on a receptor, select it first
-		// so the user doesn't have to cycle with SHIFT+LEFT/RIGHT.
-		// Blocked in spritesheet mode — you should only interact with the
-		// currently selected receptor there (for clip panning).
 		var hitAnyReceptor = false;
 		if (!state.spriteSheetMode) {
 			var hitIndex = state.clipEditor.findReceptorAt(mouseX, mouseY);
@@ -4865,8 +4365,6 @@ private class NoteskinEditorInputHandler {
 			}
 		}
 
-		// In GLOBAL_TRANSFORM mode, clicking empty space (no receptor hit)
-		// toggles between Scale and Offset sub-mode.
 		if (state.editMode == GLOBAL_TRANSFORM && !hitAnyReceptor) {
 			state.globalScaleMode = !state.globalScaleMode;
 			var modeName = state.globalScaleMode ? "Scale" : "Offset";
@@ -4889,26 +4387,22 @@ private class NoteskinEditorInputHandler {
 		var inSprite = mouseX >= sx && mouseX <= sx + sw && mouseY >= sy && mouseY <= sy + sh;
 
 		if (inSprite) {
-			// Start holding for long press detection (works in both modes).
 			state.isHoldingMouse = true;
 			state.isLongPress = false;
 			state.longPressTriggered = false;
 			state.mouseDownX = mouseX;
 			state.mouseDownY = mouseY;
 			state.longPressTimer = 0;
-			// In spritesheet mode, drag starts on move, not on down.
 		} else {
 			startDrag(mouseX, mouseY);
 		}
 	}
 
 	function startDrag(mouseX:Float, mouseY:Float) {
-		// Cancel any pending long press.
 		state.isHoldingMouse = false;
 		state.isLongPress = false;
 		state.longPressTriggered = false;
 
-		// Spritesheet mode — pan the view by modifying clipX/Y.
 		if (state.spriteSheetMode) {
 			state.isDragging = true;
 			state.dragStartX = mouseX;
@@ -4934,8 +4428,6 @@ private class NoteskinEditorInputHandler {
 		var sw = note.clipWidth * scale;
 		var sh = note.clipHeight * scale;
 
-		// Edge detection margin — how close the cursor must be to register
-		// as "on the edge" vs. "in the middle".
 		var margin = 10;
 		var nearRight = Math.abs(mouseX - (sx + sw)) <= margin;
 		var nearBottom = Math.abs(mouseY - (sy + sh)) <= margin;
@@ -4954,31 +4446,22 @@ private class NoteskinEditorInputHandler {
 		state.dragStartOffsX = clip.offsX;
 		state.dragStartOffsY = clip.offsY;
 
-		// Drag mode is LOCKED at drag start — it does not change for the
-		// rest of the drag, no matter where the cursor moves.
-		//
-		// CLIP_SIZE resize is restricted to three zones:
-		//   - Bottom-right corner  → resize W + H  (mode 3)
-		//   - Bottom edge only     → resize H only (mode 2)
-		//   - Right edge only      → resize W only (mode 1)
-		// Clicking anywhere else in CLIP_SIZE is a no-op (mode -1) — the
-		// drag starts but does nothing, so the lock is explicit.
 		switch (state.editMode) {
 			case CLIP_POS:
 				state.dragMode = 0;
 				setCursor(MouseCursor.MOVE);
 			case CLIP_SIZE:
 				if (nearRight && nearBottom) {
-					state.dragMode = 3; // Corner — both
+					state.dragMode = 3;
 					setCursor(MouseCursor.RESIZE_NWSE);
 				} else if (nearBottom) {
-					state.dragMode = 2; // Bottom edge — height only
+					state.dragMode = 2;
 					setCursor(MouseCursor.RESIZE_NS);
 				} else if (nearRight) {
-					state.dragMode = 1; // Right edge — width only
+					state.dragMode = 1;
 					setCursor(MouseCursor.RESIZE_WE);
 				} else {
-					state.dragMode = -1; // Not on a resize zone — no-op
+					state.dragMode = -1;
 					setCursor(MouseCursor.ARROW);
 				}
 			case OFFSET:
@@ -4997,13 +4480,9 @@ private class NoteskinEditorInputHandler {
 				setCursor(MouseCursor.ARROW);
 			case GLOBAL_TRANSFORM:
 				if (state.globalScaleMode) {
-					// Scale sub-mode — 1D value on a 2D drag is ambiguous; use arrow keys.
 					state.dragMode = -1;
 					setCursor(MouseCursor.ARROW);
 				} else {
-					// Offset sub-mode — drag anywhere moves the whole strumline.
-					// Reuse dragStartOffsX/Y to capture the global offset at drag start
-					// (semantically identical: "offset at drag start").
 					state.dragMode = 0;
 					state.dragStartOffsX = state.currentConfig.offsetX;
 					state.dragStartOffsY = state.currentConfig.offsetY;
@@ -5021,7 +4500,6 @@ private class NoteskinEditorInputHandler {
 		if (Application.current.window == null)
 			return;
 
-		// Stop preview scroll drag.
 		if (state.isPreviewScrolling) {
 			state.isPreviewScrolling = false;
 			setCursor(MouseCursor.ARROW);
@@ -5042,9 +4520,6 @@ private class NoteskinEditorInputHandler {
 		if (Application.current.window == null)
 			return;
 
-		// Preview mode vertical drag-scroll
-		// Drag up (mouseY decreases) → receptors go down (positive offset)
-		// Drag down (mouseY increases) → receptors go up (negative offset)
 		if (state.isPreviewScrolling) {
 			var dy = state.previewScrollStartY - mouseY;
 			state.previewScrollOffset = state.previewScrollStartOffset + (dy * 2);
@@ -5058,13 +4533,6 @@ private class NoteskinEditorInputHandler {
 		if (note == null)
 			return;
 
-		// Cancel long press and start drag if the mouse moved too far.
-		// Use the ORIGINAL click position (state.mouseDownX/Y) — not the
-		// current cursor position — so edge detection (corner / bottom /
-		// right) evaluates where the user actually clicked, not where the
-		// cursor ended up after moving 10px to trigger the threshold.
-		// Without this, clicking the corner and dragging away would
-		// mis-detect the zone and pick the wrong resize mode.
 		if (state.isHoldingMouse && !state.longPressTriggered) {
 			var dx = Math.abs(mouseX - state.mouseDownX);
 			var dy = Math.abs(mouseY - state.mouseDownY);
@@ -5076,8 +4544,6 @@ private class NoteskinEditorInputHandler {
 		}
 
 		if (state.isDragging) {
-			// Block per-receptor drag modifications when off-screen.
-			// (Global transform drag is exempt — it moves all receptors.)
 			if (state.editMode != GLOBAL_TRANSFORM
 				&& !state.spriteSheetMode
 				&& !state.clipEditor.isReceptorOnScreen(state.selectedIndex)) {
@@ -5088,7 +4554,6 @@ private class NoteskinEditorInputHandler {
 			var dx = (mouseX - state.dragStartX) / scale;
 			var dy = (mouseY - state.dragStartY) / scale;
 
-			// Spritesheet pan.
 			if (state.spriteSheetMode) {
 				var clip = state.clipEditor.getSelectedClip();
 				clip.clipX = Std.int(state.dragStartClipX - dx);
@@ -5112,8 +4577,6 @@ private class NoteskinEditorInputHandler {
 					state.selectedProperty = "clipX";
 
 				case CLIP_SIZE:
-					// Mode -1 = no-op (clicked outside a resize zone). Skip
-					// the clip update entirely — nothing to do.
 					if (state.dragMode == -1)
 						return;
 					switch (state.dragMode) {
@@ -5146,8 +4609,6 @@ private class NoteskinEditorInputHandler {
 					}
 
 				case GLOBAL_TRANSFORM:
-					// Global offset drag — only applies in offset sub-mode;
-					// scale sub-mode is handled by arrow keys.
 					if (state.globalScaleMode)
 						return;
 					state.currentConfig.offsetX = Std.int(state.dragStartOffsX + (dx * scale));
@@ -5164,7 +4625,6 @@ private class NoteskinEditorInputHandler {
 			state.renderer.updateReceptorVisuals();
 			state.ui.updateInstructionsText();
 
-			// Update cursor based on drag mode.
 			switch (state.editMode) {
 				case CLIP_POS:
 					setCursor(MouseCursor.MOVE);
@@ -5185,11 +4645,7 @@ private class NoteskinEditorInputHandler {
 				default:
 			}
 		} else {
-			// Hover state — update cursor.
 			if (!state.spriteSheetMode) {
-				// Global offset drag works anywhere on screen, so show MOVE everywhere
-				// (not just on a sprite) when in offset sub-mode. Scale sub-mode has
-				// no drag — show ARROW.
 				if (state.editMode == GLOBAL_TRANSFORM) {
 					setCursor(state.globalScaleMode ? MouseCursor.ARROW : MouseCursor.MOVE);
 					return;
@@ -5207,9 +4663,6 @@ private class NoteskinEditorInputHandler {
 				var nearBottom = Math.abs(mouseY - (sy + sh)) <= margin;
 				var inSprite = mouseX >= sx && mouseX <= sx + sw && mouseY >= sy && mouseY <= sy + sh;
 
-				// Hover cursor mirrors the locked drag modes exactly:
-				// CLIP_SIZE only resizes from corner / bottom / right.
-				// The middle of the sprite shows ARROW (no resize there).
 				if (inSprite && state.editMode != CLIP_ID) {
 					switch (state.editMode) {
 						case CLIP_POS:
@@ -5252,17 +4705,12 @@ private class NoteskinEditorInputHandler {
 		if (!state.showEditor)
 			return;
 
-		// ALT+Wheel: adjust gap.
-		// Always available, including inside GLOBAL_TRANSFORM edit mode
-		// (regardless of whether the sub-mode is Offset or Scale), so the
-		// user can still tune gap without leaving the global transform mode.
 		if (state.isAltPressed) {
 			var amount = deltaY > 0 ? (state.isCtrlPressed ? 10 : 1) : (state.isCtrlPressed ? -10 : -1);
 			state.maniaManager.adjustGap(amount);
 			return;
 		}
 
-		// SHIFT+Wheel in scale sub-mode: adjust scale.
 		if (state.isShiftPressed && state.globalScaleMode) {
 			state.currentConfig.scale += deltaY < 0 ? -0.05 : 0.05;
 			if (state.currentConfig.scale < 0.1)
@@ -5285,18 +4733,7 @@ private class NoteskinEditorInputHandler {
 	}
 }
 
-// ============================================================================
-// Noteskin Editor — main class (file entry point)
-// ============================================================================
 
-/**
-	Noteskin editor debug that's accessed from Main Menu (Debug Keybind).
-	Shows a live strumline preview via `NoteSystem.notesBuf` and exposes
-	per-index clip/offset editing.
-	Also shows a grid for visual reference of how the strumline would look
-	ingame for clip.
-	@since 0.94
-**/
 @:publicFields
 class NoteskinEditor {
 	var disposed(default, null):Bool;
@@ -5305,14 +4742,12 @@ class NoteskinEditor {
 	var display(default, null):CustomDisplay;
 	var view(default, null):CustomDisplay;
 
-	// Helper instances
 	var clipEditor:NoteskinEditorClipEditor;
 	var inputHandler:NoteskinEditorInputHandler;
 	var maniaManager:NoteskinEditorManiaManager;
 	var renderer:NoteskinEditorRenderer;
 	var ui:NoteskinEditorUI;
 
-	// Editor state
 	var currentSkin:String = "default";
 	var currentManiaIndex:Int = 3;
 	var availableManiaConfigs:Array<NoteskinConfig> = [];
@@ -5331,57 +4766,40 @@ class NoteskinEditor {
 	var isShiftPressed:Bool = false;
 	var isAltPressed:Bool = false;
 	var isRPressed:Bool = false;
-	var globalScaleMode:Bool = false; // false = offset, true = scale
+	var globalScaleMode:Bool = false;
 
-	// Noteskin data
 	var noteskinHandle:NoteskinHandle;
 	var noteskinData:NoteskinData;
 	var currentConfig:NoteskinConfig;
 	var currentSkinName:String = "default";
 
-	// Rendering
 	static var noteBuf:Buffer<Note>;
 	static var noteProg:CustomProgram;
 
-	// Scrolling grid background (bottommost layer)
 	static var backgroundBuf:Buffer<GridBackgroundSprite>;
 	static var backgroundProg:CustomProgram;
 	static var backgroundSprites:Array<GridBackgroundSprite> = [];
 	static var backgroundTexture:Texture;
 	static inline var BACKGROUND_TEXTURE_NAME:String = "editorGridBgTexV2";
 
-	// Receptor grid overlay (below receptors, above background)
 	static var receptorGridBuf:Buffer<RepeatSprite>;
 	static var receptorGridProg:CustomProgram;
 
 	var gridSprites:Array<RepeatSprite> = [];
 
-	// GUI overlay (above receptors, below guiSprite labels)
 	static var gridBuf:Buffer<RepeatSprite>;
 	static var gridProg:CustomProgram;
 
-	// Receptor preview
 	var strumline:Strumline;
 
-	// Sustain preview
 	static var sustainBuf:Buffer<Sustain>;
 	static var sustainProg:CustomProgram;
 
 	var sustainSprites:Array<Sustain> = [];
-	// F6: free list for sustain preview elements. createSustains() used to
-	// allocate a fresh Sustain per receptor on every visual rebuild (mania
-	// change, clip edit, handle swap...) and removeElement the old ones —
-	// pure GC churn plus one GLBufferPointer alloc per addElement, the same
-	// bottleneck the grid sprites below already got a pool for. The pool
-	// holds sustain elements that were removed from sustainBuf; they are
-	// re-added and re-stamped in place instead of re-allocated. Static like
-	// sustainBuf: the buffer survives dispose, so pooled elements stay
-	// valid across editor sessions.
 	static var sustainPool:Array<Sustain> = [];
 	var showSustainPreview:Bool = false;
-	var sustainRotations:Array<Float> = []; // per-receptor visual rotation (degrees)
+	var sustainRotations:Array<Float> = [];
 
-	// Import from atlas buttons
 	var saveButtonBox:RepeatSprite = null;
 
 	static var saveButtonText:Text = null;
@@ -5394,8 +4812,6 @@ class NoteskinEditor {
 
 	static var importButton18KText:Text = null;
 
-	// Switch noteskin button — cycles through NoteskinManager's loaded skins
-	// and reloads the entire editor (handle, data, receptors, sustains, GUI).
 	var switchNoteskinButtonBox:RepeatSprite = null;
 
 	static var switchNoteskinButtonText:Text = null;
@@ -5405,16 +4821,14 @@ class NoteskinEditor {
 	static inline var SWITCH_NOTESKIN_BUTTON_WIDTH:Int = 145;
 	static inline var IMPORT_BUTTON_HEIGHT:Int = 30;
 
-	// GUI panel buttons (created by NoteskinEditorUI)
 	var guiButtons:Array<{box:RepeatSprite, sprite:NoteskinGUISprite, action:String}> = [];
-	var guiBackground:RepeatSprite = null; // right panel (wide buttons)
-	var guiLeftBackground:RepeatSprite = null; // left panel (square buttons)
+	var guiBackground:RepeatSprite = null;
+	var guiLeftBackground:RepeatSprite = null;
 
 	static var guiStateText:Text = null;
 
 	var showInstructionsPopup:Bool = false;
 
-	// UI state
 	var showEditor:Bool = false;
 	var selectedProperty:String = "clipX";
 	var propertyValue:Int = 0;
@@ -5423,7 +4837,6 @@ class NoteskinEditor {
 	var popupBackground:RepeatSprite = null;
 	var instructionsBackground:RepeatSprite = null;
 
-	// Mouse state
 	var isDragging:Bool = false;
 	var dragStartX:Float = 0;
 	var dragStartY:Float = 0;
@@ -5435,41 +4848,33 @@ class NoteskinEditor {
 	var dragStartClipH:Int = 0;
 	var dragStartOffsX:Int = 0;
 	var dragStartOffsY:Int = 0;
-	// 0 = move (clipX/Y), 1 = resize right (clipW), 2 = resize bottom (clipH),
-	// 3 = resize corner (clipW/H), 4 = offset X, 5 = offset Y, 6 = offset both
 	var dragMode:Int = 0;
 
-	// Long press state for spritesheet mode
 	var isHoldingMouse:Bool = false;
 	var isLongPress:Bool = false;
 	var longPressTimer:Float = 0;
-	var longPressThreshold:Float = 400; // ms
+	var longPressThreshold:Float = 400;
 	var mouseDownX:Float = 0;
 	var mouseDownY:Float = 0;
 	var spriteSheetMode:Bool = false;
 	var longPressTriggered:Bool = false;
 	var spritesheetSelectedIndex:Int = -1;
 
-	// Preview mode vertical scroll (drag from empty boundaries)
 	var previewScrollOffset:Float = 0.0;
-	var backgroundScrollX:Float = 0.0; // accumulates X scroll offset for grid bg
-	var backgroundScrollY:Float = 0.0; // accumulates Y scroll offset for grid bg
+	var backgroundScrollX:Float = 0.0;
+	var backgroundScrollY:Float = 0.0;
 	var isPreviewScrolling:Bool = false;
 	var previewScrollStartY:Float = 0.0;
 	var previewScrollStartOffset:Float = 0.0;
 
-	// Spritesheet view offset — extra space above to see what's outside the clip.
 	static inline var SPRITESHEET_VIEW_OFFSET:Int = 300;
 
-	// Texture name constants
 	static inline var GRID_TEXTURE_NAME:String = "gridTexV2";
 	static inline var RECEPTOR_GRID_TEXTURE_NAME:String = "receptorGridTexV2";
 	static inline var GUI_TEXTURE_NAME:String = "guiButtonsTexV2";
 
-	// Instructions text
 	static var instructionsText:Text;
 
-	// GUI sprite buffer (single buffer+program for all button label sprites)
 	static var guiSpriteBuf:Buffer<NoteskinGUISprite> = null;
 	static var guiSpriteProg:CustomProgram = null;
 	static var guiTexture:Texture = null;
@@ -5479,7 +4884,6 @@ class NoteskinEditor {
 	static var guiTextureLoaded:Bool = false;
 
 	public function new() {
-		// Helper constructors don't do any work — they only store the back-reference.
 		maniaManager = new NoteskinEditorManiaManager(this);
 		renderer = new NoteskinEditorRenderer(this);
 		clipEditor = new NoteskinEditorClipEditor(this);
@@ -5496,10 +4900,8 @@ class NoteskinEditor {
 		this.display = display;
 		this.view = view;
 
-		// Add all programs to view in correct z-order (bottom to top).
 		NoteskinEditorRenderer.showPrograms(view);
 
-		// Initialize instructions text AFTER display is set.
 		ui.initInstructionsText();
 
 		show();
@@ -5507,7 +4909,6 @@ class NoteskinEditor {
 		inputHandler.addEvents();
 	}
 
-	/** Set the alpha of the import/save button text labels. */
 	function setImportButtonLabelsAlpha(alpha:Float) {
 		if (saveButtonText != null)
 			saveButtonText.alpha = alpha;
@@ -5522,19 +4923,10 @@ class NoteskinEditor {
 	public function toggleEditor() {
 		showEditor = !showEditor;
 		if (showEditor) {
-			// With TextureCache, all bucket master textures stay bound to
-			// the program via setMultiTexture at initRendering() time. If
-			// the handle was disposed (e.g. by NoteskinManager.disposeSkin)
-			// and is now being re-loaded, loadTexture() re-registers it in
-			// a fresh slot of the shared cache — no program re-binding or
-			// shader re-injection needed. The @texUnit / @texSlot values
-			// on existing Note / Sustain elements will be refreshed by the
-			// editor's rebuild flow (createReceptors).
 			if (noteskinHandle != null && !noteskinHandle.loaded) {
 				noteskinHandle.loadTexture();
 			}
 
-			// First-time element creation — buffers/programs already warmed by preInit.
 			if (strumline == null) {
 				NoteskinEditorRenderer.initStaticReceptors(this);
 			}
@@ -5549,7 +4941,6 @@ class NoteskinEditor {
 			showSustainPreview = false;
 			renderer.updateReceptorVisuals();
 
-			// Show all GUI panel buttons, sprites, and state text
 			for (btn in guiButtons) {
 				if (btn.box != null)
 					btn.box.c.aF = 0.7;
@@ -5569,7 +4960,6 @@ class NoteskinEditor {
 				guiLeftBackground.c.aF = 0.7;
 			ui.updateInstructionsText();
 
-			// --- FIX: restore bottom-left button boxes ---
 			if (saveButtonBox != null) {
 				saveButtonBox.c.aF = 0.85;
 				gridBuf.updateElement(saveButtonBox);
@@ -5586,10 +4976,8 @@ class NoteskinEditor {
 				switchNoteskinButtonBox.c.aF = 0.85;
 				gridBuf.updateElement(switchNoteskinButtonBox);
 			}
-			setImportButtonLabelsAlpha(1); // text labels are already visible
+			setImportButtonLabelsAlpha(1);
 		} else {
-			// Hide all GUI panel sprites and state text (keep programs in view
-			// so the user can still see receptor positions and tweak them).
 			for (s in guiSprites) {
 				s.alpha = 0;
 				if (guiSpriteBuf != null)
@@ -5608,7 +4996,6 @@ class NoteskinEditor {
 
 			setImportButtonLabelsAlpha(0);
 
-			// Hide panel backgrounds and button boxes
 			for (btn in guiButtons) {
 				if (btn.box != null)
 					btn.box.c.aF = 0;
@@ -5639,12 +5026,6 @@ class NoteskinEditor {
 		}
 	}
 
-	/**
-		Pre-warm all static buffers, programs, and textures so that
-		the first real init() skips all shader compilation.
-		Call once at startup — the statics survive dispose().
-		No instance needed; display is used for Text pre-warming.
-	**/
 	public static function preInit(display:CustomDisplay, view:CustomDisplay) {
 		NoteskinEditorRenderer.initStaticBuffers();
 
@@ -5659,13 +5040,9 @@ class NoteskinEditor {
 		NoteskinEditorRenderer.initStaticGridSprites();
 		NoteskinEditorRenderer.initStaticTexts(display);
 
-		// Pre-warm addProgram on the view so the first editor open is instant.
-		// Show then immediately hide — shaders compile on first addProgram.
 		NoteskinEditorRenderer.showPrograms(view);
 		NoteskinEditorRenderer.hidePrograms(view);
 
-		// Pre-warm Text add/remove cycle: constructor already added them,
-		// so remove now so the editor's first addProgram is a re-add (cheap).
 		if (NoteskinEditor.saveButtonText != null)
 			NoteskinEditor.saveButtonText.removeProgram();
 		if (NoteskinEditor.importButtonText != null)
@@ -5691,7 +5068,6 @@ class NoteskinEditor {
 			popupBackground = null;
 		}
 
-		// Clean up GUI panel buttons
 		if (guiButtons != null) {
 			for (btn in guiButtons) {
 				if (btn.box != null) {
@@ -5708,7 +5084,6 @@ class NoteskinEditor {
 			gridBuf.removeElement(guiLeftBackground);
 			guiLeftBackground = null;
 		}
-		// Clean up GUI sprites
 		if (guiSprites != null) {
 			for (s in guiSprites) {
 				if (guiSpriteBuf != null)
@@ -5716,8 +5091,6 @@ class NoteskinEditor {
 			}
 			guiSprites = [];
 		}
-		// Do NOT clear guiSpriteBuf — it's static and survives dispose.
-		// Individual GUI sprites were removed above.
 		if (guiSpriteProg != null) {
 			if (view != null && guiSpriteProg.isIn(view))
 				view.removeProgram(guiSpriteProg);
@@ -5761,8 +5134,6 @@ class NoteskinEditor {
 
 		NoteskinEditorRenderer.hidePrograms(view);
 
-		// Remove instance elements from static buffers individually.
-		// Do NOT .clear() the static buffers — they survive dispose.
 		if (strumline != null) {
 			for (i in 0...strumline.length) {
 				if (noteBuf != null)
@@ -5773,9 +5144,6 @@ class NoteskinEditor {
 			for (s in sustainSprites) {
 				if (s != null && sustainBuf != null) {
 					sustainBuf.removeElement(s);
-					// F6: keep the element for the next session — the
-					// static buffer survives dispose, and a fresh editor
-					// re-stamps pooled elements instead of allocating.
 					NoteskinEditor.sustainPool.push(s);
 				}
 			}
@@ -5787,8 +5155,6 @@ class NoteskinEditor {
 			}
 		}
 
-		// Do NOT clear or null backgroundSprites — they're static and persist
-		// across instances so the scrolling background always works.
 
 		if (strumline != null) {
 			strumline.dispose();
@@ -5823,25 +5189,19 @@ class NoteskinEditor {
 	}
 
 	public function update(deltaTime:Float) {
-		// Render create-mania popup if active.
 		if (createManiaPopupActive) {
 			ui.renderCreateManiaPopup();
 			return;
 		}
 
-		// Render confirmation popup if active.
 		if (confirmationPopupType != NONE) {
 			ui.renderConfirmationPopup();
 			return;
 		}
 
-		// Don't process long press while instructions popup is open.
 		if (showInstructionsPopup)
 			return;
 
-		// Auto-scroll the grid background via Float x/y-position.
-		// 4 squares in a 2x2 arrangement tile seamlessly in both axes.
-		// Half speed: 15 px/sec per axis (diagonal scroll).
 		if (backgroundSprites.length > 0 && backgroundBuf != null) {
 			backgroundScrollX += deltaTime / 20;
 			backgroundScrollY += deltaTime / 20;
@@ -5858,8 +5218,6 @@ class NoteskinEditor {
 			if (wrapY < 0)
 				wrapY += S;
 
-			// 2x2 grid offsets: each square is SxS, shifted by -S as needed.
-			//BOTTLENECK: low per-frame allocation of ox/oy arrays + wrap math in update() for the 4-sprite background scroll runs every frame | FIX: hoist ox/oy to statics and skip updateElement when position unchanged
 			var ox = [0.0, -S, 0.0, -S];
 			var oy = [0.0, 0.0, -S, -S];
 			for (i in 0...backgroundSprites.length) {
@@ -5869,19 +5227,16 @@ class NoteskinEditor {
 			}
 		}
 
-		// Preview scroll: lerp back to clamped range if somehow out of bounds.
 		if (!isPreviewScrolling) {
 			var before = previewScrollOffset;
 			renderer.clampPreviewScroll();
 			if (previewScrollOffset != before) {
-				// Overshot during drag — lerp back smoothly.
 				var lerpFactor = Math.min(1.0, deltaTime * 12.0);
 				previewScrollOffset = before + (previewScrollOffset - before) * lerpFactor;
 				renderer.updateReceptorVisuals();
 			}
 		}
 
-		// Long press detection.
 		if (isHoldingMouse && !longPressTriggered && !isDragging) {
 			longPressTimer += deltaTime;
 			if (longPressTimer >= longPressThreshold) {
@@ -5889,14 +5244,12 @@ class NoteskinEditor {
 				isHoldingMouse = false;
 
 				if (spriteSheetMode) {
-					// EXIT spritesheet mode.
 					spriteSheetMode = false;
 					spritesheetSelectedIndex = -1;
 					inputHandler.setCursor(MouseCursor.ARROW);
 					renderer.updateReceptorVisuals();
 					ui.updateInstructionsText();
 				} else {
-					// ENTER spritesheet mode.
 					clipEditor.toggleSpritesheetMode();
 				}
 			}

@@ -1,30 +1,12 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// editor-copypaste.h — the editor's clipboard and copy/cut/paste commands on
-// chart contents.
 
-	// ================================================================
-	// Native editor clipboard + slot queries (v4.4)
-	// ================================================================
-	// The editor's copy/paste used to live in Haxe: copy() read every
-	// selected note through the FFI and built one EditNoteData object per
-	// note (a select-all on the 2.35M chart allocated 2.35M objects and
-	// the GC scanned them forever). The clipboard now lives here as a
-	// compact native array; copy and paste are ONE FFI crossing each.
-	//
-	// The same block holds the slot queries the editor used to answer by
-	// walking every note in the snap catchment through File.getNote()
-	// (one MetaNote allocation per note per hover frame).
 	struct ClipNote {
-		double position;   // seconds, relative to the earliest copied note
-		double duration;   // milliseconds
+		double position;
+		double duration;
 		uint32_t index, type, lane;
 	};
 	std::vector<ClipNote> clipboard;
 	std::vector<StagedRange> stagedClipRanges;
 
-	// Stages one inclusive [lo..hi] id range for the clipboard copy.
 	void stageClipboardRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -33,9 +15,6 @@
 		stagedClipRanges.push_back(sr);
 	}
 
-	// Copies every staged range into the native clipboard, positions
-	// rebased to the earliest copied note (the paste anchor). Returns the
-	// number of notes copied. The staged ranges are consumed.
 	int64_t clipboardCopy() {
 		clipboard.clear();
 		if (stagedClipRanges.empty()) return 0;
@@ -50,7 +29,7 @@
 			}
 		}
 		stagedClipRanges.clear();
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t len = (int64_t)store.size();
 		double base = 0.0;
 		bool haveBase = false;
@@ -80,11 +59,6 @@
 	bool clipboardHas() const { return !clipboard.empty(); }
 	void clipboardClear() { clipboard.clear(); }
 
-	// Pastes the native clipboard at `anchorPos` (seconds), wrapping the
-	// copied index/lane offsets around `mania`/`strumlineCount` from the
-	// anchor slot. Occupied slots are skipped exactly like the old Haxe
-	// paste. Returns the number of notes added; the added-range block
-	// holds their final ids.
 	int64_t clipboardPaste(double anchorPos, int32_t originIndex, int32_t originLane,
 	    int32_t mania, int32_t strumlineCount) {
 		if (clipboard.empty()) return 0;
@@ -98,7 +72,7 @@
 		std::vector<StagedNote> toAdd;
 		toAdd.reserve(clipboard.size());
 		{
-			std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+			std::shared_lock<std::shared_mutex> lk(dataMutex);
 			const int64_t len = (int64_t)store.size();
 			for (const ClipNote& cn : clipboard) {
 				const double abs = anchorPos + cn.position;
@@ -119,8 +93,6 @@
 		return addNotes();
 	}
 
-	// Clipboard copy is not a chart edit: it never touches the undo history
-	// and never clears the redo stack.
 	bool edCopy() {
 		if (edSelection.empty()) return false;
 		clearStaged();
@@ -139,9 +111,6 @@
 		if (clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount) <= 0) return false;
 		const std::vector<EdRange> ranges = edReadAddedRanges();
 		if (ranges.empty()) return false;
-		// Capture the notes that actually landed so redo replays THIS paste
-		// and never re-reads the live clipboard (a copy made after the paste
-		// must not change what redo inserts).
 		std::vector<EdNote> placed;
 		for (const EdRange& r : ranges) {
 			for (int64_t id = r.lo; id <= r.hi; ++id) {

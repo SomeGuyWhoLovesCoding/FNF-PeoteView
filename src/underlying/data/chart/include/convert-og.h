@@ -1,9 +1,3 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// convert-og.h — converts an original-game chart JSON (Psych Engine v1/v2 or
-// V-Slice) into the FVC8 chart file and writes the song's header.txt and
-// eventList.json beside it.
 
 #ifndef CHART_FILE_NO_TRANSPILER
 	void writeHeaderFile(const std::string& songDir, const rapidjson::Document& doc, int totalColumns) {
@@ -145,7 +139,6 @@
 			}
 		}
 
-		size_t eventCount = eventsArray.Size();
 		outDoc.AddMember("events", eventsArray, allocator);
 		std::ofstream ofs(eventsPath);
 		if (!ofs) return;
@@ -155,9 +148,6 @@
 		ofs.close();
 	}
 
-	// writeNote: positions are the JSON ms values divided by 1000.0 (seconds,
-	// exact double), durations stay in milliseconds (the JSON's own unit).
-	// The FVC8 format preserves both losslessly.
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns) {
 		if (lane < 0) return false;
 		int strumline;
@@ -173,8 +163,8 @@
 		}
 		const int index = lane % totalColumns;
 		const int type = strumline;
-		const double pos = time_ms / 1000.0;             // exact seconds double
-		const double dur = sustain_ms > 0.0 ? sustain_ms : 0.0; // milliseconds, clamp rule
+		const double pos = time_ms / 1000.0;
+		const double dur = sustain_ms > 0.0 ? sustain_ms : 0.0;
 		outNote = packNote(pos, dur, (uint32_t)index, (uint32_t)type, (uint32_t)strumline);
 		return true;
 	}
@@ -229,7 +219,6 @@
 		}
 
 		std::vector<ChartNote> collected;
-		size_t writeIndex = 0;
 		ChartNote currentNote;
 
 		if (isVSlice) {
@@ -274,15 +263,12 @@
 		}
 
 		radix_sort_notes_inplace(collected.data(), collected.size());
-		writeIndex = collected.size();
-		if (writeIndex == 0) {
+		if (collected.empty()) {
 			out.close();
 			std::remove(fvcPath.c_str());
 			return;
 		}
 
-		// FVC8 output: uncompressed incremental SoA, shards of up to 4096
-		// notes (every note element is 8 bytes, 16 with a duration).
 		{
 			std::vector<uint8_t> file;
 			if (!encodeNoteContents(collected, file)) return;
@@ -310,4 +296,4 @@
 		filename = fvcPath;
 	}
 
-#endif // CHART_FILE_NO_TRANSPILER
+#endif

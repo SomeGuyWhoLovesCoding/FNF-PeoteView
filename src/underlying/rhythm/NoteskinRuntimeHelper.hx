@@ -48,20 +48,17 @@ class NoteskinRuntimeHelper {
 		return data.clip[clipIdx].holdTail;
 	}
 
-	// Change getConfigForLane to use the passed mania
 	inline static private function getConfigForLane(handle:NoteskinHandle, lane:Int, mania:Int):NoteskinConfig {
-		var idx = mania - 1; // ← use the passed mania, NOT handle.mania
+		var idx = mania - 1;
 		var configs = handle.data.configMania;
 		if (configs != null && idx >= 0 && idx < configs.length) {
 			return configs[idx];
 		}
-		// Last resort
 		if (configs != null && configs.length > 0)
 			return configs[0];
 		return null;
 	}
 
-	// And the private helper
 	inline static private function getClipForState(handle:NoteskinHandle, lane:Int, state:NoteState, mania:Int):BasicNoteskinClip {
 		var data = handle.data;
 		var cfg = getConfigForLane(handle, lane, mania);
@@ -102,7 +99,6 @@ class NoteskinRuntimeHelper {
 		}
 	}
 
-	//BOTTLENECK: mid defaultClip() allocates a full 6-clip NoteskinReceptorProperties on every guard-path hit from inline per-note/per-sustain clip lookups; a lane/mania mismatch in gameplay (hundreds-thousands of notes) makes it allocate per note and thrash GC | FIX: return a cached static fallback instead of allocating
 	inline static private function defaultClip():NoteskinReceptorProperties {
 		return {
 			idle: {

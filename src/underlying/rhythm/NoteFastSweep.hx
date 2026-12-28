@@ -2,25 +2,6 @@ package underlying.rhythm;
 
 import haxe.ds.Vector;
 
-/**
- * Fast linear evaluator used while baking extended movement LUTs.
- *
- * The packed SWAR `run()` calls Math.sin/Math.cos at every quantized diff row,
- * which is the dominant cost of NoteMovementLUT.buildWithInterp() (thousands
- * of trig calls per lane per rebuild). This class instead evaluates the
- * bytecode sequentially and classifies each SIN/COS site using the first three
- * probe rows:
- *
- *   - FOLD  : operand is constant across rows -> evaluate once.
- *   - RECUR : operand is affine in `diff` -> advance sin/cos via the rotation
- *             recurrence  sin(x+h) = sin(x)cos(h) + cos(x)sin(h), collapsing
- *             ~4097 trig calls per site to 4.
- *   - DIRECT: anything else -> per-row Math.sin/Math.cos (rare).
- *
- * Used only during LUT building (config changes). Per-frame rendering and the
- * LuaJIT fallback still use NoteMovementInterp.run() untouched.
- * @since 0.94
- */
 @:publicFields
 class NoteFastSweep {
 	static inline var M_DIRECT = 0;
@@ -34,22 +15,18 @@ class NoteFastSweep {
 	var locals:Vector<Float>;
 	var stack:Vector<Float>;
 
-	/** diff value at row 0 (LUT minDiff). */
 	var base:Float;
 
-	// --- per-opcode classification state ---
 	var modes:Vector<Int>;
-	var seen:Vector<Int>; // bit0/1/2 = probe row 0/1/2 executed this site
+	var seen:Vector<Int>;
 	var probe0:Vector<Float>;
 	var probe1:Vector<Float>;
 	var probe2:Vector<Float>;
 	var siteCos:Vector<Bool>;
 	var classified:Bool;
 
-	// --- FOLD state ---
 	var foldVal:Vector<Float>;
 
-	// --- RECUR state ---
 	var recA:Vector<Float>;
 	var recB:Vector<Float>;
 	var recSH:Vector<Float>;
@@ -92,11 +69,6 @@ class NoteFastSweep {
 		}
 	}
 
-	/**
-	 * Evaluate the bytecode for one quantized diff row.
-	 * Rows 0-2 double as probes; from row 3 on, classified sites use
-	 * recurrence / constant-folding.
-	 */
 	public function run(row:Int, diff:Float, scrollSpeed:Float, receptorX:Float, receptorY:Float, index:Float, type:Float,
 			baseResult:NoteFormulaResult):NoteFormulaResult {
 		if (!classified && row == 3)
@@ -235,14 +207,12 @@ class NoteFastSweep {
 			var v2 = probe2[p];
 			var spread = Math.abs(v0) + Math.abs(v1) + Math.abs(v2);
 
-			// Constant operand -> evaluate once.
 			if (Math.abs(v1 - v0) <= 1e-12 * (1 + spread) && Math.abs(v2 - v1) <= 1e-12 * (1 + spread)) {
 				modes[p] = M_FOLD;
 				foldVal[p] = siteCos[p] ? Math.cos(v0) : Math.sin(v0);
 				continue;
 			}
 
-			// Operand affine in diff (second difference ~ 0) -> recurrence.
 			var a = v1 - v0;
 			var secondDiff = v2 - 2 * v1 + v0;
 			if (Math.abs(secondDiff) <= 1e-9 * (1 + spread)) {
@@ -252,7 +222,6 @@ class NoteFastSweep {
 				continue;
 			}
 
-			// Non-linear -> direct Math.sin/Math.cos per row.
 			modes[p] = M_DIRECT;
 		}
 	}

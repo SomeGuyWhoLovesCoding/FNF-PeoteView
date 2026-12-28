@@ -4,9 +4,6 @@ using StringTools;
 
 import haxe.Int64;
 
-// ------------------------------------------------------------------
-// Bytecode Opcodes (Strictly 8-bit for SWAR packing)
-// ------------------------------------------------------------------
 enum abstract OnValue(Int64) from Int64 to Int64 {
 	var PLUS = 0x00;
 	var MINUS = 0x01;
@@ -58,19 +55,14 @@ class NoteMovementInterp {
 		stack = new Vector<Float>(512);
 	}
 
-	// ------------------------------------------------------------------
-	// Preprocessing & Lua Translation
-	// ------------------------------------------------------------------
 	function preprocess(luaCode:String):String {
 		if (luaCode == null || StringTools.trim(luaCode) == "")
 			return "";
 		var code = luaCode;
 
-		// 0. Strip Lua comments
 		code = ~/--\[\[[\s\S]*?\]\]/g.replace(code, "");
 		code = ~/--[^\n]*/g.replace(code, "");
 
-		// 1. Extract custom functions and inline them
 		var customFuncs = new FakeStringMap<{args:Array<String>, body:String}>();
 		var funcRegex = ~/function\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(([^)]*)\)\s*(.*?)\s*end/gi;
 		while (funcRegex.match(code)) {
@@ -79,8 +71,6 @@ class NoteMovementInterp {
 			var body = funcRegex.matched(3);
 			var args = argsStr.split(",").map(function(s) return StringTools.trim(s)).filter(function(s) return s != "");
 
-			// noteFormula is the main entry point, not a helper to inline —
-			// strip only its header so the body survives preprocessing.
 			if (name.toLowerCase() == "noteformula") {
 				var header = ~/function\s+noteFormula\s*\([^)]*\)/i;
 				if (header.match(code)) {
@@ -99,7 +89,6 @@ class NoteMovementInterp {
 			code = code.substring(0, mp.pos) + code.substring(mp.pos + mp.len);
 		}
 
-		// Inline custom function calls
 		var inlinedCode = "";
 		var i = 0;
 		while (i < code.length) {
@@ -141,7 +130,7 @@ class NoteMovementInterp {
 					currentArg += c;
 					i++;
 				}
-				i++; // skip ')'
+				i++;
 
 				if (callArgs.length != matchedFunc.args.length) {
 					trace("Warning: Function " + matchedName + " expects " + matchedFunc.args.length + " arguments, but got " + callArgs.length);
@@ -162,13 +151,11 @@ class NoteMovementInterp {
 		}
 		code = inlinedCode;
 
-		// 2. Fold min/max with >2 arguments into nested 2-argument calls
 		var minMaxFold = ~/\b(min|max)\s*\(([^()]+),\s*([^()]+),\s*([^()]+)\)/gi;
 		while (minMaxFold.match(code)) {
 			code = minMaxFold.replace(code, "$1($1($2, $3), $4)");
 		}
 
-		// 3. Extract main function arguments and map them strictly by position
 		var funcMatch = ~/function\s+noteFormula\s*\(([^)]*)\)/i;
 		if (funcMatch.match(code)) {
 			var paramsStr = funcMatch.matched(1);
@@ -184,7 +171,6 @@ class NoteMovementInterp {
 			}
 		}
 
-		// 4. Replace math constants and functions
 		code = ~/math\.pi/gi.replace(code, "3.141592653589793");
 		code = ~/math\.sin/gi.replace(code, "sin");
 		code = ~/math\.cos/gi.replace(code, "cos");
@@ -192,17 +178,14 @@ class NoteMovementInterp {
 		code = ~/math\.max/gi.replace(code, "max");
 		code = ~/math\.abs/gi.replace(code, "abs");
 
-		// 5. Translate Lua control flow into ABORT opcodes
 		code = ~/if\s+\(*\s*([a-zA-Z0-9_]+)\s*\)*\s*~=\s*([0-9.]+)\s+then\s+return\s+nil\s+end/gi.replace(code, "_ab_neq($1, $2);");
 		code = ~/if\s+\(*\s*([a-zA-Z0-9_]+)\s*\)*\s*==\s*([0-9.]+)\s+then\s+return\s+nil\s+end/gi.replace(code, "_ab_eq($1, $2);");
 		code = ~/\breturn\s+nil\b/gi.replace(code, "_ab();");
 
-		// 6. Remove Lua-Specific keywords
 		code = ~/local\s+/gi.replace(code, "");
 		code = ~/function\s+noteFormula\s*\([^)]*\)/i.replace(code, "");
 		code = ~/\bend\b/gi.replace(code, "");
 
-		// 7. Parse return statements into explicit assignments
 		var lines = code.split("\n");
 		var newLines = [];
 		for (line in lines) {
@@ -226,9 +209,6 @@ class NoteMovementInterp {
 		return finalCode;
 	}
 
-	// ------------------------------------------------------------------
-	// Compilation (Tokenize -> Parse -> Pack into Int64 SWAR blocks)
-	// ------------------------------------------------------------------
 	function compile(codeStr:String) {
 		var tokens = tokenize(codeStr);
 		var pos = 0;
@@ -241,7 +221,6 @@ class NoteMovementInterp {
 				continue;
 			}
 
-			// Single-pass statement boundary detection (O(N) instead of O(N²))
 			var stmtEnd = pos;
 			var eqPos = -1;
 			var commaBeforeEq = false;
@@ -280,7 +259,7 @@ class NoteMovementInterp {
 					pos++;
 				}
 				exprs.push(tokens.slice(currentExprStart, pos));
-				pos = stmtEnd + 1; // skip ';'
+				pos = stmtEnd + 1;
 
 				for (expr in exprs)
 					parseExpressionTokens(expr);
@@ -289,16 +268,15 @@ class NoteMovementInterp {
 				for (i in 0...targetsLen) {
 					var target = targets[targetsLen - 1 - i];
 					var vIdx = getVarIndex(target);
-					opcodeBuffer.push(0x20); // SET_VAR
+					opcodeBuffer.push(0x20);
 					argsBuffer.push(vIdx);
 				}
 			} else {
 				parseExpressionTokens(tokens.slice(pos, stmtEnd));
-				pos = stmtEnd + 1; // skip ';'
+				pos = stmtEnd + 1;
 			}
 		}
 
-		// Pack the 8-bit opcodes into Int64 blocks (8 slots per block) using bitwise ops
 		var opLen = opcodeBuffer.length;
 		var numBlocks = (opLen + 7) >> 3;
 		for (i in 0...numBlocks) {
@@ -323,7 +301,6 @@ class NoteMovementInterp {
 
 	var currentPos:Int = 0;
 
-	// Zero-allocation tokenization using charCodeAt and substring
 	function tokenize(codeStr:String):Array<String> {
 		var tokens:Array<String> = [];
 		var len = codeStr.length;
@@ -331,11 +308,11 @@ class NoteMovementInterp {
 		var i = 0;
 		while (i < len) {
 			var c = codeStr.charCodeAt(i);
-			if (c == 32 || c == 9 || c == 10 || c == 13) { // space, tab, newline, cr
+			if (c == 32 || c == 9 || c == 10 || c == 13) {
 				if (i > start)
 					tokens.push(codeStr.substring(start, i));
 				start = i + 1;
-			} else if (c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 40 || c == 41 || c == 61 || c == 44 || c == 59) { // + - * / % ( ) = , ;
+			} else if (c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 40 || c == 41 || c == 61 || c == 44 || c == 59) {
 				if (i > start)
 					tokens.push(codeStr.substring(start, i));
 				tokens.push(codeStr.charAt(i));
@@ -365,7 +342,7 @@ class NoteMovementInterp {
 				var val = Std.parseFloat(token);
 				var cIdx = constants.length;
 				constants.push(val);
-				output.push(0x10); // PUSH_CONST
+				output.push(0x10);
 				argsBuffer.push(cIdx);
 				currentPos++;
 			} else if (lowerToken == "not") {
@@ -376,7 +353,7 @@ class NoteMovementInterp {
 				currentPos++;
 			} else if (isVariable(token, lowerToken)) {
 				var vIdx = getVarIndex(token);
-				output.push(0x11); // PUSH_VAR
+				output.push(0x11);
 				argsBuffer.push(vIdx);
 				currentPos++;
 			} else if (token == "(") {
@@ -401,10 +378,9 @@ class NoteMovementInterp {
 			} else if (isOperator(token) || lowerToken == "and" || lowerToken == "or") {
 				if ((token == "-" || token == "+") && (currentPos == 0 || isPrevTokenOperator(tokens, currentPos))) {
 					if (token == "-") {
-						output.push(0x10); // PUSH_CONST
+						output.push(0x10);
 						argsBuffer.push(constants.length);
 						constants.push(0.0);
-						// token remains "-" so it acts as a binary minus with 0.0 on the left
 					} else {
 						currentPos++;
 						continue;
@@ -436,14 +412,13 @@ class NoteMovementInterp {
 			opcodeBuffer.push(output[j]);
 	}
 
-	// Ultra-fast number validation without regex
 	function isNumber(s:String):Bool {
 		var len = s.length;
 		if (len == 0)
 			return false;
 		var i = 0;
 		var c = s.charCodeAt(i);
-		if (c == 45) { // '-'
+		if (c == 45) {
 			i++;
 			if (i == len)
 				return false;
@@ -455,7 +430,7 @@ class NoteMovementInterp {
 			c = s.charCodeAt(i);
 			if (c >= 48 && c <= 57) {
 				hasDigit = true;
-			} else if (c == 46) { // '.'
+			} else if (c == 46) {
 				if (hasDot)
 					return false;
 				hasDot = true;
@@ -467,7 +442,6 @@ class NoteMovementInterp {
 		return hasDigit;
 	}
 
-	// Ultra-fast variable validation without regex
 	function isVariable(s:String, lower:String):Bool {
 		var len = s.length;
 		if (len == 0)
@@ -532,7 +506,7 @@ class NoteMovementInterp {
 
 	inline function isOperator(s:String):Bool {
 		var c = s.charCodeAt(0);
-		return s.length == 1 && (c == 43 || c == 45 || c == 42 || c == 47 || c == 37); // + - * / %
+		return s.length == 1 && (c == 43 || c == 45 || c == 42 || c == 47 || c == 37);
 	}
 
 	inline function isFunction(lower:String):Bool {
@@ -540,7 +514,6 @@ class NoteMovementInterp {
 			|| lower == "math.min" || lower == "math.max" || lower == "math.abs" || lower == "_ab" || lower == "_ab_neq" || lower == "_ab_eq";
 	}
 
-	// Ultra-fast previous token operator check without regex
 	function isPrevTokenOperator(tokens:Array<String>, pos:Int):Bool {
 		if (pos == 0)
 			return true;
@@ -548,7 +521,6 @@ class NoteMovementInterp {
 		var len = prev.length;
 		if (len == 1) {
 			var c = prev.charCodeAt(0);
-			// ( = , ; + - * / %
 			if (c == 40 || c == 61 || c == 44 || c == 59 || c == 43 || c == 45 || c == 42 || c == 47 || c == 37)
 				return true;
 		}
@@ -567,7 +539,6 @@ class NoteMovementInterp {
 		}
 	}
 
-	// Returns native Int to avoid Int64 overhead during compilation
 	inline function getOpOpcode(op:String):Int {
 		return switch (op) {
 			case "+": 0x00;
@@ -590,9 +561,6 @@ class NoteMovementInterp {
 		}
 	}
 
-	// ------------------------------------------------------------------
-	// STRICTLY INLINED 8-SLOT SWAR EXECUTION LOOP
-	// ------------------------------------------------------------------
 	public function run(diff:Float, scrollSpeed:Float, receptorX:Float, receptorY:Float, index:Float, type:Float,
 			baseResult:NoteFormulaResult):NoteFormulaResult {
 		locals[0] = baseResult.x;
@@ -615,13 +583,9 @@ class NoteMovementInterp {
 		while (blockPtr < blocksLen) {
 			var block = codeBlocks[blockPtr++];
 
-			// Extract the 32-bit halves ONCE. No overflow checks!
 			var low:NativeInt32 = block.low;
 			var high:NativeInt32 = block.high;
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 0 (Native 32-bit shift & mask)
-			// ----------------------------------------------------
 			var op = low & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -687,12 +651,9 @@ class NoteMovementInterp {
 					var a = stack[stackPtr - 1];
 					stack[stackPtr - 1] = a != 0 ? a : b;
 				case 0x33:
-					{} // NOP
+					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 1
-			// ----------------------------------------------------
 			op = (low >> 8) & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -761,9 +722,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 2
-			// ----------------------------------------------------
 			op = (low >> 16) & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -832,9 +790,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 3 (Unsigned shift >>> for top byte)
-			// ----------------------------------------------------
 			op = (low >>> 24) & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -903,9 +858,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 4
-			// ----------------------------------------------------
 			op = high & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -974,9 +926,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 5
-			// ----------------------------------------------------
 			op = (high >> 8) & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -1045,9 +994,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 6
-			// ----------------------------------------------------
 			op = (high >> 16) & 0xFF;
 			switch (op) {
 				case 0x10:
@@ -1116,9 +1062,6 @@ class NoteMovementInterp {
 					{}
 			}
 
-			// ----------------------------------------------------
-			// UNROLLED SLOT 7 (Unsigned shift >>> for top byte)
-			// ----------------------------------------------------
 			op = (high >>> 24) & 0xFF;
 			switch (op) {
 				case 0x10:

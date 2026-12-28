@@ -5,72 +5,17 @@ import sys.io.File;
 import sys.FileSystem;
 import tooling.fun.TextureSystem;
 
-/**
-	Noteskin handle class.
 
-	Each mania config now carries per-clip-type indexes so that
-	idle, press, color, confirm, holdBody and holdTail can each
-	reference independent clip slots.
 
-	## Multi-texture architecture
 
-	This handle does NOT own a `Texture` directly — the `Texture`
-	lives in `TextureSystem.pool` under a per-skin key
-	(`'noteskin_<skinName>'` — keyed by FOLDER NAME, not `data.name`,
-	so folders with colliding `data.name` values don't share a pool
-	entry) AND is registered in the shared
-	`NoteskinManager.textureCache` (an `Array<Texture>`). The handle
-	stores:
-	  - `textureKey`: the string key into `TextureSystem.pool`
-	  - `texture`:    a cached reference to the `Texture` (so callers
-					  can read `texture.width` / `texture.height`)
-	  - `texUnit`:    this skin's index into `NoteskinManager.textureCache`
-					  (used as the per-element `@texUnit` value on
-					  Note / Sustain elements so they sample from THIS
-					  skin's slot of the multi-texture)
-	  - `texSlot`:    always `0` (each skin occupies a single slot —
-					  no sub-packing)
 
-	`loadTexture()` calls `TextureSystem.createTexture(textureKey,
-	sheetPath, false, true)` (premultiply = true). The actual file IO
-	and alpha-premultiplication happen inside TextureSystem — no lime
-	`Image` is touched in this class.
 
-	`setProgramsTexture()` calls `program.setMultiTexture(
-	NoteskinManager.textureCache, identifier)` to bind ALL cached
-	skin textures to the program at once. Each Note / Sustain element
-	then carries `@texUnit` / `@texSlot` attributes that tell the
-	shader which slot to sample from. Switching noteskins is therefore
-	just a matter of updating each element's `@texUnit` / `@texSlot`
-	via `setHandle()` — no `setTexture` re-binding or shader
-	re-injection required on a switch.
 
-	`dispose()` clears the cached `texture` reference but does NOT
-	call `TextureSystem.disposeTexture()` — the GPU memory stays
-	allocated so the skin can be re-bound quickly on a switch.
 
-	## Default data fallback
 
-	If `data.json` is missing or fails to parse, the constructor falls
-	back to the in-memory `DEFAULT_DATA` template (a deep copy, so it is
-	safe to mutate the resulting `data` field).
- * @since 0.94
-**/
 @:publicFields
 class NoteskinHandle {
-	/**
-		The skin's folder name (the leaf directory name under
-		`assets/images/noteskins/`). Set in the constructor and used as
-		the unique identifier for this skin across the manager.
 
-		⚠ This is the FOLDER NAME, not `data.name`. Two different folders
-		can have a `data.json` whose `name` field collides (e.g. both
-		say `"default"` because the user duplicated a folder, or because
-		a folder is missing `data.json` and the constructor fell back to
-		`DEFAULT_DATA` which has `name = "default"`). The folder name is
-		guaranteed unique by the filesystem, so it's the only safe key
-		for `textureKey` and for `NoteskinManager.currentLoadedNoteskins`.
-	**/
 	var skinName:String = "";
 
 	var textureKey:String = "";
@@ -88,15 +33,7 @@ class NoteskinHandle {
 	var data:NoteskinData;
 	var folder:String = "";
 
-	/**
-		In-memory default noteskin data template.
-		Mirrors the on-disk `data.json` that `NoteskinEditor.createDefaultDataJson()`
-		writes, so any code path that needs a "default noteskin" can fall back to
-		this without touching the filesystem.
 
-		⚠ SHARED TEMPLATE — do NOT mutate this directly. Call `defaultData()` to
-		get a fresh deep copy that you can safely modify.
-	**/
 	static var DEFAULT_DATA:NoteskinData = {
 		name: "default",
 		sparrowImg: "sheet.png",
@@ -318,11 +255,6 @@ class NoteskinHandle {
 		]
 	};
 
-	/**
-		Returns a fresh deep copy of `DEFAULT_DATA`.
-		Use this whenever the caller may mutate the resulting `NoteskinData`
-		(e.g. when using it as a fallback inside `new()`).
-	**/
 	static function defaultData():NoteskinData {
 		var src = DEFAULT_DATA;
 		return {
@@ -357,7 +289,6 @@ class NoteskinHandle {
 		};
 	}
 
-	/** Deep-copy a single `BasicNoteskinClip`. */
 	static inline function cloneClip(c:BasicNoteskinClip):BasicNoteskinClip {
 		return {
 			clipX: c.clipX,
@@ -375,20 +306,16 @@ class NoteskinHandle {
 		folder = 'assets/images/noteskins/$skin';
 		var path = Paths.asset('$folder/data.json');
 
-		//BOTTLENECK: low synchronous File.getContent + Json.parse on main thread for every skin load (constructor) — NoteskinManager.init loads up to 15 skins and each editor skin-switch blocks here | FIX: pre-parse + cache data once, background-load new skins
 		var rawData:Dynamic = null;
 		try {
 			var content = File.getContent(path);
 			rawData = Json.parse(content);
 		} catch (e) {
-			// data.json is missing or unparseable — fall back to the in-memory
-			// DEFAULT_DATA template (deep-copied so callers can mutate safely).
 			trace('NoteskinHandle: failed to load data.json at "$path" ($e); falling back to DEFAULT_DATA');
 			data = defaultData();
 			return;
 		}
 
-		// --- Parse clips ---
 		var rawClips:Array<Dynamic> = rawData.clip;
 		var clips:Array<NoteskinReceptorProperties> = [];
 
@@ -405,7 +332,6 @@ class NoteskinHandle {
 			}
 		}
 
-		// --- Parse configs ---
 		var rawConfigMania:Array<Dynamic> = rawData.configMania;
 		var configs:Array<NoteskinConfig> = [];
 
@@ -423,40 +349,10 @@ class NoteskinHandle {
 		};
 	}
 
-	/**
-		Create this skin's sheet texture in `TextureSystem.pool` AND
-		register it in `NoteskinManager.textureCache`.
 
-		Steps:
-		  1. `TextureSystem.createTexture(textureKey, sheetPath, false, true)`
-			 — creates the GPU texture (handles file IO + alpha
-			 premultiplication internally; no lime `Image` touched here).
-		  2. `TextureSystem.getTexture(textureKey)` — caches the `Texture`
-			 reference on this handle so callers can read `.width` / `.height`.
-		  3. `NoteskinManager.registerTexture(texture)` — appends the
-			 `Texture` to the shared `textureCache` array and assigns
-			 this handle's `texUnit` to its index in that array. The
-			 `texSlot` stays at `0` (one Texture per unit, no sub-packing).
 
-		After this call:
-		  - `textureKey` is `'noteskin_<skinName>'` (folder-name-based —
-			unique per skin folder even if `data.name` collides)
-		  - `texture` is the `Texture` from `TextureSystem.pool` (or null
-			if the sheet file doesn't exist or `createTexture` failed)
-		  - `texUnit` is this skin's index in `NoteskinManager.textureCache`
-		  - `texSlot` is `0`
-		  - `loaded` is true iff `texture != null`
 
-		Idempotent: re-calling on an already-loaded handle is a no-op
-		(the texture stays in the pool and the cache; `texUnit` is
-		preserved).
 
-		If the sheet file doesn't exist, a warning is traced and the
-		handle stays unloaded. The handle is still usable for data
-		lookups (clip coordinates, mania configs) but elements rendered
-		with a null texture will sample garbage — the failure is
-		visually obvious.
-	**/
 	function loadTexture():Void {
 		if (loaded)
 			return;
@@ -471,7 +367,6 @@ class NoteskinHandle {
 
 		TextureSystem.createTexture(textureKey, sheetPath, false, true);
 
-		// Fetch the Texture reference so callers can read .width/.height.
 		texture = TextureSystem.getTexture(textureKey);
 		if (texture == null) {
 			trace('NoteskinHandle: TextureSystem.createTexture failed for skin "$skinName" (key=$textureKey)');
@@ -486,27 +381,9 @@ class NoteskinHandle {
 			+ 'into TextureSystem.pool["$textureKey"] and NoteskinManager.textureCache[$texUnit]');
 	}
 
-	/**
-		Bind the shared `NoteskinManager.textureCache` to a `CustomProgram`
-		as a multi-texture under the given identifier (defaults to
-		`"noteTexV2"`).
 
-		Calls `program.setMultiTexture(NoteskinManager.textureCache, identifier)`
-		— peote-view binds every `Texture` in the array as a separate
-		sampler, and auto-generates the `<identifier>_ID` uniform that the
-		injected fragment shaders reference. Each Note / Sustain element's
-		`@texUnit` / `@texSlot` attributes then select which slot to
-		sample from at draw time.
 
-		This MUST be called once at program creation time (in the editor's
-		`initRendering`). It does NOT need to be re-called on a noteskin
-		switch — switching is handled by updating each element's
-		`@texUnit` / `@texSlot` via `setHandle()`.
 
-		The identifier is REQUIRED for `setProgramsNoteShader()` and
-		`setProgramsSustainShader()` because both shader fragments
-		reference the auto-generated `<identifier>_ID` uniform.
-	**/
 	function setProgramsTexture(program:CustomProgram, identifier:String = "noteTexV2") {
 		if (NoteskinManager.textureCache == null || NoteskinManager.textureCache.length == 0) {
 			trace('NoteskinHandle.setProgramsTexture: NoteskinManager.textureCache is empty — skipping');
@@ -530,41 +407,12 @@ class NoteskinHandle {
 		program.setColorFormula('vec4(c.rgb, 1.0) * why(noteTexV2_ID, addedAlpha, c.a)');
 	}
 
-	/**
-		Inject the sustain tiling/rotation shader into a program.
 
-		## Baked texture dimensions (multi-texture caveat)
 
-		The shader bakes `1.0/texture.width` and `1.0/texture.height` as
-		float literals (via `Util.toFloatString`) at injection time,
-		using THIS handle's texture dimensions. With multi-texture
-		(different skins can have different sheet dimensions), the
-		baked literals are only CORRECT for sustains whose `@texUnit`
-		matches this handle's `texUnit`.
 
-		In practice this means: the sustain preview is accurate for the
-		skin that was active when `initRendering()` first injected the
-		shader. Switching to a different-sized skin will render sustains
-		with slightly wrong UV scaling (note rendering is unaffected —
-		it uses `vTexCoord` directly, not the baked literals).
 
-		To make this fully correct for multi-texture, the shader would
-		need per-element `invTexW` / `invTexH` varyings on `Sustain`.
-		That's deliberately NOT done here per the user's instruction
-		("I didn't mean add the invTexW/H to Sustain.hx. Undo that —
-		I already got it").
 
-		## Why not re-inject on switch?
 
-		Because the sustain program is bound to a multi-texture array
-		(`setMultiTexture` in `initRendering`), the program itself
-		doesn't change on a skin switch — only each Sustain element's
-		`@texUnit` / `@texSlot` change. Re-injecting the shader on
-		every switch would recompile the fragment shader (slow) and
-		still wouldn't fix the per-element dimension mismatch (would
-		just shift it to whichever skin was switched to). So we
-		inject ONCE at program creation and accept the caveat above.
-	**/
 	function setProgramsSustainShader(program:CustomProgram) {
 		if (texture == null) {
 			trace('NoteskinHandle.setProgramsSustainShader: texture is null for "${data.name}" — skipping');
@@ -681,23 +529,9 @@ class NoteskinHandle {
 		program.setColorFormula('c * slice(noteTexV2_ID, vec4(bodyX, bodyY, bodyW, bodyH), vec4(tailX, tailY, tailW, tailH), texRotation, $invTileW, $invTileH)');
 	}
 
-	/**
-		Dispose this handle's reference to its texture.
 
-		Clears `texture`, `textureKey`, `texUnit`, `texSlot`, and
-		`loaded`. Does NOT call `TextureSystem.disposeTexture()` —
-		the GPU memory stays allocated so the skin can be re-bound
-		quickly on a switch.
 
-		Safe to call multiple times. Safe to call on a handle that was
-		never loaded.
-	**/
 	function dispose() {
-		// Just clear our references — TextureSystem.pool and
-		// NoteskinManager.textureCache still own the Texture. The
-		// manager's disposeAll() is responsible for actually freeing
-		// GPU memory via TextureSystem.disposeTexture + clearing the
-		// textureCache array.
 		loaded = false;
 		texture = null;
 		textureKey = "";
@@ -705,7 +539,6 @@ class NoteskinHandle {
 		texSlot = 0;
 	}
 
-	// --- Getters for clip data by index ---
 
 	inline function getClip(index:Int):NoteskinReceptorProperties {
 		if (data.clip != null && index >= 0 && index < data.clip.length) {
@@ -769,7 +602,6 @@ class NoteskinHandle {
 		};
 	}
 
-	/** Shared default receptor properties. */
 	static function defaultClip():NoteskinReceptorProperties {
 		return {
 			idle: {
@@ -824,7 +656,6 @@ class NoteskinHandle {
 	}
 }
 
-// ============================================================================
 
 enum abstract TextureRotation(Float) from Float to Float {
 	var POS0 = 0.0;
@@ -886,7 +717,6 @@ enum abstract TextureRotation(Float) from Float to Float {
 	}
 }
 
-// ============================================================================
 
 @:publicFields
 @:structInit
@@ -894,10 +724,9 @@ class NoteskinData {
 	var name:String;
 	var sparrowImg:String;
 	var configMania:Array<NoteskinConfig>;
-	var clip:Array<NoteskinReceptorProperties>; // flat clip pool — index-to-clipping
+	var clip:Array<NoteskinReceptorProperties>;
 }
 
-// ============================================================================
 
 @:publicFields
 @:structInit
@@ -915,7 +744,6 @@ class NoteskinConfig {
 	var holdTailIndexes:Array<Int>;
 }
 
-// ============================================================================
 
 @:publicFields
 @:structInit
@@ -928,7 +756,6 @@ class NoteskinReceptorProperties {
 	var holdTail:BasicNoteskinClip;
 }
 
-// ============================================================================
 
 @:publicFields
 @:structInit

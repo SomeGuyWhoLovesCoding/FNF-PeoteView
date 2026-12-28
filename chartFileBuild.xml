@@ -8,6 +8,8 @@
 		<compilerflag value="-I${PROJECT_DIR}/data/chart/include" />
 		<compilerflag value="-fpermissive" if="linux" />
 		<file name="${PROJECT_DIR}/data/chart/chart_file.cpp" />
+		<file name="${PROJECT_DIR}/data/chart/shard_encode.cpp" />
+		<file name="${PROJECT_DIR}/data/chart/shard_decode.cpp" />
 	</files>
 	
 	<target id="haxe">

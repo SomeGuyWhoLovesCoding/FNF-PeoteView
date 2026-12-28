@@ -1,23 +1,3 @@
-// FVC8 chart format tests — the uncompressed 64-bit-float interleaved codec
-// in include/chart_format.h.
-//
-// These tests cover:
-//   * the note element itself: [float64 position (sign bit = duration
-//     follows)][float64 duration] — pure float64s; 8 bytes (64 bits) for a
-//     note without a duration, 16 bytes (128 bits) with a duration;
-//   * the shard's literal interleaved stream: increment markers inline before
-//     the note element they belong to, the literal shape the format spec gives;
-//   * the three increment marker values [INF][INF] / [INF][0] / [0][INF] and
-//     the incremental note loop (temporary lane/type/index start at zero and
-//     increment on every marker hit, wrapping at the shard's actual range);
-//   * the increment-marker counting rule: markers are counted lanes times,
-//     types times and indexes times per shard, so the encoder sweeps the
-//     counters through the ranges and the marker count follows the ranges,
-//     not the note count;
-//   * the byte budget: note elements cost exactly 8.000 bytes per note and
-//     16.000 bytes with a duration; file shards hold up to ~4,096 notes so
-//     the per-shard markers/header are tiny on top of that;
-//   * the FVC8 file container, corruption rejection and round-trip fuzzing.
 #define _CRT_SECURE_NO_WARNINGS
 #include "../include/chart_format.h"
 
@@ -64,7 +44,6 @@ static std::vector<fvc8::Note> normalized(std::vector<fvc8::Note> notes) {
 static uint64_t elemAt(const std::vector<uint8_t>& payload, size_t i) {
 	return fvc8::getU64(payload.data() + fvc8::kShardHeaderBytes + i * 8u);
 }
-// Byte-buffer builder for hand-made shard payloads.
 static std::vector<uint8_t> buildShard(const std::vector<uint64_t>& elems, uint32_t noteCount,
 		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange, uint32_t incrementCount,
 		double firstPos, double lastPos) {
@@ -80,8 +59,6 @@ static std::vector<uint8_t> buildShard(const std::vector<uint64_t>& elems, uint3
 	for (uint64_t e : elems) fvc8::putU64(out, e);
 	return out;
 }
-// Counts the marker elements of a payload by value (tests only use normal
-// positions/durations, so a raw element compare is exact).
 struct MarkerTally { uint32_t lane = 0, type = 0, index = 0, notes = 0, holds = 0; };
 static MarkerTally tallyMarkers(const std::vector<uint8_t>& payload) {
 	fvc8::ShardStats st;
@@ -99,41 +76,27 @@ static MarkerTally tallyMarkers(const std::vector<uint8_t>& payload) {
 }
 
 static void testIncrementMarkerIds() {
-	// [INF][INF] -> high 32 bits 0x7FF00000 ("INF"), low 32 bits 0x7FF00000.
 	CHECK(fvc8::kLaneIncrementMarker == 0x7FF000007FF00000ull);
 	CHECK((fvc8::kLaneIncrementMarker >> 32) == 0x7FF00000ull);
 	CHECK((fvc8::kLaneIncrementMarker & 0xFFFFFFFFull) == 0x7FF00000ull);
-	// [INF][0] -> +INF.
 	CHECK(fvc8::kTypeIncrementMarker == 0x7FF0000000000000ull);
 	CHECK((fvc8::kTypeIncrementMarker >> 32) == 0x7FF00000ull);
 	CHECK((fvc8::kTypeIncrementMarker & 0xFFFFFFFFull) == 0u);
-	// [0][INF] -> high 32 bits zero, low 32 bits INF.
 	CHECK(fvc8::kIndexIncrementMarker == 0x000000007FF00000ull);
 	CHECK((fvc8::kIndexIncrementMarker >> 32) == 0u);
 	CHECK((fvc8::kIndexIncrementMarker & 0xFFFFFFFFull) == 0x7FF00000ull);
-	// The three markers are distinct and have their sign bit clear.
 	CHECK(fvc8::kLaneIncrementMarker != fvc8::kTypeIncrementMarker);
 	CHECK(fvc8::kLaneIncrementMarker != fvc8::kIndexIncrementMarker);
 	CHECK(fvc8::kTypeIncrementMarker != fvc8::kIndexIncrementMarker);
 	CHECK((fvc8::kLaneIncrementMarker & fvc8::kPosSignBit) == 0ull);
 	CHECK((fvc8::kTypeIncrementMarker & fvc8::kPosSignBit) == 0ull);
 	CHECK((fvc8::kIndexIncrementMarker & fvc8::kPosSignBit) == 0ull);
-	// None of the markers is a valid position (the lane/type markers are not
-	// finite; the index marker is a subnormal no real chart position equals).
 	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kLaneIncrementMarker)));
 	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kTypeIncrementMarker)));
 	CHECK(fvc8::bitsDbl(fvc8::kIndexIncrementMarker) != 0.0);
 	CHECK(fvc8::bitsDbl(fvc8::kIndexIncrementMarker) > 0.0);
 }
 
-// The literal interleaved shard shape requested for the format:
-//   [INF][INF][INF][0][0][INF][position][position][position][position]
-//   [duration][0][INF][position][position][0][INF][position][duration]
-//   [position][INF][INF][INF][0][0][INF][position][position][0][INF]
-// The literal example stops at that last index marker; the shard's index-0
-// note follows it. The marker tally is exactly lanes + types + indexes
-// (2 + 2 + 5 = 9) — markers counted per lane, per type and per index value,
-// not per note (there are 11 notes).
 static void testLiteralInterleavedShape() {
 	const uint64_t L = fvc8::kLaneIncrementMarker;
 	const uint64_t T = fvc8::kTypeIncrementMarker;
@@ -141,18 +104,18 @@ static void testLiteralInterleavedShape() {
 	const uint64_t pos13 = fvc8::dblBits(1.3) | fvc8::kPosSignBit;
 	const uint64_t pos16 = fvc8::dblBits(1.6) | fvc8::kPosSignBit;
 	const std::vector<uint64_t> elems = {
-		L, T, I,                                     // lane 0->1, type 0->1, index 0->1
+		L, T, I,
 		fvc8::dblBits(1.0), fvc8::dblBits(1.1), fvc8::dblBits(1.2),
-		pos13, fvc8::dblBits(0.25),                 // 4th note is a hold
-		I,                                           // index 1->2
+		pos13, fvc8::dblBits(0.25),
+		I,
 		fvc8::dblBits(1.4), fvc8::dblBits(1.5),
-		I,                                           // index 2->3
-		pos16, fvc8::dblBits(0.5),                  // hold
+		I,
+		pos16, fvc8::dblBits(0.5),
 		fvc8::dblBits(1.7),
-		L, T, I,                                     // lane 1->0, type 1->0, index 3->4
+		L, T, I,
 		fvc8::dblBits(1.8), fvc8::dblBits(1.9),
-		I,                                           // index 4->0 (the 21st token of the example)
-		fvc8::dblBits(1.95)                         // the index-0 note that marker sets up
+		I,
+		fvc8::dblBits(1.95)
 	};
 	CHECK(elems.size() == 22);
 	const std::vector<uint8_t> payload = buildShard(elems, 11, 2, 2, 5, 9, 1.0, 1.95);
@@ -164,7 +127,7 @@ static void testLiteralInterleavedShape() {
 	CHECK(st.incrementCount == 9);
 	CHECK(st.incrementCount == st.laneRange + st.typeRange + st.indexRange);
 	CHECK(st.elemCount == 22);
-	CHECK(fvc8::noteElemCount(st) == 13); // 11 positions + 2 durations
+	CHECK(fvc8::noteElemCount(st) == 13);
 	CHECK(st.firstPos == 1.0 && st.lastPos == 1.95);
 	const MarkerTally tally = tallyMarkers(payload);
 	CHECK(tally.lane == 2 && tally.type == 2 && tally.index == 5);
@@ -186,9 +149,6 @@ static void testLiteralInterleavedShape() {
 		CHECK(out[10].pos == 1.95);
 	}
 
-	// Encoding the same notes spends no more markers than the literal shape
-	// (9 = lanes + types + indexes) and still round-trips to the same chart
-	// once the loader's stable position sort runs.
 	std::vector<fvc8::Note> notes = {
 		mk(1.0, 0.0, 1, 1, 1), mk(1.1, 0.0, 1, 1, 1), mk(1.2, 0.0, 1, 1, 1), mk(1.3, 0.25, 1, 1, 1),
 		mk(1.4, 0.0, 2, 1, 1), mk(1.5, 0.0, 2, 1, 1),
@@ -214,13 +174,10 @@ static void testLiteralInterleavedShape() {
 }
 
 static void testMarkerSweep() {
-	// (a) A single lane/type over indexes 0..8: however the positions are
-	// ordered, the encoder sweeps the index counter 0 -> 8 and spends
-	// indexRange - 1 = 8 index markers, zero lane markers, zero type markers.
 	const std::vector<fvc8::Note> idxSweep = [&] {
 		std::vector<fvc8::Note> v;
 		for (int i = 0; i < 9; ++i)
-			v.push_back(mk(0.0625 * (9 - i), 0.0, (uint32_t)i, 0, 0)); // idx i at pos 0.5625, 0.5, ...
+			v.push_back(mk(0.0625 * (9 - i), 0.0, (uint32_t)i, 0, 0));
 		return v;
 	}();
 	std::vector<uint8_t> p;
@@ -228,12 +185,11 @@ static void testMarkerSweep() {
 	fvc8::ShardStats st;
 	CHECK(fvc8::parseShardHeader(p.data(), p.size(), st));
 	CHECK(st.laneRange == 1 && st.typeRange == 1 && st.indexRange == 9);
-	CHECK(st.incrementCount == 8); // == indexRange - 1 (<= indexes times)
-	CHECK(st.elemCount == 17);     // 8 markers + 9 positions
+	CHECK(st.incrementCount == 8);
+	CHECK(st.elemCount == 17);
 	CHECK(st.firstPos == 0.0625 && st.lastPos == 0.5625);
 	const MarkerTally tIdx = tallyMarkers(p);
 	CHECK(tIdx.lane == 0 && tIdx.type == 0 && tIdx.index == 8 && tIdx.notes == 9 && tIdx.holds == 0);
-	// The stream is in increment-sweep order (idx 0..8), not position order.
 	std::vector<fvc8::Note> out;
 	CHECK(fvc8::decodeShard(p.data(), p.size(), out));
 	CHECK(out.size() == 9);
@@ -242,7 +198,6 @@ static void testMarkerSweep() {
 		for (int i = 0; i < 9; ++i)
 			if (out[(size_t)i].idx != (uint32_t)i || out[(size_t)i].pos != 0.0625 * (9 - i)) sweepOk = false;
 		CHECK(sweepOk);
-		// First note is idx 0 (no marker), then one marker before each next note.
 		CHECK(elemAt(p, 0) == fvc8::dblBits(0.5625));
 		CHECK(elemAt(p, 1) == fvc8::kIndexIncrementMarker);
 		CHECK(elemAt(p, 2) == fvc8::dblBits(0.5));
@@ -251,7 +206,6 @@ static void testMarkerSweep() {
 	}
 	CHECK(notesEq(sortedByPos(out), sortedByPos(idxSweep)));
 
-	// (b) A lane sweep: four lanes at scrambled positions -> 3 lane markers.
 	std::vector<fvc8::Note> laneSweep = {
 		mk(0.3, 0.0, 0, 0, 3), mk(0.1, 0.0, 0, 0, 1), mk(0.4, 0.0, 0, 0, 0), mk(0.2, 0.0, 0, 0, 2)
 	};
@@ -268,10 +222,6 @@ static void testMarkerSweep() {
 	CHECK(fvc8::decodeShard(pl.data(), pl.size(), lout));
 	CHECK(notesEq(sortedByPos(lout), sortedByPos(laneSweep)));
 
-	// (c) Blocks that sweep all three counters: lane0/type0/index0 then
-	// lane1/type1/indexes 1..8. The minimum is exactly
-	// (laneRange-1) + (typeRange-1) + (indexRange-1) = 1 + 1 + 8 = 10
-	// markers for 19 notes, even though the notes are stored scrambled.
 	std::vector<fvc8::Note> blocks;
 	double pos = 0.01;
 	auto addBlockNote = [&](uint32_t idx, uint32_t type, uint32_t lane) {
@@ -301,7 +251,6 @@ static void testMarkerSweep() {
 		return o;
 	}()), blocks));
 
-	// (d) Chords keep their input relative order across the exact-DP path.
 	std::vector<fvc8::Note> chord = {
 		mk(0.25, 0.0, 1, 0, 0),
 		mk(0.5, 0.0, 3, 1, 0), mk(0.5, 0.0, 0, 0, 1), mk(0.5, 0.0, 2, 0, 0),
@@ -328,17 +277,14 @@ static void testRoundTrip() {
 	fvc8::ShardStats st;
 	CHECK(fvc8::parseShardHeader(payload.data(), payload.size(), st));
 	CHECK(st.noteCount == notes.size());
-	CHECK(st.laneRange == 2);      // lanes 0..1 -> range 2
-	CHECK(st.typeRange == 3);      // types 0..2 -> range 3
-	CHECK(st.indexRange == 4);     // indices 0..3 -> range 4
+	CHECK(st.laneRange == 2);
+	CHECK(st.typeRange == 3);
+	CHECK(st.indexRange == 4);
 	CHECK(st.firstPos == 0.125);
 	CHECK(st.lastPos == 0.95);
-	// 9 notes, 3 of them with a duration -> 9 positions + 3 durations = 12
-	// float64s of note elements; everything else is an increment marker.
 	CHECK(fvc8::noteElemCount(st) == 12);
 	CHECK(st.elemCount == st.incrementCount + 12);
 	CHECK(payload.size() == fvc8::kShardHeaderBytes + (size_t)st.elemCount * 8u);
-	// The sweep ordering beats the naive position-order marker count.
 	const uint64_t naive = fvc8::markerCost(sortedByPos(notes), st.laneRange, st.typeRange, st.indexRange);
 	CHECK(naive == 19);
 	CHECK(st.incrementCount < naive);
@@ -347,7 +293,6 @@ static void testRoundTrip() {
 	CHECK(tally.lane + tally.type + tally.index == st.incrementCount);
 	CHECK(tally.notes == 9 && tally.holds == 3);
 
-	// Deterministic encoder.
 	std::vector<uint8_t> again;
 	CHECK(fvc8::encodeShard(notes.data(), notes.size(), again));
 	CHECK(again == payload);
@@ -357,21 +302,15 @@ static void testRoundTrip() {
 	CHECK(fvc8::decodeShard(payload.data(), payload.size(), decoded, &st2));
 	CHECK(decoded.size() == notes.size());
 	CHECK(st2.elemCount == st.elemCount && st2.incrementCount == st.incrementCount);
-	// The stream may be in sweep order; the stable position sort restores the
-	// input order, including the chords' input order.
 	CHECK(notesEq(sortedByPos(decoded), notes));
 	CHECK(notesEq(sortedByPos(decoded), sortedByPos(notes)));
 
-	// File container round-trip on the same notes.
 	std::vector<uint8_t> file;
 	CHECK(fvc8::encodeFile(notes, file));
 	std::vector<fvc8::Note> fout;
 	CHECK(fvc8::decodeFile(file.data(), file.size(), fout));
 	CHECK(notesEq(sortedByPos(fout), sortedByPos(notes)));
 
-	// Explicit interleaved stream layout for a tiny shard:
-	//   n1 = (pos 1.0, lane 0, type 0, idx 0)  -> just the position
-	//   n2 = (pos 1.5, lane 1, type 0, idx 2)  -> lane marker, 2 index markers, position
 	std::vector<fvc8::Note> tiny = { mk(1.0, 0.0, 0, 0, 0), mk(1.5, 0.0, 2, 0, 1) };
 	std::vector<uint8_t> tinyPayload;
 	CHECK(fvc8::encodeShard(tiny.data(), tiny.size(), tinyPayload));
@@ -381,13 +320,13 @@ static void testRoundTrip() {
 	CHECK(ts.typeRange == 1);
 	CHECK(ts.indexRange == 3);
 	CHECK(ts.elemCount == 5);
-	CHECK(ts.incrementCount == 3);           // lane marker + two index markers
-	CHECK(fvc8::noteElemCount(ts) == 2);     // two note positions, no durations
-	CHECK(elemAt(tinyPayload, 0) == fvc8::dblBits(1.0));           // first note has no increments
-	CHECK(elemAt(tinyPayload, 1) == fvc8::kLaneIncrementMarker);  // 0 -> 1
-	CHECK(elemAt(tinyPayload, 2) == fvc8::kIndexIncrementMarker); // 0 -> 1
-	CHECK(elemAt(tinyPayload, 3) == fvc8::kIndexIncrementMarker); // 1 -> 2
-	CHECK(elemAt(tinyPayload, 4) == fvc8::dblBits(1.5));          // position
+	CHECK(ts.incrementCount == 3);
+	CHECK(fvc8::noteElemCount(ts) == 2);
+	CHECK(elemAt(tinyPayload, 0) == fvc8::dblBits(1.0));
+	CHECK(elemAt(tinyPayload, 1) == fvc8::kLaneIncrementMarker);
+	CHECK(elemAt(tinyPayload, 2) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(tinyPayload, 3) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(tinyPayload, 4) == fvc8::dblBits(1.5));
 	std::vector<fvc8::Note> tinyOut;
 	CHECK(fvc8::decodeShard(tinyPayload.data(), tinyPayload.size(), tinyOut));
 	CHECK(tinyOut.size() == 2);
@@ -396,9 +335,6 @@ static void testRoundTrip() {
 }
 
 static void testRangeWrapAndSignBit() {
-	// Indexes 3, 0, 2 with range 4. The sweep order is 0 -> 2 -> 3:
-	// note idx 0 costs nothing, idx 2 costs 2 markers, idx 3 costs 1 more
-	// (the modular increment 2 -> 3), 3 markers total for 3 notes.
 	std::vector<fvc8::Note> notes = {
 		mk(0.1, 0.0, 3, 0, 0), mk(0.2, 0.0, 0, 0, 0), mk(0.3, 0.0, 2, 0, 0)
 	};
@@ -410,7 +346,6 @@ static void testRangeWrapAndSignBit() {
 	CHECK(st.incrementCount == 3);
 	CHECK(st.incrementCount <= st.indexRange);
 	CHECK(st.elemCount == 6);
-	// Stream: [pos 0.2 idx0][I][I][pos 0.3 idx2][I][pos 0.1 idx3].
 	CHECK(elemAt(payload, 0) == fvc8::dblBits(0.2));
 	CHECK(elemAt(payload, 1) == fvc8::kIndexIncrementMarker);
 	CHECK(elemAt(payload, 2) == fvc8::kIndexIncrementMarker);
@@ -425,9 +360,6 @@ static void testRangeWrapAndSignBit() {
 	CHECK(out[0].type == 0 && out[1].type == 0 && out[2].type == 0);
 	CHECK(notesEq(sortedByPos(out), notes));
 
-	// Wrap: a full cycle back to 0. Indexes 0..3 with range 4: 0 -> 1 -> 2 ->
-	// 3 -> 0 spends 1 hit per step (4 markers = indexRange), and the last
-	// note wraps 3 -> 0 with ONE hit.
 	std::vector<fvc8::Note> cyc = {
 		mk(0.01, 0.0, 0, 0, 0), mk(0.02, 0.0, 3, 0, 0), mk(0.03, 0.0, 1, 0, 0), mk(0.04, 0.0, 2, 0, 0)
 	};
@@ -436,11 +368,10 @@ static void testRangeWrapAndSignBit() {
 	fvc8::ShardStats cs;
 	CHECK(fvc8::parseShardHeader(cp.data(), cp.size(), cs));
 	CHECK(cs.indexRange == 4);
-	CHECK(cs.incrementCount == 3); // sweep 0,1,2,3: 3 hits, no wrap needed
+	CHECK(cs.incrementCount == 3);
 	std::vector<fvc8::Note> cout;
 	CHECK(fvc8::decodeShard(cp.data(), cp.size(), cout));
 	CHECK(notesEq(sortedByPos(cout), cyc));
-	// Hand-built wrap check: markers 3->0 on range 4 is a single hit.
 	{
 		const uint64_t I = fvc8::kIndexIncrementMarker;
 		const std::vector<uint64_t> wrapElems = {
@@ -450,20 +381,18 @@ static void testRangeWrapAndSignBit() {
 		std::vector<fvc8::Note> wout;
 		CHECK(fvc8::decodeShard(wp.data(), wp.size(), wout));
 		CHECK(wout.size() == 2);
-		CHECK(wout[0].idx == 3 && wout[1].idx == 1); // 0->3, then 3->0->1
+		CHECK(wout[0].idx == 3 && wout[1].idx == 1);
 	}
 
-	// Sign bit of a position = "a duration element follows". The note
-	// element itself is 8 bytes without a duration, 16 bytes with one.
 	std::vector<fvc8::Note> holds = {
-		mk(1.25, 0.0, 0, 0, 0),     // 8-byte note element
-		mk(1.3, 0.75, 0, 0, 0)      // 16-byte note element
+		mk(1.25, 0.0, 0, 0, 0),
+		mk(1.3, 0.75, 0, 0, 0)
 	};
 	std::vector<uint8_t> hp;
 	CHECK(fvc8::encodeShard(holds.data(), holds.size(), hp));
 	fvc8::ShardStats hs;
 	CHECK(fvc8::parseShardHeader(hp.data(), hp.size(), hs));
-	CHECK(hs.elemCount == 3); // pos + pos + dur
+	CHECK(hs.elemCount == 3);
 	CHECK(hs.incrementCount == 0);
 	CHECK(fvc8::noteElemCount(hs) == 3);
 	CHECK(hp.size() == fvc8::kShardHeaderBytes + 3 * 8);
@@ -472,8 +401,8 @@ static void testRangeWrapAndSignBit() {
 	const uint64_t holdDurBits = elemAt(hp, 2);
 	CHECK((plainBits & fvc8::kPosSignBit) == 0ull);
 	CHECK(fvc8::bitsDbl(plainBits) == 1.25);
-	CHECK((holdPosBits & fvc8::kPosSignBit) != 0ull);           // sign bit = has duration
-	CHECK(fvc8::bitsDbl(holdPosBits & ~fvc8::kPosSignBit) == 1.3); // position is positive
+	CHECK((holdPosBits & fvc8::kPosSignBit) != 0ull);
+	CHECK(fvc8::bitsDbl(holdPosBits & ~fvc8::kPosSignBit) == 1.3);
 	CHECK(fvc8::bitsDbl(holdDurBits) == 0.75);
 	CHECK((holdDurBits & fvc8::kPosSignBit) == 0ull);
 	std::vector<fvc8::Note> hout;
@@ -484,9 +413,6 @@ static void testRangeWrapAndSignBit() {
 }
 
 static void testRangesFromActualValues() {
-	// Fields whose only value is 0 have range 1: no marker is ever emitted
-	// for them, so a plain single-lane/single-type/single-index chart costs
-	// exactly 8 bytes per note element (no duration -> no extra float64).
 	std::vector<fvc8::Note> flat;
 	for (int i = 0; i < 100; ++i) flat.push_back(mk(0.001 * i, 0.0, 0, 0, 0));
 	std::vector<uint8_t> fp;
@@ -496,19 +422,16 @@ static void testRangesFromActualValues() {
 	CHECK(fs.laneRange == 1 && fs.typeRange == 1 && fs.indexRange == 1);
 	CHECK(fs.incrementCount == 0);
 	CHECK(fs.elemCount == 100);
-	CHECK(fp.size() == fvc8::kShardHeaderBytes + 100 * 8); // 8.000 bytes/note
+	CHECK(fp.size() == fvc8::kShardHeaderBytes + 100 * 8);
 	std::vector<fvc8::Note> fout;
 	CHECK(fvc8::decodeShard(fp.data(), fp.size(), fout));
-	CHECK(notesEq(fout, flat)); // position order already costs zero markers
+	CHECK(notesEq(fout, flat));
 
-	// A note with a duration costs 16 bytes of note element.
 	std::vector<fvc8::Note> oneHold = { mk(1.0, 0.5, 0, 0, 0) };
 	std::vector<uint8_t> oneHoldBytes;
 	CHECK(fvc8::encodeShard(oneHold.data(), oneHold.size(), oneHoldBytes));
 	CHECK(oneHoldBytes.size() == fvc8::kShardHeaderBytes + 16);
 
-	// A sparse high value still counts from 0 up to the actual maximum:
-	// index 5 with range 6 needs 5 index markers on its first appearance.
 	std::vector<fvc8::Note> sparse = { mk(1.0, 0.0, 5, 0, 0) };
 	std::vector<uint8_t> sp;
 	CHECK(fvc8::encodeShard(sparse.data(), sparse.size(), sp));
@@ -520,8 +443,6 @@ static void testRangesFromActualValues() {
 	for (int i = 0; i < 5; ++i) CHECK(elemAt(sp, (size_t)i) == fvc8::kIndexIncrementMarker);
 	CHECK(elemAt(sp, 5) == fvc8::dblBits(1.0));
 
-	// Positions <= 0 / NaN clamp to 0; durations <= 0 / NaN become 0; the
-	// high bits of type/lane are masked to their chart fields.
 	std::vector<fvc8::Note> clamped = {
 		mk(-3.5, -1.0, 0, 0, 0),
 		mk(std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), 0, 0, 0),
@@ -532,7 +453,7 @@ static void testRangesFromActualValues() {
 	fvc8::ShardStats cst;
 	CHECK(fvc8::parseShardHeader(cp.data(), cp.size(), cst));
 	CHECK(cst.typeRange == 6 && cst.laneRange == 256 && cst.indexRange == 1);
-	CHECK(cst.incrementCount == 5 + 255); // type 0->5 and lane 0->255
+	CHECK(cst.incrementCount == 5 + 255);
 	std::vector<fvc8::Note> cout;
 	CHECK(fvc8::decodeShard(cp.data(), cp.size(), cout));
 	CHECK(cout.size() == 3);
@@ -542,19 +463,14 @@ static void testRangesFromActualValues() {
 	CHECK(cout[2].type == 5u);
 	CHECK(cout[2].lane == 0xFFu);
 
-	// Absurd field values (billions of unary increments) are rejected by
-	// the per-shard safety bound instead of exhausting memory; index
-	// 0xFFFFFFFF (not expressible as a 32-bit range max+1) is rejected too.
 	{
 		std::vector<fvc8::Note> huge = { mk(1.0, 0.0, 0xFFFFFFFEu, 0, 0) };
 		std::vector<uint8_t> hp;
 		CHECK(!fvc8::encodeShard(huge.data(), huge.size(), hp));
 		std::vector<fvc8::Note> maxIdx = { mk(1.0, 0.0, 0xFFFFFFFFu, 0, 0) };
 		CHECK(!fvc8::encodeShard(maxIdx.data(), maxIdx.size(), hp));
-		// A position whose 64-bit pattern equals the index increment marker
-		// would be read back as a marker, not a position: rejected on encode.
 		const double markerPosVal = fvc8::bitsDbl(fvc8::kIndexIncrementMarker);
-		CHECK(markerPosVal > 0.0); // otherwise normPos would clamp it to 0
+		CHECK(markerPosVal > 0.0);
 		std::vector<fvc8::Note> idPos = { mk(markerPosVal, 0.0, 0, 0, 0) };
 		CHECK(!fvc8::encodeShard(idPos.data(), idPos.size(), hp));
 		idPos[0] = mk(markerPosVal, 0.25, 0, 0, 0);
@@ -562,7 +478,6 @@ static void testRangesFromActualValues() {
 		CHECK(!fvc8::encodeFile(idPos, idPosBytes));
 	}
 
-	// Empty shard.
 	std::vector<uint8_t> empty;
 	CHECK(fvc8::encodeShard(nullptr, 0, empty));
 	CHECK(empty.size() == fvc8::kShardHeaderBytes);
@@ -592,38 +507,34 @@ static void testCorruptionRejected() {
 		return g;
 	}();
 	CHECK(good.laneRange == 2 && good.typeRange == 2 && good.indexRange == 2);
-	CHECK(good.incrementCount == 3); // 0->1 on lane/type/index for the second note
-	CHECK(good.elemCount == 6);      // 3 markers + 2 positions + 1 duration
+	CHECK(good.incrementCount == 3);
+	CHECK(good.elemCount == 6);
 
-	// Truncated payload / header.
 	CHECK(!fvc8::decodeShard(p.data(), p.size() - 1, out));
 	CHECK(!fvc8::decodeShard(p.data(), 16, out));
 	CHECK(!fvc8::parseShardHeader(p.data(), p.size() - 1, st));
 
-	// Corrupted header fields.
 	auto corruptU32 = [&](size_t at, uint32_t value) {
 		std::vector<uint8_t> b = p;
 		fvc8::writeU32At(b, at, value);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	};
-	corruptU32(8, 0);                 // laneRange = 0
-	corruptU32(12, 0);                // typeRange = 0
-	corruptU32(16, 0);                // indexRange = 0
-	corruptU32(8, 257);               // laneRange above the 8-bit lane field
-	corruptU32(12, 0x1000001u);       // typeRange above the 24-bit type field
-	corruptU32(20, 2);                // incrementCount disagrees with markers present
-	corruptU32(20, 5);                // incrementCount too high
-	corruptU32(0, good.elemCount + 1); // elemCount does not match bytes
-	corruptU32(4, good.noteCount + 1); // noteCount too big (more notes claimed than present)
-	corruptU32(4, 0);                  // noteCount 0 with elements present
-	corruptU32(4, 1);                  // noteCount 1: too few notes for the elements
+	corruptU32(8, 0);
+	corruptU32(12, 0);
+	corruptU32(16, 0);
+	corruptU32(8, 257);
+	corruptU32(12, 0x1000001u);
+	corruptU32(20, 2);
+	corruptU32(20, 5);
+	corruptU32(0, good.elemCount + 1);
+	corruptU32(4, good.noteCount + 1);
+	corruptU32(4, 0);
+	corruptU32(4, 1);
 	{
-		// noteCount too small: a 3rd note was actually encoded.
 		std::vector<uint8_t> b = p;
 		fvc8::writeU32At(b, 4, good.noteCount - 1);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// firstPos / lastPos must be the shard's minimum / maximum.
 	{
 		std::vector<uint8_t> b = p;
 		const double wrong = 9.0;
@@ -637,104 +548,82 @@ static void testCorruptionRejected() {
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		// Swapped stats: firstPos > lastPos.
 		std::vector<uint8_t> b = buildShard({ fvc8::dblBits(2.0), fvc8::dblBits(1.0) }, 2, 1, 1, 1, 0, 2.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 
-	// Hand-built minimal shards: 40-byte header, all ranges 1, no markers.
 	auto minimal = [](uint32_t noteCount, const std::vector<uint64_t>& elems, double firstPos, double lastPos) {
 		return buildShard(elems, noteCount, 1, 1, 1, 0, firstPos, lastPos);
 	};
-	// A position with the duration sign bit but no duration element after it.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0) | fvc8::kPosSignBit }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// A duration float64 whose own sign bit is set (negative) is rejected.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0) | fvc8::kPosSignBit, fvc8::dblBits(-0.5) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// A zero duration is rejected (a sign-bit position must carry a > 0 duration).
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0) | fvc8::kPosSignBit, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// NaN / infinite durations are rejected.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0) | fvc8::kPosSignBit,
 			fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// A negative position is not a valid position element.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(-1.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// A non-finite non-marker float64 is rejected as a position.
 	{
-		std::vector<uint8_t> b = minimal(1, { 0x7FF0000000000001ull }, 1.0, 1.0); // NaN, not a marker
+		std::vector<uint8_t> b = minimal(1, { 0x7FF0000000000001ull }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// An ID-only tail with no note must not satisfy noteCount.
 	{
 		std::vector<uint8_t> b = buildShard({ L }, 1, 2, 1, 1, 1, 0.0, 0.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// Elements with noteCount 0 (a marker-only shard) are rejected.
 	{
 		std::vector<uint8_t> b = buildShard({ L }, 0, 2, 1, 1, 1, 0.0, 0.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// An empty shard must have the zeroed stats.
 	{
 		std::vector<uint8_t> b = buildShard({}, 0, 1, 1, 1, 0, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// A note element count above 2 per note (more positions than notes can hold):
-	// 3 elements, 1 note, 0 markers.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0), fvc8::dblBits(1.1), fvc8::dblBits(1.2) }, 1.0, 1.2);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 
-	// Out-of-order positions inside one shard ARE valid (the encoder stores
-	// increment-sweep order); the header stats are the min / max.
 	{
 		std::vector<uint8_t> b = minimal(2, { fvc8::dblBits(0.9), fvc8::dblBits(0.1) }, 0.1, 0.9);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 2);
 		CHECK(out[0].pos == 0.9 && out[1].pos == 0.1);
 	}
-	// A shard may span several seconds (file shards group many notes, not
-	// one second's worth).
 	{
 		std::vector<uint8_t> b = minimal(2, { fvc8::dblBits(1.0), fvc8::dblBits(2.0) }, 1.0, 2.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 2 && out[0].pos == 1.0 && out[1].pos == 2.0);
 	}
-	// A single note with wrong stats is rejected.
 	{
 		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0) }, 1.0, 1.5);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
-	// Marker counting: lane/type/index increments wrap at the shard range, so
-	// extra markers of a range-1 field have no effect and stay counted.
 	{
-		// One note, index 1, range 2: marker I sets idx 1; a trailing T marker
-		// has no effect (typeRange 1) but counts as a marker element.
 		std::vector<uint8_t> b = buildShard({ I, fvc8::dblBits(1.0), T }, 1, 1, 1, 2, 2, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 1 && out[0].idx == 1 && out[0].type == 0);
 		std::vector<uint8_t> bad = buildShard({ I, fvc8::dblBits(1.0), T }, 1, 1, 1, 2, 1, 1.0, 1.0);
-		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out)); // incrementCount says 1, stream has 2
+		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
 	}
 }
 
 static void testFileContainer() {
 	std::vector<fvc8::Note> notes = {
-		mk(2.25, 0.0, 0, 0, 0),   // out of order on purpose
+		mk(2.25, 0.0, 0, 0, 0),
 		mk(0.125, 0.0, 0, 0, 0),
 		mk(1.5, 0.5, 2, 1, 1),
 		mk(0.75, 0.0, 1, 0, 0),
@@ -744,12 +633,8 @@ static void testFileContainer() {
 	CHECK(fvc8::encodeFile(notes, file));
 	CHECK(file.size() >= fvc8::kHeaderBytes);
 	CHECK(std::memcmp(file.data(), "FVC8", 4) == 0);
-	// No compression: the file must not carry a zstd frame magic.
 	const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
-	// Version 3 is written (note-budget shards in increment-sweep order) and
-	// is the only accepted version: older versions (1, 2) are rejected, and
-	// so is any unknown version.
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
 	CHECK(fvc8::kVersion == 3);
 	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4 }) {
@@ -763,7 +648,7 @@ static void testFileContainer() {
 	uint32_t shardCount = 0;
 	uint64_t totalNotes = 0;
 	CHECK(fvc8::parseFile(file.data(), file.size(), shardCount, totalNotes));
-	CHECK(shardCount == 1);   // 5 notes fit in one shard (spans seconds 0..2)
+	CHECK(shardCount == 1);
 	CHECK(totalNotes == 5);
 	CHECK(fvc8::getU64(file.data() + 32) == fvc8::kHeaderBytes + shardCount * fvc8::kDirEntryBytes);
 
@@ -777,7 +662,6 @@ static void testFileContainer() {
 	CHECK(fvc8::decodeFile(file.data(), file.size(), decoded));
 	CHECK(decoded.size() == 5);
 	CHECK(notesEq(sortedByPos(decoded), sortedByPos(notes)));
-	// Note elements are exactly the budget: 8 bytes per note, 16 with a hold.
 	{
 		fvc8::ShardStats st;
 		CHECK(fvc8::parseShardHeader(file.data() + e0.payloadOffset, (size_t)e0.payloadBytes, st));
@@ -787,7 +671,6 @@ static void testFileContainer() {
 		CHECK(fvc8::noteElemCount(st) == st.noteCount + holds);
 		CHECK((uint64_t)fvc8::noteElemCount(st) * 8ull == (uint64_t)notes.size() * 8ull + holds * 8ull);
 	}
-	// The directory sec is the second of the shard's first (minimum) position.
 	{
 		bool secOk = true;
 		for (uint32_t s = 0; s < shardCount; ++s) {
@@ -805,15 +688,12 @@ static void testFileContainer() {
 		CHECK(secOk);
 	}
 
-	// Encoding the same notes from a shuffled input order is byte-identical
-	// when all positions are distinct (position order is canonical after sort).
 	{
 		std::vector<fvc8::Note> shuffled = { notes[1], notes[4], notes[3], notes[2], notes[0] };
 		std::vector<uint8_t> file2;
 		CHECK(fvc8::encodeFile(shuffled, file2));
 		CHECK(file2 == file);
 	}
-	// Duplicate positions keep their input order (chords are never reordered).
 	{
 		std::vector<fvc8::Note> a = { mk(0.5, 0.0, 3, 1, 0), mk(0.5, 0.0, 0, 0, 1), mk(0.25, 0.0, 1, 0, 0) };
 		std::vector<fvc8::Note> b = { mk(0.5, 0.0, 0, 0, 1), mk(0.5, 0.0, 3, 1, 0), mk(0.25, 0.0, 1, 0, 0) };
@@ -825,10 +705,9 @@ static void testFileContainer() {
 		CHECK(fvc8::decodeFile(fb.data(), fb.size(), ob));
 		CHECK(notesEq(sortedByPos(oa), sortedByPos(a)));
 		CHECK(notesEq(sortedByPos(ob), sortedByPos(b)));
-		CHECK(!notesEq(sortedByPos(oa), sortedByPos(ob))); // chord order is part of the note order
+		CHECK(!notesEq(sortedByPos(oa), sortedByPos(ob)));
 	}
 
-	// Empty chart file.
 	std::vector<fvc8::Note> none;
 	std::vector<uint8_t> emptyFile;
 	CHECK(fvc8::encodeFile(none, emptyFile));
@@ -839,7 +718,6 @@ static void testFileContainer() {
 	CHECK(fvc8::decodeFile(emptyFile.data(), emptyFile.size(), noneOut));
 	CHECK(noneOut.empty());
 
-	// Corrupted container rejected.
 	{
 		std::vector<uint8_t> bad = file;
 		bad[0] = 'X';
@@ -852,47 +730,44 @@ static void testFileContainer() {
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		fvc8::writeU32At(bad, 12, 99); // shardCount lies
+		fvc8::writeU32At(bad, 12, 99);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		bad[4] = 9; // version
+		bad[4] = 9;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		bad[8] = 1; // flags must be 0
+		bad[8] = 1;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		fvc8::writeU32At(bad, 16, 40); // dirEntryBytes
+		fvc8::writeU32At(bad, 16, 40);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		bad[20] = 1; // reserved must be 0
+		bad[20] = 1;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		// A corrupt header claiming billions of notes is rejected by the
-		// directory count check before any large reserve happens.
 		const uint64_t huge = 0xFFFFFFFFull;
 		std::memcpy(bad.data() + 24, &huge, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t weird = fvc8::getU64(bad.data() + 32) + 8; // dataOffset lies
+		const uint64_t weird = fvc8::getU64(bad.data() + 32) + 8;
 		std::memcpy(bad.data() + 32, &weird, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
-	// Directory entry corruptions (entry 0 starts at byte 48).
 	{
 		std::vector<uint8_t> bad = file;
-		const double wrongFirst = 0.5; // not the shard's min position
+		const double wrongFirst = 0.5;
 		std::memcpy(bad.data() + 48 + 32, &wrongFirst, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
@@ -904,13 +779,13 @@ static void testFileContainer() {
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongSec = 1; // shard 0 is second 0
+		const uint64_t wrongSec = 1;
 		std::memcpy(bad.data() + 48, &wrongSec, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongCount = 4; // shard 0 holds 5 notes
+		const uint64_t wrongCount = 4;
 		std::memcpy(bad.data() + 48 + 8, &wrongCount, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
@@ -928,24 +803,18 @@ static void testFileContainer() {
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongTotal = e0.noteCount - 1; // totalNotes lies (4 != 5)
+		const uint64_t wrongTotal = e0.noteCount - 1;
 		std::memcpy(bad.data() + 24, &wrongTotal, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t huge = 0xFFFFFFFFFFFFFFFFull; // payload offset way out
+		const uint64_t huge = 0xFFFFFFFFFFFFFFFFull;
 		std::memcpy(bad.data() + 48 + 16, &huge, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Increment-sweep ordering paths: exact note DP (n <= 13), exact run DP
-// (runs <= 12), and the sorted/greedy heuristic (runs > 12). Every path must
-// keep chord order, beat (or tie) the position-order marker count and round
-// trip through decodeShard + the loader's stable position sort.
-// ---------------------------------------------------------------------------
 static void checkOrderPath(const std::vector<fvc8::Note>& notes, const char* label) {
 	std::vector<uint8_t> payload;
 	const bool encoded = fvc8::encodeShard(notes.data(), notes.size(), payload);
@@ -977,7 +846,6 @@ static void checkOrderPath(const std::vector<fvc8::Note>& notes, const char* lab
 }
 
 static void testOrderPaths() {
-	// Path 1: exact note DP (n = 11 <= 13) with a 3-note chord.
 	std::vector<fvc8::Note> p1 = {
 		mk(0.1, 0.0, 2, 1, 1),
 		mk(0.2, 0.0, 4, 0, 0), mk(0.2, 0.0, 1, 1, 1), mk(0.2, 0.0, 3, 0, 0),
@@ -999,7 +867,6 @@ static void testOrderPaths() {
 		CHECK(st.incrementCount < fvc8::markerCost(p1, st.laneRange, st.typeRange, st.indexRange));
 	}
 
-	// Path 2: exact run DP (n = 14 > 13, 8 runs <= 12) with 3 chords.
 	std::vector<fvc8::Note> p2;
 	auto addRun = [&](double at, std::initializer_list<fvc8::Note> run) {
 		for (fvc8::Note n : run) { n.pos = at; p2.push_back(n); }
@@ -1022,8 +889,6 @@ static void testOrderPaths() {
 		CHECK(st.incrementCount < fvc8::markerCost(p2, st.laneRange, st.typeRange, st.indexRange));
 	}
 
-	// Path 3: heuristic (n = 20 > 13, 15 runs > 12): sorted candidates +
-	// greedy nearest sweep.
 	std::vector<fvc8::Note> p3;
 	uint32_t rng = 0x9E3779B9u;
 	auto nextRng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
@@ -1041,12 +906,9 @@ static void testOrderPaths() {
 		fvc8::ShardStats st;
 		CHECK(fvc8::parseShardHeader(payload.data(), payload.size(), st));
 		CHECK(st.incrementCount <= fvc8::markerCost(p3, st.laneRange, st.typeRange, st.indexRange));
-		// At least one of the sweep paths must beat the position-order cost.
 		CHECK(st.incrementCount < fvc8::markerCost(p3, st.laneRange, st.typeRange, st.indexRange));
 	}
 
-	// Path 4: heuristic with many runs (sorted candidates + work-capped note
-	// greedy).
 	std::vector<fvc8::Note> p4;
 	for (int i = 0; i < 600; ++i) {
 		const double at = 0.0015 * (i + 1);
@@ -1063,9 +925,6 @@ static void testOrderPaths() {
 		CHECK(st.incrementCount < fvc8::markerCost(p4, st.laneRange, st.typeRange, st.indexRange));
 	}
 
-	// Path 5: many runs with high-cardinality fields (2,000 distinct
-	// indexes): the note greedy hits its work cap and is discarded, the
-	// sorted-run candidates are kept. Encoding stays fast and round-trips.
 	{
 		std::vector<fvc8::Note> p5;
 		uint32_t r5 = 0x12345678u;
@@ -1087,8 +946,6 @@ static void testOrderPaths() {
 	}
 }
 
-// Brute-force reference: fewest markers over every order of `notes` (runs are
-// the equal-position groups; a valid order keeps each run's input order).
 static uint64_t bruteMinMarkerCost(const std::vector<fvc8::Note>& notes, bool wholeRunsOnly,
 		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange) {
 	const size_t n = notes.size();
@@ -1142,11 +999,9 @@ static void testOrderOptimality() {
 	uint32_t rng = 0x51ED270Bu;
 	auto nextRng = [&]() { rng = rng * 1664525u + 1013904223u; return rng; };
 
-	// Exact note DP (n <= 13) equals the brute-force optimum over every note
-	// order that keeps chord order (chords may be split, never reordered).
 	int noteCases = 0, noteWins = 0;
 	for (int iter = 0; iter < 30; ++iter) {
-		const uint32_t n = 4u + (nextRng() % 5u); // 4..8 notes, 8! = 40320 orders
+		const uint32_t n = 4u + (nextRng() % 5u);
 		std::vector<fvc8::Note> notes;
 		for (uint32_t i = 0; i < n; ++i) {
 			const uint32_t slot = nextRng() % 3u;
@@ -1173,13 +1028,11 @@ static void testOrderOptimality() {
 		++noteCases;
 	}
 	CHECK(noteCases == 30);
-	CHECK(noteWins >= 15); // the DP really beats position order, not just ties
+	CHECK(noteWins >= 15);
 
-	// Exact run DP (n > 13, runs <= 12) equals the brute-force optimum over
-	// every run order.
 	int runCases = 0, runWins = 0;
 	for (int iter = 0; iter < 16; ++iter) {
-		const uint32_t runs = 5u + (nextRng() % 2u); // 5 or 6 runs, <= 720 orders
+		const uint32_t runs = 5u + (nextRng() % 2u);
 		std::vector<fvc8::Note> notes;
 		for (uint32_t r = 0; r < runs; ++r) {
 			const uint32_t len = 3u + (nextRng() % 3u);
@@ -1209,8 +1062,6 @@ static void testOrderOptimality() {
 	CHECK(runCases == 16);
 	CHECK(runWins >= 8);
 
-	// Zero base cost: every note has the same single lane/type/index, so the
-	// ranges are all 1 and no marker can ever be spent (early return path).
 	{
 		std::vector<fvc8::Note> flat;
 		for (int i = 0; i < 20; ++i) flat.push_back(mk(0.02 * (i + 1), 0.0, 0, 0, 0));
@@ -1223,8 +1074,6 @@ static void testOrderOptimality() {
 		CHECK(st.elemCount == 20);
 	}
 
-	// Large shard, exactly 12 position runs (run-DP path): 2,400 notes in 12
-	// runs. Run-to-run costs are precomputed, so this is instant.
 	{
 		std::vector<fvc8::Note> big;
 		for (int r = 0; r < 12; ++r) {
@@ -1255,7 +1104,7 @@ static void testFuzzRoundTrip() {
 		for (uint32_t i = 0; i < n; ++i) {
 			const uint32_t r = nextRng();
 			double pos;
-			if (prevPos >= 0.0 && (r % 9u) == 0u) pos = prevPos; // chord at the previous position
+			if (prevPos >= 0.0 && (r % 9u) == 0u) pos = prevPos;
 			else pos = (double)(r % secs) + (double)(nextRng() % 1000u) / 1000.0;
 			prevPos = pos;
 			const double dur = ((nextRng() % 5u) == 0u) ? 0.01 * (double)(1u + (nextRng() % 50u)) : 0.0;
@@ -1271,7 +1120,6 @@ static void testFuzzRoundTrip() {
 		if (!notesEq(sortedByPos(decoded), expect)) { CHECK(!"fuzz round-trip mismatch"); allOk = false; break; }
 		++gChecks;
 
-		// Re-encoding the decoded notes must preserve the chart too.
 		std::vector<uint8_t> file2;
 		std::vector<fvc8::Note> decoded2;
 		if (!fvc8::encodeFile(decoded, file2) || !fvc8::decodeFile(file2.data(), file2.size(), decoded2)
@@ -1282,7 +1130,6 @@ static void testFuzzRoundTrip() {
 		}
 		++gChecks;
 
-		// Per-shard accounting, range, stats and marker vs naive checks.
 		uint32_t shardCount = 0;
 		uint64_t total = 0;
 		if (!fvc8::parseFile(file.data(), file.size(), shardCount, total) || total != expect.size()) {
@@ -1344,13 +1191,11 @@ static void testFuzzRoundTrip() {
 	CHECK(allOk);
 	CHECK(totalNotes > 1000);
 	CHECK(totalNoteElems == totalNotes + totalHolds);
-	CHECK(totalMarkers < totalNaive); // the sweep ordering always pays off overall
+	CHECK(totalMarkers < totalNaive);
 	std::printf("  [fuzz] 30 random charts: %llu notes, %llu markers (position order: %llu)\n",
 		(unsigned long long)totalNotes, (unsigned long long)totalMarkers, (unsigned long long)totalNaive);
 }
 
-// Logs the first few file shards against their note count: notes, holds,
-// note elements (x8 bytes), markers, payload bytes, bytes per note.
 static void logFirstShards(const char* label, const std::vector<uint8_t>& file, uint32_t limit) {
 	uint32_t sc = 0;
 	uint64_t tn = 0;
@@ -1373,9 +1218,6 @@ static void logFirstShards(const char* label, const std::vector<uint8_t>& file, 
 }
 
 static void testSizeReasonable() {
-	// A typical 4-key pattern over 125 quarter-second windows: alternating
-	// lanes 0/1, type 0, indices 0..3 and every 16th note a short hold. The
-	// uncompressed FVC8 stream must stay close to the 8-byte note element.
 	std::vector<fvc8::Note> notes;
 	for (int i = 0; i < 2000; ++i) {
 		const uint32_t idx = (uint32_t)(i % 4);
@@ -1413,16 +1255,13 @@ static void testSizeReasonable() {
 		(unsigned long long)markers, (unsigned long long)naive);
 	logFirstShards("2000-note 4K", file, 4);
 	CHECK(markers < naive);
-	CHECK(markers <= 8); // near the 4-marker sweep minimum for these ranges
+	CHECK(markers <= 8);
 	CHECK(file.size() == budget4k + markers * 8ull + headers4k);
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(file.data(), file.size(), decoded));
 	CHECK(decoded.size() == notes.size());
 	CHECK(notesEq(sortedByPos(decoded), notes));
 
-	// A 9-key-style chart: lanes 0..8, type 0, indices 0..8, 4000 notes over
-	// ~28 seconds (36 notes per quarter second). Markers stay per-shard
-	// ranges, so the file stays near the 8-byte note element even with 9 keys.
 	std::vector<fvc8::Note> nine;
 	for (int i = 0; i < 4000; ++i) {
 		const double pos = 0.25 * (i / 36) + 0.001 * (i % 36) + 0.0001;
@@ -1446,8 +1285,6 @@ static void testSizeReasonable() {
 			CHECK(fvc8::decodeShard(nineFile.data() + e.payloadOffset, (size_t)e.payloadBytes, sn, &st));
 			nineMarkers += st.incrementCount;
 			nineNaive += fvc8::markerCost(sortedByPos(sn), st.laneRange, st.typeRange, st.indexRange);
-			// Per-shard rule: lanes + types + indexes per shard is the ceiling
-			// this pattern reaches (a complete lane/index sweep each shard).
 			CHECK(st.incrementCount <= st.laneRange + st.typeRange + st.indexRange);
 		}
 	}
@@ -1459,15 +1296,13 @@ static void testSizeReasonable() {
 		(unsigned long long)nineMarkers, (unsigned long long)nineNaive);
 	logFirstShards("4000-note 9-key", nineFile, 4);
 	CHECK(nineMarkers < nineNaive);
-	CHECK(nineMarkers <= 24); // near the 16-marker sweep minimum for these ranges
+	CHECK(nineMarkers <= 24);
 	CHECK(nineFile.size() == budget9k + nineMarkers * 8ull + headers9k);
 	std::vector<fvc8::Note> nineDecoded;
 	CHECK(fvc8::decodeFile(nineFile.data(), nineFile.size(), nineDecoded));
 	CHECK(notesEq(sortedByPos(nineDecoded), nine));
 }
 
-// Multi-shard containers: builds a real 3-shard container by hand and checks
-// multi-shard decode, multi-shard corruption and rejection of old versions.
 static void testMultiShardContainer() {
 	std::vector<fvc8::Note> s0 = { mk(0.125, 0.0, 0, 0, 0), mk(0.5, 0.25, 1, 1, 1) };
 	std::vector<fvc8::Note> s1 = { mk(1.25, 0.0, 2, 0, 0), mk(1.75, 0.0, 0, 1, 1), mk(1.75, 0.0, 2, 0, 0) };
@@ -1519,7 +1354,6 @@ static void testMultiShardContainer() {
 		CHECK(fvc8::decodeFile(file.data(), file.size(), out));
 		CHECK(notesEq(sortedByPos(out), sortedByPos(expected)));
 	}
-	// Old format versions are not read (backwards compatibility removed).
 	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2 }) {
 		std::vector<uint8_t> old = file;
 		old[4] = (uint8_t)(oldVer & 0xFFu);
@@ -1527,8 +1361,6 @@ static void testMultiShardContainer() {
 		std::vector<fvc8::Note> out;
 		CHECK(!fvc8::decodeFile(old.data(), old.size(), out));
 	}
-	// Multi-shard corruption: a wrong per-shard sec and an overlapping
-	// payload offset (shard 1 pointing at shard 0) are rejected.
 	{
 		std::vector<uint8_t> bad = file;
 		const uint64_t wrongSec = 9;
@@ -1546,13 +1378,9 @@ static void testMultiShardContainer() {
 }
 
 static void testShardBudgetChunking() {
-	// 9,000 notes over many seconds -> 3 balanced shards of <= kShardNoteBudget
-	// notes. Note elements stay exactly 8 bytes per note (16 with a hold);
-	// only the per-shard markers and the tiny headers sit on top of the
-	// 8/16 budget.
 	std::vector<fvc8::Note> notes;
 	for (int i = 0; i < 9000; ++i) {
-		const double pos = 0.0005 * (double)i; // ~4.5 seconds, distinct
+		const double pos = 0.0005 * (double)i;
 		const double dur = (i % 10 == 0) ? 0.0625 : 0.0;
 		notes.push_back(mk(pos, dur, (uint32_t)(i % 9), (uint32_t)((i / 2) % 2), (uint32_t)(i % 2)));
 	}
@@ -1570,7 +1398,7 @@ static void testShardBudgetChunking() {
 		CHECK(fvc8::dirEntryAt(file.data(), file.size(), s, e));
 		CHECK(fvc8::parseShardHeader(file.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
 		CHECK(st.noteCount > 0 && st.noteCount <= fvc8::kShardNoteBudget);
-		CHECK(st.incrementCount <= 64); // per-shard markers stay small
+		CHECK(st.incrementCount <= 64);
 		CHECK(e.noteCount == st.noteCount);
 		CHECK(e.sec == fvc8::secondOf(st.firstPos));
 		const uint64_t h = fvc8::noteElemCount(st) - st.noteCount;
@@ -1583,7 +1411,7 @@ static void testShardBudgetChunking() {
 	CHECK(sumNotes == notes.size());
 	CHECK(noteElems == notes.size() + holds);
 	const uint64_t budget = (uint64_t)notes.size() * 8ull + holds * 8ull;
-	CHECK(markers <= 150); // 39 per 3000-note shard in this pattern
+	CHECK(markers <= 150);
 	CHECK(file.size() == budget + markers * 8ull + fvc8::kHeaderBytes
 		+ (uint64_t)sc * (fvc8::kDirEntryBytes + fvc8::kShardHeaderBytes));
 	std::vector<fvc8::Note> decoded;
@@ -1591,9 +1419,6 @@ static void testShardBudgetChunking() {
 	CHECK(notesEq(sortedByPos(decoded), notes));
 	logFirstShards("9000-note multi-shard", file, 4);
 
-	// Chords are never split across a shard boundary: 8192 notes -> 2 shards
-	// of 4096, and a chord straddling index 4095/4096 pulls both notes into
-	// the first shard.
 	{
 		std::vector<fvc8::Note> chordNotes;
 		for (int i = 0; i < 8192; ++i) chordNotes.push_back(mk(0.001 * (i + 1), 0.0, (uint32_t)(i % 4), 0, 0));

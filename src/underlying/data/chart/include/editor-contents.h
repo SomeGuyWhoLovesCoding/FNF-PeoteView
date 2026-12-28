@@ -1,41 +1,15 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// editor-contents.h — the editor's bulk staging and note commands on chart
-// contents: add, replace, mirror, shift, hold duration and retype.
 
-	// ================================================================
-	// Bulk edit API (v3.5) — stage, then commit ONE call.
-	//
-	// The editor's batch gestures (paste, delete-selection, undo/redo of
-	// either) used to cross the FFI per note: one addNote()/removeNote()
-	// call each, every one paying lock + lookup + index-shift. The bulk API
-	// collapses a whole batch into a single commit while keeping the store
-	// semantics byte-identical (each note still goes through the same
-	// add()/remove() paths — under ONE lock instead of one per note).
-	//
-	// addNotes() also computes THE EXACT FINAL GLOBAL INDEXES of the newly
-	// added notes, compressed into inclusive ranges in the persistent
-	// added-range block below — the 100%-correct undo input. The ids a
-	// per-note add() returns go stale the moment a later add lands at or
-	// below them, so they are NOT used; see the proof comment in addNotes().
-	// ================================================================
 
-	// Staging buffers (editor-thread only — the commits take the lock).
 	struct StagedNote {
-		double position;    // seconds
-		double duration;    // milliseconds
+		double position;
+		double duration;
 		uint32_t index, type, lane;
 	};
 	std::vector<StagedNote> stagedNotes;
 	struct StagedRange { int64_t lo, hi; };
 	std::vector<StagedRange> stagedRanges;
 
-	// The added-range result block: pairs of [lo, hi] global indexes,
-	// sorted ascending, merged-touching — read back through
-	// getAddedRangeCount()/getAddedRangeLo()/getAddedRangeHi() with zero
-	// allocation (the same persistent-block pattern as rangeBlock).
-	std::vector<int64_t> addedRanges; // flattened [lo0, hi0, lo1, hi1, ...]
+	std::vector<int64_t> addedRanges;
 	int32_t addedRangeCount = 0;
 
 	void stageNote(double position, double duration, uint32_t index,
@@ -57,11 +31,6 @@
 		stagedRanges.push_back(sr);
 	}
 
-	// === Mirror staging (v3.7) ===
-	// The selection's id ranges, staged for the in-place column flip.
-	// Kept SEPARATE from stagedRanges: a gesture stages either a removal
-	// or a mirror, never both, and the mirror's commit semantics differ
-	// (involution — no normalization needed, see mirrorNotes).
 	std::vector<StagedRange> stagedMirrorRanges;
 
 	void clearStaged() {
@@ -72,7 +41,6 @@
 		stagedClipRanges.clear();
 	}
 
-	// Stages one inclusive [lo..hi] id range for the mirror commit.
 	void stageMirrorRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -81,13 +49,8 @@
 		stagedMirrorRanges.push_back(sr);
 	}
 
-	// === Shift staging (v3.8) ===
-	// The selection's id ranges, staged for the in-place column/lane
-	// move. Kept separate from the mirror ranges (same reasoning): a
-	// gesture stages exactly one kind.
 	std::vector<StagedRange> stagedShiftRanges;
 
-	// Stages one inclusive [lo..hi] id range for the shift commit.
 	void stageShiftRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		StagedRange sr;
@@ -96,14 +59,11 @@
 		stagedShiftRanges.push_back(sr);
 	}
 
-	// Appends one [lo, hi] pair to the added-range block, merging it with
-	// the tail when it touches or overlaps (callers emit in ascending id
-	// order, so the merge only ever looks at the last entry).
 	void pushAddedRange(int64_t lo, int64_t hi) {
 		if (lo > hi) return;
 		if (addedRangeCount > 0) {
 			const int64_t lastHi = addedRanges[(size_t)(2 * (addedRangeCount - 1) + 1)];
-			if (lo <= lastHi + 1) { // touching or overlapping — fuse
+			if (lo <= lastHi + 1) {
 				if (hi > lastHi)
 					addedRanges[(size_t)(2 * (addedRangeCount - 1) + 1)] = hi;
 				return;
@@ -114,53 +74,15 @@
 		++addedRangeCount;
 	}
 
-	// === v3.8: THE TWO-THREAD BULK ADD (plan / commit / fixup) ===
-	// === THE EXACT-INDEX PROOF (why the group ranges are final) ===
-	// The staged batch is sorted ascending by position and inserted in
-	// that order. Consider one equal-position group of m notes (ties
-	// keep staging order). The FIRST member lands at the store's
-	// lower-bound slot r for that position. Every LATER member of the
-	// group has the SAME position, so its lower bound is that same slot
-	// r (the previously inserted group members sit there): each lands
-	// at r and pushes the earlier members up by one. After all m
-	// inserts the group occupies EXACTLY [r .. r+m-1]. Notes with a
-	// strictly greater position always insert after the group (never
-	// shifting it), and notes with a strictly smaller position insert
-	// below it — so the range is final once the group is done. Groups
-	// emit ascending, disjoint, possibly touching ranges —
-	// pushAddedRange coalesces those into the minimal range array.
-	//
-	// The exact-index proof is position-local: an equal-position group
-	// of m notes, inserted as a contiguous in-order run at the store's
-	// lower-bound slot r for that position, ends up occupying exactly
-	// [r .. r+m-1]. The dual path therefore PLANS first (sequential,
-	// under the lock, no tree writes): each group's shard and its r are
-	// computed from the batch + live trees alone — r from ONE
-	// lower-bound search, adjusted by the pending inserts already
-	// planned into that shard (all of them sit at or below this group's
-	// position by the ascending walk, so the arithmetic is exact).
-	// COMMIT then writes groups on TWO THREADS (chart_dual_run) split
-	// by parity — but ONLY when no shard receives groups from BOTH
-	// halves (a shared shard would take interleaved writes; the check
-	// is a sorted-intersection of the two halves' shard sets). Each
-	// thread's writes are tree-only (insertPlanned) on shards no other
-	// thread touches: zero shared state. FIXUP (after the join) does
-	// the shared accounting once: rebuildTotals + one LRU touch per
-	// written shard. New-shard creation (an insert beyond the current
-	// range) can't be planned safely — the batch falls back to the
-	// sequential store.add() loop, identical semantics, one thread.
-	// The added-range block is emitted from the PLANNED ids (the
-	// group's final id = shard baseId + r, final and unshiftable by
-	// the proof), so undo stays 100% index-exact on either path.
 	int64_t addNotes() {
 		addedRangeCount = 0;
-		addedRanges.clear(); // persistent capacity stays; contents reset
+		addedRanges.clear();
 		if (stagedNotes.empty()) {
 			return 0;
 		}
 		std::stable_sort(stagedNotes.begin(), stagedNotes.end(),
 		    [](const StagedNote& a, const StagedNote& b) { return a.position < b.position; });
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		dirty = true;
 		struct Group { size_t begin, count; double position; };
 		std::vector<Group> groups;
@@ -176,7 +98,6 @@
 				i = j;
 			}
 		}
-		// --- PLAN (sequential, exact; may bail to the fallback) ---
 		struct Plan { size_t groupIndex, shard, slot; };
 		std::vector<Plan> plan;
 		plan.reserve(groups.size());
@@ -186,11 +107,8 @@
 			const Group& g = groups[gi];
 			const size_t ui = store.routeOf(g.position);
 			if (ui == store.shardCount()) { fallback = true; break; }
-			store.shardLowerBound(ui, g.position); // ensureOpen side effect
+			store.shardLowerBound(ui, g.position);
 			if (pendingInShard.size() <= ui) pendingInShard.resize(ui + 1, 0);
-			// r = the tree's lower bound (which already reflects every
-			// LATER position below g's) + the pending inserts planned
-			// into this shard (positions <= g.position by construction).
 			const size_t r = store.shardLowerBound(ui, g.position) + pendingInShard[ui];
 			Plan p;
 			p.groupIndex = gi;
@@ -200,8 +118,6 @@
 			pendingInShard[ui] += g.count;
 		}
 		if (fallback) {
-			// The sequential path (new shard creation / any unplannable
-			// batch): the original store.add() loop.
 			size_t i = 0;
 			int64_t added = 0;
 			while (i < stagedNotes.size()) {
@@ -224,10 +140,6 @@
 			stagedNotes.clear();
 			return (int64_t)addedRangesTotal();
 		}
-		// --- COMMIT (two threads when provably safe) ---
-		// Split the plan by parity; each half is ascending and writes
-		// only its shards' trees. Safe iff the halves' shard sets are
-		// disjoint (a shared shard would interleave tree writes).
 		bool shardShared = false;
 		{
 			std::vector<size_t> evenShards, oddShards;
@@ -245,8 +157,6 @@
 			for (size_t which : idxs) {
 				const Plan& p = plan[which];
 				const Group& g = groups[p.groupIndex];
-				// The group's members, packed, in staging order — the
-				// contiguous-run requirement of the proof.
 				std::vector<ChartNote> cns;
 				cns.reserve(g.count);
 				for (size_t k = g.begin; k < g.begin + g.count; ++k) {
@@ -267,8 +177,6 @@
 			for (size_t pi = 0; pi < plan.size(); ++pi) allIdx[pi] = pi;
 			commitHalf(allIdx);
 		}
-		// --- FIXUP (sequential, once): accounting + LRU. The planned
-		// ids are final (the proof), so emit the added-range block now.
 		std::vector<size_t> writtenShards;
 		for (const Plan& p : plan)
 			writtenShards.push_back(p.shard);
@@ -284,7 +192,6 @@
 		return (int64_t)addedRangesTotal();
 	}
 
-	// Sum of the added-range block's widths — the note count it represents.
 	int64_t addedRangesTotal() const {
 		int64_t n = 0;
 		for (int32_t k = 0; k < addedRangeCount; ++k)
@@ -292,29 +199,14 @@
 		return n;
 	}
 
-	// === Mirror commit (v3.7) — see chart_file.h for the contract ===
-	// Rewrites the column index of every note in the staged mirror
-	// ranges IN PLACE: index := indexLo + indexHi - index. An
-	// involution per note — running the commit twice restores every
-	// original column — so undo/redo literally replay this call on the
-	// same ranges. No add/remove happens: the store orders notes by
-	// position only, so ids stay put and the selection (a set of ids)
-	// needs no remap. Ranges are only clamped to the live store size;
-	// they are deliberately NOT normalized (an id staged twice flips
-	// twice = lands back on its original column — harmless), and the
-	// walk order does not matter for the same reason. Returns the number
-	// of notes flipped.
 	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
-		// Mirror over the full 32-bit column field: idx := lo + hi - idx
-		// (unsigned wrap). The staged ranges stay as-is (an id staged twice
-		// flips twice = lands back on its original column).
 		uint32_t lo = (uint32_t)indexLo, hi = (uint32_t)indexHi;
 		if (hi < lo) { const uint32_t t = lo; lo = hi; hi = t; }
 		const uint32_t sum = lo + hi;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t flipped = 0;
 		for (const StagedRange& sr : ranges)
 			flipped += store.mirrorIndexRange(sr.lo, sr.hi, sum);
@@ -322,18 +214,6 @@
 		return flipped;
 	}
 
-	// === Shift commit (v3.8) — the Alt+arrow column/lane move ===
-	// Rewrites every note in the staged shift ranges IN PLACE: column
-	// := wrapMod(column + dIndex, mania), lane := wrapMod(lane + dLane,
-	// strumlineCount) — the EXACT wrap discipline the v3.7.1 paste
-	// lands notes with (non-negative modulo; Haxe's % keeps the
-	// dividend's sign, so C++ % here needs the same guard — both
-	// operands arrive non-negative from the editor, but the wrap is
-	// written explicitly anyway). Positions, durations, types are
-	// untouched and no note is added or removed: ids never move, so
-	// the selection survives untouched and UNDO/REDO replay the
-	// mirrored delta (-dIndex, -dLane) on the same ranges — a shift by
-	// its own inverse. Returns the number of notes shifted.
 	int64_t shiftNotes(int32_t dIndex, int32_t dLane, int32_t mania,
 	    int32_t strumlineCount) {
 		if (stagedShiftRanges.empty()) return 0;
@@ -341,7 +221,7 @@
 		if (strumlineCount < 1) strumlineCount = 1;
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t shifted = 0;
 		for (const StagedRange& sr : ranges)
 			shifted += store.shiftRange(sr.lo, sr.hi, dIndex, dLane,
@@ -351,18 +231,16 @@
 	}
 
 	struct EdNote {
-		double pos = 0.0;   // seconds
-		double dur = 0.0;   // milliseconds
-		int64_t idx = 0;    // stored 32-bit column (unsigned bits)
-		int64_t type = 0;   // stored 24-bit type
-		int64_t lane = 0;   // stored 8-bit strumline
+		double pos = 0.0;
+		double dur = 0.0;
+		int64_t idx = 0;
+		int64_t type = 0;
+		int64_t lane = 0;
 		bool operator==(const EdNote& o) const {
 			return pos == o.pos && dur == o.dur && idx == o.idx && type == o.type && lane == o.lane;
 		}
 	};
 
-	// Field-keyed note lookup (the replace undo/redo path): first note with
-	// exactly these fields, using the native position-sorted store.
 	int64_t edFindNoteByFields(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 		EdNote d;
 		d.pos = position;
@@ -373,7 +251,6 @@
 		return edFindNoteByData(d);
 	}
 
-	// ---- note field helpers ----
 	bool edReadNote(int64_t id, EdNote& out) {
 		double p = 0.0, d = 0.0;
 		uint64_t k = 0;
@@ -406,7 +283,6 @@
 		return out;
 	}
 
-	// ---- bulk primitives (selection remap included) ----
 	std::vector<EdRange> edBulkAdd(const std::vector<EdNote>& datas) {
 		std::vector<EdRange> out;
 		if (datas.empty()) return out;
@@ -435,11 +311,6 @@
 		edRemapForRemove(id);
 	}
 
-	// Unrecorded replace at one id: replaces in place through the store's
-	// position-sorted replace (same id when the position is unchanged, the
-	// sorted slot otherwise) and remaps the selection with the move. Used by
-	// edReplace and by the kind-2 undo/redo replay so the store order stays
-	// exact either way.
 	int64_t edSilentReplace(int64_t oldId, const EdNote& d) {
 		const bool wasSelected = edIsSelected(oldId);
 		const int64_t newId = replaceNoteAtId(oldId, d.pos, d.dur,
@@ -483,7 +354,6 @@
 		return -1;
 	}
 
-	// ---- recorded editor commands ----
 	int64_t edAdd(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 		EdNote d;
 		d.pos = position; d.dur = duration;
@@ -520,17 +390,14 @@
 		cmd.kind = 2;
 		cmd.befores.push_back(before);
 		cmd.afters.push_back(after);
-		cmd.ids.push_back(oldId);   // ids[0] = id before the replace
-		cmd.ids.push_back(newId);   // ids[1] = id after the replace
+		cmd.ids.push_back(oldId);
+		cmd.ids.push_back(newId);
 		edPushCmd(std::move(cmd));
 		return newId;
 	}
 
 	bool edMirrorSelection() {
 		if (edSelection.empty()) return false;
-		// Mirror axis = the min/max 32-bit column over the SELECTED notes.
-		// Scans the selected id ranges through the store's contiguous range
-		// walk (no per-note binary search; full 32-bit column values).
 		uint32_t indexLo = 0xFFFFFFFFu, indexHi = 0u;
 		int64_t seen = 0;
 		const int64_t len = (int64_t)store.size();
@@ -567,14 +434,9 @@
 		if (dIndex == 0 && dLane == 0) return false;
 		if (mania < 1) mania = 1;
 		if (strumlineCount < 1) strumlineCount = 1;
-		if (strumlineCount > 256) strumlineCount = 256; // 8-bit lane field
-		// Record the deltas canonicalized into [0, range) so the stored
-		// command can never hold a delta whose negation overflows (INT32_MIN)
-		// and undo/redo replay the exact same modular move (undo = +inverse).
+		if (strumlineCount > 256) strumlineCount = 256;
 		const uint32_t normIndex = (uint32_t)((((int64_t)dIndex % mania) + mania) % mania);
 		const uint32_t normLane = (uint32_t)((((int64_t)dLane % strumlineCount) + strumlineCount) % strumlineCount);
-		// A delta that lands on the same index and lane changes nothing:
-		// report it as a no-op and push no history entry.
 		if (normIndex == 0u && normLane == 0u) return false;
 		const int64_t shifted = edShiftCommit(edSelection, (int32_t)normIndex, (int32_t)normLane, mania, strumlineCount);
 		if (shifted <= 0) return false;
@@ -591,8 +453,6 @@
 		return true;
 	}
 
-	// Hold-duration note tool: clamp the ms duration, and when it changes the
-	// note, replace it at the SAME id as one recorded undo entry.
 	int64_t edSetHoldDurationMs(int64_t id, double durMs, double stepMs) {
 		if (stepMs > 0.0) durMs = std::floor(durMs / stepMs + 0.5) * stepMs;
 		if (!(durMs > 0.0)) durMs = 0.0;
@@ -605,8 +465,6 @@
 			(int32_t)(uint32_t)old.type, (int32_t)(uint32_t)old.lane);
 	}
 
-	// Retype note tool: change only the note type at the SAME id as one
-	// recorded undo entry. Returns the (same) id, or -1 on a bad id.
 	int64_t edRetypeHeld(int64_t id, int32_t penType) {
 		EdNote old;
 		if (!edReadNote(id, old)) return -1;

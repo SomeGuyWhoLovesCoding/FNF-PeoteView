@@ -13,8 +13,6 @@
 #include <condition_variable>
 #include <memory>
 
-// chart_file_core.cpp ships with no third-party ordered container: the
-// shard store is fully self-contained (see the F18 quad-tree below).
 #include <atomic>
 #include <exception>
 #ifdef _WIN32
@@ -29,8 +27,6 @@
 #include <unistd.h>
 #endif
 
-// Current chart format: FVC8, uncompressed 64-bit-float note elements
-// plus the shard's increment markers (see include/chart_format.h).
 #include "./include/chart_format.h"
 
 #ifndef CHART_FILE_NO_TRANSPILER
@@ -47,11 +43,6 @@
 #define FVC_HOT_INLINE inline
 #endif
 
-// The native editor's mirror/shift range kernels use SSE2 when the target has
-// it (always on x86-64): four notes' (idx, kindLo) 32-bit pairs are loaded
-// into two 4-lane vectors, transformed together and stored back as the 8-byte
-// tail of each 24-byte ChartNote. Define FVC_EDIT_NO_SSE2 to force the exact
-// scalar path; the send-off tests build and run both paths.
 #if !defined(FVC_EDIT_NO_SSE2) && (defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2))
 #define FVC_EDIT_SSE2 1
 #include <emmintrin.h>
@@ -124,10 +115,6 @@ public:
 		if (val) ++ones;
 		count = newCount;
 	}
-	// Insert n zero bits at i, shifting [i, count) up by n. The bulk
-	// editor path (insertPlanned) used to call insert() per note, which
-	// shifted the whole array m times; this shifts it once. The set-bit
-	// census is unchanged: every moved 1 gets one old copy cleared.
 	void insertRun(size_t i, size_t n) {
 		if (n == 0) return;
 		if (i > count) i = count;
@@ -142,8 +129,6 @@ public:
 				if (was) data[d >> 3] |= mask;
 				else data[d >> 3] &= (uint8_t)~mask;
 			}
-			// Clear the old copies left at [i, i+n); the destinations
-			// start at i+n, so this never clears a moved bit.
 			for (size_t b = i; b < i + n; ++b)
 				data[b >> 3] &= (uint8_t)~(1u << (b & 7));
 		}
@@ -178,7 +163,6 @@ public:
 			data.pop_back();
 		}
 	}
-	// Zeroes every bit in place, keeping the backing capacity.
 	void zero() {
 		std::fill(data.begin(), data.end(), 0);
 		ones = 0;
@@ -187,24 +171,12 @@ public:
 	bool anySet() const { return ones != 0; }
 };
 
-// ============================================================
-// THE IN-MEMORY NOTE RECORD — 24 bytes = 192 bits = three
-// 64-bit lanes:
-//   lane 0: position  float64 seconds — the EXACT source double
-//   lane 1: duration  float64 milliseconds — the EXACT source value
-//            (0 = no duration; negatives clamp to 0 on ingest)
-//   lane 2: idx:32 | type:24 | lane:8  (kindLo word)
-// Full 32-bit column index, 24-bit semantic type, full 8-bit
-// strumline. The 24-byte aligned record is CPU-shaped: one note
-// is three 64-bit words (pos | dur | kind), an AVX-256 load, and
-// the codec encodes/decodes whole segments on 2/4 threads.
-// ============================================================
 #pragma pack(push, 1)
 struct ChartNote {
-	double   pos;      // seconds — exact source double
-	double   dur;      // milliseconds — exact double, 0 = no duration
-	uint32_t idx;      // column index, full 32 bits
-	uint32_t kindLo;   // (type:24 << 8) | lane:8
+	double   pos;
+	double   dur;
+	uint32_t idx;
+	uint32_t kindLo;
 };
 #pragma pack(pop)
 static_assert(sizeof(ChartNote) == 24, "ChartNote is three 64-bit lanes (pos|dur|kind)");
@@ -219,29 +191,16 @@ static inline ChartNote packNote(double position, double duration, uint32_t inde
 	uint32_t type, uint32_t lane) {
 	ChartNote n;
 	n.pos = position;
-	n.dur = duration > 0.0 ? duration : 0.0;   // negatives clamp to 0
+	n.dur = duration > 0.0 ? duration : 0.0;
 	n.idx = index;
 	n.kindLo = ((type & 0xFFFFFFu) << 8) | (lane & 0xFFu);
 	return n;
 }
 
 
-// ---- the ROUTER scale: an integer key domain for ordering/sharding ----
-// Live notes carry doubles; the store's sort/shard machinery wants an
-// integer key. keyOf(pos) = round(pos * 2^E), then (k - r)/G when a
-// file carries a dyadic grid — monotone in pos (a power-of-
-// two multiply never rounds, llround never inverts order), so routing is
-// exact and possible ties only merge insertion-adjacent notes. EXACTNESS
-// is preserved structurally: saves and LRU closes re-encode from the live
-// doubles with a freshly detected scale, never from router keys.
-static int    CHART_E = 49;        // dyadic scale (file-global on load)
-static int64_t CHART_GRID_R = 0;   // dyadic grid residue (0 = no grid)
-static uint64_t CHART_GRID_G = 1;  // dyadic grid gcd (1 = none)
-// Router key: round(pos * 2^E) - grid residue, clamped to int64. A
-// position beyond the loaded file's dyadic scale (or a negative/NaN
-// product) must not wrap: the high end clamps to INT64_MAX, so an
-// appended far note still routes to the last shard and orders by its
-// exact double in the tree.
+static int    CHART_E = 49;
+static int64_t CHART_GRID_R = 0;
+static uint64_t CHART_GRID_G = 1;
 static inline int64_t chart_scaledKey(double p) {
 	const double scaled = p * std::ldexp(1.0, CHART_E);
 	if (!(scaled > 0.0)) return 0;
@@ -257,15 +216,12 @@ static inline uint64_t chart_keyOfPos(double pos) {
 static inline uint64_t chart_keyOf(const ChartNote& n) {
 	return chart_keyOfPos(n.pos);
 }
-// reset the router to the default scale (fresh charts / scale-lossy loads)
 static inline void chart_router_reset() {
 	CHART_E = 49;
 	CHART_GRID_R = 0;
 	CHART_GRID_G = 1;
 }
 static inline uint64_t chart_shardSpan() {
-	// 2.5 s worth of router keys (the LRU shard span), clamped like the
-	// note key so a high-E loaded file cannot overflow the span.
 	const double scaled = 2.5 * std::ldexp(1.0, CHART_E);
 	uint64_t s = scaled >= 9223372036854775807.0
 		? (uint64_t)INT64_MAX
@@ -274,13 +230,11 @@ static inline uint64_t chart_shardSpan() {
 	return s ? s : 1;
 }
 
-// ---- radix sort on the sortable-double key (ascending exact pos: negative
-// positions order before positive ones, unlike the clamped router key) ----
 static inline uint64_t chart_sortKeyOf(double d) {
 	uint64_t b = 0;
 	std::memcpy(&b, &d, 8);
 	if (b & 0x8000000000000000ull) return ~b;
-	return b | 0x8000000000000000ull; // flip sign so IEEE order becomes unsigned order
+	return b | 0x8000000000000000ull;
 }
 static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (n <= 1) return;
@@ -313,9 +267,6 @@ static void radix_sort_notes_inplace(ChartNote* notes, size_t n) {
 	if (src != notes) std::memcpy(notes, src, n * sizeof(ChartNote));
 }
 
-// ---------------------------------------------------------------------------
-// Per-unit judgement bits (1 bit each, grows/shrinks with edits).
-// ---------------------------------------------------------------------------
 class FlagBits {
 public:
 	std::vector<uint64_t> w;
@@ -357,33 +308,6 @@ public:
 	}
 };
 
-// Simple sliding-window filter shared by the time cursor: accepts notes in
-// [from, to), keeps same-position chords, and skips notes closer than
-// skipGap to the previous emitted position.
-struct TimeWindowFilter {
-	enum Result { Reject, Accept, Stop };
-	double from = 0.0, to = 0.0, skipGap = 0.0, last = 0.0;
-	bool hasLast = false;
-	bool stopped = false;
-	TimeWindowFilter(double f, double t, double g) : from(f), to(t), skipGap(g > 0.0 ? g : 0.0) {}
-	Result feed(double pos) {
-		if (pos < from) return Reject;
-		if (!(pos < to)) { stopped = true; return Stop; }
-		if (skipGap > 0.0 && hasLast && pos > last && (pos - last) < skipGap) return Reject;
-		last = pos;
-		hasLast = true;
-		return Accept;
-	}
-};
-
-// ---------------------------------------------------------------------------
-// ShardedNoteStore — one-second shards in memory, per-note judgement bits,
-// streaming time cursor. The chart format (FVC8, include/chart_format.h)
-// stores each file shard as pure float64 note elements [position (sign bit =
-// duration follows)][duration] plus the shard's increment markers. Loading
-// decodes the whole file and re-splits the notes into these per-second
-// in-memory shards; saving encodes them back into note-budget file shards.
-// ---------------------------------------------------------------------------
 class ShardedNoteStore {
 public:
 	struct Unit {
@@ -402,29 +326,18 @@ public:
 	int64_t totalNotes = 0;
 	mutable size_t lastUnit = 0;
 
-	// Lazy streaming cursor. It holds no copies of the window notes:
-	// timePrepare() only locates the first note in range (binary search over
-	// shards by last position, then over the shard's notes), and timeNext()
-	// walks the shards in place.
 	struct TimeCursor {
 		bool active = false;
 		double to = 0.0, skipGap = 0.0;
-		size_t ui = 0;      // shard holding the next candidate
-		size_t local = 0;   // index of the next candidate inside units[ui]
+		size_t ui = 0;
+		size_t local = 0;
 		ChartNote out{};
 		int64_t outId = -1;
-		// Exact inclusive global-id range skipped by the binary-search
-		// skipper right after the emitted note, or -1/-1 when none.
 		int64_t skipLo = -1;
 		int64_t skipHi = -1;
 	};
 	TimeCursor tc;
 
-	// Dense-run skip ranges computed by the current stream (timeNext()):
-	// head = emitted note that owns the run, [lo..hi] = inclusive global
-	// ids it skipped. Rebuilt by timePrepare(), cleared on edits. Used to
-	// keep folded followers out of findPlayerHitNote() and to resolve them
-	// with their head in resolveSkipFollowers().
 	struct SkipRange {
 		int64_t head = -1;
 		int64_t lo = -1;
@@ -434,7 +347,7 @@ public:
 
 	static inline int64_t secondOf(double pos) {
 		const double f = std::floor(pos);
-		if (!(f == f)) return 0; // NaN guard
+		if (!(f == f)) return 0;
 		if (f < -9000000000000000.0) return -9000000000000000LL;
 		if (f > 9000000000000000.0) return 9000000000000000LL;
 		return (int64_t)f;
@@ -442,7 +355,6 @@ public:
 
 	static inline bool posLess(const ChartNote& n, double v) { return n.pos < v; }
 
-	// ---- unit directory helpers ----
 	void rebuildTotals() {
 		skipRanges.clear();
 		int64_t base = 0;
@@ -500,13 +412,11 @@ public:
 		return true;
 	}
 
-	// ---- construction / loading ----
 	ShardedNoteStore() = default;
 	~ShardedNoteStore() = default;
 	ShardedNoteStore(const ShardedNoteStore&) = delete;
 	ShardedNoteStore& operator=(const ShardedNoteStore&) = delete;
 
-	void setEditorBudget(bool) {}
 	int64_t size() const { return totalNotes; }
 	bool empty() const { return totalNotes == 0; }
 	size_t shardCount() const { return units.size(); }
@@ -545,7 +455,6 @@ public:
 		return true;
 	}
 
-	// ---- reads ----
 	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
 		pos = 0.0; dur = 0.0; kind = 0;
 		if (id < 0 || id >= totalNotes) return false;
@@ -559,7 +468,6 @@ public:
 		return true;
 	}
 
-	// Direct note fetch by global id (one unit lookup, one flat read).
 	bool noteAt(int64_t id, ChartNote& out) {
 		if (id < 0 || id >= totalNotes) return false;
 		const size_t ui = unitById(id);
@@ -576,7 +484,6 @@ public:
 	uint64_t getNote_kind(int64_t id) { double p, d; uint64_t k; if (!getNoteFields(id, p, d, k)) return 0; return k; }
 	double notePositionAt(int64_t id) { return getNote_pos(id); }
 
-	// ---- bounds ----
 	int64_t lowerBoundPos(double target) {
 		if (units.empty()) return 0;
 		size_t lo = 0, hi = units.size();
@@ -611,7 +518,6 @@ public:
 		return totalNotes;
 	}
 
-	// ---- editing ----
 	size_t routeOf(double pos) const { return findUnitBySec(secondOf(pos)); }
 
 	size_t shardLowerBound(size_t ui, double pos) {
@@ -654,9 +560,6 @@ public:
 		if (id >= totalNotes) return add(cn);
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return add(cn);
-		// The id's unit can be gone (the last note of a single-note shard
-		// was removed, e.g. undo/redo) or belong to another second; never
-		// insert a note into a unit of the wrong second — route by position.
 		if (units[ui].sec != secondOf(cn.pos)) return add(cn);
 		Unit& u = units[ui];
 		size_t slot = (size_t)(id - u.baseId);
@@ -679,12 +582,6 @@ public:
 
 	void rebuildAccounting(const std::vector<size_t>&) { rebuildTotals(); }
 
-	// ---- column/lane range kernels (the editor's mirror and shift) ----
-	// Mirror and shift act on whole id ranges. Walking the units once per
-	// range and the unit's contiguous note array turns the old per-note
-	// unitById() binary search + read/modify into one tight pass. Blocks of
-	// four notes use SSE2 for the 32-bit column/lane math; the tail and any
-	// block with out-of-range stored fields use the exact scalar wrap.
 	static inline uint32_t edWrapMod(int64_t v, uint32_t m) {
 		if (m <= 1u) return 0u;
 		const int64_t r = v % (int64_t)m;
@@ -711,8 +608,6 @@ public:
 	}
 
 #if FVC_EDIT_SSE2
-	// Loads the (idx, kindLo) pairs of 4 consecutive ChartNotes: each pair is
-	// the 8-byte tail of a 24-byte record, so one 64-bit load per note.
 	static inline void edLoadPairs4(const ChartNote* notes, __m128i& idx, __m128i& kind) {
 		const __m128i a = _mm_unpacklo_epi64(
 			_mm_loadl_epi64(reinterpret_cast<const __m128i*>(&notes[0].idx)),
@@ -726,8 +621,8 @@ public:
 			_mm_shuffle_epi32(b, _MM_SHUFFLE(3, 3, 3, 1)));
 	}
 	static inline void edStorePairs4(ChartNote* notes, __m128i idx, __m128i kind) {
-		const __m128i p01 = _mm_unpacklo_epi32(idx, kind);   // [i0,k0,i1,k1]
-		const __m128i p23 = _mm_unpackhi_epi32(idx, kind);   // [i2,k2,i3,k3]
+		const __m128i p01 = _mm_unpacklo_epi32(idx, kind);
+		const __m128i p23 = _mm_unpackhi_epi32(idx, kind);
 		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[0].idx), p01);
 		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[1].idx), _mm_srli_si128(p01, 8));
 		_mm_storel_epi64(reinterpret_cast<__m128i*>(&notes[2].idx), p23);
@@ -735,9 +630,6 @@ public:
 	}
 #endif
 
-	// Min/max of the 32-bit column index over an id range (clamped). Returns
-	// the number of notes scanned; minIdx = 0xFFFFFFFF and maxIdx = 0 when
-	// the range holds no note.
 	int64_t indexBoundsRange(int64_t lo, int64_t hi, uint32_t& minIdx, uint32_t& maxIdx) {
 		minIdx = 0xFFFFFFFFu;
 		maxIdx = 0u;
@@ -762,7 +654,6 @@ public:
 		return seen;
 	}
 
-	// Column mirror over an id range: idx := sum - idx (unsigned 32-bit wrap).
 	int64_t mirrorIndexRange(int64_t lo, int64_t hi, uint32_t sum) {
 		if (hi < lo || totalNotes <= 0) return 0;
 		if (lo < 0) lo = 0;
@@ -791,15 +682,11 @@ public:
 		return flipped;
 	}
 
-	// Column/lane shift over an id range: idx := (idx + dIndex) mod mania,
-	// lane := (lane + dLane) mod strumlineCount (floor-mod, unsigned wrap).
 	int64_t shiftRange(int64_t lo, int64_t hi, int32_t dIndex, int32_t dLane,
 			uint32_t mania, uint32_t strumlineCount) {
 		if (hi < lo || totalNotes <= 0) return 0;
 		if (mania < 1u) mania = 1u;
 		if (strumlineCount < 1u) strumlineCount = 1u;
-		// The lane field is 8 bits: a wider strumline range is capped at 256
-		// so a wrapped lane can never spill into the type bits.
 		if (strumlineCount > 256u) strumlineCount = 256u;
 		if (lo < 0) lo = 0;
 		if (hi >= totalNotes) hi = totalNotes - 1;
@@ -816,9 +703,6 @@ public:
 			ChartNote* notes = u.notes.data() + a;
 			size_t k = 0;
 #if FVC_EDIT_SSE2
-			// The vector wrap needs idx + di < 2^31 for a signed compare, so
-			// the fast path only runs for ranges up to 2^30; bigger ranges use
-			// the exact scalar modulo.
 			if (m <= 0x40000000u && s <= 0x100u) {
 				const __m128i signBit = _mm_set1_epi32((int)0x80000000u);
 				const __m128i vm = _mm_set1_epi32((int)m);
@@ -835,7 +719,6 @@ public:
 					__m128i idx, kind;
 					edLoadPairs4(notes + k, idx, kind);
 					const __m128i lanes = _mm_and_si128(kind, laneMask);
-					// Fast path only when every stored idx < mania and lane < strumlines.
 					const __m128i idxOk = _mm_cmpgt_epi32(vmx, _mm_xor_si128(idx, signBit));
 					const __m128i laneOk = _mm_cmpgt_epi32(vsx, _mm_xor_si128(lanes, signBit));
 					if (_mm_movemask_epi8(_mm_and_si128(idxOk, laneOk)) != 0xFFFF) {
@@ -843,11 +726,11 @@ public:
 						continue;
 					}
 					const __m128i isum = _mm_add_epi32(idx, vdi);
-					const __m128i icmp = _mm_cmpgt_epi32(isum, vm1); // isum >= mania
+					const __m128i icmp = _mm_cmpgt_epi32(isum, vm1);
 					idx = _mm_or_si128(_mm_and_si128(icmp, _mm_sub_epi32(isum, vm)),
 						_mm_andnot_si128(icmp, isum));
 					const __m128i lsum = _mm_add_epi32(lanes, vdl);
-					const __m128i lcmp = _mm_cmpgt_epi32(lsum, vs1); // lsum >= strumlines
+					const __m128i lcmp = _mm_cmpgt_epi32(lsum, vs1);
 					const __m128i laneNew = _mm_or_si128(_mm_and_si128(lcmp, _mm_sub_epi32(lsum, vs)),
 						_mm_andnot_si128(lcmp, lsum));
 					kind = _mm_or_si128(_mm_and_si128(kind, kindKeep), laneNew);
@@ -878,9 +761,6 @@ public:
 		rebuildTotals();
 	}
 
-	// Note-tool replace: swaps the note at `id` in its OWN unit. Same-position
-	// replacements (hold duration, retype) keep the exact id; a position in
-	// another second removes + re-adds by position.
 	int64_t replaceAtId(int64_t id, const ChartNote& cn) {
 		if (id < 0 || id >= totalNotes) return -1;
 		const size_t ui = unitById(id);
@@ -913,7 +793,6 @@ public:
 
 	void postRemoveOpenShards() { rebuildTotals(); }
 
-	// ---- judgement state ----
 	bool getJudge(int64_t id) {
 		if (id < 0 || id >= totalNotes) return false;
 		const size_t ui = unitById(id);
@@ -955,9 +834,6 @@ public:
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
 	}
-	// Sets both judgement bits in ONE lookup: bit 0 = judged, bit 1 = hit
-	// flag (missed when set together with judged). Replaces a
-	// setHitFlag + setJudgement pair on the hot draw/press paths.
 	void setJudgeState(int64_t id, int state) {
 		if (id < 0 || id >= totalNotes) return;
 		const size_t ui = unitById(id);
@@ -972,10 +848,6 @@ public:
 		for (auto& u : units) if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
 		skipRanges.clear();
 	}
-	// Bulk judgement write for an inclusive id range: both bits of every
-	// note in [lo..hi] get the values encoded by `state` (same encoding as
-	// setJudgeState). Walks the covering shards, so a skipped dense run is
-	// marked with one ensureBits per shard and a tight flat-bit loop.
 	void setJudgeStateRange(int64_t lo, int64_t hi, int state) {
 		if (totalNotes <= 0) return;
 		if (lo < 0) lo = 0;
@@ -1004,9 +876,6 @@ public:
 			++ui;
 		}
 	}
-	// True when `id` lies inside a dense-run range skipped by the current
-	// stream (it is folded into an earlier unjudged head and must not be
-	// hit on its own).
 	bool isSkippedFollower(int64_t id) const {
 		if (id < 0 || skipRanges.empty()) return false;
 		size_t lo = 0, hi = skipRanges.size();
@@ -1018,13 +887,6 @@ public:
 		const SkipRange& r = skipRanges[lo - 1];
 		return id >= r.lo && id <= r.hi;
 	}
-	// Resolves the dense run owned by `headId`: marks every skipped
-	// follower in the exact skip range with `state` (1 = hit, 3 = missed)
-	// and returns the number of followers marked. The range recorded by the
-	// current stream (the same [skipLo..skipHi] timeNext() exposed) is used
-	// when present; otherwise it is recomputed from the chart with
-	// `skipGapSec`, so a head resolved before it was ever streamed still
-	// resolves its followers.
 	int64_t resolveSkipFollowers(int64_t headId, double skipGapSec, int state) {
 		if (headId < 0 || headId >= totalNotes) return 0;
 		int64_t lo = -1, hi = -1;
@@ -1062,46 +924,7 @@ public:
 	}
 
 
-	// Collect the notes in [fromSec, toSec) into `scratch` (and optionally
-	// their global ids into `ids`).
-	bool readTimeWindow(double fromSec, double toSec, double skipGapSec,
-			std::vector<ChartNote>& scratch, std::vector<int64_t>* ids = nullptr) {
-		scratch.clear();
-		if (ids) ids->clear();
-		if (!(toSec > fromSec)) return true;
-		TimeWindowFilter wf(fromSec, toSec, skipGapSec);
-		for (size_t ui = 0; ui < units.size(); ++ui) {
-			if (wf.stopped) break;
-			const Unit& u = units[ui];
-			if (unitLastPos(ui) < fromSec) continue;
-			if (unitFirstPos(ui) >= toSec) { wf.stopped = true; break; }
-			for (size_t k = 0; k < u.notes.size(); ++k) {
-				const TimeWindowFilter::Result res = wf.feed(u.notes[k].pos);
-				if (res == TimeWindowFilter::Stop) break;
-				if (res != TimeWindowFilter::Accept) continue;
-				scratch.push_back(u.notes[k]);
-				if (ids) ids->push_back(u.baseId + (int64_t)k);
-			}
-		}
-		return true;
-	}
 
-	// ---- streaming time cursor (for the Haxe spawner) ----
-	//
-	// Lazily streams the notes in [fromSec, toSec) in ascending position
-	// order. No copy of the window is built: timePrepare() positions the
-	// cursor with two binary searches (shards by their last position, then
-	// the shard's notes by position), and each timeNext() emits one note
-	// straight from the shard.
-	//
-	// 0.05 ms note skipper (skipGapSec > 0): if the next note is less than
-	// skipGapSec after the just-emitted note, the cursor binary searches
-	// (again over shards, then notes) for the first note whose gap from the
-	// emitted note is >= skipGapSec and jumps straight to it. Notes at the
-	// same position (chords) are never skipped. The exact skipped global-id
-	// range is exposed through timeSkipLo()/timeSkipHi().
-
-	// First note with position >= target. False when none exists.
 	bool seekFirstAtOrAfter(double target, size_t& outUi, size_t& outLocal) const {
 		if (units.empty()) return false;
 		size_t lo = 0, hi = units.size();
@@ -1123,10 +946,6 @@ public:
 		return false;
 	}
 
-	// First note at or after (startUi, startLocal) whose position minus
-	// `last` is >= skipGap. The predicate (pos - last) < skipGap is monotone
-	// over the ascending notes, so one binary search over the shards (by
-	// their last position) and one inside the landing shard finds it.
 	bool seekSkipLanding(size_t startUi, size_t startLocal, double last, double skipGap,
 			size_t& outUi, size_t& outLocal) const {
 		size_t lo = startUi, hi = units.size();
@@ -1171,7 +990,6 @@ public:
 		tc.skipLo = -1;
 		tc.skipHi = -1;
 		if (!tc.active) return false;
-		// Skip exhausted shards.
 		while (tc.ui < units.size() && tc.local >= units[tc.ui].notes.size()) {
 			++tc.ui;
 			tc.local = 0;
@@ -1190,7 +1008,6 @@ public:
 		tc.out = n;
 		tc.outId = u.baseId + (int64_t)tc.local;
 		const int64_t emittedId = tc.outId;
-		// Locate the next candidate (after this note, across shards).
 		size_t nUi = tc.ui;
 		size_t nLocal = tc.local + 1;
 		while (nUi < units.size() && nLocal >= units[nUi].notes.size()) {
@@ -1200,12 +1017,6 @@ public:
 		if (tc.skipGap > 0.0 && nUi < units.size()) {
 			const double np = units[nUi].notes[nLocal].pos;
 			if (np > p && (np - p) < tc.skipGap) {
-				// Dense run: binary search the first note whose gap from the
-				// emitted note is >= skipGap (or run past the end of the chart).
-				// The skipped range is the full run [emittedId+1 .. landingId-1]
-				// (or .. totalNotes-1): every follower lies within skipGap of
-				// the emitted head, so the range does not depend on the window
-				// top and stays the same while the head is in the stream.
 				const int64_t firstSkipped = emittedId + 1;
 				size_t landUi = 0, landLocal = 0;
 				const bool landed = seekSkipLanding(nUi, nLocal, p, tc.skipGap, landUi, landLocal);
@@ -1243,10 +1054,6 @@ public:
 	int64_t timeSkipLo() const { return tc.skipLo; }
 	int64_t timeSkipHi() const { return tc.skipHi; }
 
-	// Native port of NoteSystem.computeDynamicHoldThreshold: dynamic
-	// receptor confirm-window threshold for the note at `id`. Returns
-	// baseThreshold when there is no next note. Time values are ms and the
-	// arithmetic matches the Haxe formula exactly.
 	double computeHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
 			double minThreshold, double resetBuffer, double farFactor) {
 		const int64_t len = totalNotes;
@@ -1257,11 +1064,8 @@ public:
 		ChartNote n1;
 		if (!noteAt(nextId, n1)) return baseThreshold;
 		const double curMs = cur.pos * 1000.0;
-		// Gap (ms) between the starts of this note and the next note.
 		const double timeGapMs = n1.pos * 1000.0 - curMs;
-		// For sustains the receptor is held for sustainDuration ms first.
 		const double availableTime = timeGapMs - sustainDuration;
-		// Chords / overlapping notes: no room to hold.
 		if (availableTime <= 0.0) return minThreshold;
 		const double farRef = baseThreshold * farFactor;
 		const double timeProximity = std::max(0.0, 1.0 - (availableTime / farRef));
@@ -1270,7 +1074,6 @@ public:
 		const double indexProximity = 1.0 / (1.0 + indexGap);
 		const double proximity = indexProximity * timeProximity;
 		double dynamicThreshold = baseThreshold - (baseThreshold - minThreshold) * proximity;
-		// Hard cap from the next note on the same lane/column.
 		const double maxScanGapMs = baseThreshold + sustainDuration + resetBuffer + 1.0;
 		bool foundSameLane = false;
 		double sameLaneTimeGap = 0.0;
@@ -1297,11 +1100,6 @@ public:
 		return dynamicThreshold;
 	}
 
-	// Native port of NoteSystem.findPlayerHitNote. Scans the spawner window
-	// [winLoMs, winHiMs] around posMs for the best hittable note on
-	// (lane, index): inside [posMs - hitboxMs, posMs + hitboxMs], not judged
-	// yet, lane clamped like NoteSystem.clampLane; the earliest note (smallest
-	// id) wins. Returns -1 when none.
 	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
 			double winLoMs, double winHiMs, int32_t strumlineCount) {
 		const int64_t winLo = lowerBoundPos(winLoMs / 1000.0);
@@ -1333,14 +1131,12 @@ public:
 			}
 		};
 		ChartNote n;
-		// Backward: notes at or just before the playhead.
 		for (int64_t i = bi; i >= winLo; --i) {
 			if (!noteAt(i, n)) break;
 			const double nPosMs = n.pos * 1000.0;
 			if (nPosMs < late) break;
 			consider(i, n, nPosMs);
 		}
-		// Forward: upcoming notes within the hit window.
 		for (int64_t i = p + 1; i < winHi; ++i) {
 			if (!noteAt(i, n)) break;
 			const double nPosMs = n.pos * 1000.0;
@@ -1350,36 +1146,8 @@ public:
 		return found ? bestId : -1;
 	}
 
-	// ---- test helpers ----
-	size_t debugUnitCount() const { return units.size(); }
-	size_t debugOpenUnitCount() const { return units.size(); }
-	bool debugUnitIsOpen(size_t ui) const { return ui < units.size(); }
-	bool debugUnitHasRaw(size_t) const { return false; }
-	uint64_t debugRawShardBytes(size_t) const { return 0; }
-	int debugUnitNotes(size_t ui) const { return ui < units.size() ? (int)units[ui].noteCount : 0; }
-	int64_t debugUnitSec(size_t ui) const { return ui < units.size() ? units[ui].sec : 0; }
-	size_t debugTimeScratchSize() const { return 0; }
-	size_t debugTimeScratchCapacity() const { return 0; }
-
-	bool isSorted() {
-		double prev = 0.0; bool have = false;
-		for (int64_t id = 0; id < totalNotes; ++id) {
-			double p = getNote_pos(id);
-			if (have && p < prev) return false;
-			prev = p; have = true;
-		}
-		return true;
-	}
 };
 
-// === v3.8.3: THE DEFERRED SAVER ==========================================
-// Saves never run on the game thread: save() snapshots the store to a
-// complete FVC8 byte image under the store lock (the only part that reads
-// live shard state) and queues it here. A single writer thread then writes
-// path+".tmp" and renames it over the target — an ATOMIC replace, so a
-// crash mid-write leaves the previous chart intact. A queued write to the
-// same path is replaced by the newer one; drain() blocks until everything
-// queued is on disk; shutdown() stops the writer (process exit).
 class ChartSaver {
 public:
 	struct Job {
@@ -1460,8 +1228,6 @@ private:
 		}
 		if (ok) {
 #ifdef _WIN32
-			// Atomic replace: the target is never missing between a remove
-			// and a rename (the old code could lose the chart on a crash).
 			ok = MoveFileExA(tmp.c_str(), j.path.c_str(),
 				MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
 #else
@@ -1487,12 +1253,8 @@ private:
 	ShardedNoteStore store;
 	bool loadedFromDisk = false;
 	bool dirty = false;
-	bool editorMode = false;
-	bool applyingNotes = false;
-	mutable std::shared_mutex dataMutex;   // v4.1: reads share, writes exclude
+	mutable std::shared_mutex dataMutex;
 
-	// The chart extern implementation is split by feature into the
-	// headers under include/ (each is included inside this class).
 #include "./include/convert-og.h"
 #include "./include/convert-dummy.h"
 #include "./include/decode-contents.h"
@@ -1500,12 +1262,8 @@ private:
 public:
 	ChartFileReader() = default;
 	~ChartFileReader() {
-		// v3.8.3: the destructor NEVER encodes and never blocks:
-		// unsaved edits are snapshot to bytes and queued; the writer
-		// thread lands them on disk while the game thread is already
-		// moving on (destroy and reload both drain as needed).
 		if (dirty && loadedFromDisk && !filename.empty()) {
-			std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			std::vector<uint8_t> bytes;
 			if (encodeStoreContents(bytes)) {
 				dirty = false;
@@ -1514,39 +1272,31 @@ public:
 		}
 	}
 
-	void setEditorMode(bool enabled) {
-		editorMode = enabled;
-		// The editor hovers notes constantly: keep more decoded segments
-		// warm so a hover query does not re-decode a segment per frame.
-		store.setEditorBudget(enabled);
-	}
-	void setApplyingNotes(bool enabled) { applyingNotes = enabled; }
-
-	ShardedNoteStore* testStore() { return &store; }
+	void setEditorMode(bool enabled) { (void)enabled; }
 
 	int64_t getLength() const { return store.size(); }
 
 	double getNote_pos(int64_t index) {
-		if (index < 0 || index >= store.size()) return 0.0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.getNote_pos(index);
+		double pos = 0.0, dur = 0.0;
+		uint64_t kind = 0;
+		getNoteFields(index, pos, dur, kind);
+		return pos;
 	}
 
 	double getNote_dur(int64_t index) {
-		if (index < 0 || index >= store.size()) return 0.0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.getNote_dur(index);
+		double pos = 0.0, dur = 0.0;
+		uint64_t kind = 0;
+		getNoteFields(index, pos, dur, kind);
+		return dur;
 	}
 
 	uint64_t getNote_kind(int64_t index) {
-		if (index < 0 || index >= store.size()) return 0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.getNote_kind(index);
+		double pos = 0.0, dur = 0.0;
+		uint64_t kind = 0;
+		getNoteFields(index, pos, dur, kind);
+		return kind;
 	}
 
-	// v4.1: the FAST read — one shared lock, one unit route, one flat
-	// fetch, ALL THREE lanes back through out-params. Haxe builds a
-	// MetaNote from a single FFI crossing instead of three.
 	bool getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind) {
 		if (index < 0 || index >= store.size()) {
 			pos = 0.0; dur = 0.0; kind = 0;
@@ -1556,37 +1306,29 @@ public:
 		return store.getNoteFields(index, pos, dur, kind);
 	}
 
-	// addNote: position is seconds, duration is milliseconds (float64) — the
-	// exact doubles become the note's lanes 0/1 verbatim (negatives clamp to 0).
 	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t id = store.add(cn);
 		dirty = true;
 		return id;
 	}
 
-	// Undo/redo replace helper: re-insert at the id a note was removed
-	// from, so a replacement keeps the removed note's slot and no id after
-	// it moves.
 	int64_t insertNoteAtId(int64_t id, double position, double duration,
 		uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t got = store.insertAtId(id, cn);
 		dirty = true;
 		return got;
 	}
 
 
-	// Note-tool replace: removes the note and re-inserts its replacement at
-	// the SAME global id under ONE lock, so a hold-duration or retype edit
-	// never moves any later id. Returns the new id, or -1 on a bad id.
 	int64_t replaceNoteAtId(int64_t id, double position, double duration,
 		uint32_t index, uint32_t type, uint32_t lane) {
 		if (id < 0 || id >= store.size()) return -1;
 		const ChartNote cn = packNote(position, duration, index, type, lane);
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		if (id < 0 || id >= store.size()) return -1;
 		const int64_t got = store.replaceAtId(id, cn);
 		if (got >= 0) dirty = true;
@@ -1601,7 +1343,7 @@ public:
 
 	void setJudgement(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.setJudge(index, value);
 	}
 
@@ -1613,14 +1355,13 @@ public:
 
 	void setHitFlag(int64_t index, bool value) {
 		if (index < 0 || index >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.setHit(index, value);
 	}
 
-	// Combined judgement write: bit 0 = judged, bit 1 = hit flag.
 	void setJudgeState(int64_t index, int state) {
 		if (index < 0 || index >= store.size()) return;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.setJudgeState(index, state);
 	}
 
@@ -1630,10 +1371,6 @@ public:
 		return store.getJudgeState(index);
 	}
 
-	// Streaming time window for the Haxe spawner (positions in seconds).
-	// skipGapSec: notes whose positive gap from the last emitted note is
-	// below this value are skipped by binary search (0 disables). Notes at
-	// the same position (chords) are always kept.
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timePrepare(fromSec, toSec, skipGapSec);
@@ -1666,67 +1403,37 @@ public:
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timeSkipHi();
 	}
-	// Dynamic hold threshold (native computeDynamicHoldThreshold).
 	double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
 			double minThreshold, double resetBuffer, double farFactor) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.computeHoldThreshold(id, baseThreshold, sustainDuration,
 			minThreshold, resetBuffer, farFactor);
 	}
-	// Player hit candidate search (native findPlayerHitNote).
 	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
 			double winLoMs, double winHiMs, int32_t strumlineCount) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
 	}
-	// Resolves a head's skipped dense-run followers with the head's
-	// judgement state (see chart_file.h).
 	int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		return store.resolveSkipFollowers(headIndex, skipGapSec, state);
 	}
 
-	// ================================================================
-	// Judgement state — per-shard, in-RAM, flat.
-	//
-	// Every shard (Unit) of the sharded store owns its OWN flat judgement
-	// bit array: allocated freshly zeroed when the shard opens, kept
-	// index-aligned across note inserts/removes, and DESTROYED when the
-	// shard closes — so a shard that scrolls out of the LRU window and
-	// back in comes back with a clean slate automatically. No global
-	// zero-out pass is ever needed for that; clearJudgements() below only
-	// has to wipe the shards that are open RIGHT NOW.
-	// ================================================================
 
-	// Zeroes the judgement bits of every OPEN shard in place (capacity is
-	// kept). Closed shards have no judgement state at all — their arrays
-	// were destroyed on close and come back freshly zeroed on the next
-	// open — so a fresh playthrough only ever pays for the active window.
 	void clearJudgements() {
-		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.clearJudged();
 	}
 
-	// getNotesFromRange result block: persistent, reused across calls and
-	// grown geometrically, tracking its own custom length variable below
-	// (the number of valid entries from the LAST call). The host reads
-	// entries back through getRangeNoteAt() — zero allocation per query.
 	std::vector<int64_t> rangeBlock;
 	int64_t rangeBlockLength = 0;
 
-	// Collects the global indexes inside [fromIndex .. toIndex] whose note
-	// belongs to (lane, index) — the exact member list of an ambient-
-	// occluded visual note (its head plus every chart note that folds into
-	// its sprite). `strumlineCount` clamps each note's stored lane the same
-	// way the Haxe side does, so stale 6-bit lane values route correctly.
-	// Results land in the persistent range block (see above); the return
-	// value is the block's custom length.
 	int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 		int64_t fromIndex, int64_t toIndex) {
 		rangeBlockLength = 0;
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0 || lane < 0 || index < 0) return 0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		if (fromIndex < 0) fromIndex = 0;
 		if (toIndex >= len) toIndex = len - 1;
 		for (int64_t i = fromIndex; i <= toIndex; ++i) {
@@ -1739,8 +1446,6 @@ public:
 			}
 			if ((int32_t)effLane == lane && (int32_t)(kind >> 32) == index) {
 				if ((size_t)rangeBlockLength >= rangeBlock.size()) {
-					// Geometric growth of the persistent block — the common
-					// dense-spam group reuses yesterday's capacity untouched.
 					size_t newCap = rangeBlock.size() > 0 ? rangeBlock.size() * 2 : 16;
 					rangeBlock.resize(newCap);
 				}
@@ -1750,8 +1455,6 @@ public:
 		return rangeBlockLength;
 	}
 
-	// Lane of a packed note kind, clamped exactly like NoteSystem.clampLane
-	// (strumlineCount <= 0 means "raw lane, no clamp").
 	static uint32_t effectiveLane(uint64_t kind, int32_t strumlineCount) {
 		uint32_t lane = (uint32_t)(kind & 0xFFu);
 		if (strumlineCount <= 0) return lane;
@@ -1760,13 +1463,9 @@ public:
 		return lane;
 	}
 
-	// Exact (index, lane, position) lookup with the lock already held.
-	// `strumlineCount` <= 0 compares the raw stored lane.
 	int64_t findNoteAtLocked(uint32_t index, uint32_t lane, double position,
 	    int64_t len, int32_t strumlineCount = 0) {
 		if (len <= 0) return -1;
-		// Segment-directed lower bound (see lowerBoundPos): the old global
-		// binary search decoded ~log2(n) cold segments per call.
 		int64_t lo = store.lowerBoundPos(position);
 		if (lo > len) lo = len;
 		for (int64_t i = lo; i < len; ++i) {
@@ -1780,15 +1479,11 @@ public:
 		return -1;
 	}
 
-	// Reads entry `at` of the persistent range block filled by the last
-	// getNotesFromRange call. Out-of-range reads return -1.
 	int64_t getRangeNoteAt(int32_t at) {
 		if (at < 0 || at >= rangeBlockLength) return -1;
 		return rangeBlock[(size_t)at];
 	}
 
-	// Editor implementation, split by feature. Include order matters: the
-	// selection/range types come before the headers that use them.
 #include "./include/encode-contents.h"
 #include "./include/editor-select-contents.h"
 #include "./include/editor-contents.h"
@@ -1797,31 +1492,24 @@ public:
 #include "./include/editor-undoredo.h"
 #include "./include/editor-delete.h"
 
-	// Exact (index, lane, position) lookup. `strumlineCount` clamps each
-	// stored lane the same way the Haxe side does (stale 6-bit lanes).
 	int64_t findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
 		    (int64_t)store.size(), strumlineCount);
 	}
 
-	// Exact (index, lane, position) lookup with the RAW stored lane — the
-	// paste occupancy test (the landing lane is already wrapped).
 	int64_t findNoteAtSlot(int32_t index, int32_t lane, double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
 		    (int64_t)store.size(), 0);
 	}
 
-	// Nearest note of (index, lane) inside [position - tolerance, position + tolerance].
 	int64_t findNoteNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0) return -1;
 		const double loPos = position - tolerance;
 		const double hiPos = position + tolerance;
-		// Segment-directed lower bound: one segment decode at most, not
-		// one per binary-search probe (the hover stall on dense charts).
 		const int64_t lo = store.lowerBoundPos(loPos);
 		int64_t best = -1;
 		double bestDist = 0.0;
@@ -1838,11 +1526,9 @@ public:
 		return best;
 	}
 
-	// Every note of (index, lane) inside the tolerance window, ascending —
-	// fills the persistent range block (read back with getRangeNoteAt).
 	int64_t findNotesNear(int32_t index, int32_t lane, double position, double tolerance, int32_t strumlineCount) {
 		rangeBlockLength = 0;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		const int64_t len = (int64_t)store.size();
 		if (len <= 0) return 0;
 		const double loPos = position - tolerance;
@@ -1861,39 +1547,30 @@ public:
 		return rangeBlockLength;
 	}
 
-	// === Position bound queries (segment directed) ===
-	// First id whose note position is >= / > `position` (seconds).
-	// One segment decode at most instead of one per binary-search probe.
 	int64_t lowerBoundPos(double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.lowerBoundPos(position);
 	}
 
 	int64_t upperBoundPos(double position) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);   // reader: shared
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.upperBoundPos(position);
 	}
 
-	// ================================================================
-	// Native chart-editor note tool: selection ranges, undo/redo history
-	// and every recorded note-tool command (add, remove, replace, copy,
-	// cut, paste, mirror, shift, delete, undo, redo). Haxe keeps only UI
-	// state; the edit state machine lives here.
-	// ================================================================
 
 };
 
 static ChartFileReader* gReader = nullptr;
 
 void core_loadChart(const char* path) {
-	ChartSaver::drain(); // same-path reload must see the newest bytes
+	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
 	gReader->open(path);
 }
 
 void core_createChart(const char* path) {
-	ChartSaver::drain(); // the new chart's file may have pending bytes
+	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
 	gReader->createNew(path);
@@ -1901,12 +1578,11 @@ void core_createChart(const char* path) {
 
 void core_destroyChart() {
 	if (gReader) { delete gReader; gReader = nullptr; }
-	ChartSaver::drain(); // queued edits of the destroyed chart land
+	ChartSaver::drain();
 }
 
 bool core_saveChart() { if (!gReader) return false; return gReader->save(); }
 void core_setEditorMode(bool enabled) { if (gReader) gReader->setEditorMode(enabled); }
-void core_setApplyingNotes(bool enabled) { if (gReader) gReader->setApplyingNotes(enabled); }
 double core_getNote_pos(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_pos(index); }
 double core_getNote_dur(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_dur(index); }
 uint64_t core_getNote_kind(int64_t index) { if (!gReader) return 0; return gReader->getNote_kind(index); }
@@ -1914,29 +1590,20 @@ bool core_getNoteFields(int64_t index, double& pos, double& dur, uint64_t& kind)
 	if (!gReader) { pos = 0.0; dur = 0.0; kind = 0; return false; }
 	return gReader->getNoteFields(index, pos, dur, kind);
 }
-// v4.1 FFI form: one call returns the kind; pos/dur land in static
-// slots the two field getters below fetch (single-threaded caller —
-// the engine reads notes from the game thread).
 static double gNoteScratchPos = 0.0;
 static double gNoteScratchDur = 0.0;
-static uint64_t gNoteScratchKind = 0;
 int64_t core_getNoteFields3(int64_t index) {
 	double p_ = 0.0, d_ = 0.0;
 	uint64_t k_ = 0;
-	if (!gReader) { gNoteScratchPos = 0.0; gNoteScratchDur = 0.0; gNoteScratchKind = 0; return 0; }
+	if (!gReader) { gNoteScratchPos = 0.0; gNoteScratchDur = 0.0; return 0; }
 	gReader->getNoteFields(index, p_, d_, k_);
 	gNoteScratchPos = p_;
 	gNoteScratchDur = d_;
-	gNoteScratchKind = k_;
 	return (int64_t)k_;
 }
 double core_getNoteFieldsPos() { return gNoteScratchPos; }
 double core_getNoteFieldsDur() { return gNoteScratchDur; }
 
-// === Chart format note-field helpers (moved out of Haxe) ===
-// The kind word is the chart format's note element: (idx:32 << 32) |
-// (type:24 << 8) | lane:8. packNoteKind also applies the default lane
-// routing: lane < 0 routes type 0 to strumline 0 and every other type to 1.
 int64_t core_packNoteKind(int32_t index, int32_t type, int32_t lane) {
 	const uint32_t laneVal = lane < 0 ? (type == 0 ? 0u : 1u) : (uint32_t)lane;
 	return (int64_t)(((uint64_t)(uint32_t)index << 32)
@@ -1947,14 +1614,11 @@ int32_t core_kindIndex(int64_t kind) { return (int32_t)((uint64_t)kind >> 32); }
 int32_t core_kindType(int64_t kind) { return (int32_t)(((uint64_t)kind >> 8) & 0xFFFFFFu); }
 int32_t core_kindLane(int64_t kind) { return (int32_t)((uint64_t)kind & 0xFFu); }
 
-// Chart time conversions (song time is milliseconds; the chart stores
-// positions in seconds and durations in milliseconds).
 double core_msToNotePosition(double ms) { return ms / 1000.0; }
 double core_notePositionToMs(double pos) { return pos * 1000.0; }
 double core_msToNoteDuration(double ms) { return ms; }
 double core_noteDurationToMs(double dur) { return dur; }
 
-// Position-only note read for search/scan probes (no scratch round-trip).
 double core_getNotePosition(int64_t index) {
 	if (!gReader) return 0.0;
 	double p = 0.0, d = 0.0;
@@ -1963,8 +1627,6 @@ double core_getNotePosition(int64_t index) {
 	return p;
 }
 
-// === Chart editor note tool (moved out of Haxe) ===
-// Haxe Math.round semantics: halves round toward +infinity.
 static inline double chart_round_like_haxe(double v) { return std::floor(v + 0.5); }
 double core_editorSnapTimeMs(double timeMs, double stepMs) {
 	if (!(stepMs > 0.0)) return timeMs;
@@ -1973,7 +1635,7 @@ double core_editorSnapTimeMs(double timeMs, double stepMs) {
 double core_editorClampHoldDurationMs(double durMs, double stepMs) {
 	if (stepMs > 0.0) durMs = chart_round_like_haxe(durMs / stepMs) * stepMs;
 	if (!(durMs > 0.0)) durMs = 0.0;
-	if (durMs > 16777215.0) durMs = 16777215.0; // 24-bit duration field ceiling
+	if (durMs > 16777215.0) durMs = 16777215.0;
 	return durMs;
 }
 double core_editorHoldDurationFromCursorMs(double cursorMs, double noteMs, double stepMs) {
@@ -2076,21 +1738,17 @@ int64_t core_resolveSkipFollowers(int64_t headIndex, double skipGapSec, int stat
 	return gReader->resolveSkipFollowers(headIndex, skipGapSec, state);
 }
 
-ShardedNoteStore* core_testStore() { return gReader ? gReader->testStore() : nullptr; }
-
 void core_setHitFlag(int64_t globalIndex, bool value) {
 	if (!gReader) return;
 	gReader->setHitFlag(globalIndex, value);
 }
 
-// === Judgement state (per-shard, in-RAM, flat) ===
 
 void core_clearJudgements() {
 	if (!gReader) return;
 	gReader->clearJudgements();
 }
 
-// === getNotesFromRange (persistent result block + custom length) ===
 
 int64_t core_getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 	int64_t fromIndex, int64_t toIndex) {
@@ -2103,7 +1761,6 @@ int64_t core_getRangeNoteAt(int32_t at) {
 	return gReader->getRangeNoteAt(at);
 }
 
-// === Bulk edit API (v3.5) — see the ChartFileReader bulk section ===
 
 void core_stageNote(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 	if (!gReader) return;
@@ -2135,7 +1792,6 @@ void core_clearStaged() {
 	gReader->clearStaged();
 }
 
-// === Mirror API (v3.7) — see chart_file.h ===
 
 void core_stageMirrorRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -2147,7 +1803,6 @@ int64_t core_mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
 	return gReader->mirrorNotes(indexLo, indexHi);
 }
 
-// === Shift API (v3.8) — see chart_file.h for the contract ===
 
 void core_stageShiftRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -2175,7 +1830,6 @@ int64_t core_getAddedRangeHi(int32_t at) {
 	return gReader->getAddedRangeHi(at);
 }
 
-// === Native editor clipboard (v4.4) — see chart_file.h ===
 
 void core_stageClipboardRange(int64_t lo, int64_t hi) {
 	if (!gReader) return;
@@ -2208,7 +1862,6 @@ void core_clipboardClear() {
 	gReader->clipboardClear();
 }
 
-// === Native removal undo snapshot (v4.5) — see chart_file.h ===
 
 int32_t core_captureRemovalSnapshot() {
 	if (!gReader) return -1;
@@ -2225,7 +1878,6 @@ void core_dropRemovalSnapshot(int32_t id) {
 	gReader->dropRemovalSnapshot(id);
 }
 
-// === Native slot queries (v4.4) — see chart_file.h ===
 
 int64_t core_findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
 	if (!gReader) return -1;
@@ -2247,7 +1899,6 @@ int64_t core_findNotesNear(int32_t index, int32_t lane, double position, double 
 	return gReader->findNotesNear(index, lane, position, tolerance, strumlineCount);
 }
 
-// === Position bound queries — see chart_file.h ===
 
 int64_t core_lowerBoundPos(double position) {
 	if (!gReader) return 0;
@@ -2259,7 +1910,6 @@ int64_t core_upperBoundPos(double position) {
 	return gReader->upperBoundPos(position);
 }
 
-// === Chart editor note tool (native selection / history / commands) ===
 
 void core_editorClearSelection() { if (gReader) gReader->edClearSelection(); }
 bool core_editorHasSelection() { return gReader && gReader->edHasSelection(); }
@@ -2313,16 +1963,8 @@ int64_t core_editorRetypeHeld(int64_t id, int32_t penType) {
 	return gReader->edRetypeHeld(id, penType);
 }
 
-// Note field equality (MetaNote.sameNote / sameFields): both notes' full
-// state compared natively — positions/durations exact, kind words by their
-// index/type/lane fields.
 bool core_noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB) {
-	if (posA != posB || durA != durB) return false;
-	const uint64_t a = (uint64_t)kindA, b = (uint64_t)kindB;
-	if (((a >> 32) & 0xFFFFFFFFull) != ((b >> 32) & 0xFFFFFFFFull)) return false;
-	if (((a >> 8) & 0xFFFFFFull) != ((b >> 8) & 0xFFFFFFull)) return false;
-	if ((a & 0xFFull) != (b & 0xFFull)) return false;
-	return true;
+	return posA == posB && durA == durB && (uint64_t)kindA == (uint64_t)kindB;
 }
 
 int64_t core_editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane) {

@@ -1,11 +1,6 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// editor-undoredo.h — the editor's undo/redo history stacks and replay of
-// every recorded chart-contents command.
 
 	struct EdCmd {
-		int kind = 0; // 0 add, 1 remove, 2 replace, 3 mirror, 4 shift, 5 paste
+		int kind = 0;
 		std::vector<EdNote> befores;
 		std::vector<EdNote> afters;
 		std::vector<EdRange> addedRanges;
@@ -19,7 +14,6 @@
 	int32_t edLastRemoveSnapshotId = -1;
 	static constexpr size_t kEdUndoLimit = 256;
 
-	// ---- history ----
 	void edDropCmd(EdCmd& cmd) {
 		if (cmd.snapshotId >= 0) {
 			dropRemovalSnapshot(cmd.snapshotId);
@@ -96,8 +90,6 @@
 					edUndoStack.push_back(std::move(cmd));
 					return false;
 				}
-				// Replace in place through the position-sorted store, so a
-				// position-changing replace undoes back to its sorted slot.
 				const int64_t prevId = edSilentReplace(curId, cmd.befores[0]);
 				if (prevId < 0) {
 					edUndoStack.push_back(std::move(cmd));
@@ -229,8 +221,6 @@
 				break;
 			}
 			case 5: {
-				// Re-insert the notes recorded at paste time: self-contained,
-				// independent of the live clipboard and its occupied-slot scan.
 				if (cmd.afters.empty()) {
 					edRedoStack.push_back(std::move(cmd));
 					return false;

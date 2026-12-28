@@ -3,10 +3,6 @@ package gameplay;
 import lime.system.System;
 import lime.ui.KeyCode;
 
-/**
- * The home of inputs, whether you own it or not.
- * @since Development
-**/
 @:publicFields
 class Strumline {
 	var receptors(default, null):Array<Receptor>;
@@ -20,7 +16,6 @@ class Strumline {
 	var length(default, set):Int;
 	var noteskinHandle(default, set):NoteskinHandle;
 
-	// input system keybind rework to be based off the current strumline
 	var playable(default, set):Bool;
 
 	function set_playable(value:Bool) {
@@ -62,7 +57,7 @@ class Strumline {
 
 	function set_noteskinHandle(handle:NoteskinHandle) {
 		noteskinHandle = handle;
-		var scale = this.scale; // use current scale
+		var scale = this.scale;
 
 		for (i in 0...length) {
 			var receptor = receptors[i];
@@ -158,7 +153,6 @@ class Strumline {
 				return;
 			var len = bind.length;
 			var keybind = bind[i];
-			// trace('On index $i on length $length');
 			keybinds[i] = i < len ? keybind[0] : -1;
 			if (keybind.length == 2)
 				keybindsTwo[i] = i < len ? keybind[1] : -1;
@@ -171,8 +165,6 @@ class Strumline {
 		var cfgs = handle.data.configMania;
 		if (cfgs == null || cfgs.length == 0)
 			return;
-		// A skin may not ship a config for every mania. Clamp the config lookup
-		// to the nearest available one so high-mania charts don't null-deref.
 		var cfgIndex = mania;
 		if (cfgIndex < 0 || cfgIndex >= cfgs.length)
 			cfgIndex = cfgs.length - 1;
@@ -195,7 +187,6 @@ class Strumline {
 		var rec = receptors[index];
 		var note = rec.note;
 
-		// No per-frame arming pre-pass; find the hit candidate at press time.
 		var noteIndex = parent.findPlayerHitNote(this, index);
 		var noteToHit = noteIndex >= 0 ? File.getNote(noteIndex) : null;
 
@@ -207,25 +198,15 @@ class Strumline {
 			}
 
 			var sprite = rec.noteToHit_sprite;
-			// F9: generation guard — the sprite was cached by a render pass
-			// under notePool.noteGeneration; after a pool reset, this object
-			// may already belong to a different note. The bytePos guard
-			// below only catches the REMOVED case, not the re-acquired one.
 			if (sprite != null && rec.noteToHit_spriteGen == parent.notePool.noteGeneration) {
 				sprite.initialAlpha = 0;
 				if (@:privateAccess sprite.bytePos != -1)
 					NoteSystem.notesBuf.updateElement(sprite);
 				rec.noteToHit_sprite = null;
 			} else if (sprite != null) {
-				// Stale sprite reference: drop it without writing through.
 				rec.noteToHit_sprite = null;
 			}
 
-			// Mark as hit: judged + hit flag clear (missed=false), written in
-			// ONE combined call on the note's own flat shard bits inside the
-			// chart extern. Then resolve the dense-run followers the core's
-			// 0.05 ms skipper folded into this head: they get the same state
-			// and their exact count is credited to combo in PlayField.hitNote.
 			File.setJudgeState(noteIndex, 1);
 			var skipFollowers = parent.resolveSkipFollowers(noteIndex, 1);
 
@@ -239,7 +220,7 @@ class Strumline {
 				rec.sustainToHold_index = noteIndex;
 			}
 
-			var posWithLatency = pf.startedCountdown ? pf.noteTime : pf.songPosition;   // ms
+			var posWithLatency = pf.startedCountdown ? pf.noteTime : pf.songPosition;
 			var _timing = MetaNote.metaNotePositionToSongTime(noteToHit.position) - posWithLatency;
 			var timing = (_timing / parent._cachedHitbox) * 0.9;
 
@@ -249,9 +230,6 @@ class Strumline {
 				pf.field.hitNote(noteToHit, timing);
 			pf.hitNote(noteToHit, timing, noteIndex, skipFollowers);
 
-			// A sustain of 80ms or less never registers an ending in the
-			// completion pass (see NoteSystem.SHORT_SUSTAIN_MAX_MS), so finish
-			// it right here via the same helper the computer auto-hit path uses.
 			if (durMs != 0 && durMs <= NoteSystem.SHORT_SUSTAIN_MAX_MS) {
 				parent.finishShortSustain(rec, noteToHit, noteIndex);
 			}
@@ -271,8 +249,6 @@ class Strumline {
 		var note = rec.note;
 		var sustainIndex = rec.sustainToHold_index;
 
-		// Sustain release fires if: note exists, correct lane, was hit, and not yet resolved
-		// (judge state 1 = judged + hit flag clear = hit; one read).
 		var sustainReleaseCallbackCanRun = sustainToRelease != null && sustainToRelease.index == index
 			&& File.getJudgeState(sustainIndex) == 1
 			&& !rec.sustainResolved;
@@ -327,11 +303,6 @@ class Strumline {
 	}
 
 	function dispose() {
-		// F5: NoteSystem.dispose() clears the static GPU buffers BEFORE it
-		// pops the strumlines, so by the time we get here every element's
-		// bytePos is already -1 and nulling these fields cannot leave a
-		// half-removed element behind. Order inside this method doesn't
-		// matter — only that the buffers cleared first (they did).
 		if (receptors != null) {
 			while (receptors.length > 0) {
 				var rec = receptors.pop();

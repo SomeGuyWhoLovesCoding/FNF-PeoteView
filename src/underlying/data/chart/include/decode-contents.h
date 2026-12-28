@@ -1,8 +1,3 @@
-// Part of the chart extern (class ChartFileReader in chart_file_core.cpp).
-// Included inside the class body; do not include this file directly.
-//
-// decode-contents.h — decodes chart contents into the live store: opens the
-// chart file, resolves it against its JSON source, and loads the FVC8 bytes.
 
 private:
 	bool loadFromFvc(const char* path) {
@@ -16,9 +11,6 @@ private:
 		if (in.gcount() != fileSize) return false;
 		in.close();
 
-		// FVC8 is the only chart format: uncompressed 64-bit-float note
-		// elements plus the shard increment markers. Anything else is rejected
-		// (a JSON source beside it is re-transpiled by open()).
 		if (std::memcmp(bytes.data(), "FVC8", 4) != 0) return false;
 		std::vector<fvc8::Note> decoded;
 		if (!fvc8::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
@@ -97,7 +89,6 @@ public:
 
 		if (!loadFromFvc(filename.c_str())) {
 #ifndef CHART_FILE_NO_TRANSPILER
-			// A stale or damaged cache beside its JSON source is rebuilt.
 			if (ends_with(filename, ".fvc")) {
 				const std::string jsonPath = filename.substr(0, filename.length() - 4) + ".json";
 				std::ifstream jsonTest(jsonPath);

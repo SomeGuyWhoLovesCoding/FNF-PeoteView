@@ -1,20 +1,14 @@
 #define HL_NAME(n) chart_file_##n
 
-// Include the core first: it pulls in <windows.h> with NOMINMAX before
-// <hl.h> does, so the Windows min/max macros stay out of the core headers.
 #include "chart_file_core.cpp"
 #include <hl.h>
 
-// ============================================================================
-// HL API (Haxe interface)
-// ============================================================================
 
 HL_PRIM void HL_NAME(loadChart)(vstring* inFile) {
     const char* path = hl_to_utf8(inFile->bytes);
     core_loadChart(path);
 }
 
-// 24-byte notes — position is seconds, duration is milliseconds (float64, exact).
 HL_PRIM double HL_NAME(getNote_pos)(int64_t atIndex) {
     return core_getNote_pos(atIndex);
 }
@@ -27,10 +21,6 @@ HL_PRIM int64_t HL_NAME(getNote_kind)(int64_t atIndex) {
     return (int64_t)core_getNote_kind(atIndex);
 }
 
-// v4.1: the fast read — pos/dur/kind through ONE FFI crossing. kind is
-// the return value; pos/dur land in static slots the two getters below
-// fetch (single-threaded caller: the engine reads notes on the game
-// thread; HL has no cheap out-params).
 HL_PRIM int64_t HL_NAME(getNoteFields3)(int64_t atIndex) {
     return core_getNoteFields3(atIndex);
 }
@@ -89,13 +79,11 @@ HL_PRIM void HL_NAME(setEditorMode)(bool value) {
     core_setEditorMode(value);
 }
 
-// === Judgement state (per-shard, in-RAM, flat) — see chart_file.h ===
 
 HL_PRIM void HL_NAME(clearJudgements)(_NO_ARG) {
     core_clearJudgements();
 }
 
-// === getNotesFromRange (persistent result block + custom length) ===
 
 HL_PRIM int64_t HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int index,
     int64_t fromIndex, int64_t toIndex) {
@@ -106,7 +94,6 @@ HL_PRIM int64_t HL_NAME(getRangeNoteAt)(int at) {
     return core_getRangeNoteAt(at);
 }
 
-// === Bulk edit API (v3.5) — stage notes/ranges, then commit once ===
 
 HL_PRIM void HL_NAME(stageNote)(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
@@ -140,7 +127,6 @@ HL_PRIM int64_t HL_NAME(getAddedRangeHi)(int at) {
     return core_getAddedRangeHi(at);
 }
 
-// === Mirror API (v3.7) — see chart_file.h ===
 
 HL_PRIM void HL_NAME(stageMirrorRange)(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
@@ -150,7 +136,6 @@ HL_PRIM int64_t HL_NAME(mirrorNotesFromSelectionRanges)(int indexLo, int indexHi
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
 
-// === Shift API (v3.8) — see chart_file.h ===
 
 HL_PRIM void HL_NAME(stageShiftRange)(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
@@ -161,7 +146,6 @@ HL_PRIM int64_t HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
 
-// === Position bound queries (v4.6) — see chart_file.h ===
 
 HL_PRIM int64_t HL_NAME(lowerBoundPos)(double position) {
     return core_lowerBoundPos(position);
@@ -211,9 +195,6 @@ HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapS
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
 
-// ============================================================================
-// Haxe bindings
-// ============================================================================
 DEFINE_PRIM(_VOID, loadChart, _STRING)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
 DEFINE_PRIM(_I64,  upperBoundPos, _F64)
@@ -226,7 +207,6 @@ DEFINE_PRIM(_F64,  getNoteFieldsDur, _NO_ARG)
 DEFINE_PRIM(_I64,  addNote, _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  insertNoteAtId, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_VOID, removeNote, _I64)
-// === Chart format note-field helpers (moved out of Haxe) ===
 HL_PRIM int64_t HL_NAME(packNoteKind)(int index, int type, int lane) {
     return core_packNoteKind(index, type, lane);
 }
@@ -239,7 +219,6 @@ HL_PRIM double HL_NAME(msToNoteDuration)(double ms) { return core_msToNoteDurati
 HL_PRIM double HL_NAME(noteDurationToMs)(double duration) { return core_noteDurationToMs(duration); }
 HL_PRIM double HL_NAME(getNotePosition)(int64_t atIndex) { return core_getNotePosition(atIndex); }
 
-// === Chart editor note tool (moved out of Haxe) ===
 HL_PRIM double HL_NAME(editorSnapTimeMs)(double timeMs, double stepMs) {
     return core_editorSnapTimeMs(timeMs, stepMs);
 }
@@ -305,7 +284,6 @@ DEFINE_PRIM(_F64,  editorClampHoldDurationMs, _F64 _F64)
 DEFINE_PRIM(_F64,  editorHoldDurationFromCursorMs, _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  editorReplaceNote, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  editorNoteType, _I64)
-// === Chart editor note tool: native selection / history / commands ===
 HL_PRIM void HL_NAME(editorClearSelection)(_NO_ARG) { core_editorClearSelection(); }
 HL_PRIM bool HL_NAME(editorHasSelection)(_NO_ARG) { return core_editorHasSelection(); }
 HL_PRIM int64_t HL_NAME(editorSelectionSize)(_NO_ARG) { return core_editorSelectionSize(); }
@@ -386,7 +364,6 @@ HL_PRIM bool HL_NAME(noteFieldsEqual)(double posA, double durA, int64_t kindA, d
 }
 DEFINE_PRIM(_BOOL, noteFieldsEqual, _F64 _F64 _I64 _F64 _F64 _I64)
 
-// === Native editor clipboard / removal snapshots / slot queries ===
 HL_PRIM void HL_NAME(stageClipboardRange)(int64_t lo, int64_t hi) { core_stageClipboardRange(lo, hi); }
 HL_PRIM int64_t HL_NAME(clipboardCopy)(_NO_ARG) { return core_clipboardCopy(); }
 HL_PRIM int64_t HL_NAME(clipboardPaste)(double anchorPos, int index, int lane, int mania, int strumlineCount) {

@@ -4,10 +4,6 @@ import sys.FileSystem;
 
 using StringTools;
 
-/**
-	A note system utility component instance for Funkin' View.
-	@since 0.94
-**/
 @:publicFields
 class CustomNoteUtilsComponent extends LuaComponentObject {
 	#if linc_luajit_funkinview
@@ -21,9 +17,6 @@ class CustomNoteUtilsComponent extends LuaComponentObject {
 				FunkinViewLua.error("Script cannot be nil. Use `resetCustomNoteMoveFormula` instead.");
 				return FunkinViewLua.Function_Stop;
 			}
-			// Compile the formula into NoteMovementInterp and bake into LUTs.
-			// This replaces per-note VM dispatch + Lua calls with L1-cache reads.
-			// Also keep the LuaJIT source for fallback compatibility.
 			parent.setNoteFormulaSource(script);
 			var ns = playField.noteSystem;
 			if (ns != null && ns.noteMovement != null)
@@ -73,16 +66,9 @@ class CustomNoteUtilsComponent extends LuaComponentObject {
 			return FunkinViewLua.Function_Continue;
 		});
 
-		// NOTE ROUTING: setNoteTypeIdToStrumline is REMOVED. Since the
-		// v2 chart format the strumline is stored on every note (the
-		// 6-bit lane field) — written at placement (the hovered
-		// strumline) or by the transpiler (the source chart's side) and
-		// read at every draw/judge/spawn site. The notetype is purely a
-		// skin/behavior id; it no longer decides where a note draws.
 	}
 
 	override public function dispose():Void {
-		// any cleanup
 		super.dispose();
 	}
 	#end
