@@ -236,6 +236,10 @@ int getJudgeState(int64_t globalIndex) {
     return core_getJudgeState(globalIndex);
 }
 
+void setJudgeState(int64_t globalIndex, int state) {
+    core_setJudgeState(globalIndex, state);
+}
+
 // === Streaming time window ===
 int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
     return core_timePrepare(fromSec, toSec, skipGapSec);
@@ -318,6 +322,28 @@ int editorNoteType(int64_t id) {
 
 int64_t timeId(void) {
     return core_timeId();
+}
+
+int64_t timeSkipLo(void) {
+    return core_timeSkipLo();
+}
+
+int64_t timeSkipHi(void) {
+    return core_timeSkipHi();
+}
+
+int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
+    return core_resolveSkipFollowers(headIndex, skipGapSec, state);
+}
+
+double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+    double minThreshold, double resetBuffer, double farFactor) {
+    return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
+}
+
+int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+    double winLoMs, double winHiMs, int32_t strumlineCount) {
+    return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
 }
 // === Chart editor note tool (native selection / history / commands) ===
 void editorClearSelection(void) { core_editorClearSelection(); }

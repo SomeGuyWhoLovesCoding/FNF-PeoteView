@@ -3,10 +3,10 @@ package underlying.data.chart;
 /**
  * One flat feed record for the note loop.
  *
- * The spawner owns ONE MetaNoteCmd and refills it from the chart store
- * (File.readCmd) for each note. The note pool copies these fields into
- * the stable per-slot MetaNote, so the hot loop never allocates a
- * MetaNote object per note, per frame — the spam-section GC spike.
+ * The spawner owns ONE MetaNoteCmd and fills it from the flat stream fields
+ * (timePos/timeDur/timeKind) for each note. The note pool copies these
+ * fields into the stable per-slot MetaNote, so the hot loop never allocates
+ * a MetaNote object per note, per frame — the spam-section GC spike.
  *
  * Units match MetaNote: position is SECONDS, duration is MILLISECONDS;
  * index/type/lane are the decoded kind word.

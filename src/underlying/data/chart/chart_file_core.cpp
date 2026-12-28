@@ -402,17 +402,35 @@ public:
 	int64_t totalNotes = 0;
 	mutable size_t lastUnit = 0;
 
+	// Lazy streaming cursor. It holds no copies of the window notes:
+	// timePrepare() only locates the first note in range (binary search over
+	// shards by last position, then over the shard's notes), and timeNext()
+	// walks the shards in place.
 	struct TimeCursor {
 		bool active = false;
-		bool hasCurrent = false;
-		double from = 0.0, to = 0.0, skipGap = 0.0;
-		size_t i = 0;
+		double to = 0.0, skipGap = 0.0;
+		size_t ui = 0;      // shard holding the next candidate
+		size_t local = 0;   // index of the next candidate inside units[ui]
 		ChartNote out{};
 		int64_t outId = -1;
-		std::vector<ChartNote> scratch;
-		std::vector<int64_t> ids;
+		// Exact inclusive global-id range skipped by the binary-search
+		// skipper right after the emitted note, or -1/-1 when none.
+		int64_t skipLo = -1;
+		int64_t skipHi = -1;
 	};
 	TimeCursor tc;
+
+	// Dense-run skip ranges computed by the current stream (timeNext()):
+	// head = emitted note that owns the run, [lo..hi] = inclusive global
+	// ids it skipped. Rebuilt by timePrepare(), cleared on edits. Used to
+	// keep folded followers out of findPlayerHitNote() and to resolve them
+	// with their head in resolveSkipFollowers().
+	struct SkipRange {
+		int64_t head = -1;
+		int64_t lo = -1;
+		int64_t hi = -1;
+	};
+	std::vector<SkipRange> skipRanges;
 
 	static inline int64_t secondOf(double pos) {
 		const double f = std::floor(pos);
@@ -426,6 +444,7 @@ public:
 
 	// ---- unit directory helpers ----
 	void rebuildTotals() {
+		skipRanges.clear();
 		int64_t base = 0;
 		for (auto& u : units) {
 			u.noteCount = u.notes.size();
@@ -537,6 +556,18 @@ public:
 		if (local >= u.notes.size()) return false;
 		const ChartNote& n = u.notes[(size_t)local];
 		pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
+		return true;
+	}
+
+	// Direct note fetch by global id (one unit lookup, one flat read).
+	bool noteAt(int64_t id, ChartNote& out) {
+		if (id < 0 || id >= totalNotes) return false;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return false;
+		const Unit& u = units[ui];
+		const size_t local = (size_t)(id - u.baseId);
+		if (local >= u.notes.size()) return false;
+		out = u.notes[local];
 		return true;
 	}
 
@@ -924,8 +955,110 @@ public:
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
 	}
+	// Sets both judgement bits in ONE lookup: bit 0 = judged, bit 1 = hit
+	// flag (missed when set together with judged). Replaces a
+	// setHitFlag + setJudgement pair on the hot draw/press paths.
+	void setJudgeState(int64_t id, int state) {
+		if (id < 0 || id >= totalNotes) return;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return;
+		Unit& u = units[ui];
+		ensureBits(u);
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		u.judge.set(local, (state & 1) != 0);
+		u.hit.set(local, (state & 2) != 0);
+	}
 	void clearJudged() {
 		for (auto& u : units) if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
+		skipRanges.clear();
+	}
+	// Bulk judgement write for an inclusive id range: both bits of every
+	// note in [lo..hi] get the values encoded by `state` (same encoding as
+	// setJudgeState). Walks the covering shards, so a skipped dense run is
+	// marked with one ensureBits per shard and a tight flat-bit loop.
+	void setJudgeStateRange(int64_t lo, int64_t hi, int state) {
+		if (totalNotes <= 0) return;
+		if (lo < 0) lo = 0;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (lo > hi) return;
+		const bool judged = (state & 1) != 0;
+		const bool hit = (state & 2) != 0;
+		size_t ui = unitById(lo);
+		int64_t id = lo;
+		while (id <= hi && ui < units.size()) {
+			Unit& u = units[ui];
+			const int64_t uStart = u.baseId;
+			const int64_t uEnd = u.baseId + (int64_t)u.notes.size() - 1;
+			if (uEnd < id) { ++ui; continue; }
+			const int64_t a = id > uStart ? id : uStart;
+			const int64_t b = hi < uEnd ? hi : uEnd;
+			if (a <= b) {
+				ensureBits(u);
+				for (int64_t k = a; k <= b; ++k) {
+					const uint64_t local = (uint64_t)(k - uStart);
+					u.judge.set(local, judged);
+					u.hit.set(local, hit);
+				}
+			}
+			id = b + 1;
+			++ui;
+		}
+	}
+	// True when `id` lies inside a dense-run range skipped by the current
+	// stream (it is folded into an earlier unjudged head and must not be
+	// hit on its own).
+	bool isSkippedFollower(int64_t id) const {
+		if (id < 0 || skipRanges.empty()) return false;
+		size_t lo = 0, hi = skipRanges.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (skipRanges[mid].lo <= id) lo = mid + 1; else hi = mid;
+		}
+		if (lo == 0) return false;
+		const SkipRange& r = skipRanges[lo - 1];
+		return id >= r.lo && id <= r.hi;
+	}
+	// Resolves the dense run owned by `headId`: marks every skipped
+	// follower in the exact skip range with `state` (1 = hit, 3 = missed)
+	// and returns the number of followers marked. The range recorded by the
+	// current stream (the same [skipLo..skipHi] timeNext() exposed) is used
+	// when present; otherwise it is recomputed from the chart with
+	// `skipGapSec`, so a head resolved before it was ever streamed still
+	// resolves its followers.
+	int64_t resolveSkipFollowers(int64_t headId, double skipGapSec, int state) {
+		if (headId < 0 || headId >= totalNotes) return 0;
+		int64_t lo = -1, hi = -1;
+		size_t a = 0, b = skipRanges.size();
+		while (a < b) {
+			const size_t mid = a + (b - a) / 2;
+			if (skipRanges[mid].head < headId) a = mid + 1; else b = mid;
+		}
+		if (a < skipRanges.size() && skipRanges[a].head == headId) {
+			lo = skipRanges[a].lo;
+			hi = skipRanges[a].hi;
+		} else if (skipGapSec > 0.0 && headId + 1 < totalNotes) {
+			size_t hUi = unitById(headId);
+			if (hUi >= units.size()) return 0;
+			const Unit& hu = units[hUi];
+			const size_t hLocal = (size_t)(headId - hu.baseId);
+			if (hLocal >= hu.notes.size()) return 0;
+			const double p = hu.notes[hLocal].pos;
+			size_t nUi = hUi, nLocal = hLocal + 1;
+			while (nUi < units.size() && nLocal >= units[nUi].notes.size()) { ++nUi; nLocal = 0; }
+			if (nUi >= units.size()) return 0;
+			const double np = units[nUi].notes[nLocal].pos;
+			if (!(np > p) || !((np - p) < skipGapSec)) return 0;
+			size_t lUi = 0, lLocal = 0;
+			lo = headId + 1;
+			if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
+				hi = units[lUi].baseId + (int64_t)lLocal - 1;
+			else
+				hi = totalNotes - 1;
+			if (hi >= totalNotes) hi = totalNotes - 1;
+		}
+		if (lo < 0 || hi < lo) return 0;
+		setJudgeStateRange(lo, hi, state);
+		return hi - lo + 1;
 	}
 
 
@@ -954,40 +1087,151 @@ public:
 	}
 
 	// ---- streaming time cursor (for the Haxe spawner) ----
+	//
+	// Lazily streams the notes in [fromSec, toSec) in ascending position
+	// order. No copy of the window is built: timePrepare() positions the
+	// cursor with two binary searches (shards by their last position, then
+	// the shard's notes by position), and each timeNext() emits one note
+	// straight from the shard.
+	//
+	// 0.05 ms note skipper (skipGapSec > 0): if the next note is less than
+	// skipGapSec after the just-emitted note, the cursor binary searches
+	// (again over shards, then notes) for the first note whose gap from the
+	// emitted note is >= skipGapSec and jumps straight to it. Notes at the
+	// same position (chords) are never skipped. The exact skipped global-id
+	// range is exposed through timeSkipLo()/timeSkipHi().
+
+	// First note with position >= target. False when none exists.
+	bool seekFirstAtOrAfter(double target, size_t& outUi, size_t& outLocal) const {
+		if (units.empty()) return false;
+		size_t lo = 0, hi = units.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (unitLastPos(mid) < target) lo = mid + 1; else hi = mid;
+		}
+		while (lo < units.size()) {
+			const Unit& u = units[lo];
+			const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), target, posLess);
+			const size_t local = (size_t)(it - u.notes.begin());
+			if (local < u.notes.size()) {
+				outUi = lo;
+				outLocal = local;
+				return true;
+			}
+			++lo;
+		}
+		return false;
+	}
+
+	// First note at or after (startUi, startLocal) whose position minus
+	// `last` is >= skipGap. The predicate (pos - last) < skipGap is monotone
+	// over the ascending notes, so one binary search over the shards (by
+	// their last position) and one inside the landing shard finds it.
+	bool seekSkipLanding(size_t startUi, size_t startLocal, double last, double skipGap,
+			size_t& outUi, size_t& outLocal) const {
+		size_t lo = startUi, hi = units.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if ((unitLastPos(mid) - last) < skipGap) lo = mid + 1; else hi = mid;
+		}
+		if (lo >= units.size()) return false;
+		const std::vector<ChartNote>& notes = units[lo].notes;
+		size_t a = (lo == startUi) ? startLocal : 0;
+		size_t b = notes.size();
+		while (a < b) {
+			const size_t mid = a + (b - a) / 2;
+			if ((notes[mid].pos - last) < skipGap) a = mid + 1; else b = mid;
+		}
+		while (lo < units.size() && a >= units[lo].notes.size()) {
+			++lo;
+			a = 0;
+		}
+		if (lo >= units.size()) return false;
+		outUi = lo;
+		outLocal = a;
+		return true;
+	}
+
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
-		std::vector<ChartNote> oldScratch = std::move(tc.scratch);
-		std::vector<int64_t> oldIds = std::move(tc.ids);
+		skipRanges.clear();
 		tc = TimeCursor();
-		tc.scratch = std::move(oldScratch);
-		tc.ids = std::move(oldIds);
-		tc.scratch.clear();
-		tc.ids.clear();
 		if (units.empty() || !(toSec > fromSec)) return 0;
-		tc.from = fromSec;
+		size_t ui = 0, local = 0;
+		if (!seekFirstAtOrAfter(fromSec, ui, local)) return 0;
+		if (!(units[ui].notes[local].pos < toSec)) return 0;
 		tc.to = toSec;
 		tc.skipGap = skipGapSec > 0.0 ? skipGapSec : 0.0;
-		if (!readTimeWindow(fromSec, toSec, tc.skipGap, tc.scratch, &tc.ids)) return 0;
-		if (tc.scratch.empty() || tc.ids.size() != tc.scratch.size()) return 0;
-		tc.i = 0;
-		tc.hasCurrent = true;
+		tc.ui = ui;
+		tc.local = local;
 		tc.active = true;
 		return 1;
 	}
 
 	bool timeNext() {
-		if (!tc.active || !tc.hasCurrent || tc.i >= tc.scratch.size()) {
+		tc.skipLo = -1;
+		tc.skipHi = -1;
+		if (!tc.active) return false;
+		// Skip exhausted shards.
+		while (tc.ui < units.size() && tc.local >= units[tc.ui].notes.size()) {
+			++tc.ui;
+			tc.local = 0;
+		}
+		if (tc.ui >= units.size()) {
 			tc.active = false;
-			tc.hasCurrent = false;
 			return false;
 		}
-		tc.out = tc.scratch[tc.i];
-		tc.outId = tc.ids[tc.i];
-		++tc.i;
-		if (tc.i < tc.scratch.size()) {
-			tc.hasCurrent = true;
-		} else {
-			tc.hasCurrent = false;
+		const Unit& u = units[tc.ui];
+		const ChartNote& n = u.notes[tc.local];
+		const double p = n.pos;
+		if (!(p < tc.to)) {
 			tc.active = false;
+			return false;
+		}
+		tc.out = n;
+		tc.outId = u.baseId + (int64_t)tc.local;
+		const int64_t emittedId = tc.outId;
+		// Locate the next candidate (after this note, across shards).
+		size_t nUi = tc.ui;
+		size_t nLocal = tc.local + 1;
+		while (nUi < units.size() && nLocal >= units[nUi].notes.size()) {
+			++nUi;
+			nLocal = 0;
+		}
+		if (tc.skipGap > 0.0 && nUi < units.size()) {
+			const double np = units[nUi].notes[nLocal].pos;
+			if (np > p && (np - p) < tc.skipGap) {
+				// Dense run: binary search the first note whose gap from the
+				// emitted note is >= skipGap (or run past the end of the chart).
+				// The skipped range is the full run [emittedId+1 .. landingId-1]
+				// (or .. totalNotes-1): every follower lies within skipGap of
+				// the emitted head, so the range does not depend on the window
+				// top and stays the same while the head is in the stream.
+				const int64_t firstSkipped = emittedId + 1;
+				size_t landUi = 0, landLocal = 0;
+				const bool landed = seekSkipLanding(nUi, nLocal, p, tc.skipGap, landUi, landLocal);
+				int64_t hi;
+				if (landed) {
+					tc.ui = landUi;
+					tc.local = landLocal;
+					hi = units[landUi].baseId + (int64_t)landLocal - 1;
+				} else {
+					tc.ui = units.size();
+					tc.local = 0;
+					hi = totalNotes - 1;
+				}
+				if (hi >= totalNotes) hi = totalNotes - 1;
+				if (hi >= firstSkipped) {
+					tc.skipLo = firstSkipped;
+					tc.skipHi = hi;
+					skipRanges.push_back(SkipRange{ emittedId, firstSkipped, hi });
+				}
+			} else {
+				tc.ui = nUi;
+				tc.local = nLocal;
+			}
+		} else {
+			tc.ui = nUi;
+			tc.local = nLocal;
 		}
 		return true;
 	}
@@ -996,6 +1240,115 @@ public:
 	double timeDur() const { return tc.out.dur; }
 	uint64_t timeKind() const { return chart_kindOf(tc.out); }
 	int64_t timeId() const { return tc.outId; }
+	int64_t timeSkipLo() const { return tc.skipLo; }
+	int64_t timeSkipHi() const { return tc.skipHi; }
+
+	// Native port of NoteSystem.computeDynamicHoldThreshold: dynamic
+	// receptor confirm-window threshold for the note at `id`. Returns
+	// baseThreshold when there is no next note. Time values are ms and the
+	// arithmetic matches the Haxe formula exactly.
+	double computeHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
+			double minThreshold, double resetBuffer, double farFactor) {
+		const int64_t len = totalNotes;
+		const int64_t nextId = id + 1;
+		if (id < 0 || id >= len || nextId >= len) return baseThreshold;
+		ChartNote cur;
+		if (!noteAt(id, cur)) return baseThreshold;
+		ChartNote n1;
+		if (!noteAt(nextId, n1)) return baseThreshold;
+		const double curMs = cur.pos * 1000.0;
+		// Gap (ms) between the starts of this note and the next note.
+		const double timeGapMs = n1.pos * 1000.0 - curMs;
+		// For sustains the receptor is held for sustainDuration ms first.
+		const double availableTime = timeGapMs - sustainDuration;
+		// Chords / overlapping notes: no room to hold.
+		if (availableTime <= 0.0) return minThreshold;
+		const double farRef = baseThreshold * farFactor;
+		const double timeProximity = std::max(0.0, 1.0 - (availableTime / farRef));
+		const int64_t dIdx = (int64_t)n1.idx - (int64_t)cur.idx;
+		const double indexGap = (double)(dIdx < 0 ? -dIdx : dIdx);
+		const double indexProximity = 1.0 / (1.0 + indexGap);
+		const double proximity = indexProximity * timeProximity;
+		double dynamicThreshold = baseThreshold - (baseThreshold - minThreshold) * proximity;
+		// Hard cap from the next note on the same lane/column.
+		const double maxScanGapMs = baseThreshold + sustainDuration + resetBuffer + 1.0;
+		bool foundSameLane = false;
+		double sameLaneTimeGap = 0.0;
+		ChartNote sn;
+		for (int64_t scanId = nextId; scanId < len; ++scanId) {
+			if (!noteAt(scanId, sn)) break;
+			const double gapMs = sn.pos * 1000.0 - curMs;
+			if (gapMs >= maxScanGapMs) break;
+			if (sn.idx == cur.idx) {
+				foundSameLane = true;
+				sameLaneTimeGap = gapMs;
+				break;
+			}
+		}
+		if (foundSameLane) {
+			const double sameLaneAvailableTime = sameLaneTimeGap - sustainDuration;
+			if (sameLaneAvailableTime > 0.0) {
+				const double maxThreshold = std::max(minThreshold, sameLaneAvailableTime - resetBuffer);
+				if (dynamicThreshold > maxThreshold) dynamicThreshold = maxThreshold;
+			} else {
+				dynamicThreshold = minThreshold;
+			}
+		}
+		return dynamicThreshold;
+	}
+
+	// Native port of NoteSystem.findPlayerHitNote. Scans the spawner window
+	// [winLoMs, winHiMs] around posMs for the best hittable note on
+	// (lane, index): inside [posMs - hitboxMs, posMs + hitboxMs], not judged
+	// yet, lane clamped like NoteSystem.clampLane; the earliest note (smallest
+	// id) wins. Returns -1 when none.
+	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+			double winLoMs, double winHiMs, int32_t strumlineCount) {
+		const int64_t winLo = lowerBoundPos(winLoMs / 1000.0);
+		const int64_t winHi = upperBoundPos(winHiMs / 1000.0);
+		int64_t p = lowerBoundPos(posMs / 1000.0);
+		if (p < winLo) p = winLo;
+		if (p > winHi) p = winHi;
+		int64_t bi = p;
+		if (bi >= winHi) bi = winHi - 1;
+		const double late = posMs - hitboxMs;
+		const double early = posMs + hitboxMs;
+		const uint32_t wantIndex = (uint32_t)index;
+		int64_t bestId = -1;
+		bool found = false;
+		auto consider = [&](int64_t i, const ChartNote& n, double nPosMs) {
+			if (nPosMs < late || nPosMs > early) return;
+			const int32_t noteLane = (int32_t)chart_laneOf(n);
+			int32_t clamped;
+			if (noteLane < 0) clamped = 0;
+			else if (strumlineCount <= 1) clamped = 0;
+			else if (noteLane >= strumlineCount) clamped = strumlineCount - 1;
+			else clamped = noteLane;
+			if (n.idx == wantIndex && clamped == lane && (getJudgeState(i) & 1) == 0
+					&& !isSkippedFollower(i)) {
+				if (!found || i < bestId) {
+					found = true;
+					bestId = i;
+				}
+			}
+		};
+		ChartNote n;
+		// Backward: notes at or just before the playhead.
+		for (int64_t i = bi; i >= winLo; --i) {
+			if (!noteAt(i, n)) break;
+			const double nPosMs = n.pos * 1000.0;
+			if (nPosMs < late) break;
+			consider(i, n, nPosMs);
+		}
+		// Forward: upcoming notes within the hit window.
+		for (int64_t i = p + 1; i < winHi; ++i) {
+			if (!noteAt(i, n)) break;
+			const double nPosMs = n.pos * 1000.0;
+			if (nPosMs > early) break;
+			consider(i, n, nPosMs);
+		}
+		return found ? bestId : -1;
+	}
 
 	// ---- test helpers ----
 	size_t debugUnitCount() const { return units.size(); }
@@ -1005,8 +1358,8 @@ public:
 	uint64_t debugRawShardBytes(size_t) const { return 0; }
 	int debugUnitNotes(size_t ui) const { return ui < units.size() ? (int)units[ui].noteCount : 0; }
 	int64_t debugUnitSec(size_t ui) const { return ui < units.size() ? units[ui].sec : 0; }
-	size_t debugTimeScratchSize() const { return tc.scratch.size(); }
-	size_t debugTimeScratchCapacity() const { return tc.scratch.capacity(); }
+	size_t debugTimeScratchSize() const { return 0; }
+	size_t debugTimeScratchCapacity() const { return 0; }
 
 	bool isSorted() {
 		double prev = 0.0; bool have = false;
@@ -1264,6 +1617,13 @@ public:
 		store.setHit(index, value);
 	}
 
+	// Combined judgement write: bit 0 = judged, bit 1 = hit flag.
+	void setJudgeState(int64_t index, int state) {
+		if (index < 0 || index >= store.size()) return;
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		store.setJudgeState(index, state);
+	}
+
 	int getJudgeState(int64_t index) {
 		if (index < 0 || index >= store.size()) return 0;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
@@ -1297,6 +1657,33 @@ public:
 	int64_t timeId() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timeId();
+	}
+	int64_t timeSkipLo() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.timeSkipLo();
+	}
+	int64_t timeSkipHi() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.timeSkipHi();
+	}
+	// Dynamic hold threshold (native computeDynamicHoldThreshold).
+	double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+			double minThreshold, double resetBuffer, double farFactor) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.computeHoldThreshold(id, baseThreshold, sustainDuration,
+			minThreshold, resetBuffer, farFactor);
+	}
+	// Player hit candidate search (native findPlayerHitNote).
+	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+			double winLoMs, double winHiMs, int32_t strumlineCount) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
+	}
+	// Resolves a head's skipped dense-run followers with the head's
+	// judgement state (see chart_file.h).
+	int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
+		std::unique_lock<std::shared_mutex> lk(dataMutex);   // writer: exclusive
+		return store.resolveSkipFollowers(headIndex, skipGapSec, state);
 	}
 
 	// ================================================================
@@ -1654,6 +2041,11 @@ int core_getJudgeState(int64_t globalIndex) {
 	return gReader->getJudgeState(globalIndex);
 }
 
+void core_setJudgeState(int64_t globalIndex, int state) {
+	if (!gReader) return;
+	gReader->setJudgeState(globalIndex, state);
+}
+
 int64_t core_timePrepare(double fromSec, double toSec, double skipGapSec) {
 	if (!gReader) return 0;
 	return gReader->timePrepare(fromSec, toSec, skipGapSec);
@@ -1666,6 +2058,23 @@ double core_timePos() { return gReader ? gReader->timePos() : 0.0; }
 double core_timeDur() { return gReader ? gReader->timeDur() : 0.0; }
 int64_t core_timeKind() { return gReader ? (int64_t)gReader->timeKind() : 0; }
 int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
+int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
+int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
+double core_holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+		double minThreshold, double resetBuffer, double farFactor) {
+	if (!gReader) return baseThreshold;
+	return gReader->holdThreshold(id, baseThreshold, sustainDuration,
+		minThreshold, resetBuffer, farFactor);
+}
+int64_t core_findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+		double winLoMs, double winHiMs, int32_t strumlineCount) {
+	if (!gReader) return -1;
+	return gReader->findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
+}
+int64_t core_resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
+	if (!gReader) return 0;
+	return gReader->resolveSkipFollowers(headIndex, skipGapSec, state);
+}
 
 ShardedNoteStore* core_testStore() { return gReader ? gReader->testStore() : nullptr; }
 

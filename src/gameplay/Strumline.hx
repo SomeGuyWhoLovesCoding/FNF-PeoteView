@@ -221,14 +221,13 @@ class Strumline {
 				rec.noteToHit_sprite = null;
 			}
 
-			// Mark as hit: missed=false, then judge ONE note per press on
-			// its own flat shard bit inside the chart extern. The visual
-			// overlap folding is render-only (NoteSystem.renderVirtualNotes)
-			// and never touches judging: every note counts on its own
-			// timing, so combo counting stays 100% accurate even inside
-			// dense spam merges.
-			File.setHitFlag(noteIndex, false);
-			File.setJudgement(noteIndex, true);
+			// Mark as hit: judged + hit flag clear (missed=false), written in
+			// ONE combined call on the note's own flat shard bits inside the
+			// chart extern. Then resolve the dense-run followers the core's
+			// 0.05 ms skipper folded into this head: they get the same state
+			// and their exact count is credited to combo in PlayField.hitNote.
+			File.setJudgeState(noteIndex, 1);
+			var skipFollowers = parent.resolveSkipFollowers(noteIndex, 1);
 
 			var durMs = noteToHit.duration;
 			rec.sustainToHold_duration = Std.int(durMs);
@@ -248,7 +247,7 @@ class Strumline {
 				pf.onNoteHit.dispatch(noteToHit, timing);
 			if (pf.field != null)
 				pf.field.hitNote(noteToHit, timing);
-			pf.hitNote(noteToHit, timing, noteIndex);
+			pf.hitNote(noteToHit, timing, noteIndex, skipFollowers);
 
 			// A sustain of 80ms or less never registers an ending in the
 			// completion pass (see NoteSystem's duration gate), so finish it
@@ -282,10 +281,9 @@ class Strumline {
 		var sustainIndex = rec.sustainToHold_index;
 
 		// Sustain release fires if: note exists, correct lane, was hit, and not yet resolved
-		// (judgement read from the note's own flat shard bit).
-		var hitflag = File.getHitFlag(sustainIndex);
+		// (judge state 1 = judged + hit flag clear = hit; one read).
 		var sustainReleaseCallbackCanRun = sustainToRelease != null && sustainToRelease.index == index
-			&& File.getJudgement(sustainIndex) && !hitflag
+			&& File.getJudgeState(sustainIndex) == 1
 			&& !rec.sustainResolved;
 
 		if (sustainReleaseCallbackCanRun) {

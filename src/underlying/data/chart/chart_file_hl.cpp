@@ -1,9 +1,9 @@
 #define HL_NAME(n) chart_file_##n
 
-#include <hl.h>
-
-// Include the core implementation
+// Include the core first: it pulls in <windows.h> with NOMINMAX before
+// <hl.h> does, so the Windows min/max macros stay out of the core headers.
 #include "chart_file_core.cpp"
+#include <hl.h>
 
 // ============================================================================
 // HL API (Haxe interface)
@@ -79,6 +79,10 @@ HL_PRIM bool HL_NAME(getHitFlag)(int64_t globalIndex) {
 
 HL_PRIM void HL_NAME(setHitFlag)(int64_t globalIndex, bool value) {
     core_setHitFlag(globalIndex, value);
+}
+
+HL_PRIM void HL_NAME(setJudgeState)(int64_t globalIndex, int state) {
+    core_setJudgeState(globalIndex, state);
 }
 
 HL_PRIM void HL_NAME(setEditorMode)(bool value) {
@@ -189,6 +193,23 @@ HL_PRIM int64_t HL_NAME(timeKind)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(timeId)(_NO_ARG) {
     return core_timeId();
 }
+HL_PRIM int64_t HL_NAME(timeSkipLo)(_NO_ARG) {
+    return core_timeSkipLo();
+}
+HL_PRIM int64_t HL_NAME(timeSkipHi)(_NO_ARG) {
+    return core_timeSkipHi();
+}
+HL_PRIM double HL_NAME(holdThreshold)(int64_t id, double baseThreshold, double sustainDuration,
+    double minThreshold, double resetBuffer, double farFactor) {
+    return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
+}
+HL_PRIM int64_t HL_NAME(findPlayerHitNote)(int lane, int index, double posMs, double hitboxMs,
+    double winLoMs, double winHiMs, int strumlineCount) {
+    return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
+}
+HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapSec, int state) {
+    return core_resolveSkipFollowers(headIndex, skipGapSec, state);
+}
 
 // ============================================================================
 // Haxe bindings
@@ -196,9 +217,13 @@ HL_PRIM int64_t HL_NAME(timeId)(_NO_ARG) {
 DEFINE_PRIM(_VOID, loadChart, _STRING)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
 DEFINE_PRIM(_I64,  upperBoundPos, _F64)
-DEFINE_PRIM(_I64,  getNote_first8, _I64)
-DEFINE_PRIM(_I64,  getNote_last4, _I64)
-DEFINE_PRIM(_I64,  addNote, _I64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_F64,  getNote_pos, _I64)
+DEFINE_PRIM(_F64,  getNote_dur, _I64)
+DEFINE_PRIM(_I64,  getNote_kind, _I64)
+DEFINE_PRIM(_I64,  getNoteFields3, _I64)
+DEFINE_PRIM(_F64,  getNoteFieldsPos, _NO_ARG)
+DEFINE_PRIM(_F64,  getNoteFieldsDur, _NO_ARG)
+DEFINE_PRIM(_I64,  addNote, _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  insertNoteAtId, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_VOID, removeNote, _I64)
 // === Chart format note-field helpers (moved out of Haxe) ===
@@ -237,11 +262,12 @@ DEFINE_PRIM(_BOOL, getJudgement, _I64)
 DEFINE_PRIM(_VOID, setJudgement, _I64 _BOOL)
 DEFINE_PRIM(_BOOL, getHitFlag, _I64)
 DEFINE_PRIM(_VOID, setHitFlag, _I64 _BOOL)
+DEFINE_PRIM(_VOID, setJudgeState, _I64 _I32)
 DEFINE_PRIM(_VOID, setEditorMode, _BOOL)
 DEFINE_PRIM(_VOID, clearJudgements, _NO_ARG)
 DEFINE_PRIM(_I64,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
 DEFINE_PRIM(_I64,  getRangeNoteAt, _I32)
-DEFINE_PRIM(_VOID, stageNote, _I64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_VOID, stageNote, _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  addNotes, _NO_ARG)
 DEFINE_PRIM(_VOID, stageRemovalRange, _I64 _I64)
 DEFINE_PRIM(_I64,  removeNotesFromRangeArray, _NO_ARG)
@@ -260,6 +286,11 @@ DEFINE_PRIM(_F64,  timePos, _NO_ARG)
 DEFINE_PRIM(_F64,  timeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  timeId, _NO_ARG)
+DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
+DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
+DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
+DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
+DEFINE_PRIM(_I64,  resolveSkipFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  kindIndex, _I64)
 DEFINE_PRIM(_I32,  kindType, _I64)
@@ -354,3 +385,41 @@ HL_PRIM bool HL_NAME(noteFieldsEqual)(double posA, double durA, int64_t kindA, d
     return core_noteFieldsEqual(posA, durA, kindA, posB, durB, kindB);
 }
 DEFINE_PRIM(_BOOL, noteFieldsEqual, _F64 _F64 _I64 _F64 _F64 _I64)
+
+// === Native editor clipboard / removal snapshots / slot queries ===
+HL_PRIM void HL_NAME(stageClipboardRange)(int64_t lo, int64_t hi) { core_stageClipboardRange(lo, hi); }
+HL_PRIM int64_t HL_NAME(clipboardCopy)(_NO_ARG) { return core_clipboardCopy(); }
+HL_PRIM int64_t HL_NAME(clipboardPaste)(double anchorPos, int index, int lane, int mania, int strumlineCount) {
+    return core_clipboardPaste(anchorPos, index, lane, mania, strumlineCount);
+}
+HL_PRIM int64_t HL_NAME(clipboardCount)(_NO_ARG) { return core_clipboardCount(); }
+HL_PRIM bool HL_NAME(clipboardHas)(_NO_ARG) { return core_clipboardHas(); }
+HL_PRIM void HL_NAME(clipboardClear)(_NO_ARG) { core_clipboardClear(); }
+HL_PRIM int HL_NAME(captureRemovalSnapshot)(_NO_ARG) { return core_captureRemovalSnapshot(); }
+HL_PRIM int64_t HL_NAME(replayRemovalSnapshot)(int id) { return core_replayRemovalSnapshot(id); }
+HL_PRIM void HL_NAME(dropRemovalSnapshot)(int id) { core_dropRemovalSnapshot(id); }
+HL_PRIM int64_t HL_NAME(editorFindNoteAt)(int index, int lane, double position, int strumlineCount) {
+    return core_findNoteAt(index, lane, position, strumlineCount);
+}
+HL_PRIM int64_t HL_NAME(editorFindNoteAtSlot)(int index, int lane, double position) {
+    return core_findNoteAtSlot(index, lane, position);
+}
+HL_PRIM int64_t HL_NAME(editorFindNoteNear)(int index, int lane, double position, double tolerance, int strumlineCount) {
+    return core_findNoteNear(index, lane, position, tolerance, strumlineCount);
+}
+HL_PRIM int64_t HL_NAME(editorFindNotesNear)(int index, int lane, double position, double tolerance, int strumlineCount) {
+    return core_findNotesNear(index, lane, position, tolerance, strumlineCount);
+}
+DEFINE_PRIM(_VOID, stageClipboardRange, _I64 _I64)
+DEFINE_PRIM(_I64,  clipboardCopy, _NO_ARG)
+DEFINE_PRIM(_I64,  clipboardPaste, _F64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  clipboardCount, _NO_ARG)
+DEFINE_PRIM(_BOOL, clipboardHas, _NO_ARG)
+DEFINE_PRIM(_VOID, clipboardClear, _NO_ARG)
+DEFINE_PRIM(_I32,  captureRemovalSnapshot, _NO_ARG)
+DEFINE_PRIM(_I64,  replayRemovalSnapshot, _I32)
+DEFINE_PRIM(_VOID, dropRemovalSnapshot, _I32)
+DEFINE_PRIM(_I64,  editorFindNoteAt, _I32 _I32 _F64 _I32)
+DEFINE_PRIM(_I64,  editorFindNoteAtSlot, _I32 _I32 _F64)
+DEFINE_PRIM(_I64,  editorFindNoteNear, _I32 _I32 _F64 _F64 _I32)
+DEFINE_PRIM(_I64,  editorFindNotesNear, _I32 _I32 _F64 _F64 _I32)

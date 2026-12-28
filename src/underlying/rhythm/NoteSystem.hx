@@ -596,100 +596,30 @@ class NoteSystem {
 	 *     `availableTime - NOTE_HOLD_RESET_BUFFER`, guaranteeing the receptor
 	 *     has time to reset before the next press.
 	 *
-	 * @param currentNote      The note currently being processed
-	 * @param _id              Global index of `currentNote` in the `File` array
+	 * @param _id              Global index of the note in the `File` array
 	 * @param baseThreshold    The default threshold that would be used statically
 	 *                         (`NOTE_HOLD_THRESHOLD` or `NOTE_HOLD_THRESHOLD_SUSTAIN`)
 	 * @param sustainDuration  Duration (ms) of the sustain, if this is a sustain
 	 *                         note; otherwise 0.
 	 * @return                 Dynamic threshold in ms.
 	 */
-	function computeDynamicHoldThreshold(currentNote:MetaNote, _id:Int64, baseThreshold:Float, sustainDuration:Float = 0):Float {
-		var len = File.getLength();
-		var nextId = _id + 1;
+	function computeDynamicHoldThreshold(_id:Int64, baseThreshold:Float, sustainDuration:Float = 0):Float {
+		// The scan lives in the chart extern (one FFI crossing instead of
+		// three per scanned note): the native core reads the next note and
+		// the next same-lane note straight from its shards.
+		return File.holdThreshold(_id, baseThreshold, sustainDuration,
+			NOTE_HOLD_THRESHOLD_MIN, NOTE_HOLD_RESET_BUFFER, NOTE_HOLD_TIME_FAR_FACTOR);
+	}
 
-		// No next note — nothing to scale against, use the full base threshold.
-		if (nextId >= len)
-			return baseThreshold;
-
-		File.readCmd(nextId, scanCmd);
-
-		// Time gap (ms) between the start of this note and the start of the next.
-		var timeGapMs = MetaNote.metaNotePositionToSongTime(scanCmd.position)
-			- MetaNote.metaNotePositionToSongTime(currentNote.position);
-
-		// For sustain notes, the receptor is held for `sustainDuration` ms first,
-		// so the time available for the *post-hold* threshold is reduced.
-		var availableTime = timeGapMs - sustainDuration;
-
-		// Chords / overlapping notes — no room to hold; collapse to the minimum.
-		if (availableTime <= 0)
-			return NOTE_HOLD_THRESHOLD_MIN;
-
-		// === Factor 1: time proximity ===
-		// 1.0 = next note is right on top of us, 0.0 = next note is far away.
-		var farRef = baseThreshold * NOTE_HOLD_TIME_FAR_FACTOR;
-		var timeProximity:Float = Math.max(0.0, 1.0 - (availableTime / farRef));
-
-		// === Factor 2: index proximity ===
-		// 1.0 = same lane, 0.5 = adjacent lane, 0.33 = two-away, etc.
-		var indexGap = Math.abs(scanCmd.index - currentNote.index);
-		var indexProximity:Float = 1.0 / (1.0 + indexGap);
-
-		// Combined proximity — only shorten when both factors are non-trivial.
-		var proximity = indexProximity * timeProximity;
-
-		// Interpolate between the base threshold and the minimum.
-		var dynamicThreshold = baseThreshold - (baseThreshold - NOTE_HOLD_THRESHOLD_MIN) * proximity;
-
-		// === Hard cap for same-lane successors ===
-		// We must scan forward to find the next note on the SAME LANE, because
-		// the immediate next note might be on a different lane (e.g. in a jack
-		// with interleaved notes). If we only check the immediate next note,
-		// the hard cap would be skipped, causing the receptor to hold across
-		// the jack and feel like a single long note.
-		//
-		// We only need to scan notes that arrive within the maximum possible
-		// threshold window. Beyond this, the hard cap cannot possibly reduce
-		// the dynamicThreshold (since it never exceeds baseThreshold).
-		var maxScanGapMs = baseThreshold + sustainDuration + NOTE_HOLD_RESET_BUFFER + 1.0;
-		var nextSameLaneId = nextId;
-		var foundSameLane = false;
-		var sameLaneTimeGap = 0.0;
-
-		while (nextSameLaneId < len) {
-			File.readCmd(nextSameLaneId, scanCmd);
-			var gapMs = MetaNote.metaNotePositionToSongTime(scanCmd.position)
-				- MetaNote.metaNotePositionToSongTime(currentNote.position);
-
-			// Stop scanning if we've passed the window where the cap could matter
-			if (gapMs >= maxScanGapMs) {
-				break;
-			}
-
-			if (scanCmd.index == currentNote.index) {
-				foundSameLane = true;
-				sameLaneTimeGap = gapMs;
-				break;
-			}
-			nextSameLaneId++;
-		}
-
-		if (foundSameLane) {
-			var sameLaneAvailableTime = sameLaneTimeGap - sustainDuration;
-
-			if (sameLaneAvailableTime > 0) {
-				var maxThreshold = Math.max(NOTE_HOLD_THRESHOLD_MIN, sameLaneAvailableTime - NOTE_HOLD_RESET_BUFFER);
-				if (dynamicThreshold > maxThreshold) {
-					dynamicThreshold = maxThreshold;
-				}
-			} else {
-				// Overlapping same-lane notes (shouldn't happen, but handle gracefully)
-				dynamicThreshold = NOTE_HOLD_THRESHOLD_MIN;
-			}
-		}
-
-		return dynamicThreshold;
+	/**
+	 * Resolves the dense-run followers skipped after the head note `index`:
+	 * marks them with `state` (1 = hit, 3 = missed) in the chart extern and
+	 * returns the exact number marked (0 when the head owns no skipped run).
+	 */
+	inline function resolveSkipFollowers(index:Int64, state:Int):Int {
+		if (noteSpawner == null)
+			return 0;
+		return Int64.toInt(File.resolveSkipFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state));
 	}
 
 	function findPlayerHitNote(strumline:Strumline, index:Int):Int64 {
@@ -701,79 +631,11 @@ class NoteSystem {
 		if (lane < 0)
 			return -1;
 
-		var laneCount = strumlines.length;
-		var hitbox = _cachedHitbox;
-		// pos is the latency-corrected noteTime (ms) from PlayField.update()
-		var posWithLatency = parent.songPosition;
-		// The hit window in ms — plain Float bounds around the playhead.
-		var late = posWithLatency - hitbox;
-		var early = posWithLatency + hitbox;
-
-		// Anchor on the first note at or after the playhead. The native
-		// bound query runs the search inside the store: ONE FFI crossing.
-		// The old Haxe binary search paid two crossings (kind word +
-		// position getter) per probe — about 21 probes on a 2.35M-note
-		// chart, on every key press.
-		// The spawner window is time based; derive its id bounds for the scan.
-		var winLo = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(spawner.bottomTime));
-		var winHi = File.upperBoundPos(MetaNote.floatToMetaNotePosition(spawner.topTime));
-		var p = File.lowerBoundPos(MetaNote.floatToMetaNotePosition(posWithLatency));
-		// The native search spans the whole chart; clamp it back onto the
-		// spawner window.
-		if (p < winLo)
-			p = winLo;
-		if (p > winHi)
-			p = winHi;
-		// If every note is in the past, anchor the backward scan on the last one.
-		var bi = p;
-		if (bi >= winHi)
-			bi = Int64.sub(winHi, 1);
-
-		var bestId:Int64 = -1;
-		var found = false;
-
-		// `nPosMs` is converted once by the caller: the window guard used
-		// to read the same note's position through its own FFI pair before
-		// this read the whole note, doubling the crossings per scanned
-		// note. The far-side check lives here because a loop only breaks
-		// on its near side.
-		inline function consider(i:Int64, nPosMs:Float) {
-			if (nPosMs < late || nPosMs > early)
-				return;
-			if (scanCmd.index == index && clampLane(scanCmd.lane, laneCount) == lane && (File.getJudgeState(i) & 1) == 0) {
-				// Among hittable notes keep the earliest (smallest position) so a
-				// jack progresses in order; once `found`, only a smaller index can
-				// replace it.
-				if (!found || i < bestId) {
-					found = true;
-					bestId = i;
-				}
-			}
-		}
-
-		// Backward: notes at or just before the playhead (already somewhat late).
-		var i = bi;
-		while (i >= winLo) {
-			File.readCmd(i, scanCmd);
-			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
-			if (nPosMs < late)
-				break;
-			consider(i, nPosMs);
-			i = Int64.sub(i, 1);
-		}
-
-		// Forward: upcoming notes within the hit window.
-		i = Int64.add(p, 1);
-		while (i < winHi) {
-			File.readCmd(i, scanCmd);
-			var nPosMs = MetaNote.metaNotePositionToSongTime(scanCmd.position);
-			if (nPosMs > early)
-				break;
-			consider(i, nPosMs);
-			i = Int64.add(i, 1);
-		}
-
-		return bestId;
+		// The hit-window scan runs in the chart extern: one FFI crossing
+		// replaces the per-note readCmd/getJudgeState crossings of the old
+		// Haxe loop. The spawner window bounds the scan to the live stream.
+		return File.findPlayerHitNote(lane, index, parent.songPosition, _cachedHitbox,
+			spawner.bottomTime, spawner.topTime, strumlines.length);
 	}
 
 	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64):VirtualNote {
@@ -944,12 +806,12 @@ class NoteSystem {
 
 				if (judgeDiff < -_cachedHitbox && !isMissed) {
 					noteSpr.initialAlpha = Note.defaultMissAlpha;
-					File.setHitFlag(_id, true); // chosen to miss
+					// Chosen to miss: judged + hit flag set, in one write. The
+					// head's skipped dense-run followers (if any) resolve with
+					// the same state so they never miss or hit on their own.
+					File.setJudgeState(_id, 3);
+					resolveSkipFollowers(_id, 3);
 					isMissed = true;
-					// Judged on the note's own flat shard bit — one note,
-					// one judgement, one combo entry: every note of the
-					// chart counts on its own timing.
-					File.setJudgement(_id, true);
 
 					var type = note.type;
 
@@ -978,17 +840,23 @@ class NoteSystem {
 		}
 		// --- Opponent side ---
 		else {
-			if (!isHit && judgeDiff < 0) {
-				// opponent hit: judged as hit (missed=false)
-				File.setHitFlag(_id, false);
+			// A judged-missed note (state 3) is never auto-hit: a player-lane
+			// miss can fold opponent-lane followers into itself, and those
+			// resolve as missed with their head.
+			if (isMissed)
+				noteSpr.initialAlpha = Note.defaultMissAlpha;
+			if (!judged && judgeDiff < 0) {
+				// opponent hit: judged + hit flag clear (missed=false), in one write
+				File.setJudgeState(_id, 1);
 				isHit = true;
-				// Judged on the note's own flat shard bit — one note, one
-				// judgement, one combo entry. This is the botplay path too
-				// (botplay routes the player strumline through the opponent
-				// branch): every note of a dense spam burst hits and counts
-				// on its own timing, 100% accurate, while the RENDER block
-				// folds their pixels into one visual note.
-				File.setJudgement(_id, true);
+				// Resolve the dense-run followers the core's 0.05 ms skipper
+				// folded into this head: they get the same hit state and their
+				// exact count is credited to combo in PlayField.hitNote.
+				var skipFollowers = resolveSkipFollowers(_id, 1);
+				// This is the botplay path too (botplay routes the player
+				// strumline through the opponent branch): every emitted note
+				// hits and counts its own timing plus its folded followers,
+				// while the RENDER block folds their pixels into one visual note.
 
 				if (!rec.confirmed())
 					rec.confirm();
@@ -1000,7 +868,7 @@ class NoteSystem {
 				// the receptor can visually reset before the next press instead of
 				// holding across the gap.
 				var baseThreshold = sustainExists ? NOTE_HOLD_THRESHOLD_SUSTAIN : NOTE_HOLD_THRESHOLD;
-				var dynamicThreshold = computeDynamicHoldThreshold(note, _id, baseThreshold, sustainExists ? duration : 0);
+				var dynamicThreshold = computeDynamicHoldThreshold(_id, baseThreshold, sustainExists ? duration : 0);
 
 				var confirmWindow = sustainExists ? duration + dynamicThreshold : dynamicThreshold;
 				if (sustainExists)
@@ -1023,7 +891,7 @@ class NoteSystem {
 					parent.onNoteHit.dispatch(note, 0);
 				if (parent.field != null)
 					parent.field.hitNote(note, 0);
-				parent.hitNote(note, 0, _id);
+				parent.hitNote(note, 0, _id, skipFollowers);
 
 				// Tiny sustains never register an ending in the sustain pass
 				// below (see the 80ms gate), so finish them right here: after
@@ -1133,10 +1001,6 @@ class NoteSystem {
 	inline function markRenderDirty() {
 		_renderDirty = true;
 	}
-	// Reusable feed for the hold-threshold and hit-search probes. No
-	// MetaNote allocation per scanned note.
-	var scanCmd = new MetaNoteCmd();
-
 	function setScrollSpeed(value:Float) {
 		noteSpawner.spawnDist = 1600 / value;
 		noteSpawner.despawnDist = 360 / Math.min(Math.max(value, 0.0001), 1.0);

@@ -868,7 +868,7 @@ class PlayField {
 		}
 	}
 
-	function hitNote(note:MetaNote, timing:Float, _i:Int64) {
+	function hitNote(note:MetaNote, timing:Float, _i:Int64, skipFollowers:Int = 0) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		// Lane (stored on the note) goes LAST in the Lua arg lists, after
 		// the type — old scripts that destructure a prefix keep working.
@@ -907,6 +907,13 @@ class PlayField {
 		}
 
 		combo += 1;
+		// The core's 0.05 ms note skipper drops dense-run notes from the
+		// spawn stream and folded them into this head note. The caller
+		// resolved that exact skip range in the core (resolveSkipFollowers)
+		// and passes how many followers were marked with the head's state;
+		// credit them here so combo still counts every skipped note.
+		if (skipFollowers > 0)
+			combo += skipFollowers;
 
 		health += healthGain[lane];
 		if (health > 1) {

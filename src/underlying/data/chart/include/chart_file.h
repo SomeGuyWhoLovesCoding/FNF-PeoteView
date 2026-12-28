@@ -210,19 +210,60 @@ int64_t upperBoundPos(double position);
 // bit 0 = judged, bit 1 = hit flag (missed when set with judged).
 // One FFI crossing instead of separate getJudgement/getHitFlag calls.
 int getJudgeState(int64_t globalIndex);
+// Sets both judgement bits in one call:
+// state = (judged ? 1 : 0) | (hitFlag ? 2 : 0).
+void setJudgeState(int64_t globalIndex, int state);
 
 // === Streaming time window (for the Haxe spawner) ===
 // All positions are seconds. timePrepare selects notes with
-// fromSec <= position < toSec. timeNext streams them one by one: each
-// call fills the scratch note and returns true while a note remains.
-// skipGapSec > 0 skips notes whose positive gap from the last emitted note
-// is below skipGapSec by binary search; same-position chords are kept.
+// fromSec <= position < toSec and positions a lazy cursor on the first note
+// in range (binary search over the shards, then over the notes — no copy of
+// the window is built). timeNext streams the notes straight from the shards.
+//
+// skipGapSec > 0 enables the dense-run skipper: when the next note is less
+// than skipGapSec after the just-emitted note, the core binary searches for
+// the first note whose gap from the emitted note is >= skipGapSec and jumps
+// to it. Same-position chords are never skipped.
+//
+// After each timeNext() that returned true, timeSkipLo()/timeSkipHi() give
+// the exact skipped global-id range (inclusive [lo..hi], or -1/-1 when
+// nothing was skipped): every note the binary-search skipper jumped over
+// right after the emitted head note, emittedId+1 .. landingId-1 (or
+// .. getLength()-1 when the run reaches the end of the chart). The range
+// depends only on the chart and skipGapSec (the whole run lies within
+// skipGapSec of the head), so it does not change with the window top.
 int64_t timePrepare(double fromSec, double toSec, double skipGapSec);
 bool timeNext(void);
 double timePos(void);
 double timeDur(void);
 int64_t timeKind(void);
 int64_t timeId(void);
+int64_t timeSkipLo(void);
+int64_t timeSkipHi(void);
+
+// Resolves the dense-run followers skipped after the head note `headIndex`:
+// marks every note in the head's exact skip range with `state` (same
+// encoding as setJudgeState: 1 = hit, 3 = missed) and returns how many
+// followers were marked (0 when the note owns no skipped run). Call it with
+// state 1 when the head is hit (add the returned count to combo) and with
+// state 3 when the head is missed, so folded followers can never be hit,
+// missed or counted a second time. findPlayerHitNote() ignores notes inside
+// a currently skipped range, so a press can only hit the head.
+int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
+
+// === Native note-system scans (moved out of Haxe hot paths) ===
+// holdThreshold: dynamic receptor hold threshold for the note at `id`
+// (the native form of NoteSystem.computeDynamicHoldThreshold). Times in ms.
+double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
+    double minThreshold, double resetBuffer, double farFactor);
+// findPlayerHitNote: best hittable note on (lane, index) inside the hit
+// window [posMs - hitboxMs, posMs + hitboxMs], clamped to the spawner window
+// [winLoMs, winHiMs]. Lane is clamped like NoteSystem.clampLane. Notes that
+// the stream's skipper skipped after a head (folded followers) and notes
+// already judged are ignored. Returns the global id, or -1 when no note
+// qualifies.
+int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
+    double winLoMs, double winHiMs, int32_t strumlineCount);
 // === Chart format note-field helpers (moved out of Haxe) ===
 // The kind word is (idx:32 << 32) | (type:24 << 8) | lane:8. packNoteKind
 // applies the default lane routing when lane < 0 (type 0 -> 0, else 1).

@@ -5,11 +5,16 @@ package underlying.rhythm;
  *
  * The live window is [bottomTime, topTime) in milliseconds, the same unit
  * as the playhead position. The native core streams the notes in that time
- * range (File.timePrepare / timeNext / timePos / timeDur / timeKind /
- * timeId), decoding one-second shards block by block. When the gap from the
- * last emitted note to the next one is below 0.005 ms (SKIP_GAP_SECONDS),
- * the core skips the dense run by binary search; notes at the same position
- * (chords) are always kept.
+ * range lazily (File.timePrepare / timeNext / timePos / timeDur / timeKind /
+ * timeId) straight from its one-second shards — no window copy is built.
+ * When the gap from the last emitted note to the next one is below 0.05 ms
+ * (SKIP_GAP_SECONDS), the core skips the dense run by binary search inside
+ * the note loop; notes at the same position (chords) are always kept. The
+ * exact skipped id range is available from the core (timeSkipLo/timeSkipHi)
+ * and stays owned by the emitted head note: when the head is hit or missed,
+ * the core marks that range with the head's judgement state and returns its
+ * exact count, so combo still counts the skipped notes and they can never
+ * be hit, missed or counted again.
  *
  * Global note ids are still carried through the stream (timeId) so the
  * note pool keeps its sparse slot bindings.
@@ -79,9 +84,10 @@ class NoteSpawner {
 	// dropped.
 	static var GHOST_WINDOW_SECONDS:Float = 0.0001;
 
-	// 0.005 ms in seconds: dense runs below this positive gap are skipped
-	// by the core's binary search for the Haxe spawner.
-	static var SKIP_GAP_SECONDS:Float = 0.000005;
+	// 0.05 ms in seconds: dense runs below this positive gap are skipped
+	// by the core's binary search for the Haxe spawner (and resolved with
+	// the head in File.resolveSkipFollowers).
+	public static var SKIP_GAP_SECONDS:Float = 0.00005;
 
 	// Index distance above which an editor position move is a JUMP, not a
 	// scroll.
@@ -201,7 +207,7 @@ class NoteSpawner {
 		if (!(toMs > fromMs))
 			return;
 
-		// Stream the window from the core. Gameplay skips < 0.005 ms dense
+		// Stream the window from the core. Gameplay skips < 0.05 ms dense
 		// runs by binary search; the editor streams every note so dense notes
 		// stay visible and editable.
 		var skipGap = parent.parent.playfieldEditorMode ? 0.0 : SKIP_GAP_SECONDS;

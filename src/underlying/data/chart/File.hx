@@ -10,8 +10,6 @@ import cpp.ConstCharStar;
 @:unreflective @:keep
 @:include("./include/chart_file.h")
 extern class File {
-	@:native("remap") static function remap(newLength:Int64):Bool;
-
 	@:runtime inline static function loadChart(inFile:String):Void {
 		var str = ConstCharStar.fromString(inFile);
 		_loadChart(str);
@@ -136,20 +134,46 @@ extern class File {
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
 	/** bit 0 = judged, bit 1 = hit flag (missed when set together with judged). */
 	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
+	/** Writes both judgement bits in one call: bit 0 = judged, bit 1 = hit flag. */
+	@:native("setJudgeState") static function setJudgeState(globalIndex:Int64, state:Int):Void;
+	/**
+	 * Resolves the dense-run followers skipped after the head note
+	 * `globalIndex`: marks them with `state` (1 = hit, 3 = missed) and
+	 * returns how many were marked (0 when the note owns no skipped run).
+	 */
+	@:native("resolveSkipFollowers") static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	// === Streaming time window for the note spawner ===
-	// Positions are seconds. timePrepare selects [fromSec, toSec); each
-	// timeNext() call publishes the next note in the scratch fields below and
-	// returns true; after the last note it returns false. A positive skipGap
-	// skips notes whose gap from the last emitted note is below skipGap
-	// (0.005 ms = 0.000005 s), by binary search, keeping same-position chords.
+	// Positions are seconds. timePrepare selects notes in [fromSec, toSec)
+	// and positions a lazy cursor on the first note in range by binary
+	// search (over the chart shards, then the notes) — no window copy is
+	// built. Each timeNext() call publishes the next note in the fields
+	// below and returns true; after the last note it returns false.
+	// A positive skipGap enables the dense-run skipper: when the next note
+	// is closer than skipGap to the last emitted note (0.05 ms = 0.00005 s
+	// in gameplay), the core binary searches for the first note whose gap
+	// from the emitted note is >= skipGap and jumps to it, keeping
+	// same-position chords. timeSkipLo()/timeSkipHi() then give the exact
+	// skipped global-id range (inclusive, or -1/-1 when nothing was skipped)
+	// right after the emitted head note: emittedId+1 .. landingId-1 (or the
+	// chart end), independent of the window top. resolveSkipFollowers()
+	// marks that same range when the head is hit or missed, and its return
+	// value is the exact skipped note count added to combo.
 	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
 	@:native("timeNext") static function timeNext():Bool;
 	@:native("timePos") static function timePos():Float;
 	@:native("timeDur") static function timeDur():Float;
 	@:native("timeKind") static function timeKind():Int64;
 	@:native("timeId") static function timeId():Int64;
+	@:native("timeSkipLo") static function timeSkipLo():Int64;
+	@:native("timeSkipHi") static function timeSkipHi():Int64;
+
+	// === Native note-system scans ===
+	/** Dynamic receptor hold threshold (native computeDynamicHoldThreshold). Times in ms. */
+	@:native("holdThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
+	/** Best hittable note on (lane, index) inside the hit window around posMs, clamped to the spawner window. -1 if none. */
+	@:native("findPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
 
 	// === Judgement state (per-shard, in-RAM, flat) ===
 	// Every chart shard owns its own flat judgement bit array inside the
@@ -314,11 +338,6 @@ extern class File {
 }
 #elseif hl
 class File {
-	@:hlNative("chart_file", "remap")
-	public static function remap(newLength:Int64):Bool {
-		return false;
-	}
-
 	@:hlNative("chart_file", "loadChart")
 	public static function loadChart(inFile:String):Void {}
 
@@ -565,6 +584,14 @@ class File {
 		return 0;
 	}
 
+	@:hlNative("chart_file", "setJudgeState")
+	public static function setJudgeState(globalIndex:hl.I64, state:Int):Void {}
+
+	@:hlNative("chart_file", "resolveSkipFollowers")
+	public static function resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):hl.I64 {
+		return 0;
+	}
+
 	@:hlNative("chart_file", "timePrepare")
 	public static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):hl.I64 {
 		return 0;
@@ -592,6 +619,26 @@ class File {
 
 	@:hlNative("chart_file", "timeId")
 	public static function timeId():hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "timeSkipLo")
+	public static function timeSkipLo():hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "timeSkipHi")
+	public static function timeSkipHi():hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "holdThreshold")
+	public static function holdThreshold(id:hl.I64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float {
+		return baseThreshold;
+	}
+
+	@:hlNative("chart_file", "findPlayerHitNote")
+	public static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):hl.I64 {
 		return -1;
 	}
 
