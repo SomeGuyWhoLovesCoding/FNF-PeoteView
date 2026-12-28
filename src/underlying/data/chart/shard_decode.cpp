@@ -26,14 +26,11 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	if (st.incrementCount > st.elemCount) return false;
-	if (st.noteCount > st.elemCount) return false;
+	const uint64_t expectedElems = 2ull + (uint64_t)st.incrementCount + 2ull * (uint64_t)st.noteCount;
+	if ((uint64_t)st.elemCount != expectedElems) return false;
 	if (st.noteCount == 0) {
-		if (st.elemCount != 0 || st.incrementCount != 0) return false;
+		if (st.elemCount != 2u || st.incrementCount != 0u) return false;
 		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
-	} else {
-		const uint64_t noteElems = (uint64_t)st.elemCount - st.incrementCount;
-		if (noteElems < st.noteCount || noteElems > 2ull * st.noteCount) return false;
 	}
 	return true;
 }
@@ -81,13 +78,18 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 	if (!parseShardHeader(data, size, st)) return false;
 	const uint8_t* elems = data + kShardHeaderBytes;
 	const uint32_t n = st.elemCount;
+	const uint32_t durStart = partStartElem(st, kDurationPart);
+	if (n < 2u || durStart < 1u || durStart >= n) return false;
+	if ((uint64_t)durStart + 1ull + (uint64_t)st.noteCount != (uint64_t)n) return false;
+	if (getU64(elems) != kNotePosMarker) return false;
+	if (getU64(elems + (size_t)durStart * 8u) != kNoteDurMarker) return false;
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
 	uint32_t seenMarkers = 0;
 	out.reserve(st.noteCount);
-	uint32_t i = 0;
+	uint32_t i = 1u;
 	bool havePos = false;
 	double minPos = 0.0, maxPos = 0.0;
-	while (i < n) {
+	while (i < durStart) {
 		const uint64_t bits = getU64(elems + (size_t)i * 8u);
 		if (bits == kLaneIncrementMarker) {
 			curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
@@ -107,9 +109,9 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 			++i;
 			continue;
 		}
-		const bool hasDur = (bits & kPosSignBit) != 0ull;
-		const double pos = bitsDbl(bits & kPosBitsMask);
-		if (!std::isfinite(pos) || pos < 0.0) return false;
+		if ((bits & kSignBit) != 0ull) return false;
+		const double pos = bitsDbl(bits);
+		if (!std::isfinite(pos)) return false;
 		if (!havePos) {
 			havePos = true;
 			minPos = maxPos = pos;
@@ -117,27 +119,24 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 			if (pos < minPos) minPos = pos;
 			if (pos > maxPos) maxPos = pos;
 		}
-		++i;
-		double dur = 0.0;
-		if (hasDur) {
-			if (i >= n) return false;
-			const uint64_t dbits = getU64(elems + (size_t)i * 8u);
-			if ((dbits & kPosSignBit) != 0ull) return false;
-			dur = bitsDbl(dbits);
-			if (!std::isfinite(dur) || !(dur > 0.0)) return false;
-			++i;
-		}
 		if (out.size() >= st.noteCount) return false;
 		Note note;
 		note.pos = pos;
-		note.dur = dur;
 		note.idx = curIdx;
 		note.type = curType;
 		note.lane = curLane;
 		out.push_back(note);
+		++i;
 	}
 	if (out.size() != st.noteCount) return false;
 	if (seenMarkers != st.incrementCount) return false;
+	for (uint32_t k = 0; k < st.noteCount; ++k) {
+		const uint64_t dbits = getU64(elems + (size_t)(durStart + 1u + k) * 8u);
+		if ((dbits & kSignBit) != 0ull) return false;
+		const double dur = bitsDbl(dbits);
+		if (!std::isfinite(dur)) return false;
+		out[(size_t)k].dur = dur;
+	}
 	if (havePos && (st.firstPos != minPos || st.lastPos != maxPos)) return false;
 	if (statsOut) *statsOut = st;
 	return true;

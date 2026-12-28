@@ -1,5 +1,4 @@
-#include "chart_file_core.cpp"
-
+#include "chart_file_core.cpp" 
 
 void loadChart(const char* path) {
     core_loadChart(path);

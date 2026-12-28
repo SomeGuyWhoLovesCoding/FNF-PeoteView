@@ -10,17 +10,20 @@
 namespace fvc8 {
 
 static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-static constexpr uint16_t kVersion = 4;
+static constexpr uint16_t kVersion = 5;
 static constexpr size_t kShardNoteBudget = 4096;
 static constexpr uint32_t kHeaderBytes = 48;
 static constexpr uint32_t kDirEntryBytes = 48;
 static constexpr uint32_t kShardHeaderBytes = 40;
 
-static constexpr uint64_t kPosSignBit = 0x8000000000000000ull;
+static constexpr uint64_t kSignBit = 0x8000000000000000ull;
+static constexpr uint64_t kNotePosMarker = 0x7FF0000000000000ull;
+static constexpr uint64_t kNoteDurMarker = 0xFFF0000000000000ull;
 static constexpr uint64_t kLaneIncrementMarker  = 0x7FF000007FF00000ull;
 static constexpr uint64_t kTypeIncrementMarker  = 0x7FF0000000000000ull;
 static constexpr uint64_t kIndexIncrementMarker = 0x000000007FF00000ull;
-static constexpr uint64_t kPosBitsMask = ~kPosSignBit;
+static constexpr uint32_t kPositionPart = 0;
+static constexpr uint32_t kDurationPart = 1;
 
 static constexpr uint32_t kMaxLane = 0xFFu;
 static constexpr uint32_t kMaxType = 0xFFFFFFu;
@@ -45,7 +48,16 @@ struct ShardStats {
 	double lastPos = 0.0;
 };
 static inline uint32_t noteElemCount(const ShardStats& st) {
-	return st.elemCount - st.incrementCount;
+	return st.noteCount * 2u;
+}
+static inline uint32_t partStartElem(const ShardStats& st, uint32_t part) {
+	return part == kPositionPart ? 0u : st.elemCount - st.noteCount - 1u;
+}
+static inline uint32_t partElemCount(const ShardStats& st, uint32_t part) {
+	return part == kPositionPart ? (1u + st.incrementCount + st.noteCount) : (1u + st.noteCount);
+}
+static inline const uint8_t* partData(const uint8_t* shard, const ShardStats& st, uint32_t part) {
+	return shard + kShardHeaderBytes + (size_t)partStartElem(st, part) * 8u;
 }
 
 struct DirEntry {
