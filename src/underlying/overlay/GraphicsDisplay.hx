@@ -310,7 +310,10 @@ class GraphicsDisplay extends OptionsSubDisplay {
 
         #if LIME_840
         function toggleVsync() {
-                FunkinMainLoop.run(FunkinMainLoop.FRAMERATE, false, !SaveData.state.graphics.vsync);
+                // Use the saved frame rate, not FunkinMainLoop.FRAMERATE: changing
+                // the frame-rate row updates window.frameRate directly and would
+                // otherwise be reverted to the old rate when vsync is toggled.
+                FunkinMainLoop.run(SaveData.state.graphics.frameRate, false, !SaveData.state.graphics.vsync);
                 SaveData.state.graphics.vsync = !SaveData.state.graphics.vsync;
                 SaveData.save();
         }
