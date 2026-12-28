@@ -26,10 +26,10 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	const uint64_t expectedElems = 2ull + (uint64_t)st.incrementCount + 2ull * (uint64_t)st.noteCount;
+	const uint64_t expectedElems = 2ull + (uint64_t)kShardPadElems + (uint64_t)st.incrementCount + 2ull * (uint64_t)st.noteCount;
 	if ((uint64_t)st.elemCount != expectedElems) return false;
 	if (st.noteCount == 0) {
-		if (st.elemCount != 2u || st.incrementCount != 0u) return false;
+		if (st.elemCount != 2u + kShardPadElems || st.incrementCount != 0u) return false;
 		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
 	}
 	return true;
@@ -79,10 +79,12 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 	const uint8_t* elems = data + kShardHeaderBytes;
 	const uint32_t n = st.elemCount;
 	const uint32_t durStart = partStartElem(st, kDurationPart);
-	if (n < 2u || durStart < 1u || durStart >= n) return false;
-	if ((uint64_t)durStart + 1ull + (uint64_t)st.noteCount != (uint64_t)n) return false;
+	if (n < 2u + kShardPadElems || durStart < 1u || durStart >= n) return false;
+	if ((uint64_t)durStart + 1ull + (uint64_t)st.noteCount + (uint64_t)kShardPadElems != (uint64_t)n) return false;
 	if (getU64(elems) != kNotePosMarker) return false;
 	if (getU64(elems + (size_t)durStart * 8u) != kNoteDurMarker) return false;
+	for (uint32_t p = 0; p < kShardPadElems; ++p)
+		if (getU64(elems + (size_t)(n - kShardPadElems + p) * 8u) != 0ull) return false;
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
 	uint32_t seenMarkers = 0;
 	out.reserve(st.noteCount);
