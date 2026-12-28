@@ -101,8 +101,6 @@ class FreeplayMenu extends MenuInput {
 	}
 
 	override function open() {
-		Main.current.popupFreeplayMenu();
-
 		opened = active = true;
 
 		Main.current.stateMachine.setFocus(this);
@@ -271,7 +269,6 @@ class FreeplayMenu extends MenuInput {
 		freeplayScreen.shutDown();
 
 		active = false;
-		Main.current.removeFreeplayMenu();
 	}
 
 	override function dispose() {
@@ -280,6 +277,5 @@ class FreeplayMenu extends MenuInput {
 
 		active = false;
 		disposed = true;
-		Main.current.removeFreeplayMenu();
 	}
 }

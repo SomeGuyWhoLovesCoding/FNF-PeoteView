@@ -63,6 +63,20 @@ class OptionsDisplay {
                 audioDisplay = new AudioDisplay(parent, sharedAlphabet, infoText);
         }
 
+        function showPrograms() {
+                if (sharedAlphabet != null)
+                        sharedAlphabet.addPrograms();
+                if (infoText != null)
+                        infoText.addProgram();
+        }
+
+        function hidePrograms() {
+                if (sharedAlphabet != null)
+                        sharedAlphabet.shutDown();
+                if (infoText != null)
+                        infoText.removeProgram();
+        }
+
         function reload(selection:OptionsCategorySelection) {
                 destroyOptions();
 
@@ -139,10 +153,8 @@ class OptionsDisplay {
                 audioDisplay.dispose();
 
                 // Remove shared infoText
-                if (infoText != null) {
-                        infoText.removeProgram();
-                        infoText = null;
-                }
+                hidePrograms();
+                infoText = null;
                 // Do not dispose sharedAlphabet – it is reused.
         }
 }

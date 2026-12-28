@@ -207,7 +207,7 @@ class Field {
 	}
 
 	inline function hitNote(note:MetaNote, timing:Float) {
-		sing(note.index, (note.lane == 0 ? opponent : player), false, note.duration > 80 && timing < parent.hitbox * 0.5);
+		sing(note.index, (note.lane == 0 ? opponent : player), false, note.duration > NoteSystem.SHORT_SUSTAIN_MAX_MS && timing < parent.hitbox * 0.5);
 
 		// defaults to when you want to implement your own custom camera logic
 		// whether you want to replicate the logic of vanilla's or if you just want some mid-song cutscene camera

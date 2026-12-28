@@ -170,13 +170,14 @@ class Main extends Application {
 	static var conductor:Conductor;
 
 	// DISPLAYS
+	// Three full-window z-layers only (peote-view renders 3 displays, not 7):
+	// bottom = view (stage/background), middle = display (notes/HUD/menu
+	// content), top = roof (pause dim + countdown, and the options/freeplay/
+	// story overlays as program lists added while open). Do not add a fourth
+	// Display for a new overlay: add/remove its programs on topDisplay instead.
 	var bottomDisplay:CustomDisplay;
 	var middleDisplay:CustomDisplay;
 	var topDisplay:CustomDisplay;
-	var optionsScreen:CustomDisplay;
-	var freeplayScreen:CustomDisplay;
-	var storyScreen:CustomDisplay;
-	var editorScreen:CustomDisplay;
 
 	// STATES
 	var currentState(get, never):StateSelection;
@@ -309,15 +310,15 @@ class Main extends Application {
 		conductor = new Conductor();
 
 		trace("2");
-		OptionsMenu.init(optionsScreen);
+		OptionsMenu.init(topDisplay);
 		optionsMenu = new OptionsMenu();
 
 		trace("3");
-		FreeplayMenu.init(freeplayScreen);
+		FreeplayMenu.init(topDisplay);
 		freeplayMenu = new FreeplayMenu();
 
 		trace("4");
-		StoryMenu.init(storyScreen);
+		StoryMenu.init(topDisplay);
 		storyMenu = new StoryMenu();
 
 		trace("4.a");
@@ -458,10 +459,6 @@ class Main extends Application {
 		bottomDisplay = new CustomDisplay(0, 0, window.width, window.height, 0x11111100);
 		middleDisplay = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
 		topDisplay = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
-		optionsScreen = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
-		freeplayScreen = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
-		storyScreen = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
-		editorScreen = new CustomDisplay(0, 0, window.width, window.height, 0x00000000);
 		Sys.println('Done! Took ${(haxe.Timer.stamp() - stamp) * 1000}ms');
 	}
 
@@ -472,10 +469,6 @@ class Main extends Application {
 		peoteView.addDisplay(bottomDisplay);
 		peoteView.addDisplay(middleDisplay);
 		peoteView.addDisplay(topDisplay);
-		peoteView.addDisplay(optionsScreen);
-		peoteView.addDisplay(freeplayScreen);
-		peoteView.addDisplay(storyScreen);
-		peoteView.addDisplay(editorScreen);
 		Sys.println('Done! Took ${(haxe.Timer.stamp() - stamp) * 1000}ms');
 	}
 
@@ -608,46 +601,12 @@ class Main extends Application {
 		simulatedDeltaTime = haxe.Timer.stamp() - simulatedDeltaTime;
 	}
 
-	function popupOptionsMenu() {
-		if (!optionsScreen.isVisible)
-			optionsScreen.show();
-	}
-
-	function removeOptionsMenu() {
-		if (optionsScreen.isVisible)
-			optionsScreen.hide();
-	}
-
-	function popupFreeplayMenu() {
-		if (!freeplayScreen.isVisible)
-			freeplayScreen.show();
-	}
-
-	function removeFreeplayMenu() {
-		if (freeplayScreen.isVisible)
-			freeplayScreen.hide();
-	}
-
-	function popupStoryMenu() {
-		if (!storyScreen.isVisible)
-			storyScreen.show();
-	}
-
-	function removeStoryMenu() {
-		if (storyScreen.isVisible)
-			storyScreen.hide();
-	}
-
 	function resize(w:Int, h:Int) {
 		peoteView.resize(w, h);
 
 		centerDisplayOnWindow(bottomDisplay, w, h);
 		centerDisplayOnWindow(middleDisplay, w, h);
 		centerDisplayOnWindow(topDisplay, w, h);
-		centerDisplayOnWindow(optionsScreen, w, h);
-		centerDisplayOnWindow(freeplayScreen, w, h);
-		centerDisplayOnWindow(storyScreen, w, h);
-		centerDisplayOnWindow(editorScreen, w, h);
 	}
 
 	function centerDisplayOnWindow(display:CustomDisplay, w:Int, h:Int) {

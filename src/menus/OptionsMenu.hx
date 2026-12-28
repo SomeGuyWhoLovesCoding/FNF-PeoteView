@@ -169,6 +169,11 @@ class OptionsMenu extends MenuInput {
                 }
                 optionsDisplay.closed = false;
                 optionsDisplay.reload(cast optionsNav.value());
+                // The shared alphabet/info text programs were pre-warmed while
+                // building/loading the menu above; detach them until open() so
+                // the shared topDisplay does not render them while options is
+                // closed (open() adds them back before optionsProg/tabHint).
+                optionsDisplay.hidePrograms();
 
                 actions = [
                         Controls.Action.UI_LEFT => {action: left},
@@ -222,10 +227,13 @@ class OptionsMenu extends MenuInput {
                 optionsDisplay.closed = false;
                 active = opened = true;
                 shiftHeld = false;
-                Main.current.popupOptionsMenu();
 
                 alphaLerp = 0.0;
 
+                // topDisplay is shared with the pause/countdown layer, so the
+                // options programs (shared alphabet + info text first, then
+                // options/tab hint) join it only while the menu is open.
+                optionsDisplay.showPrograms();
                 if (!optionsProg.isIn(display)) {
                         display.addProgram(optionsProg);
                 }
@@ -493,17 +501,16 @@ class OptionsMenu extends MenuInput {
         }
 
         override function shutDown() {
-                if (!optionsProg.isIn(display))
-                        return;
+                if (optionsProg.isIn(display))
+                        display.removeProgram(optionsProg);
 
                 if (tabHintProg != null && tabHintProg.isIn(display))
                         display.removeProgram(tabHintProg);
 
-                display.color = 0x00000000;
-                display.removeProgram(optionsProg);
+                if (optionsDisplay != null)
+                        optionsDisplay.hidePrograms();
 
                 active = false;
-                Main.current.removeOptionsMenu();
         }
 
         override function dispose() {

@@ -23,6 +23,11 @@ class NoteSystem {
 	static var SUSTAIN_TAIL = 20;
 	static var SUSTAIN_TAIL_END = 25;
 
+	// Sustains this short (ms) never register an ending in the sustain pass:
+	// they are force-confirmed right after the hit instead (both player and
+	// computer paths call finishShortSustain).
+	static var SHORT_SUSTAIN_MAX_MS = 80;
+
 	static var NOTE_HOLD_THRESHOLD = 17;
 	static var NOTE_HOLD_THRESHOLD_SUSTAIN = 18;
 
@@ -570,6 +575,26 @@ class NoteSystem {
 	}
 
 	/**
+	 * Finishes a sustain whose duration is too short to ever register an ending
+	 * in the sustain pass (`<= SHORT_SUSTAIN_MAX_MS`): marks the hold resolved,
+	 * clears the hold state and fires the sustain-finish callbacks right after
+	 * the note-hit callbacks. Shared by the player press path (Strumline.press)
+	 * and the computer/opponent auto-hit path (drawNote) so both treat short
+	 * sustains the same way.
+	 */
+	function finishShortSustain(receptor:Receptor, note:MetaNote, _id:Int64):Void {
+		receptor.sustainResolved = true;
+		receptor.sustainToHold = null;
+		receptor.sustainToHold_index = 0;
+		receptor.sustainToHold_duration = 0;
+		if (@:privateAccess parent.onSustainComplete.__listeners.length != 0)
+			parent.onSustainComplete.dispatch(note);
+		if (parent.field != null)
+			parent.field.completeSustain(note);
+		parent.completeSustain(note, _id);
+	}
+
+	/**
 	 * Computes a dynamic note hold threshold based on:
 	 *   1. How close the next note is in time (time proximity)
 	 *   2. How close the next note's index (lane) is to the current note's index (index proximity)
@@ -668,6 +693,7 @@ class NoteSystem {
 		// and inflated the tier-1 live set far beyond the rendered
 		// population on sustain-heavy charts.
 		var sustainExists = duration != 0;
+		var shortSustain = sustainExists && duration <= SHORT_SUSTAIN_MAX_MS;
 		var sustainSpr:VirtualSustain = null;
 
 		// === PLAYFIELD EDITOR: pure render, zero gameplay ===
@@ -871,8 +897,18 @@ class NoteSystem {
 				var dynamicThreshold = computeDynamicHoldThreshold(_id, baseThreshold, sustainExists ? duration : 0);
 
 				var confirmWindow = sustainExists ? duration + dynamicThreshold : dynamicThreshold;
-				if (sustainExists)
-					receptor.confirmTimer.tailTime = receptor.confirmTimer.startTime + duration - (SUSTAIN_TAIL + SUSTAIN_TAIL_END);
+				if (sustainExists) {
+					if (shortSustain) {
+						// A too-short sustain is force-confirmed and never gets a
+						// press/tail phase on the player path, so the computer path
+						// holds the confirm pose until the normal reset at endTime
+						// instead of flipping to PRESS (tailTime would be before
+						// startTime for these sustains).
+						receptor.confirmTimer.tailTime = Math.POSITIVE_INFINITY;
+					} else {
+						receptor.confirmTimer.tailTime = receptor.confirmTimer.startTime + duration - (SUSTAIN_TAIL + SUSTAIN_TAIL_END);
+					}
+				}
 				receptor.confirmTimer.endTime = receptor.confirmTimer.startTime + confirmWindow;
 				// trace("started confirm" + parent.songPosition);
 
@@ -894,16 +930,11 @@ class NoteSystem {
 				parent.hitNote(note, 0, _id, skipFollowers);
 
 				// Tiny sustains never register an ending in the sustain pass
-				// below (see the 80ms gate), so finish them right here: after
-				// the note-hit callbacks, fire the sustain-finish callbacks.
-				if (sustainExists && duration <= 80) {
-					receptor.sustainResolved = true;
+				// below (see SHORT_SUSTAIN_MAX_MS), so finish them right here
+				// with the same force-confirm the player press path uses.
+				if (shortSustain) {
+					finishShortSustain(receptor, note, _id);
 					isResolved = true;
-					if (@:privateAccess parent.onSustainComplete.__listeners.length != 0)
-						parent.onSustainComplete.dispatch(note);
-					if (parent.field != null)
-						parent.field.completeSustain(note);
-					parent.completeSustain(note, _id);
 				}
 			}
 		}
@@ -923,7 +954,7 @@ class NoteSystem {
 			// animation to the press animation the moment such a tiny sustain
 			// finishes (the key is usually still held), which reads as a
 			// ghost press. Only real sustains get an ending at all.
-			var sustainCompleted = duration > 80 && pos > position + sustainLength - SUSTAIN_TAIL_END;
+			var sustainCompleted = !shortSustain && pos > position + sustainLength - SUSTAIN_TAIL_END;
 
 			if (isResolved && !sustainCompleted && judged && playable)
 				sustainSpr.alpha = Sustain.defaultMissAlpha;

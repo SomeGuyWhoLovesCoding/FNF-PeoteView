@@ -167,13 +167,13 @@ class FreeplayScreen extends AlphabetScrollHost {
 	}
 
 	function unload() {
+		// Detach any programs still on the display first: unload can run
+		// without a prior shutDown(), and topDisplay is shared, so leftover
+		// programs would keep rendering. shutDown() is idempotent.
+		shutDown();
+
 		if (disposed)
 			return;
-
-		// Properly dispose alphabet instance
-		if (alphabet != null) {
-			alphabet.shutDown();
-		}
 
 		songsAvailable.splice(0, songsAvailable.length);
 

@@ -250,19 +250,10 @@ class Strumline {
 			pf.hitNote(noteToHit, timing, noteIndex, skipFollowers);
 
 			// A sustain of 80ms or less never registers an ending in the
-			// completion pass (see NoteSystem's duration gate), so finish it
-			// right here: after the note-hit callbacks, fire the sustain-finish
-			// callbacks and resolve the hold state immediately.
-			if (durMs != 0 && durMs <= 80) {
-				rec.sustainResolved = true;
-				rec.sustainToHold = null;
-				rec.sustainToHold_index = 0;
-				rec.sustainToHold_duration = 0;
-				if (@:privateAccess pf.onSustainComplete.__listeners.length != 0)
-					pf.onSustainComplete.dispatch(noteToHit);
-				if (pf.field != null)
-					pf.field.completeSustain(noteToHit);
-				pf.completeSustain(noteToHit, noteIndex);
+			// completion pass (see NoteSystem.SHORT_SUSTAIN_MAX_MS), so finish
+			// it right here via the same helper the computer auto-hit path uses.
+			if (durMs != 0 && durMs <= NoteSystem.SHORT_SUSTAIN_MAX_MS) {
+				parent.finishShortSustain(rec, noteToHit, noteIndex);
 			}
 
 			rec.noteToHit = null;
