@@ -1849,6 +1849,20 @@ static void testShardBudgetChunking() {
 		CHECK(fvc8::decodeFile(cf.data(), cf.size(), cout));
 		CHECK(notesEq(sortedByPos(cout), sortedByPos(chordNotes)));
 	}
+	{
+		std::vector<fvc8::Note> samePos;
+		for (int i = 0; i < 5000; ++i)
+			samePos.push_back(mk(1.5, 0.0, (uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
+		std::vector<uint8_t> sf;
+		CHECK(fvc8::encodeFile(samePos, sf));
+		uint32_t ssc = 0;
+		uint64_t stn = 0;
+		CHECK(fvc8::parseFile(sf.data(), sf.size(), ssc, stn));
+		CHECK(ssc == 1 && stn == samePos.size());
+		std::vector<fvc8::Note> sout;
+		CHECK(fvc8::decodeFile(sf.data(), sf.size(), sout));
+		CHECK(notesEq(sortedByPos(sout), sortedByPos(samePos)));
+	}
 }
 
 int main() {
