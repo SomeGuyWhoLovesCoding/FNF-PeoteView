@@ -41,9 +41,69 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	const uint64_t expectedElems = shardElemCount(st.incrementCount, st.noteCount);
-	if ((uint64_t)st.elemCount != expectedElems) return false;
 	if (st.elemCount < kFixedMarkerElems) return false;
+	const uint8_t* elems = data + kShardHeaderBytes;
+	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
+	uint64_t cursor = kMarkerSlotElems;
+	uint64_t produced = 0, seenMarkers = 0, jackCount = 0, jackNotes = 0;
+	bool foundDur = false;
+	while (cursor + (uint64_t)kMarkerSlotElems <= (uint64_t)st.elemCount) {
+		const uint8_t* q = elems + (size_t)cursor * 8u;
+		const uint64_t word = getU64(q);
+		if (word == kLaneIncrementMarker || word == kTypeIncrementMarker || word == kIndexIncrementMarker) {
+			if (getU64(q + 8) != 0ull) return false;
+			++seenMarkers;
+			cursor += kMarkerSlotElems;
+			continue;
+		}
+		if (word == kNoteDurMarker) {
+			if (getU64(q + 8) != 0ull) return false;
+			foundDur = true;
+			cursor += kMarkerSlotElems;
+			break;
+		}
+		if (word == kSpamJackMarker) {
+			if (cursor + (uint64_t)kSpamJackElems > (uint64_t)st.elemCount) return false;
+			const uint64_t startIndex = getU64(q + 8);
+			const uint64_t baseBits = getU64(q + 16);
+			const uint64_t stepBits = getU64(q + 24);
+			const uint64_t mult = getU64(q + 32);
+			if (mult < 2ull) return false;
+			if (produced > (uint64_t)st.noteCount || mult > (uint64_t)st.noteCount - produced) return false;
+			if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
+			if (baseBits >= 0x7FF0000000000000ull) return false;
+			if (stepBits >= 0x7FF0000000000000ull) return false;
+			const double basePos = bitsDbl(baseBits);
+			const double step = bitsDbl(stepBits);
+			if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
+			// Verify every expanded note now, so a shard that passes parse
+			// will decode all mult notes in full.
+			double prev = 0.0;
+			for (uint64_t j = 0; j < mult; ++j) {
+				const double pos = spamJackPos(basePos, step, startIndex + j);
+				if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
+				if (j > 0 && !(pos > prev)) return false;
+				prev = pos;
+			}
+			produced += mult;
+			jackNotes += mult;
+			++jackCount;
+			cursor += kSpamJackElems;
+			continue;
+		}
+		if (word >= 0x7FF0000000000000ull) return false;
+		if (produced >= (uint64_t)st.noteCount) return false;
+		++produced;
+		++cursor;
+	}
+	if (!foundDur) return false;
+	if (produced != (uint64_t)st.noteCount) return false;
+	if (seenMarkers != (uint64_t)st.incrementCount) return false;
+	if (cursor + (uint64_t)st.noteCount != (uint64_t)st.elemCount) return false;
+	if (jackCount > 0xFFFFFFFFull || jackNotes > 0xFFFFFFFFull) return false;
+	st.spamJackCount = (uint32_t)jackCount;
+	st.spamJackNotes = (uint32_t)jackNotes;
+	if ((uint64_t)st.elemCount != shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount)) return false;
 	if (st.noteCount == 0) {
 		if (st.elemCount != kFixedMarkerElems || st.incrementCount != 0u) return false;
 		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
@@ -51,8 +111,6 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	const uint32_t durStart = partStartElem(st, kDurationPart);
 	if (durStart < kMarkerSlotElems) return false;
 	if ((uint64_t)durStart + (uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount != (uint64_t)st.elemCount) return false;
-	const uint8_t* elems = data + kShardHeaderBytes;
-	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
 	if (!markerSlotOk(elems, durStart, kNoteDurMarker)) return false;
 	return true;
 }
@@ -117,32 +175,11 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 	const uint8_t* end = elems + (size_t)durStart * 8u;
 	bool havePos = false;
 	double minPos = 0.0, maxPos = 0.0;
-	while (p < end) {
-		uint64_t bits = 0;
-		std::memcpy(&bits, p, 8);
-		if (bits == kLaneIncrementMarker || bits == kTypeIncrementMarker || bits == kIndexIncrementMarker) {
-			if (p + (size_t)kMarkerSlotElems * 8u > end) return false;
-			uint64_t pad = 0;
-			std::memcpy(&pad, p + 8, 8);
-			if (pad != 0ull) return false;
-			if (bits == kLaneIncrementMarker)
-				curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
-			else if (bits == kTypeIncrementMarker)
-				curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
-			else
-				curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
-			++seenMarkers;
-			p += (size_t)kMarkerSlotElems * 8u;
-			continue;
-		}
-		if (bits >= 0x7FF0000000000000ull) return false;
+	auto emitNote = [&](double pos) -> bool {
 		if (k >= st.noteCount) return false;
-		uint64_t dbits = 0;
-		std::memcpy(&dbits, durData + (size_t)k * 8u, 8);
+		const uint64_t dbits = getU64(durData + (size_t)k * 8u);
 		if (dbits >= 0x7FF0000000000000ull) return false;
-		double pos = 0.0, dur = 0.0;
-		std::memcpy(&pos, &bits, 8);
-		std::memcpy(&dur, &dbits, 8);
+		const double dur = bitsDbl(dbits);
 		if (!havePos) {
 			havePos = true;
 			minPos = maxPos = pos;
@@ -156,8 +193,49 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 		note.idx = curIdx;
 		note.kindLo = (curType << 8) | curLane;
 		++k;
+		return true;
+	};
+	while (p < end) {
+		const uint64_t bits = getU64(p);
+		if (bits == kLaneIncrementMarker || bits == kTypeIncrementMarker || bits == kIndexIncrementMarker) {
+			if (p + (size_t)kMarkerSlotElems * 8u > end) return false;
+			if (getU64(p + 8) != 0ull) return false;
+			if (bits == kLaneIncrementMarker)
+				curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
+			else if (bits == kTypeIncrementMarker)
+				curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
+			else
+				curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
+			++seenMarkers;
+			p += (size_t)kMarkerSlotElems * 8u;
+			continue;
+		}
+		if (bits == kSpamJackMarker) {
+			if (p + (size_t)kSpamJackElems * 8u > end) return false;
+			const uint64_t startIndex = getU64(p + 8);
+			const double basePos = getF64(p + 16);
+			const double step = getF64(p + 24);
+			const uint64_t mult = getU64(p + 32);
+			if (mult < 2ull || mult > (uint64_t)(st.noteCount - k)) return false;
+			if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
+			if (dblBits(basePos) >= 0x7FF0000000000000ull) return false;
+			if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
+			double prev = 0.0;
+			for (uint64_t j = 0; j < mult; ++j) {
+				const double pos = spamJackPos(basePos, step, startIndex + j);
+				if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
+				if (j > 0 && !(pos > prev)) return false;
+				prev = pos;
+				if (!emitNote(pos)) return false;
+			}
+			p += (size_t)kSpamJackElems * 8u;
+			continue;
+		}
+		if (bits >= 0x7FF0000000000000ull) return false;
+		if (!emitNote(bitsDbl(bits))) return false;
 		p += 8;
 	}
+	if (p != end) return false;
 	if (k != st.noteCount) return false;
 	if (seenMarkers != st.incrementCount) return false;
 	if (havePos && (st.firstPos != minPos || st.lastPos != maxPos)) return false;

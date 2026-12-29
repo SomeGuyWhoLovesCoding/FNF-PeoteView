@@ -1084,7 +1084,7 @@ static void testFileContainer() {
 	const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
-	CHECK(fvc8::kVersion == 3);
+	CHECK(fvc8::kVersion == 9);
 	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6, (uint16_t)7 }) {
 		std::vector<uint8_t> bad = file;
 		bad[4] = (uint8_t)(badVersion & 0xFFu);
@@ -1982,6 +1982,442 @@ static void testShardBudgetChunking() {
 	}
 }
 
+static void testSpamJackConstants() {
+	CHECK(fvc8::kVersion == 9);
+	CHECK(fvc8::kSpamJackMarker == 0x7FF0000000000002ull);
+	CHECK(fvc8::kSpamJackMarker != fvc8::kNotePosMarker);
+	CHECK(fvc8::kSpamJackMarker != fvc8::kNoteDurMarker);
+	CHECK(fvc8::kSpamJackMarker != fvc8::kLaneIncrementMarker);
+	CHECK(fvc8::kSpamJackMarker != fvc8::kTypeIncrementMarker);
+	CHECK(fvc8::kSpamJackMarker != fvc8::kIndexIncrementMarker);
+	CHECK((fvc8::kSpamJackMarker & fvc8::kSignBit) == 0ull);
+	CHECK(fvc8::kSpamJackMarker >= 0x7FF0000000000000ull);
+	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kSpamJackMarker)));
+	CHECK(fvc8::kSpamJackElems == 5u);
+	CHECK(fvc8::kSpamJackMinNotes == 8u);
+	CHECK(fvc8::kSpamJackMaxStep == 0.00005);
+	CHECK(fvc8::kMaxExactIndex == 9007199254740992ull);
+	CHECK(fvc8::kShardDurationSec == 1.0);
+	const double s = std::ldexp(1.0, -16);
+	for (uint64_t i = 0; i < 64; ++i)
+		CHECK(fvc8::spamJackPos(4.0, s, i) == 4.0 + (double)i * s);
+	CHECK(fvc8::shardElemCount(0, 0, 0, 0) == 4ull);
+	CHECK(fvc8::shardElemCount(0, 20, 20, 1) == 4ull + 40ull - 20ull + 5ull);
+	CHECK(fvc8::shardElemCount(5, 20, 10, 2) == 4ull + 10ull + 40ull - 10ull + 10ull);
+	fvc8::ShardStats js;
+	js.noteCount = 20; js.elemCount = 0; js.incrementCount = 5;
+	js.spamJackCount = 2; js.spamJackNotes = 10;
+	CHECK(fvc8::noteElemCount(js) == 40u);
+	CHECK(fvc8::partElemCount(js, fvc8::kPositionPart) == 32u);
+	CHECK(fvc8::partElemCount(js, fvc8::kDurationPart) == 22u);
+	CHECK(fvc8::partStartElem(js, fvc8::kDurationPart) == 32u);
+}
+
+static void testSpamJackRoundTrip() {
+	const double step = std::ldexp(1.0, -16);
+	std::vector<fvc8::Note> notes;
+	for (int i = 0; i < 100; ++i)
+		notes.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), (i % 10 == 3) ? 0.25 : 0.0, 0, 0, 0));
+	std::vector<uint8_t> payload;
+	fvc8::ShardStats st;
+	CHECK(fvc8::encodeShard(notes.data(), notes.size(), payload, &st));
+	CHECK(st.noteCount == 100u);
+	CHECK(st.spamJackCount == 1u);
+	CHECK(st.spamJackNotes == 100u);
+	CHECK(st.incrementCount == 0u);
+	CHECK(st.elemCount == fvc8::shardElemCount(0, 100, 100, 1));
+	CHECK(st.elemCount == 109u);
+	CHECK(st.elemCount == 4u + fvc8::noteElemCount(st));
+	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 7u);
+	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 102u);
+	CHECK(elemAt(payload, 0) == fvc8::kNotePosMarker);
+	CHECK(elemAt(payload, 1) == 0ull);
+	CHECK(elemAt(payload, 2) == fvc8::kSpamJackMarker);
+	CHECK(elemAt(payload, 3) == 0ull);
+	CHECK(elemAt(payload, 4) == fvc8::dblBits(4.0));
+	CHECK(elemAt(payload, 5) == fvc8::dblBits(step));
+	CHECK(elemAt(payload, 6) == 100ull);
+	CHECK(elemAt(payload, 7) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(payload, 8) == 0ull);
+	fvc8::ShardStats ps;
+	CHECK(fvc8::parseShardHeader(payload.data(), payload.size(), ps));
+	CHECK(ps.spamJackCount == 1u && ps.spamJackNotes == 100u);
+	std::vector<fvc8::Note> decoded;
+	fvc8::ShardStats ds;
+	CHECK(fvc8::decodeShard(payload.data(), payload.size(), decoded, &ds));
+	CHECK(ds.spamJackCount == 1u && ds.spamJackNotes == 100u);
+	CHECK(decoded.size() == notes.size());
+	bool bitsOk = decoded.size() == notes.size();
+	if (bitsOk) {
+		for (size_t i = 0; i < notes.size(); ++i)
+			if (fvc8::dblBits(decoded[i].pos) != fvc8::dblBits(notes[i].pos)) bitsOk = false;
+		CHECK(notesEq(decoded, notes));
+	}
+	CHECK(bitsOk);
+
+	std::vector<fvc8::Note> mix;
+	mix.push_back(mk(1.0, 0.5, 2, 0, 1));
+	mix.push_back(mk(1.2, 0.0, 1, 1, 2));
+	for (int i = 0; i < 12; ++i)
+		mix.push_back(mk(fvc8::spamJackPos(2.0, step, (uint64_t)i), (i == 5) ? 0.5 : 0.0, 4, 1, 3));
+	mix.push_back(mk(2.1, 0.0, 0, 0, 0));
+	for (int i = 0; i < 9; ++i)
+		mix.push_back(mk(fvc8::spamJackPos(3.0, 2.0 * step, (uint64_t)i), (i == 8) ? 0.75 : 0.0, 2, 0, 1));
+	mix.push_back(mk(3.01, 0.75, 1, 2, 0));
+	std::vector<uint8_t> mixPayload;
+	fvc8::ShardStats ms;
+	CHECK(fvc8::encodeShard(mix.data(), mix.size(), mixPayload, &ms));
+	CHECK(ms.noteCount == mix.size());
+	CHECK(ms.spamJackCount == 2u);
+	CHECK(ms.spamJackNotes == 21u);
+	CHECK(ms.firstPos == 1.0 && ms.lastPos == 3.01);
+	CHECK(ms.elemCount == fvc8::shardElemCount(ms.incrementCount, ms.noteCount, ms.spamJackNotes, ms.spamJackCount));
+	CHECK(ms.elemCount == (2u + ms.incrementCount) * fvc8::kMarkerSlotElems + fvc8::noteElemCount(ms));
+	std::vector<fvc8::Note> mixOut;
+	CHECK(fvc8::decodeShard(mixPayload.data(), mixPayload.size(), mixOut));
+	CHECK(notesEq(mixOut, mix));
+	std::vector<uint8_t> mixFile;
+	CHECK(fvc8::encodeFile(mix, mixFile));
+	std::vector<fvc8::Note> mixFileOut;
+	CHECK(fvc8::decodeFile(mixFile.data(), mixFile.size(), mixFileOut));
+	CHECK(notesEq(mixFileOut, mix));
+}
+
+static void testSpamJackExactnessFallback() {
+	const double step = std::ldexp(1.0, -16);
+	auto roundTrip = [](const std::vector<fvc8::Note>& notes, bool wantJack) {
+		std::vector<uint8_t> payload;
+		fvc8::ShardStats st;
+		CHECK(fvc8::encodeShard(notes.data(), notes.size(), payload, &st));
+		if (wantJack) CHECK(st.spamJackCount >= 1u);
+		else CHECK(st.spamJackCount == 0u);
+		std::vector<fvc8::Note> out;
+		CHECK(fvc8::decodeShard(payload.data(), payload.size(), out, &st));
+		CHECK(out.size() == notes.size());
+		bool eq = out.size() == notes.size();
+		if (eq) {
+			for (size_t i = 0; i < notes.size(); ++i)
+				if (fvc8::dblBits(out[i].pos) != fvc8::dblBits(notes[i].pos) || out[i].dur != notes[i].dur
+						|| out[i].idx != notes[i].idx || out[i].kindLo != notes[i].kindLo) eq = false;
+		}
+		CHECK(eq);
+	};
+	{
+		// Naive base + k*step does not round-trip bit-exactly here, so it must fall back to literals.
+		std::vector<fvc8::Note> n;
+		for (int i = 0; i < 16; ++i) n.push_back(mk(60.0 + (double)i * 1e-5, 0.0, 0, 0, 0));
+		roundTrip(n, false);
+	}
+	{
+		// Exact arithmetic but the step is at or above the 0.05 ms skip gap: no compression.
+		std::vector<fvc8::Note> n;
+		const double slow = std::ldexp(1.0, -13);
+		for (int i = 0; i < 16; ++i) n.push_back(mk(fvc8::spamJackPos(4.0, slow, (uint64_t)i), 0.0, 0, 0, 0));
+		roundTrip(n, false);
+		std::vector<fvc8::Note> edge;
+		for (int i = 0; i < 16; ++i) edge.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, 0, 0, 0));
+		roundTrip(edge, true);
+	}
+	{
+		// Seven notes stay literal; eight notes compress.
+		std::vector<fvc8::Note> seven, eight;
+		for (int i = 0; i < 7; ++i) seven.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, 0, 0, 0));
+		for (int i = 0; i < 8; ++i) eight.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, 0, 0, 0));
+		roundTrip(seven, false);
+		roundTrip(eight, true);
+		fvc8::ShardStats es;
+		std::vector<uint8_t> ep;
+		CHECK(fvc8::encodeShard(eight.data(), eight.size(), ep, &es));
+		CHECK(es.spamJackCount == 1u && es.spamJackNotes == 8u);
+	}
+	{
+		// A marker change in the middle breaks the run.
+		std::vector<fvc8::Note> n;
+		for (int i = 0; i < 16; ++i) {
+			const uint32_t idx = (i == 8) ? 1u : 0u;
+			n.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, idx, 0, 0));
+		}
+		roundTrip(n, false);
+	}
+	{
+		// One position that is not bit-exact breaks the run.
+		std::vector<fvc8::Note> n;
+		for (int i = 0; i < 8; ++i) n.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, 0, 0, 0));
+		n[7].pos = std::nextafter(n[7].pos, 5.0);
+		roundTrip(n, false);
+	}
+	{
+		// Equal positions cannot be a jack.
+		std::vector<fvc8::Note> n;
+		for (int i = 0; i < 10; ++i) n.push_back(mk(5.0, 0.0, 0, 0, 0));
+		roundTrip(n, false);
+	}
+}
+
+static void testSpamJackShardSplitting() {
+	const double step = std::ldexp(1.0, -16);
+	const size_t N = 200000;
+	std::vector<fvc8::Note> notes;
+	notes.reserve(N);
+	for (size_t i = 0; i < N; ++i)
+		notes.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), (i % 1000 == 7) ? 0.5 : 0.0, 2, 0, 0));
+	std::vector<uint8_t> file;
+	CHECK(fvc8::encodeFile(notes, file));
+	uint32_t sc = 0;
+	uint64_t tn = 0;
+	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
+	CHECK(tn == (uint64_t)N);
+	CHECK(sc == 52u);
+	uint64_t covered = 0, jackNotes = 0, jackRecords = 0;
+	uint64_t perSec[4] = { 0, 0, 0, 0 };
+	const uint64_t expectBase = fvc8::dblBits(4.0);
+	const uint64_t expectStep = fvc8::dblBits(step);
+	bool statsOk = true;
+	for (uint32_t s = 0; s < sc; ++s) {
+		fvc8::DirEntry e;
+		fvc8::ShardStats st;
+		CHECK(fvc8::dirEntryAt(file.data(), file.size(), s, e));
+		const uint8_t* payload = file.data() + e.payloadOffset;
+		CHECK(fvc8::parseShardHeader(payload, (size_t)e.payloadBytes, st));
+		if (st.noteCount == 0 || st.spamJackCount != 1u || st.spamJackNotes != st.noteCount) statsOk = false;
+		if (st.elemCount != fvc8::shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount)) statsOk = false;
+		if (fvc8::secondOf(st.firstPos) != fvc8::secondOf(st.lastPos)) statsOk = false;
+		if (st.firstPos != fvc8::spamJackPos(4.0, step, covered)) statsOk = false;
+		const uint32_t recAt = (1u + st.incrementCount) * fvc8::kMarkerSlotElems;
+		if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)recAt * 8u) != fvc8::kSpamJackMarker) statsOk = false;
+		if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 1) * 8u) != covered) statsOk = false;
+		if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 2) * 8u) != expectBase) statsOk = false;
+		if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 3) * 8u) != expectStep) statsOk = false;
+		if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 4) * 8u) != (uint64_t)st.noteCount) statsOk = false;
+		const int64_t sec = fvc8::secondOf(st.firstPos);
+		if (sec >= 4 && sec <= 7) perSec[sec - 4] += st.noteCount;
+		covered += st.noteCount;
+		jackNotes += st.spamJackNotes;
+		jackRecords += st.spamJackCount;
+	}
+	CHECK(statsOk);
+	CHECK(covered == (uint64_t)N);
+	CHECK(jackNotes == (uint64_t)N);
+	CHECK(jackRecords == (uint64_t)sc);
+	CHECK(perSec[0] == 65536ull && perSec[1] == 65536ull && perSec[2] == 65536ull && perSec[3] == 3392ull);
+	std::vector<fvc8::Note> decoded;
+	CHECK(fvc8::decodeFile(file.data(), file.size(), decoded));
+	CHECK(decoded.size() == notes.size());
+	bool bitsOk = decoded.size() == notes.size();
+	if (bitsOk) {
+		for (size_t i = 0; i < notes.size(); ++i)
+			if (fvc8::dblBits(decoded[i].pos) != fvc8::dblBits(notes[i].pos) || decoded[i].dur != notes[i].dur
+					|| decoded[i].idx != notes[i].idx || decoded[i].kindLo != notes[i].kindLo) bitsOk = false;
+	}
+	CHECK(bitsOk);
+
+	{
+		// A jack that crosses budget shard boundaries splits there too, with contiguous startIndex values.
+		std::vector<fvc8::Note> nine;
+		for (size_t i = 0; i < 9000; ++i)
+			nine.push_back(mk(fvc8::spamJackPos(10.0, step, (uint64_t)i), 0.0, 1, 0, 1));
+		std::vector<uint8_t> f;
+		CHECK(fvc8::encodeFile(nine, f));
+		uint32_t c = 0;
+		uint64_t t = 0;
+		CHECK(fvc8::parseFile(f.data(), f.size(), c, t));
+		CHECK(c == 3u && t == 9000ull);
+		uint64_t cov = 0;
+		bool ok = true;
+		for (uint32_t s = 0; s < c; ++s) {
+			fvc8::DirEntry e;
+			fvc8::ShardStats st;
+			CHECK(fvc8::dirEntryAt(f.data(), f.size(), s, e));
+			const uint8_t* payload = f.data() + e.payloadOffset;
+			CHECK(fvc8::parseShardHeader(payload, (size_t)e.payloadBytes, st));
+			if (st.noteCount != 3000u || st.spamJackCount != 1u || st.spamJackNotes != 3000u) ok = false;
+			const uint32_t recAt = (1u + st.incrementCount) * fvc8::kMarkerSlotElems;
+			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)recAt * 8u) != fvc8::kSpamJackMarker) ok = false;
+			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 1) * 8u) != cov) ok = false;
+			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 2) * 8u) != fvc8::dblBits(10.0)) ok = false;
+			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 3) * 8u) != expectStep) ok = false;
+			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(recAt + 4) * 8u) != 3000ull) ok = false;
+			cov += st.noteCount;
+		}
+		CHECK(ok);
+		CHECK(cov == 9000ull);
+		std::vector<fvc8::Note> out;
+		CHECK(fvc8::decodeFile(f.data(), f.size(), out));
+		CHECK(notesEq(out, nine));
+	}
+	{
+		// Mixed song: normal notes around one compressed jack stay exact.
+		std::vector<fvc8::Note> song;
+		for (int i = 0; i < 40; ++i)
+			song.push_back(mk(3.0 + 0.02 * (double)i, (i % 5 == 0) ? 0.5 : 0.0, (uint32_t)(i % 4), (uint32_t)(i % 2), (uint32_t)(i % 3)));
+		for (int i = 0; i < 300; ++i)
+			song.push_back(mk(fvc8::spamJackPos(8.0, step, (uint64_t)i), 0.0, 2, 0, 0));
+		for (int i = 0; i < 40; ++i)
+			song.push_back(mk(9.0 + 0.02 * (double)i, 0.0, (uint32_t)(i % 4), 0, 1));
+		std::vector<uint8_t> f;
+		CHECK(fvc8::encodeFile(song, f));
+		uint32_t c = 0;
+		uint64_t t = 0;
+		CHECK(fvc8::parseFile(f.data(), f.size(), c, t));
+		CHECK(t == song.size());
+		uint64_t totalJackNotes = 0, totalJackRecords = 0, totalJackedInSecond8 = 0;
+		for (uint32_t s = 0; s < c; ++s) {
+			fvc8::DirEntry e;
+			fvc8::ShardStats st;
+			CHECK(fvc8::dirEntryAt(f.data(), f.size(), s, e));
+			CHECK(fvc8::parseShardHeader(f.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
+			totalJackNotes += st.spamJackNotes;
+			totalJackRecords += st.spamJackCount;
+			if (st.spamJackNotes > 0 && fvc8::secondOf(st.firstPos) == 8) totalJackedInSecond8 += st.spamJackNotes;
+		}
+		CHECK(totalJackNotes == 300ull);
+		CHECK(totalJackRecords >= 1ull);
+		CHECK(totalJackedInSecond8 == 300ull);
+		std::vector<fvc8::Note> out;
+		CHECK(fvc8::decodeFile(f.data(), f.size(), out));
+		CHECK(notesEq(out, song));
+	}
+}
+
+static void testSpamJackMixedStreamDecode() {
+	const double stepA = std::ldexp(1.0, -16);
+	const double stepB = std::ldexp(1.0, -17);
+	const uint64_t L = fvc8::kLaneIncrementMarker;
+	const uint64_t T = fvc8::kTypeIncrementMarker;
+	const uint64_t I = fvc8::kIndexIncrementMarker;
+	const uint64_t P = fvc8::kNotePosMarker;
+	const uint64_t D = fvc8::kNoteDurMarker;
+	const uint64_t J = fvc8::kSpamJackMarker;
+	const std::vector<uint64_t> elems = {
+		P, 0ull,
+		J, 10ull, fvc8::dblBits(4.0), fvc8::dblBits(stepA), 3ull,
+		L, 0ull, T, 0ull, I, 0ull,
+		fvc8::dblBits(9.5),
+		J, 0ull, fvc8::dblBits(10.0), fvc8::dblBits(stepB), 2ull,
+		I, 0ull,
+		fvc8::dblBits(11.0),
+		D, 0ull,
+		fvc8::dblBits(0.0), fvc8::dblBits(0.5), fvc8::dblBits(0.0),
+		fvc8::dblBits(0.0), fvc8::dblBits(0.25), fvc8::dblBits(0.0), fvc8::dblBits(0.0)
+	};
+	CHECK(elems.size() == 31);
+	const double firstPos = fvc8::spamJackPos(4.0, stepA, 10);
+	const std::vector<uint8_t> payload = buildShard(elems, 7, 2, 2, 3, 4, firstPos, 11.0);
+	fvc8::ShardStats st;
+	CHECK(fvc8::parseShardHeader(payload.data(), payload.size(), st));
+	CHECK(st.noteCount == 7u);
+	CHECK(st.elemCount == 31u);
+	CHECK(st.incrementCount == 4u);
+	CHECK(st.spamJackCount == 2u);
+	CHECK(st.spamJackNotes == 5u);
+	CHECK(st.laneRange == 2u && st.typeRange == 2u && st.indexRange == 3u);
+	CHECK(st.firstPos == firstPos && st.lastPos == 11.0);
+	CHECK(st.elemCount == fvc8::shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount));
+	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 22u);
+	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 9u);
+	std::vector<fvc8::Note> out;
+	fvc8::ShardStats ds;
+	CHECK(fvc8::decodeShard(payload.data(), payload.size(), out, &ds));
+	CHECK(ds.spamJackCount == 2u && ds.spamJackNotes == 5u);
+	CHECK(out.size() == 7u);
+	if (out.size() == 7u) {
+		CHECK(noteEq(out[0], mk(fvc8::spamJackPos(4.0, stepA, 10), 0.0, 0, 0, 0)));
+		CHECK(noteEq(out[1], mk(fvc8::spamJackPos(4.0, stepA, 11), 0.5, 0, 0, 0)));
+		CHECK(noteEq(out[2], mk(fvc8::spamJackPos(4.0, stepA, 12), 0.0, 0, 0, 0)));
+		CHECK(noteEq(out[3], mk(9.5, 0.0, 1, 1, 1)));
+		CHECK(noteEq(out[4], mk(10.0, 0.25, 1, 1, 1)));
+		CHECK(noteEq(out[5], mk(10.0 + stepB, 0.0, 1, 1, 1)));
+		CHECK(noteEq(out[6], mk(11.0, 0.0, 2, 1, 1)));
+	}
+}
+
+static void testSpamJackCorruption() {
+	const double step = std::ldexp(1.0, -16);
+	std::vector<fvc8::Note> notes;
+	for (int i = 0; i < 16; ++i)
+		notes.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, 0, 0, 0));
+	std::vector<uint8_t> p;
+	fvc8::ShardStats good;
+	CHECK(fvc8::encodeShard(notes.data(), notes.size(), p, &good));
+	CHECK(good.spamJackCount == 1u && good.spamJackNotes == 16u && good.incrementCount == 0u);
+	CHECK(good.elemCount == 4u + 32u - 16u + 5u);
+	const uint32_t recAt = fvc8::kMarkerSlotElems;
+	CHECK(elemAt(p, recAt) == fvc8::kSpamJackMarker);
+	CHECK(elemAt(p, recAt + 1) == 0ull);
+	CHECK(elemAt(p, recAt + 2) == fvc8::dblBits(4.0));
+	CHECK(elemAt(p, recAt + 3) == fvc8::dblBits(step));
+	CHECK(elemAt(p, recAt + 4) == 16ull);
+	auto mutate = [&](uint32_t at, uint64_t v, bool parseFail, bool decodeFail) {
+		std::vector<uint8_t> b = p;
+		std::memcpy(b.data() + fvc8::kShardHeaderBytes + (size_t)at * 8u, &v, 8);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		if (parseFail) CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+		if (decodeFail) CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+	};
+	mutate(recAt, fvc8::kSpamJackMarker + 1ull, true, true);
+	mutate(recAt, 0ull, true, true);
+	mutate(recAt + 1, fvc8::kMaxExactIndex, true, true);
+	mutate(recAt + 1, fvc8::kMaxExactIndex - 8ull, true, true);
+	mutate(recAt + 1, 1ull, false, true);
+	mutate(recAt + 2, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()), true, true);
+	mutate(recAt + 2, fvc8::dblBits(std::numeric_limits<double>::infinity()), true, true);
+	mutate(recAt + 2, fvc8::dblBits(-4.0), true, true);
+	mutate(recAt + 2, fvc8::kSpamJackMarker, true, true);
+	mutate(recAt + 3, 0ull, true, true);
+	mutate(recAt + 3, fvc8::dblBits(-step), true, true);
+	mutate(recAt + 3, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()), true, true);
+	mutate(recAt + 3, fvc8::dblBits(std::numeric_limits<double>::infinity()), true, true);
+	mutate(recAt + 3, fvc8::dblBits(fvc8::kSpamJackMaxStep), true, true);
+	mutate(recAt + 3, fvc8::dblBits(0.001), true, true);
+	mutate(recAt + 3, fvc8::dblBits(std::ldexp(1.0, -100)), true, true);
+	mutate(recAt + 4, 0ull, true, true);
+	mutate(recAt + 4, 1ull, true, true);
+	mutate(recAt + 4, 17ull, true, true);
+	mutate(recAt + 4, 0xFFFFFFFFFFFFFFFFull, true, true);
+	mutate(recAt + 4, 8ull, true, true);
+	mutate(recAt + 4, 16ull, false, false);
+	{
+		std::vector<uint8_t> b = p;
+		b.pop_back();
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+	}
+	{
+		std::vector<uint8_t> b = p;
+		b.resize(b.size() + 8u, 0u);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+	}
+	{
+		std::vector<uint8_t> b = p;
+		const double wrongFirst = 4.5;
+		std::memcpy(b.data() + 24, &wrongFirst, 8);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+	}
+	{
+		// Handcrafted shard whose jack expansion collapses to equal positions.
+		const uint64_t L = fvc8::kLaneIncrementMarker;
+		const uint64_t P = fvc8::kNotePosMarker;
+		const uint64_t D = fvc8::kNoteDurMarker;
+		const uint64_t J = fvc8::kSpamJackMarker;
+		(void)L;
+		std::vector<uint64_t> elems = { P, 0ull, J, 0ull, fvc8::dblBits(1.0e16), fvc8::dblBits(step), 8ull, D, 0ull };
+		for (int i = 0; i < 8; ++i) elems.push_back(0ull);
+		const std::vector<uint8_t> bad = buildShard(elems, 8, 1, 1, 1, 0, 1.0e16, 1.0e16);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::parseShardHeader(bad.data(), bad.size(), st));
+		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
+	}
+}
+
 int main() {
 	testIncrementMarkerIds();
 	testNotePacking();
@@ -1999,6 +2435,12 @@ int main() {
 	testFuzzRoundTrip();
 	testSizeReasonable();
 	testShardBudgetChunking();
+	testSpamJackConstants();
+	testSpamJackRoundTrip();
+	testSpamJackExactnessFallback();
+	testSpamJackShardSplitting();
+	testSpamJackMixedStreamDecode();
+	testSpamJackCorruption();
 	std::printf("test_chart_format: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

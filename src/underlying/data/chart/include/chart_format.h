@@ -10,7 +10,7 @@
 namespace fvc8 {
 
 static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-static constexpr uint16_t kVersion = 8;
+static constexpr uint16_t kVersion = 9;
 static constexpr size_t kShardNoteBudget = 4096;
 static constexpr uint32_t kHeaderBytes = 48;
 static constexpr uint32_t kDirEntryBytes = 48;
@@ -18,6 +18,31 @@ static constexpr uint32_t kShardHeaderBytes = 40;
 static constexpr uint32_t kMarkerPadElems = 1u;
 static constexpr uint32_t kMarkerSlotElems = 1u + kMarkerPadElems;
 static constexpr uint32_t kFixedMarkerElems = 2u * kMarkerSlotElems;
+
+// In-memory shards hold one second of notes. A spam jack never spans more
+// than one of these cells in a file shard: the encoder splits it at the
+// second boundary (and at every shard boundary).
+static constexpr double kShardDurationSec = 1.0;
+
+// Spam jack record in the position part. Only the position array is
+// compressed; every expanded note still owns one entry in the duration part.
+// Record layout (kSpamJackElems 64-bit elements):
+//   [0] kSpamJackMarker  (jack header word)
+//   [1] startIndex       (index of the first note inside the original jack)
+//   [2] basePos          (exact float64 position of original jack note 0)
+//   [3] stepDuration     (exact float64 time between two consecutive hits)
+//   [4] multiplier       (number of notes expanded by this record)
+// Note j of the record has position:
+//   basePos + (double)(startIndex + j) * stepDuration
+// The encoder only emits a record when every restored float64 position is
+// bit-identical to the original note. Splitting keeps basePos/stepDuration
+// and advances startIndex, so split pieces restore the same exact bits.
+static constexpr uint64_t kSpamJackMarker = 0x7FF0000000000002ull;
+static constexpr uint32_t kSpamJackElems = 5u;
+static constexpr uint32_t kSpamJackMinNotes = 8u;
+// Spam jacks are faster than the 0.05 ms note skip gap.
+static constexpr double kSpamJackMaxStep = 0.00005;
+static constexpr uint64_t kMaxExactIndex = 9007199254740992ull; // 2^53
 
 static constexpr uint64_t kSignBit = 0x8000000000000000ull;
 static constexpr uint64_t kNotePosMarker = 0x7FF0000000000001ull;
@@ -51,25 +76,41 @@ struct ShardStats {
 	uint32_t laneRange = 1;
 	uint32_t typeRange = 1;
 	uint32_t indexRange = 1;
+	uint32_t spamJackCount = 0;
+	uint32_t spamJackNotes = 0;
 	double firstPos = 0.0;
 	double lastPos = 0.0;
 };
 static inline uint32_t noteElemCount(const ShardStats& st) {
-	return st.noteCount * 2u;
+	return (uint32_t)(2ull * st.noteCount
+		+ (uint64_t)st.spamJackCount * (uint64_t)kSpamJackElems - st.spamJackNotes);
 }
-static inline uint64_t shardElemCount(uint64_t incrementCount, uint64_t noteCount) {
-	return (uint64_t)kFixedMarkerElems + (uint64_t)incrementCount * (uint64_t)kMarkerSlotElems + 2ull * noteCount;
+static inline uint64_t shardElemCount(uint64_t incrementCount, uint64_t noteCount,
+		uint64_t spamJackNotes = 0, uint64_t spamJackRecords = 0) {
+	return (uint64_t)kFixedMarkerElems
+		+ incrementCount * (uint64_t)kMarkerSlotElems
+		+ 2ull * noteCount
+		+ spamJackRecords * (uint64_t)kSpamJackElems
+		- spamJackNotes;
 }
 static inline uint32_t partElemCount(const ShardStats& st, uint32_t part) {
-	return part == kPositionPart
-		? (uint32_t)(shardElemCount(st.incrementCount, st.noteCount) - (uint64_t)st.noteCount - (uint64_t)kMarkerSlotElems)
-		: (uint32_t)((uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount);
+	if (part == kPositionPart) {
+		return (uint32_t)((uint64_t)kMarkerSlotElems
+			+ (uint64_t)st.incrementCount * (uint64_t)kMarkerSlotElems
+			+ (uint64_t)st.noteCount - (uint64_t)st.spamJackNotes
+			+ (uint64_t)st.spamJackCount * (uint64_t)kSpamJackElems);
+	}
+	return (uint32_t)((uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount);
 }
 static inline uint32_t partStartElem(const ShardStats& st, uint32_t part) {
 	return part == kPositionPart ? 0u : partElemCount(st, kPositionPart);
 }
 static inline const uint8_t* partData(const uint8_t* shard, const ShardStats& st, uint32_t part) {
 	return shard + kShardHeaderBytes + (size_t)partStartElem(st, part) * 8u;
+}
+static inline double spamJackPos(double basePos, double stepDuration, uint64_t index) {
+	const double offset = (double)index * stepDuration;
+	return basePos + offset;
 }
 
 struct DirEntry {
