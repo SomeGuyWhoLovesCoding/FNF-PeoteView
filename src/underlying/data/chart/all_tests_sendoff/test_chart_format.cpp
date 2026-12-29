@@ -121,6 +121,7 @@ static void testIncrementMarkerIds() {
 	CHECK(fvc8::bitsDbl(fvc8::kNoteDurMarker) < 0.0);
 	CHECK(fvc8::kMarkerPadElems == 1u);
 	CHECK(fvc8::kMarkerSlotElems == 2u);
+	CHECK(fvc8::kFixedMarkerElems == 4u);
 	CHECK(fvc8::shardElemCount(0, 0) == 4ull);
 	CHECK(fvc8::shardElemCount(0, 3) == 10ull);
 	CHECK(fvc8::shardElemCount(5, 2) == 18ull);

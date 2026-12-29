@@ -17,6 +17,7 @@ static constexpr uint32_t kDirEntryBytes = 48;
 static constexpr uint32_t kShardHeaderBytes = 40;
 static constexpr uint32_t kMarkerPadElems = 1u;
 static constexpr uint32_t kMarkerSlotElems = 1u + kMarkerPadElems;
+static constexpr uint32_t kFixedMarkerElems = 2u * kMarkerSlotElems;
 
 static constexpr uint64_t kSignBit = 0x8000000000000000ull;
 static constexpr uint64_t kNotePosMarker = 0x7FF0000000000001ull;
@@ -53,15 +54,15 @@ static inline uint32_t noteElemCount(const ShardStats& st) {
 	return st.noteCount * 2u;
 }
 static inline uint64_t shardElemCount(uint64_t incrementCount, uint64_t noteCount) {
-	return ((uint64_t)incrementCount + 2ull) * (uint64_t)kMarkerSlotElems + 2ull * noteCount;
-}
-static inline uint32_t partStartElem(const ShardStats& st, uint32_t part) {
-	return part == kPositionPart ? 0u : st.elemCount - st.noteCount - kMarkerSlotElems;
+	return (uint64_t)kFixedMarkerElems + (uint64_t)incrementCount * (uint64_t)kMarkerSlotElems + 2ull * noteCount;
 }
 static inline uint32_t partElemCount(const ShardStats& st, uint32_t part) {
 	return part == kPositionPart
-		? (uint32_t)(((uint64_t)st.incrementCount + 1ull) * (uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount)
+		? (uint32_t)(shardElemCount(st.incrementCount, st.noteCount) - (uint64_t)st.noteCount - (uint64_t)kMarkerSlotElems)
 		: (uint32_t)((uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount);
+}
+static inline uint32_t partStartElem(const ShardStats& st, uint32_t part) {
+	return part == kPositionPart ? 0u : partElemCount(st, kPositionPart);
 }
 static inline const uint8_t* partData(const uint8_t* shard, const ShardStats& st, uint32_t part) {
 	return shard + kShardHeaderBytes + (size_t)partStartElem(st, part) * 8u;
