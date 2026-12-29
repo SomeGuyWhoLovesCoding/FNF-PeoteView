@@ -54,8 +54,12 @@ uint64_t markerCost(const std::vector<Note>& seq,
 	return cost;
 }
 
+static inline void pushMarker(std::vector<uint8_t>& out, uint64_t markerBits) {
+	putU64(out, markerBits);
+	for (uint32_t k = 0; k < kMarkerPadElems; ++k) putU64(out, 0ull);
+}
 static inline void pushIncrementMarkers(std::vector<uint8_t>& out, uint64_t markerBits, uint32_t hits) {
-	for (uint32_t k = 0; k < hits; ++k) putU64(out, markerBits);
+	for (uint32_t k = 0; k < hits; ++k) pushMarker(out, markerBits);
 }
 
 static void orderShardForIncrements(std::vector<Note>& notes,
@@ -341,7 +345,7 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		curType = incCounter(n.type, typeRange);
 		curIdx = incCounter(n.idx, indexRange);
 	}
-	const uint64_t elemCount = 2ull + kShardPadElems + incrementCount + 2ull * (uint64_t)sorted.size();
+	const uint64_t elemCount = shardElemCount(incrementCount, (uint64_t)sorted.size());
 	if (incrementCount > 0xFFFFFFFFull || elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
 	out.reserve(kShardHeaderBytes + (size_t)elemCount * 8u);
 	putU32(out, (uint32_t)elemCount);
@@ -352,7 +356,7 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 	putU32(out, (uint32_t)incrementCount);
 	putF64(out, firstPos);
 	putF64(out, lastPos);
-	putU64(out, kNotePosMarker);
+	pushMarker(out, kNotePosMarker);
 	curLane = curType = curIdx = 0;
 	for (size_t i = 0; i < sorted.size(); ++i) {
 		const Note& n = sorted[i];
@@ -367,9 +371,8 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		curIdx = incCounter(n.idx, indexRange);
 		putF64(out, n.pos);
 	}
-	putU64(out, kNoteDurMarker);
+	pushMarker(out, kNoteDurMarker);
 	for (size_t i = 0; i < sorted.size(); ++i) putF64(out, sorted[i].dur);
-	for (uint32_t k = 0; k < kShardPadElems; ++k) putU64(out, 0ull);
 	const bool ok = out.size() == (size_t)kShardHeaderBytes + (size_t)elemCount * 8u;
 	if (ok && statsOut) {
 		ShardStats st;

@@ -48,7 +48,7 @@ static std::vector<uint8_t> buildShard(const std::vector<uint64_t>& elems, uint3
 		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange, uint32_t incrementCount,
 		double firstPos, double lastPos) {
 	std::vector<uint8_t> out;
-	fvc8::putU32(out, (uint32_t)elems.size() + fvc8::kShardPadElems);
+	fvc8::putU32(out, (uint32_t)elems.size());
 	fvc8::putU32(out, noteCount);
 	fvc8::putU32(out, laneRange);
 	fvc8::putU32(out, typeRange);
@@ -57,7 +57,6 @@ static std::vector<uint8_t> buildShard(const std::vector<uint64_t>& elems, uint3
 	fvc8::putF64(out, firstPos);
 	fvc8::putF64(out, lastPos);
 	for (uint64_t e : elems) fvc8::putU64(out, e);
-	for (uint32_t k = 0; k < fvc8::kShardPadElems; ++k) fvc8::putU64(out, 0ull);
 	return out;
 }
 struct MarkerTally { uint32_t lane = 0, type = 0, index = 0, notes = 0, holds = 0; };
@@ -65,19 +64,20 @@ static MarkerTally tallyMarkers(const std::vector<uint8_t>& payload) {
 	fvc8::ShardStats st;
 	MarkerTally t;
 	if (!fvc8::parseShardHeader(payload.data(), payload.size(), st)) return t;
-	if (st.elemCount < 2u + fvc8::kShardPadElems) return t;
+	if (st.elemCount < 2u * fvc8::kMarkerSlotElems) return t;
 	if (elemAt(payload, 0) != fvc8::kNotePosMarker) return t;
 	const uint32_t durStart = fvc8::partStartElem(st, fvc8::kDurationPart);
-	if (durStart < 1u || durStart >= st.elemCount) return t;
+	if (durStart < fvc8::kMarkerSlotElems || durStart >= st.elemCount) return t;
 	if (elemAt(payload, durStart) != fvc8::kNoteDurMarker) return t;
-	for (uint32_t i = 1u; i < durStart; ++i) {
+	for (uint32_t i = fvc8::kMarkerSlotElems; i < durStart; ) {
 		const uint64_t b = elemAt(payload, i);
-		if (b == fvc8::kLaneIncrementMarker) { ++t.lane; continue; }
-		if (b == fvc8::kTypeIncrementMarker) { ++t.type; continue; }
-		if (b == fvc8::kIndexIncrementMarker) { ++t.index; continue; }
+		if (b == fvc8::kLaneIncrementMarker) { ++t.lane; i += fvc8::kMarkerSlotElems; continue; }
+		if (b == fvc8::kTypeIncrementMarker) { ++t.type; i += fvc8::kMarkerSlotElems; continue; }
+		if (b == fvc8::kIndexIncrementMarker) { ++t.index; i += fvc8::kMarkerSlotElems; continue; }
 		++t.notes;
+		++i;
 	}
-	for (uint32_t i = durStart + 1u; i < st.elemCount - fvc8::kShardPadElems; ++i) {
+	for (uint32_t i = durStart + fvc8::kMarkerSlotElems; i < st.elemCount; ++i) {
 		if (fvc8::bitsDbl(elemAt(payload, i)) > 0.0) ++t.holds;
 	}
 	return t;
@@ -119,6 +119,11 @@ static void testIncrementMarkerIds() {
 	CHECK(!std::isfinite(fvc8::bitsDbl(fvc8::kNoteDurMarker)));
 	CHECK(std::isnan(fvc8::bitsDbl(fvc8::kNotePosMarker)));
 	CHECK(fvc8::bitsDbl(fvc8::kNoteDurMarker) < 0.0);
+	CHECK(fvc8::kMarkerPadElems == 1u);
+	CHECK(fvc8::kMarkerSlotElems == 2u);
+	CHECK(fvc8::shardElemCount(0, 0) == 4ull);
+	CHECK(fvc8::shardElemCount(0, 3) == 10ull);
+	CHECK(fvc8::shardElemCount(5, 2) == 18ull);
 }
 
 static void testLiteralInterleavedShape() {
@@ -128,27 +133,27 @@ static void testLiteralInterleavedShape() {
 	const uint64_t P = fvc8::kNotePosMarker;
 	const uint64_t D = fvc8::kNoteDurMarker;
 	const std::vector<uint64_t> elems = {
-		P,
-		L, T, I,
+		P, 0ull,
+		L, 0ull, T, 0ull, I, 0ull,
 		fvc8::dblBits(1.0), fvc8::dblBits(1.1), fvc8::dblBits(1.2),
 		fvc8::dblBits(1.3),
-		I,
+		I, 0ull,
 		fvc8::dblBits(1.4), fvc8::dblBits(1.5),
-		I,
+		I, 0ull,
 		fvc8::dblBits(1.6),
 		fvc8::dblBits(1.7),
-		L, T, I,
+		L, 0ull, T, 0ull, I, 0ull,
 		fvc8::dblBits(1.8), fvc8::dblBits(1.9),
-		I,
+		I, 0ull,
 		fvc8::dblBits(1.95),
-		D,
+		D, 0ull,
 		fvc8::dblBits(0.0), fvc8::dblBits(0.0), fvc8::dblBits(0.0),
 		fvc8::dblBits(0.25),
 		fvc8::dblBits(0.0), fvc8::dblBits(0.0),
 		fvc8::dblBits(0.5),
 		fvc8::dblBits(0.0), fvc8::dblBits(0.0), fvc8::dblBits(0.0), fvc8::dblBits(0.0)
 	};
-	CHECK(elems.size() == 33);
+	CHECK(elems.size() == 44);
 	const std::vector<uint8_t> payload = buildShard(elems, 11, 2, 2, 5, 9, 1.0, 1.95);
 	std::vector<fvc8::Note> out;
 	fvc8::ShardStats st;
@@ -157,19 +162,23 @@ static void testLiteralInterleavedShape() {
 	CHECK(st.laneRange == 2 && st.typeRange == 2 && st.indexRange == 5);
 	CHECK(st.incrementCount == 9);
 	CHECK(st.incrementCount == st.laneRange + st.typeRange + st.indexRange);
-	CHECK(st.elemCount == 34);
+	CHECK(st.elemCount == 44);
 	CHECK(fvc8::noteElemCount(st) == 22);
 	CHECK(fvc8::partStartElem(st, fvc8::kPositionPart) == 0);
-	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 21);
-	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 21);
-	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 12);
+	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 31);
+	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 31);
+	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 13);
 	CHECK(st.firstPos == 1.0 && st.lastPos == 1.95);
 	CHECK(elemAt(payload, 0) == P);
-	CHECK(elemAt(payload, 7) == fvc8::dblBits(1.3));
-	CHECK(elemAt(payload, 21) == D);
-	CHECK(elemAt(payload, 25) == fvc8::dblBits(0.25));
-	CHECK(elemAt(payload, 28) == fvc8::dblBits(0.5));
-	CHECK(elemAt(payload, 33) == 0ull);
+	CHECK(elemAt(payload, 1) == 0ull);
+	CHECK(elemAt(payload, 11) == fvc8::dblBits(1.3));
+	CHECK(elemAt(payload, 12) == I);
+	CHECK(elemAt(payload, 13) == 0ull);
+	CHECK(elemAt(payload, 31) == D);
+	CHECK(elemAt(payload, 32) == 0ull);
+	CHECK(elemAt(payload, 36) == fvc8::dblBits(0.25));
+	CHECK(elemAt(payload, 39) == fvc8::dblBits(0.5));
+	CHECK(elemAt(payload, 43) == fvc8::dblBits(0.0));
 	const MarkerTally tally = tallyMarkers(payload);
 	CHECK(tally.lane == 2 && tally.type == 2 && tally.index == 5);
 	CHECK(tally.notes == 11 && tally.holds == 2);
@@ -206,13 +215,16 @@ static void testLiteralInterleavedShape() {
 	CHECK(es.incrementCount <= 9);
 	CHECK(es.incrementCount <= es.laneRange + es.typeRange + es.indexRange);
 	CHECK(fvc8::noteElemCount(es) == 22);
-	CHECK(es.elemCount == 2u + fvc8::kShardPadElems + es.incrementCount + fvc8::noteElemCount(es));
+	CHECK(es.elemCount == (2u + es.incrementCount) * fvc8::kMarkerSlotElems + fvc8::noteElemCount(es));
+	CHECK(es.elemCount == fvc8::shardElemCount(es.incrementCount, es.noteCount));
 	CHECK(enc.size() == fvc8::kShardHeaderBytes + (size_t)es.elemCount * 8u);
 	CHECK(es.firstPos == 1.0 && es.lastPos == 1.95);
-	CHECK(fvc8::partStartElem(es, fvc8::kDurationPart) == 1u + es.incrementCount + es.noteCount);
+	CHECK(fvc8::partStartElem(es, fvc8::kDurationPart)
+		== (1u + es.incrementCount) * fvc8::kMarkerSlotElems + es.noteCount);
 	CHECK(elemAt(enc, 0) == P);
+	CHECK(elemAt(enc, 1) == 0ull);
 	CHECK(elemAt(enc, fvc8::partStartElem(es, fvc8::kDurationPart)) == D);
-	CHECK(elemAt(enc, es.elemCount - 1u) == 0ull);
+	CHECK(elemAt(enc, fvc8::partStartElem(es, fvc8::kDurationPart) + 1u) == 0ull);
 	std::vector<fvc8::Note> back;
 	CHECK(fvc8::decodeShard(enc.data(), enc.size(), back));
 	CHECK(notesEq(sortedByPos(back), notes));
@@ -231,12 +243,12 @@ static void testMarkerSweep() {
 	CHECK(fvc8::parseShardHeader(p.data(), p.size(), st));
 	CHECK(st.laneRange == 1 && st.typeRange == 1 && st.indexRange == 9);
 	CHECK(st.incrementCount == 8);
-	CHECK(st.elemCount == 29);
+	CHECK(st.elemCount == 38);
 	CHECK(fvc8::noteElemCount(st) == 18);
 	CHECK(fvc8::partStartElem(st, fvc8::kPositionPart) == 0);
-	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 18);
-	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 18);
-	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 10);
+	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 27);
+	CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == 27);
+	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 11);
 	CHECK(st.firstPos == 0.0625 && st.lastPos == 0.5625);
 	const MarkerTally tIdx = tallyMarkers(p);
 	CHECK(tIdx.lane == 0 && tIdx.type == 0 && tIdx.index == 8 && tIdx.notes == 9 && tIdx.holds == 0);
@@ -249,14 +261,16 @@ static void testMarkerSweep() {
 			if (out[(size_t)i].idx != (uint32_t)i || out[(size_t)i].pos != 0.0625 * (9 - i)) sweepOk = false;
 		CHECK(sweepOk);
 		CHECK(elemAt(p, 0) == fvc8::kNotePosMarker);
-		CHECK(elemAt(p, 1) == fvc8::dblBits(0.5625));
-		CHECK(elemAt(p, 2) == fvc8::kIndexIncrementMarker);
-		CHECK(elemAt(p, 3) == fvc8::dblBits(0.5));
-		CHECK(elemAt(p, 17) == fvc8::dblBits(0.0625));
-		CHECK(elemAt(p, 18) == fvc8::kNoteDurMarker);
-		CHECK(elemAt(p, 19) == fvc8::dblBits(0.0));
-		CHECK(elemAt(p, 27) == fvc8::dblBits(0.0));
+		CHECK(elemAt(p, 1) == 0ull);
+		CHECK(elemAt(p, 2) == fvc8::dblBits(0.5625));
+		CHECK(elemAt(p, 3) == fvc8::kIndexIncrementMarker);
+		CHECK(elemAt(p, 4) == 0ull);
+		CHECK(elemAt(p, 5) == fvc8::dblBits(0.5));
+		CHECK(elemAt(p, 26) == fvc8::dblBits(0.0625));
+		CHECK(elemAt(p, 27) == fvc8::kNoteDurMarker);
 		CHECK(elemAt(p, 28) == 0ull);
+		CHECK(elemAt(p, 29) == fvc8::dblBits(0.0));
+		CHECK(elemAt(p, 37) == fvc8::dblBits(0.0));
 	}
 	CHECK(notesEq(sortedByPos(out), sortedByPos(idxSweep)));
 
@@ -269,7 +283,7 @@ static void testMarkerSweep() {
 	CHECK(fvc8::parseShardHeader(pl.data(), pl.size(), ls));
 	CHECK(ls.laneRange == 4 && ls.typeRange == 1 && ls.indexRange == 1);
 	CHECK(ls.incrementCount == 3);
-	CHECK(ls.elemCount == 14);
+	CHECK(ls.elemCount == 18);
 	CHECK(ls.firstPos == 0.1 && ls.lastPos == 0.4);
 	const MarkerTally tLane = tallyMarkers(pl);
 	CHECK(tLane.lane == 3 && tLane.type == 0 && tLane.index == 0);
@@ -299,7 +313,7 @@ static void testMarkerSweep() {
 	CHECK(bs.incrementCount == 10);
 	CHECK(bs.incrementCount == (bs.laneRange - 1u) + (bs.typeRange - 1u) + (bs.indexRange - 1u));
 	CHECK(bs.incrementCount <= bs.laneRange + bs.typeRange + bs.indexRange);
-	CHECK(bs.elemCount == 51);
+	CHECK(bs.elemCount == 62);
 	CHECK(fvc8::noteElemCount(bs) == 38);
 	const MarkerTally tb = tallyMarkers(pb);
 	CHECK(tb.notes == 19 && tb.holds == 0);
@@ -341,10 +355,12 @@ static void testRoundTrip() {
 	CHECK(st.firstPos == 0.125);
 	CHECK(st.lastPos == 0.95);
 	CHECK(fvc8::noteElemCount(st) == 18);
-	CHECK(st.elemCount == 2u + fvc8::kShardPadElems + st.incrementCount + fvc8::noteElemCount(st));
+	CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + fvc8::noteElemCount(st));
+	CHECK(st.elemCount == fvc8::shardElemCount(st.incrementCount, st.noteCount));
 	CHECK(payload.size() == fvc8::kShardHeaderBytes + (size_t)st.elemCount * 8u);
-	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 1u + st.incrementCount + st.noteCount);
-	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 1u + st.noteCount);
+	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart)
+		== (1u + st.incrementCount) * fvc8::kMarkerSlotElems + st.noteCount);
+	CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == fvc8::kMarkerSlotElems + st.noteCount);
 	const uint64_t naive = fvc8::markerCost(sortedByPos(notes), st.laneRange, st.typeRange, st.indexRange);
 	CHECK(naive == 19);
 	CHECK(st.incrementCount < naive);
@@ -379,20 +395,24 @@ static void testRoundTrip() {
 	CHECK(ts.laneRange == 2);
 	CHECK(ts.typeRange == 1);
 	CHECK(ts.indexRange == 3);
-	CHECK(ts.elemCount == 10);
+	CHECK(ts.elemCount == 14);
 	CHECK(ts.incrementCount == 3);
 	CHECK(fvc8::noteElemCount(ts) == 4);
-	CHECK(fvc8::partStartElem(ts, fvc8::kDurationPart) == 6);
+	CHECK(fvc8::partStartElem(ts, fvc8::kDurationPart) == 10);
 	CHECK(elemAt(tinyPayload, 0) == fvc8::kNotePosMarker);
-	CHECK(elemAt(tinyPayload, 1) == fvc8::dblBits(1.0));
-	CHECK(elemAt(tinyPayload, 2) == fvc8::kLaneIncrementMarker);
-	CHECK(elemAt(tinyPayload, 3) == fvc8::kIndexIncrementMarker);
-	CHECK(elemAt(tinyPayload, 4) == fvc8::kIndexIncrementMarker);
-	CHECK(elemAt(tinyPayload, 5) == fvc8::dblBits(1.5));
-	CHECK(elemAt(tinyPayload, 6) == fvc8::kNoteDurMarker);
-	CHECK(elemAt(tinyPayload, 7) == fvc8::dblBits(0.0));
-	CHECK(elemAt(tinyPayload, 8) == fvc8::dblBits(0.0));
-	CHECK(elemAt(tinyPayload, 9) == 0ull);
+	CHECK(elemAt(tinyPayload, 1) == 0ull);
+	CHECK(elemAt(tinyPayload, 2) == fvc8::dblBits(1.0));
+	CHECK(elemAt(tinyPayload, 3) == fvc8::kLaneIncrementMarker);
+	CHECK(elemAt(tinyPayload, 4) == 0ull);
+	CHECK(elemAt(tinyPayload, 5) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(tinyPayload, 6) == 0ull);
+	CHECK(elemAt(tinyPayload, 7) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(tinyPayload, 8) == 0ull);
+	CHECK(elemAt(tinyPayload, 9) == fvc8::dblBits(1.5));
+	CHECK(elemAt(tinyPayload, 10) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(tinyPayload, 11) == 0ull);
+	CHECK(elemAt(tinyPayload, 12) == fvc8::dblBits(0.0));
+	CHECK(elemAt(tinyPayload, 13) == fvc8::dblBits(0.0));
 	std::vector<fvc8::Note> tinyOut;
 	CHECK(fvc8::decodeShard(tinyPayload.data(), tinyPayload.size(), tinyOut));
 	CHECK(tinyOut.size() == 2);
@@ -411,18 +431,23 @@ static void testRangeWrapAndDurationPart() {
 	CHECK(st.indexRange == 4);
 	CHECK(st.incrementCount == 3);
 	CHECK(st.incrementCount <= st.indexRange);
-	CHECK(st.elemCount == 12);
+	CHECK(st.elemCount == 16);
 	CHECK(elemAt(payload, 0) == fvc8::kNotePosMarker);
-	CHECK(elemAt(payload, 1) == fvc8::dblBits(0.2));
-	CHECK(elemAt(payload, 2) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(payload, 1) == 0ull);
+	CHECK(elemAt(payload, 2) == fvc8::dblBits(0.2));
 	CHECK(elemAt(payload, 3) == fvc8::kIndexIncrementMarker);
-	CHECK(elemAt(payload, 4) == fvc8::dblBits(0.3));
+	CHECK(elemAt(payload, 4) == 0ull);
 	CHECK(elemAt(payload, 5) == fvc8::kIndexIncrementMarker);
-	CHECK(elemAt(payload, 6) == fvc8::dblBits(0.1));
-	CHECK(elemAt(payload, 7) == fvc8::kNoteDurMarker);
-	CHECK(elemAt(payload, 8) == fvc8::dblBits(0.0));
-	CHECK(elemAt(payload, 9) == fvc8::dblBits(0.0));
-	CHECK(elemAt(payload, 10) == fvc8::dblBits(0.0));
+	CHECK(elemAt(payload, 6) == 0ull);
+	CHECK(elemAt(payload, 7) == fvc8::dblBits(0.3));
+	CHECK(elemAt(payload, 8) == fvc8::kIndexIncrementMarker);
+	CHECK(elemAt(payload, 9) == 0ull);
+	CHECK(elemAt(payload, 10) == fvc8::dblBits(0.1));
+	CHECK(elemAt(payload, 11) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(payload, 12) == 0ull);
+	CHECK(elemAt(payload, 13) == fvc8::dblBits(0.0));
+	CHECK(elemAt(payload, 14) == fvc8::dblBits(0.0));
+	CHECK(elemAt(payload, 15) == fvc8::dblBits(0.0));
 	std::vector<fvc8::Note> out;
 	CHECK(fvc8::decodeShard(payload.data(), payload.size(), out));
 	CHECK(out.size() == 3);
@@ -440,7 +465,7 @@ static void testRangeWrapAndDurationPart() {
 	CHECK(fvc8::parseShardHeader(cp.data(), cp.size(), cs));
 	CHECK(cs.indexRange == 4);
 	CHECK(cs.incrementCount == 3);
-	CHECK(cs.elemCount == 2u + fvc8::kShardPadElems + cs.incrementCount + 2u * cs.noteCount);
+	CHECK(cs.elemCount == (2u + cs.incrementCount) * fvc8::kMarkerSlotElems + 2u * cs.noteCount);
 	std::vector<fvc8::Note> cout;
 	CHECK(fvc8::decodeShard(cp.data(), cp.size(), cout));
 	CHECK(notesEq(sortedByPos(cout), cyc));
@@ -449,8 +474,8 @@ static void testRangeWrapAndDurationPart() {
 		const uint64_t P = fvc8::kNotePosMarker;
 		const uint64_t D = fvc8::kNoteDurMarker;
 		const std::vector<uint64_t> wrapElems = {
-			P, I, I, I, fvc8::dblBits(0.1), I, I, fvc8::dblBits(0.2),
-			D, fvc8::dblBits(0.25), fvc8::dblBits(0.75)
+			P, 0ull, I, 0ull, I, 0ull, I, 0ull, fvc8::dblBits(0.1), I, 0ull, I, 0ull, fvc8::dblBits(0.2),
+			D, 0ull, fvc8::dblBits(0.25), fvc8::dblBits(0.75)
 		};
 		std::vector<uint8_t> wp = buildShard(wrapElems, 2, 1, 1, 4, 5, 0.1, 0.2);
 		std::vector<fvc8::Note> wout;
@@ -469,17 +494,19 @@ static void testRangeWrapAndDurationPart() {
 	CHECK(fvc8::encodeShard(holds.data(), holds.size(), hp));
 	fvc8::ShardStats hs;
 	CHECK(fvc8::parseShardHeader(hp.data(), hp.size(), hs));
-	CHECK(hs.elemCount == 7);
+	CHECK(hs.elemCount == 8);
 	CHECK(hs.incrementCount == 0);
 	CHECK(fvc8::noteElemCount(hs) == 4);
-	CHECK(fvc8::partStartElem(hs, fvc8::kDurationPart) == 3);
-	CHECK(hp.size() == fvc8::kShardHeaderBytes + 7 * 8);
+	CHECK(fvc8::partStartElem(hs, fvc8::kDurationPart) == 4);
+	CHECK(hp.size() == fvc8::kShardHeaderBytes + 8 * 8);
 	CHECK(elemAt(hp, 0) == fvc8::kNotePosMarker);
-	const uint64_t plainBits = elemAt(hp, 1);
-	const uint64_t holdPosBits = elemAt(hp, 2);
-	const uint64_t durMarker = elemAt(hp, 3);
-	const uint64_t plainDurBits = elemAt(hp, 4);
-	const uint64_t holdDurBits = elemAt(hp, 5);
+	CHECK(elemAt(hp, 1) == 0ull);
+	const uint64_t plainBits = elemAt(hp, 2);
+	const uint64_t holdPosBits = elemAt(hp, 3);
+	const uint64_t durMarker = elemAt(hp, 4);
+	CHECK(elemAt(hp, 5) == 0ull);
+	const uint64_t plainDurBits = elemAt(hp, 6);
+	const uint64_t holdDurBits = elemAt(hp, 7);
 	CHECK((plainBits & fvc8::kSignBit) == 0ull);
 	CHECK(fvc8::bitsDbl(plainBits) == 1.25);
 	CHECK((holdPosBits & fvc8::kSignBit) == 0ull);
@@ -488,7 +515,6 @@ static void testRangeWrapAndDurationPart() {
 	CHECK(fvc8::bitsDbl(plainDurBits) == 0.0);
 	CHECK(fvc8::bitsDbl(holdDurBits) == 0.75);
 	CHECK((holdDurBits & fvc8::kSignBit) == 0ull);
-	CHECK(elemAt(hp, 6) == 0ull);
 	std::vector<fvc8::Note> hout;
 	CHECK(fvc8::decodeShard(hp.data(), hp.size(), hout));
 	CHECK(hout.size() == 2);
@@ -505,13 +531,15 @@ static void testRangesFromActualValues() {
 	CHECK(fvc8::parseShardHeader(fp.data(), fp.size(), fs));
 	CHECK(fs.laneRange == 1 && fs.typeRange == 1 && fs.indexRange == 1);
 	CHECK(fs.incrementCount == 0);
-	CHECK(fs.elemCount == 203);
+	CHECK(fs.elemCount == 204);
 	CHECK(fvc8::partStartElem(fs, fvc8::kPositionPart) == 0);
-	CHECK(fvc8::partStartElem(fs, fvc8::kDurationPart) == 101);
-	CHECK(fp.size() == fvc8::kShardHeaderBytes + 203 * 8);
+	CHECK(fvc8::partStartElem(fs, fvc8::kDurationPart) == 102);
+	CHECK(fp.size() == fvc8::kShardHeaderBytes + 204 * 8);
 	CHECK(elemAt(fp, 0) == fvc8::kNotePosMarker);
-	CHECK(elemAt(fp, 101) == fvc8::kNoteDurMarker);
-	CHECK(elemAt(fp, 202) == 0ull);
+	CHECK(elemAt(fp, 1) == 0ull);
+	CHECK(elemAt(fp, 102) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(fp, 103) == 0ull);
+	CHECK(elemAt(fp, 203) == fvc8::dblBits(0.0));
 	std::vector<fvc8::Note> fout;
 	CHECK(fvc8::decodeShard(fp.data(), fp.size(), fout));
 	CHECK(notesEq(fout, flat));
@@ -519,7 +547,7 @@ static void testRangesFromActualValues() {
 	std::vector<fvc8::Note> oneHold = { mk(1.0, 0.5, 0, 0, 0) };
 	std::vector<uint8_t> oneHoldBytes;
 	CHECK(fvc8::encodeShard(oneHold.data(), oneHold.size(), oneHoldBytes));
-	CHECK(oneHoldBytes.size() == fvc8::kShardHeaderBytes + 40);
+	CHECK(oneHoldBytes.size() == fvc8::kShardHeaderBytes + 48);
 
 	std::vector<fvc8::Note> sparse = { mk(1.0, 0.0, 5, 0, 0) };
 	std::vector<uint8_t> sp;
@@ -528,14 +556,18 @@ static void testRangesFromActualValues() {
 	CHECK(fvc8::parseShardHeader(sp.data(), sp.size(), ss));
 	CHECK(ss.indexRange == 6);
 	CHECK(ss.incrementCount == 5);
-	CHECK(ss.elemCount == 10);
-	CHECK(ss.elemCount == 2u + fvc8::kShardPadElems + ss.incrementCount + 2u * ss.noteCount);
+	CHECK(ss.elemCount == 16);
+	CHECK(ss.elemCount == (2u + ss.incrementCount) * fvc8::kMarkerSlotElems + 2u * ss.noteCount);
 	CHECK(elemAt(sp, 0) == fvc8::kNotePosMarker);
-	for (int i = 1; i <= 5; ++i) CHECK(elemAt(sp, (size_t)i) == fvc8::kIndexIncrementMarker);
-	CHECK(elemAt(sp, 6) == fvc8::dblBits(1.0));
-	CHECK(elemAt(sp, 7) == fvc8::kNoteDurMarker);
-	CHECK(elemAt(sp, 8) == fvc8::dblBits(0.0));
-	CHECK(elemAt(sp, 9) == 0ull);
+	CHECK(elemAt(sp, 1) == 0ull);
+	for (int i = 0; i < 5; ++i) {
+		CHECK(elemAt(sp, (size_t)(2 + 2 * i)) == fvc8::kIndexIncrementMarker);
+		CHECK(elemAt(sp, (size_t)(3 + 2 * i)) == 0ull);
+	}
+	CHECK(elemAt(sp, 12) == fvc8::dblBits(1.0));
+	CHECK(elemAt(sp, 13) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(sp, 14) == 0ull);
+	CHECK(elemAt(sp, 15) == fvc8::dblBits(0.0));
 
 	std::vector<fvc8::Note> clamped = {
 		mk(-3.5, -1.0, 0, 0, 0),
@@ -548,7 +580,7 @@ static void testRangesFromActualValues() {
 	CHECK(fvc8::parseShardHeader(cp.data(), cp.size(), cst));
 	CHECK(cst.typeRange == 6 && cst.laneRange == 256 && cst.indexRange == 1);
 	CHECK(cst.incrementCount == 5 + 255);
-	CHECK(cst.elemCount == 2u + fvc8::kShardPadElems + cst.incrementCount + 2u * cst.noteCount);
+	CHECK(cst.elemCount == (2u + cst.incrementCount) * fvc8::kMarkerSlotElems + 2u * cst.noteCount);
 	std::vector<fvc8::Note> cout;
 	CHECK(fvc8::decodeShard(cp.data(), cp.size(), cout));
 	CHECK(cout.size() == 3);
@@ -575,21 +607,22 @@ static void testRangesFromActualValues() {
 
 	std::vector<uint8_t> empty;
 	CHECK(fvc8::encodeShard(nullptr, 0, empty));
-	CHECK(empty.size() == fvc8::kShardHeaderBytes + 24);
+	CHECK(empty.size() == fvc8::kShardHeaderBytes + 32);
 	std::vector<fvc8::Note> eout;
 	fvc8::ShardStats es;
 	CHECK(fvc8::decodeShard(empty.data(), empty.size(), eout, &es));
 	CHECK(eout.empty());
-	CHECK(es.noteCount == 0 && es.elemCount == 3 && es.incrementCount == 0);
+	CHECK(es.noteCount == 0 && es.elemCount == 4 && es.incrementCount == 0);
 	CHECK(es.laneRange == 1 && es.typeRange == 1 && es.indexRange == 1);
 	CHECK(es.firstPos == 0.0 && es.lastPos == 0.0);
 	CHECK(fvc8::partStartElem(es, fvc8::kPositionPart) == 0);
-	CHECK(fvc8::partStartElem(es, fvc8::kDurationPart) == 1);
-	CHECK(fvc8::partElemCount(es, fvc8::kPositionPart) == 1);
-	CHECK(fvc8::partElemCount(es, fvc8::kDurationPart) == 1);
+	CHECK(fvc8::partStartElem(es, fvc8::kDurationPart) == 2);
+	CHECK(fvc8::partElemCount(es, fvc8::kPositionPart) == 2);
+	CHECK(fvc8::partElemCount(es, fvc8::kDurationPart) == 2);
 	CHECK(elemAt(empty, 0) == fvc8::kNotePosMarker);
-	CHECK(elemAt(empty, 1) == fvc8::kNoteDurMarker);
-	CHECK(elemAt(empty, 2) == 0ull);
+	CHECK(elemAt(empty, 1) == 0ull);
+	CHECK(elemAt(empty, 2) == fvc8::kNoteDurMarker);
+	CHECK(elemAt(empty, 3) == 0ull);
 }
 
 static void testCorruptionRejected() {
@@ -612,17 +645,26 @@ static void testCorruptionRejected() {
 	}();
 	CHECK(good.laneRange == 2 && good.typeRange == 2 && good.indexRange == 2);
 	CHECK(good.incrementCount == 3);
-	CHECK(good.elemCount == 10);
+	CHECK(good.elemCount == 14);
 	CHECK(good.noteCount == 2);
 	CHECK(fvc8::partStartElem(good, fvc8::kPositionPart) == 0);
-	CHECK(fvc8::partStartElem(good, fvc8::kDurationPart) == 6);
-	CHECK(fvc8::partElemCount(good, fvc8::kPositionPart) == 6);
-	CHECK(fvc8::partElemCount(good, fvc8::kDurationPart) == 3);
+	CHECK(fvc8::partStartElem(good, fvc8::kDurationPart) == 10);
+	CHECK(fvc8::partElemCount(good, fvc8::kPositionPart) == 10);
+	CHECK(fvc8::partElemCount(good, fvc8::kDurationPart) == 4);
 	CHECK(elemAt(p, 0) == P);
-	CHECK(elemAt(p, 6) == D);
-	CHECK(elemAt(p, 7) == fvc8::dblBits(0.5));
-	CHECK(elemAt(p, 8) == fvc8::dblBits(0.0));
-	CHECK(elemAt(p, 9) == 0ull);
+	CHECK(elemAt(p, 1) == 0ull);
+	CHECK(elemAt(p, 2) == fvc8::dblBits(1.0));
+	CHECK(elemAt(p, 3) == L);
+	CHECK(elemAt(p, 4) == 0ull);
+	CHECK(elemAt(p, 5) == T);
+	CHECK(elemAt(p, 6) == 0ull);
+	CHECK(elemAt(p, 7) == I);
+	CHECK(elemAt(p, 8) == 0ull);
+	CHECK(elemAt(p, 9) == fvc8::dblBits(1.5));
+	CHECK(elemAt(p, 10) == D);
+	CHECK(elemAt(p, 11) == 0ull);
+	CHECK(elemAt(p, 12) == fvc8::dblBits(0.5));
+	CHECK(elemAt(p, 13) == fvc8::dblBits(0.0));
 
 	CHECK(!fvc8::decodeShard(p.data(), p.size() - 1, out));
 	CHECK(!fvc8::decodeShard(p.data(), p.size() - 8, out));
@@ -686,34 +728,100 @@ static void testCorruptionRejected() {
 	corruptElem(0, I);
 	corruptElem(0, D);
 	corruptElem(0, fvc8::dblBits(1.0));
-	corruptElem(6, 0ull);
-	corruptElem(6, P);
-	corruptElem(6, L);
-	corruptElem(6, T);
-	corruptElem(6, I);
-	corruptElem(6, fvc8::dblBits(0.0));
+	corruptElem(1, 1ull);
 	corruptElem(1, fvc8::kSignBit);
-	corruptElem(1, fvc8::dblBits(-1.0));
-	corruptElem(1, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(1, L);
 	corruptElem(1, P);
-	corruptElem(1, fvc8::dblBits(std::numeric_limits<double>::infinity()));
 	corruptElem(1, D);
-	corruptElem(1, I);
-	corruptElem(5, fvc8::kSignBit);
-	corruptElem(5, fvc8::dblBits(-0.25));
-	corruptElem(5, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
-	corruptElem(7, fvc8::kSignBit);
-	corruptElem(7, fvc8::dblBits(-0.5));
-	corruptElem(7, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
-	corruptElem(7, fvc8::dblBits(std::numeric_limits<double>::infinity()));
+	corruptElem(1, fvc8::dblBits(1.0));
+	corruptElem(2, 0ull);
+	corruptElem(2, fvc8::kSignBit);
+	corruptElem(2, fvc8::dblBits(-1.0));
+	corruptElem(2, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(2, P);
+	corruptElem(2, fvc8::dblBits(std::numeric_limits<double>::infinity()));
+	corruptElem(2, D);
+	corruptElem(2, I);
+	corruptElem(3, 0ull);
+	corruptElem(3, fvc8::kSignBit);
+	corruptElem(3, fvc8::dblBits(-1.0));
+	corruptElem(3, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(3, fvc8::dblBits(2.0));
+	corruptElem(3, fvc8::dblBits(1.0));
+	corruptElem(3, P);
+	corruptElem(3, D);
+	corruptElem(4, 1ull);
+	corruptElem(4, fvc8::kSignBit);
+	corruptElem(4, fvc8::dblBits(0.5));
+	corruptElem(4, L);
+	corruptElem(4, I);
+	corruptElem(4, P);
+	corruptElem(4, D);
+	corruptElem(5, 0ull);
+	corruptElem(5, P);
+	corruptElem(5, D);
+	corruptElem(6, 1ull);
+	corruptElem(6, fvc8::kSignBit);
+	corruptElem(6, L);
+	corruptElem(6, P);
+	corruptElem(6, D);
+	corruptElem(7, 0ull);
 	corruptElem(7, P);
 	corruptElem(7, D);
-	corruptElem(7, L);
+	corruptElem(8, 1ull);
 	corruptElem(8, fvc8::kSignBit);
-	corruptElem(9, 1ull);
+	corruptElem(8, I);
+	corruptElem(8, P);
+	corruptElem(8, D);
+	corruptElem(9, 0ull);
 	corruptElem(9, fvc8::kSignBit);
+	corruptElem(9, fvc8::dblBits(-0.25));
+	corruptElem(9, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(9, fvc8::dblBits(std::numeric_limits<double>::infinity()));
 	corruptElem(9, P);
 	corruptElem(9, D);
+	corruptElem(9, I);
+	corruptElem(10, 0ull);
+	corruptElem(10, P);
+	corruptElem(10, L);
+	corruptElem(10, T);
+	corruptElem(10, I);
+	corruptElem(10, fvc8::dblBits(0.0));
+	corruptElem(11, 1ull);
+	corruptElem(11, fvc8::kSignBit);
+	corruptElem(11, D);
+	corruptElem(11, P);
+	corruptElem(11, I);
+	corruptElem(12, fvc8::kSignBit);
+	corruptElem(12, fvc8::dblBits(-0.5));
+	corruptElem(12, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(12, fvc8::dblBits(std::numeric_limits<double>::infinity()));
+	corruptElem(12, P);
+	corruptElem(12, D);
+	corruptElem(12, L);
+	corruptElem(13, fvc8::kSignBit);
+	corruptElem(13, fvc8::dblBits(-0.0));
+	corruptElem(13, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()));
+	corruptElem(13, P);
+	corruptElem(13, D);
+	{
+		const std::vector<uint64_t> oldV7 = {
+			P, L, T, I, fvc8::dblBits(1.0), fvc8::dblBits(1.5),
+			D, fvc8::dblBits(0.5), fvc8::dblBits(0.0), 0ull
+		};
+		std::vector<uint8_t> b = buildShard(oldV7, 2, 2, 2, 2, 3, 1.0, 1.5);
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+	}
+	{
+		const std::vector<uint64_t> unpadded = {
+			P, L, T, I, fvc8::dblBits(1.0), fvc8::dblBits(1.5),
+			D, fvc8::dblBits(0.5), fvc8::dblBits(0.0)
+		};
+		std::vector<uint8_t> b = buildShard(unpadded, 2, 2, 2, 2, 3, 1.0, 1.5);
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+	}
 
 	{
 		std::vector<uint8_t> b = buildShard({ fvc8::dblBits(2.0), fvc8::dblBits(1.0) }, 2, 1, 1, 1, 0, 2.0, 1.0);
@@ -724,101 +832,101 @@ static void testCorruptionRejected() {
 		return buildShard(elems, noteCount, 1, 1, 1, 0, firstPos, lastPos);
 	};
 	{
-		std::vector<uint8_t> b = minimal(1, { fvc8::dblBits(1.0), D, fvc8::dblBits(0.0), fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { L, D, fvc8::dblBits(0.0), fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { L, 0ull, D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), fvc8::dblBits(0.0), fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), 0ull, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), P, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), P, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), L, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), L, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 1 && out[0].pos == 1.0 && out[0].dur == 0.0);
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(-1.0), D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(-1.0), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::kSignBit, D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::kSignBit, D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()), D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, P, D, fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, P, D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(-0.5) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(-0.5) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::kSignBit }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::kSignBit }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(std::numeric_limits<double>::quiet_NaN()) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(std::numeric_limits<double>::infinity()) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(std::numeric_limits<double>::infinity()) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) }, 1.0, 1.5);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.5);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) }, 9.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) }, 9.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) },
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) },
 			std::numeric_limits<double>::quiet_NaN(), 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0), fvc8::dblBits(0.0) }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0), fvc8::dblBits(0.0) }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = buildShard({ P, fvc8::dblBits(1.0), fvc8::dblBits(1.1), D, fvc8::dblBits(0.0) },
+		std::vector<uint8_t> b = buildShard({ P, 0ull, L, 0ull, fvc8::dblBits(1.0), fvc8::dblBits(1.1), D, 0ull },
 			1, 1, 1, 1, 1, 1.0, 1.1);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = buildShard({ P, L, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) },
+		std::vector<uint8_t> b = buildShard({ P, 0ull, L, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) },
 			1, 2, 1, 1, 1, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 1 && out[0].lane == 1 && out[0].pos == 1.0 && out[0].dur == 0.0);
 	}
 	{
-		std::vector<uint8_t> b = buildShard({ P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) },
+		std::vector<uint8_t> b = buildShard({ P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) },
 			1, 2, 1, 1, 1, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(0, { P, D }, 0.0, 0.0);
+		std::vector<uint8_t> b = minimal(0, { P, 0ull, D, 0ull }, 0.0, 0.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.empty());
 	}
@@ -827,19 +935,19 @@ static void testCorruptionRejected() {
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(0, { P, D }, 1.0, 1.0);
+		std::vector<uint8_t> b = minimal(0, { P, 0ull, D, 0ull }, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(0, { P, D, fvc8::dblBits(0.0) }, 0.0, 0.0);
+		std::vector<uint8_t> b = minimal(0, { P, 0ull, D, 0ull, fvc8::dblBits(0.0) }, 0.0, 0.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = buildShard({ P, L, D }, 0, 2, 1, 1, 1, 0.0, 0.0);
+		std::vector<uint8_t> b = buildShard({ P, 0ull, L, 0ull, D, 0ull }, 0, 2, 1, 1, 1, 0.0, 0.0);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = minimal(2, { P, fvc8::dblBits(0.9), fvc8::dblBits(0.1), D,
+		std::vector<uint8_t> b = minimal(2, { P, 0ull, fvc8::dblBits(0.9), fvc8::dblBits(0.1), D, 0ull,
 			fvc8::dblBits(0.25), fvc8::dblBits(0.5) }, 0.1, 0.9);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 2);
@@ -847,23 +955,23 @@ static void testCorruptionRejected() {
 		CHECK(out[1].pos == 0.1 && out[1].dur == 0.5);
 	}
 	{
-		std::vector<uint8_t> b = minimal(2, { P, fvc8::dblBits(1.0), fvc8::dblBits(2.0), D,
+		std::vector<uint8_t> b = minimal(2, { P, 0ull, fvc8::dblBits(1.0), fvc8::dblBits(2.0), D, 0ull,
 			fvc8::dblBits(0.0), fvc8::dblBits(0.75) }, 1.0, 2.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 2 && out[0].pos == 1.0 && out[0].dur == 0.0);
 		CHECK(out[1].pos == 2.0 && out[1].dur == 0.75);
 	}
 	{
-		std::vector<uint8_t> b = minimal(1, { P, fvc8::dblBits(1.0), D, fvc8::dblBits(0.0) }, 1.0, 1.5);
+		std::vector<uint8_t> b = minimal(1, { P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) }, 1.0, 1.5);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
 	{
-		std::vector<uint8_t> b = buildShard({ P, I, fvc8::dblBits(1.0), T, D, fvc8::dblBits(0.0) },
-			1, 1, 1, 2, 2, 1.0, 1.0);
+		std::vector<uint8_t> b = buildShard({ P, 0ull, I, 0ull, fvc8::dblBits(1.0), T, 0ull, D, 0ull,
+			fvc8::dblBits(0.0) }, 1, 1, 1, 2, 2, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
 		CHECK(out.size() == 1 && out[0].idx == 1 && out[0].type == 0);
-		std::vector<uint8_t> bad = buildShard({ P, I, fvc8::dblBits(1.0), T, D, fvc8::dblBits(0.0) },
-			1, 1, 1, 2, 1, 1.0, 1.0);
+		std::vector<uint8_t> bad = buildShard({ P, 0ull, I, 0ull, fvc8::dblBits(1.0), T, 0ull, D, 0ull,
+			fvc8::dblBits(0.0) }, 1, 1, 1, 2, 1, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
 	}
 }
@@ -884,7 +992,7 @@ static void testFileContainer() {
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
 	CHECK(fvc8::kVersion == 3);
-	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6 }) {
+	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6, (uint16_t)7 }) {
 		std::vector<uint8_t> bad = file;
 		bad[4] = (uint8_t)(badVersion & 0xFFu);
 		bad[5] = (uint8_t)(badVersion >> 8);
@@ -919,12 +1027,12 @@ static void testFileContainer() {
 		for (const fvc8::Note& n : sn) if (n.dur > 0.0) ++holds;
 		CHECK(holds == 1);
 		CHECK(st.noteCount == 5);
-		CHECK(st.elemCount == 2u + fvc8::kShardPadElems + st.incrementCount + 2u * st.noteCount);
+		CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + 2u * st.noteCount);
 		CHECK(fvc8::noteElemCount(st) == st.noteCount * 2u);
 		const uint32_t durStart = fvc8::partStartElem(st, fvc8::kDurationPart);
-		CHECK(durStart == 1u + st.incrementCount + st.noteCount);
+		CHECK(durStart == (1u + st.incrementCount) * fvc8::kMarkerSlotElems + st.noteCount);
 		CHECK(fvc8::partElemCount(st, fvc8::kPositionPart) == durStart);
-		CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == 1u + st.noteCount);
+		CHECK(fvc8::partElemCount(st, fvc8::kDurationPart) == fvc8::kMarkerSlotElems + st.noteCount);
 		CHECK(fvc8::partData(payload, st, fvc8::kPositionPart) == payload + fvc8::kShardHeaderBytes);
 		CHECK(fvc8::partData(payload, st, fvc8::kDurationPart)
 			== payload + fvc8::kShardHeaderBytes + (size_t)durStart * 8u);
@@ -1086,8 +1194,9 @@ static void checkOrderPath(const std::vector<fvc8::Note>& notes, const char* lab
 	CHECK(st.noteCount == notes.size());
 	uint32_t holds = 0;
 	for (const fvc8::Note& n : notes) if (n.dur > 0.0) ++holds;
-	CHECK(st.elemCount == 2u + fvc8::kShardPadElems + st.incrementCount + 2u * st.noteCount);
-	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart) == 1u + st.incrementCount + st.noteCount);
+	CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + 2u * st.noteCount);
+	CHECK(fvc8::partStartElem(st, fvc8::kDurationPart)
+		== (1u + st.incrementCount) * fvc8::kMarkerSlotElems + st.noteCount);
 	const std::vector<fvc8::Note> posOrder = sortedByPos(notes);
 	const uint64_t naive = fvc8::markerCost(posOrder, st.laneRange, st.typeRange, st.indexRange);
 	CHECK((uint64_t)st.incrementCount <= naive);
@@ -1205,7 +1314,7 @@ static void testOrderPaths() {
 		CHECK(st.laneRange == 4 && st.typeRange == 2 && st.indexRange == 2000);
 		CHECK(st.incrementCount <= fvc8::markerCost(p5, st.laneRange, st.typeRange, st.indexRange));
 		CHECK(fvc8::noteElemCount(st) == p5.size() * 2u);
-		CHECK(st.elemCount == 2u + fvc8::kShardPadElems + st.incrementCount + fvc8::noteElemCount(st));
+		CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + fvc8::noteElemCount(st));
 	}
 }
 
@@ -1334,7 +1443,7 @@ static void testOrderOptimality() {
 		CHECK(fvc8::parseShardHeader(payload.data(), payload.size(), st));
 		CHECK(st.laneRange == 1 && st.typeRange == 1 && st.indexRange == 1);
 		CHECK(st.incrementCount == 0);
-		CHECK(st.elemCount == 43);
+		CHECK(st.elemCount == 44);
 		CHECK(fvc8::noteElemCount(st) == 40);
 	}
 
@@ -1430,7 +1539,7 @@ static void testFuzzRoundTrip() {
 				CHECK(!"fuzz stats mismatch");
 				allOk = false;
 			}
-			if (st.elemCount != 2u + fvc8::kShardPadElems + st.incrementCount + 2u * st.noteCount) {
+			if (st.elemCount != (2u + st.incrementCount) * fvc8::kMarkerSlotElems + 2u * st.noteCount) {
 				CHECK(!"fuzz element accounting mismatch");
 				allOk = false;
 			}
@@ -1440,9 +1549,9 @@ static void testFuzzRoundTrip() {
 			}
 			const uint32_t durStart = fvc8::partStartElem(st, fvc8::kDurationPart);
 			if (fvc8::partStartElem(st, fvc8::kPositionPart) != 0
-					|| durStart != 1u + st.incrementCount + st.noteCount
+					|| durStart != (1u + st.incrementCount) * fvc8::kMarkerSlotElems + st.noteCount
 					|| fvc8::partElemCount(st, fvc8::kPositionPart) != durStart
-					|| fvc8::partElemCount(st, fvc8::kDurationPart) != 1u + st.noteCount) {
+					|| fvc8::partElemCount(st, fvc8::kDurationPart) != fvc8::kMarkerSlotElems + st.noteCount) {
 				CHECK(!"fuzz part offset mismatch");
 				allOk = false;
 			}
@@ -1452,7 +1561,8 @@ static void testFuzzRoundTrip() {
 				CHECK(!"fuzz part marker mismatch");
 				allOk = false;
 			}
-			if (fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(st.elemCount - 1u) * 8u) != 0ull) {
+			if (fvc8::getU64(fvc8::partData(payload, st, fvc8::kPositionPart) + 8) != 0ull
+					|| fvc8::getU64(fvc8::partData(payload, st, fvc8::kDurationPart) + 8) != 0ull) {
 				CHECK(!"fuzz pad mismatch");
 				allOk = false;
 			}
@@ -1464,7 +1574,7 @@ static void testFuzzRoundTrip() {
 			totalNotes += st.noteCount;
 			totalMarkers += st.incrementCount;
 			totalNaive += naive;
-			totalNoteElems += (uint64_t)st.elemCount - st.incrementCount - 2ull - (uint64_t)fvc8::kShardPadElems;
+			totalNoteElems += (uint64_t)st.elemCount - ((uint64_t)st.incrementCount + 2ull) * (uint64_t)fvc8::kMarkerSlotElems;
 		}
 		if (!allOk) break;
 	}
@@ -1530,15 +1640,15 @@ static void testSizeReasonable() {
 		}
 		CHECK(dec.size() == notes.size());
 	}
-	const uint64_t budget4k = (uint64_t)notes.size() * 16ull + (uint64_t)(2u + fvc8::kShardPadElems) * 8ull;
+	const uint64_t budget4k = (uint64_t)notes.size() * 16ull + (uint64_t)(2u * fvc8::kMarkerSlotElems) * 8ull;
 	const uint64_t headers4k = fvc8::kHeaderBytes + fvc8::kDirEntryBytes + fvc8::kShardHeaderBytes;
-	std::printf("  [size] 2000-note 4K chart: %llu bytes (%.3f bytes/note), note elements %llu B (16.000/note + 2 part markers + pad), %llu markers (position order: %llu)\n",
+	std::printf("  [size] 2000-note 4K chart: %llu bytes (%.3f bytes/note), note elements %llu B (16.000/note + 2 part marker slots), %llu markers (position order: %llu)\n",
 		(unsigned long long)file.size(), (double)file.size() / (double)notes.size(),
 		(unsigned long long)budget4k, (unsigned long long)markers, (unsigned long long)naive);
 	logFirstShards("2000-note 4K", file, 4);
 	CHECK(markers < naive);
 	CHECK(markers <= 8);
-	CHECK(file.size() == budget4k + markers * 8ull + headers4k);
+	CHECK(file.size() == budget4k + markers * (uint64_t)fvc8::kMarkerSlotElems * 8ull + headers4k);
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(file.data(), file.size(), decoded));
 	CHECK(decoded.size() == notes.size());
@@ -1570,15 +1680,15 @@ static void testSizeReasonable() {
 			CHECK(st.incrementCount <= st.laneRange + st.typeRange + st.indexRange);
 		}
 	}
-	const uint64_t budget9k = (uint64_t)nine.size() * 16ull + (uint64_t)(2u + fvc8::kShardPadElems) * 8ull;
+	const uint64_t budget9k = (uint64_t)nine.size() * 16ull + (uint64_t)(2u * fvc8::kMarkerSlotElems) * 8ull;
 	const uint64_t headers9k = fvc8::kHeaderBytes + fvc8::kDirEntryBytes + fvc8::kShardHeaderBytes;
-	std::printf("  [size] 4000-note 9-key chart: %llu bytes (%.3f bytes/note), note elements %llu B (16.000/note + 2 part markers + pad), %llu markers (position order: %llu)\n",
+	std::printf("  [size] 4000-note 9-key chart: %llu bytes (%.3f bytes/note), note elements %llu B (16.000/note + 2 part marker slots), %llu markers (position order: %llu)\n",
 		(unsigned long long)nineFile.size(), (double)nineFile.size() / (double)nine.size(),
 		(unsigned long long)budget9k, (unsigned long long)nineMarkers, (unsigned long long)nineNaive);
 	logFirstShards("4000-note 9-key", nineFile, 4);
 	CHECK(nineMarkers < nineNaive);
 	CHECK(nineMarkers <= 24);
-	CHECK(nineFile.size() == budget9k + nineMarkers * 8ull + headers9k);
+	CHECK(nineFile.size() == budget9k + nineMarkers * (uint64_t)fvc8::kMarkerSlotElems * 8ull + headers9k);
 	std::vector<fvc8::Note> nineDecoded;
 	CHECK(fvc8::decodeFile(nineFile.data(), nineFile.size(), nineDecoded));
 	CHECK(notesEq(sortedByPos(nineDecoded), nine));
@@ -1595,8 +1705,9 @@ static void testMultiShardContainer() {
 	for (size_t g = 0; g < groups.size(); ++g) {
 		CHECK(fvc8::encodeShard(groups[g].data(), groups[g].size(), payloads[g]));
 		CHECK(fvc8::parseShardHeader(payloads[g].data(), payloads[g].size(), stats[g]));
-		CHECK(stats[g].elemCount == 2u + fvc8::kShardPadElems + stats[g].incrementCount + 2u * stats[g].noteCount);
-		CHECK(fvc8::partStartElem(stats[g], fvc8::kDurationPart) == 1u + stats[g].incrementCount + stats[g].noteCount);
+		CHECK(stats[g].elemCount == (2u + stats[g].incrementCount) * fvc8::kMarkerSlotElems + 2u * stats[g].noteCount);
+		CHECK(fvc8::partStartElem(stats[g], fvc8::kDurationPart)
+			== (1u + stats[g].incrementCount) * fvc8::kMarkerSlotElems + stats[g].noteCount);
 		CHECK(fvc8::getU64(fvc8::partData(payloads[g].data(), stats[g], fvc8::kPositionPart)) == fvc8::kNotePosMarker);
 		CHECK(fvc8::getU64(fvc8::partData(payloads[g].data(), stats[g], fvc8::kDurationPart)) == fvc8::kNoteDurMarker);
 	}
@@ -1639,7 +1750,7 @@ static void testMultiShardContainer() {
 		CHECK(fvc8::decodeFile(file.data(), file.size(), out));
 		CHECK(notesEq(sortedByPos(out), sortedByPos(expected)));
 	}
-	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2 }) {
+	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2, (uint16_t)7 }) {
 		std::vector<uint8_t> old = file;
 		old[4] = (uint8_t)(oldVer & 0xFFu);
 		old[5] = 0;
@@ -1686,32 +1797,33 @@ static void testShardBudgetChunking() {
 		CHECK(st.incrementCount <= 64);
 		CHECK(e.noteCount == st.noteCount);
 		CHECK(e.sec == fvc8::secondOf(st.firstPos));
-		CHECK(st.elemCount == 2u + fvc8::kShardPadElems + st.incrementCount + 2u * st.noteCount);
+		CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + 2u * st.noteCount);
 		CHECK(fvc8::noteElemCount(st) == 2u * st.noteCount);
 		const uint8_t* payload = file.data() + e.payloadOffset;
 		const uint32_t durStart = fvc8::partStartElem(st, fvc8::kDurationPart);
-		CHECK(durStart == 1u + st.incrementCount + st.noteCount);
+		CHECK(durStart == (1u + st.incrementCount) * fvc8::kMarkerSlotElems + st.noteCount);
 		CHECK(fvc8::partData(payload, st, fvc8::kPositionPart) == payload + fvc8::kShardHeaderBytes);
 		CHECK(fvc8::partData(payload, st, fvc8::kDurationPart)
 			== payload + fvc8::kShardHeaderBytes + (size_t)durStart * 8u);
 		CHECK(fvc8::getU64(fvc8::partData(payload, st, fvc8::kPositionPart)) == fvc8::kNotePosMarker);
 		CHECK(fvc8::getU64(fvc8::partData(payload, st, fvc8::kDurationPart)) == fvc8::kNoteDurMarker);
-		CHECK(fvc8::getU64(payload + fvc8::kShardHeaderBytes + (size_t)(st.elemCount - 1u) * 8u) == 0ull);
-		const uint8_t* durData = fvc8::partData(payload, st, fvc8::kDurationPart) + 8;
+		CHECK(fvc8::getU64(fvc8::partData(payload, st, fvc8::kPositionPart) + 8) == 0ull);
+		CHECK(fvc8::getU64(fvc8::partData(payload, st, fvc8::kDurationPart) + 8) == 0ull);
+		const uint8_t* durData = fvc8::partData(payload, st, fvc8::kDurationPart) + (size_t)fvc8::kMarkerSlotElems * 8u;
 		for (uint32_t k = 0; k < st.noteCount; ++k) {
 			if (fvc8::getF64(durData + (size_t)k * 8u) > 0.0) ++holds;
 		}
 		noteElems += fvc8::noteElemCount(st);
-		partMarkers += 2;
+		partMarkers += 2u * fvc8::kMarkerSlotElems;
 		markers += st.incrementCount;
 		sumNotes += st.noteCount;
 	}
 	CHECK(sumNotes == notes.size());
 	CHECK(holds == 900);
 	CHECK(noteElems == notes.size() * 2ull);
-	const uint64_t budget = (noteElems + partMarkers + (uint64_t)sc * fvc8::kShardPadElems) * 8ull;
+	const uint64_t budget = (noteElems + partMarkers) * 8ull;
 	CHECK(markers <= 150);
-	CHECK(file.size() == budget + markers * 8ull + fvc8::kHeaderBytes
+	CHECK(file.size() == budget + markers * (uint64_t)fvc8::kMarkerSlotElems * 8ull + fvc8::kHeaderBytes
 		+ (uint64_t)sc * (fvc8::kDirEntryBytes + fvc8::kShardHeaderBytes));
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(file.data(), file.size(), decoded));

@@ -12,6 +12,13 @@ uint64_t getU64(const uint8_t* p) {
 }
 double getF64(const uint8_t* p) { return bitsDbl(getU64(p)); }
 
+static inline bool markerSlotOk(const uint8_t* elems, uint32_t at, uint64_t markerBits) {
+	if (getU64(elems + (size_t)at * 8u) != markerBits) return false;
+	for (uint32_t k = 1u; k < kMarkerSlotElems; ++k)
+		if (getU64(elems + (size_t)(at + k) * 8u) != 0ull) return false;
+	return true;
+}
+
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (!data || size < kShardHeaderBytes) return false;
 	st.elemCount = getU32(data + 0);
@@ -26,10 +33,10 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	const uint64_t expectedElems = 2ull + (uint64_t)kShardPadElems + (uint64_t)st.incrementCount + 2ull * (uint64_t)st.noteCount;
+	const uint64_t expectedElems = shardElemCount(st.incrementCount, st.noteCount);
 	if ((uint64_t)st.elemCount != expectedElems) return false;
 	if (st.noteCount == 0) {
-		if (st.elemCount != 2u + kShardPadElems || st.incrementCount != 0u) return false;
+		if (st.elemCount != 2u * kMarkerSlotElems || st.incrementCount != 0u) return false;
 		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
 	}
 	return true;
@@ -79,36 +86,29 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 	const uint8_t* elems = data + kShardHeaderBytes;
 	const uint32_t n = st.elemCount;
 	const uint32_t durStart = partStartElem(st, kDurationPart);
-	if (n < 2u + kShardPadElems || durStart < 1u || durStart >= n) return false;
-	if ((uint64_t)durStart + 1ull + (uint64_t)st.noteCount + (uint64_t)kShardPadElems != (uint64_t)n) return false;
-	if (getU64(elems) != kNotePosMarker) return false;
-	if (getU64(elems + (size_t)durStart * 8u) != kNoteDurMarker) return false;
-	for (uint32_t p = 0; p < kShardPadElems; ++p)
-		if (getU64(elems + (size_t)(n - kShardPadElems + p) * 8u) != 0ull) return false;
+	if (n < 2u * kMarkerSlotElems || durStart < kMarkerSlotElems || durStart >= n) return false;
+	if ((uint64_t)durStart + (uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount != (uint64_t)n) return false;
+	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
+	if (!markerSlotOk(elems, durStart, kNoteDurMarker)) return false;
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
 	uint32_t seenMarkers = 0;
 	out.reserve(st.noteCount);
-	uint32_t i = 1u;
+	uint32_t i = kMarkerSlotElems;
 	bool havePos = false;
 	double minPos = 0.0, maxPos = 0.0;
 	while (i < durStart) {
 		const uint64_t bits = getU64(elems + (size_t)i * 8u);
-		if (bits == kLaneIncrementMarker) {
-			curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
+		if (bits == kLaneIncrementMarker || bits == kTypeIncrementMarker || bits == kIndexIncrementMarker) {
+			if ((uint64_t)i + (uint64_t)kMarkerSlotElems > (uint64_t)durStart) return false;
+			if (!markerSlotOk(elems, i, bits)) return false;
+			if (bits == kLaneIncrementMarker)
+				curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
+			else if (bits == kTypeIncrementMarker)
+				curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
+			else
+				curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
 			++seenMarkers;
-			++i;
-			continue;
-		}
-		if (bits == kTypeIncrementMarker) {
-			curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
-			++seenMarkers;
-			++i;
-			continue;
-		}
-		if (bits == kIndexIncrementMarker) {
-			curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
-			++seenMarkers;
-			++i;
+			i += kMarkerSlotElems;
 			continue;
 		}
 		if ((bits & kSignBit) != 0ull) return false;
@@ -133,7 +133,7 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 	if (out.size() != st.noteCount) return false;
 	if (seenMarkers != st.incrementCount) return false;
 	for (uint32_t k = 0; k < st.noteCount; ++k) {
-		const uint64_t dbits = getU64(elems + (size_t)(durStart + 1u + k) * 8u);
+		const uint64_t dbits = getU64(elems + (size_t)(durStart + kMarkerSlotElems + k) * 8u);
 		if ((dbits & kSignBit) != 0ull) return false;
 		const double dur = bitsDbl(dbits);
 		if (!std::isfinite(dur)) return false;
