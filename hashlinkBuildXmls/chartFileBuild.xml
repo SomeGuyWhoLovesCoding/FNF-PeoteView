@@ -31,6 +31,11 @@
 			<depend name="${PROJECT_DIR}/include/editor-select-contents.h" />
 			<depend name="${PROJECT_DIR}/include/editor-undoredo.h" />
 			<depend name="${PROJECT_DIR}/include/encode-contents.h" />
+			<depend name="${PROJECT_DIR}/include/rapidjson/document.h" />
+			<depend name="${PROJECT_DIR}/include/rapidjson/istreamwrapper.h" />
+			<depend name="${PROJECT_DIR}/include/rapidjson/ostreamwrapper.h" />
+			<depend name="${PROJECT_DIR}/include/rapidjson/prettywriter.h" />
+			<depend name="${PROJECT_DIR}/include/rapidjson/error/en.h" />
 		</file>
 		<file name="${PROJECT_DIR}/shard_encode.cpp">
 			<depend name="${PROJECT_DIR}/include/chart_format.h" />
