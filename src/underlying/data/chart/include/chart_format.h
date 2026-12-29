@@ -10,10 +10,12 @@
 namespace fvc8 {
 
 static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-static constexpr uint16_t kVersion = 9;
+static constexpr uint16_t kVersion = 10;
 static constexpr size_t kShardNoteBudget = 4096;
-static constexpr uint32_t kHeaderBytes = 48;
-static constexpr uint32_t kDirEntryBytes = 48;
+// v10 widens the header totalNotes and directory noteCount to unsigned
+// 128-bit counts (two 64-bit words: low word first, then high word).
+static constexpr uint32_t kHeaderBytes = 56;
+static constexpr uint32_t kDirEntryBytes = 56;
 static constexpr uint32_t kShardHeaderBytes = 40;
 static constexpr uint32_t kMarkerPadElems = 1u;
 static constexpr uint32_t kMarkerSlotElems = 1u + kMarkerPadElems;
@@ -113,9 +115,53 @@ static inline double spamJackPos(double basePos, double stepDuration, uint64_t i
 	return basePos + offset;
 }
 
+// Unsigned 128-bit note count, split into two 64-bit words.
+struct U128 {
+	uint64_t lo = 0;
+	uint64_t hi = 0;
+	constexpr U128() = default;
+	constexpr U128(uint64_t value) : lo(value), hi(0) {}
+	constexpr U128(uint64_t lo_, uint64_t hi_) : lo(lo_), hi(hi_) {}
+};
+static inline constexpr bool operator==(const U128& a, const U128& b) {
+	return a.lo == b.lo && a.hi == b.hi;
+}
+static inline constexpr bool operator!=(const U128& a, const U128& b) {
+	return !(a == b);
+}
+static inline constexpr bool operator<(const U128& a, const U128& b) {
+	return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+}
+static inline constexpr bool operator<=(const U128& a, const U128& b) {
+	return !(b < a);
+}
+static inline constexpr bool operator>(const U128& a, const U128& b) {
+	return b < a;
+}
+static inline constexpr bool operator>=(const U128& a, const U128& b) {
+	return !(a < b);
+}
+static inline constexpr U128 operator+(const U128& a, const U128& b) {
+	const uint64_t lo = a.lo + b.lo;
+	const uint64_t carry = lo < a.lo ? 1ull : 0ull;
+	return U128(lo, a.hi + b.hi + carry);
+}
+static inline constexpr U128 operator-(const U128& a, const U128& b) {
+	const uint64_t borrow = a.lo < b.lo ? 1ull : 0ull;
+	return U128(a.lo - b.lo, a.hi - b.hi - borrow);
+}
+static inline U128& operator+=(U128& a, const U128& b) {
+	a = a + b;
+	return a;
+}
+static inline U128& operator-=(U128& a, const U128& b) {
+	a = a - b;
+	return a;
+}
+
 struct DirEntry {
 	int64_t sec = 0;
-	uint64_t noteCount = 0;
+	U128 noteCount;
 	uint64_t payloadOffset = 0;
 	uint64_t payloadBytes = 0;
 	double firstPos = 0.0;
@@ -160,7 +206,7 @@ uint64_t markerCost(const std::vector<Note>& seq,
 		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange);
 
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
-bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t& totalNotes);
+bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes);
 bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out);
 
 bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,

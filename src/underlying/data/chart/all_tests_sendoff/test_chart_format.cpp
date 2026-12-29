@@ -86,7 +86,7 @@ static std::vector<uint8_t> assembleContainer(const std::vector<std::vector<uint
 	const size_t sc = payloads.size();
 	const uint64_t dataOffset = fvc8::kHeaderBytes + (uint64_t)sc * fvc8::kDirEntryBytes;
 	uint64_t totalBytes = dataOffset;
-	uint64_t totalNotes = 0;
+	fvc8::U128 totalNotes;
 	for (size_t g = 0; g < sc; ++g) {
 		totalBytes += payloads[g].size();
 		totalNotes += stats[g].noteCount;
@@ -101,13 +101,16 @@ static std::vector<uint8_t> assembleContainer(const std::vector<std::vector<uint
 	fvc8::putU32(file, (uint32_t)sc);
 	fvc8::putU32(file, fvc8::kDirEntryBytes);
 	fvc8::putU32(file, 0u);
-	fvc8::putU64(file, totalNotes);
+	fvc8::putU64(file, totalNotes.lo);
+	fvc8::putU64(file, totalNotes.hi);
 	fvc8::putU64(file, dataOffset);
 	fvc8::putU64(file, totalBytes);
 	uint64_t off = dataOffset;
 	for (size_t g = 0; g < sc; ++g) {
+		const fvc8::U128 count(stats[g].noteCount);
 		fvc8::putU64(file, (uint64_t)secs[g]);
-		fvc8::putU64(file, stats[g].noteCount);
+		fvc8::putU64(file, count.lo);
+		fvc8::putU64(file, count.hi);
 		fvc8::putU64(file, off);
 		fvc8::putU64(file, payloads[g].size());
 		fvc8::putF64(file, stats[g].firstPos);
@@ -1084,8 +1087,8 @@ static void testFileContainer() {
 	const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
-	CHECK(fvc8::kVersion == 9);
-	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6, (uint16_t)7 }) {
+	CHECK(fvc8::kVersion == 10);
+	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6, (uint16_t)7, (uint16_t)9 }) {
 		std::vector<uint8_t> bad = file;
 		bad[4] = (uint8_t)(badVersion & 0xFFu);
 		bad[5] = (uint8_t)(badVersion >> 8);
@@ -1094,11 +1097,11 @@ static void testFileContainer() {
 	}
 
 	uint32_t shardCount = 0;
-	uint64_t totalNotes = 0;
+	fvc8::U128 totalNotes;
 	CHECK(fvc8::parseFile(file.data(), file.size(), shardCount, totalNotes));
 	CHECK(shardCount == 1);
 	CHECK(totalNotes == 5);
-	CHECK(fvc8::getU64(file.data() + 32) == fvc8::kHeaderBytes + shardCount * fvc8::kDirEntryBytes);
+	CHECK(fvc8::getU64(file.data() + 40) == fvc8::kHeaderBytes + shardCount * fvc8::kDirEntryBytes);
 
 	fvc8::DirEntry e0;
 	CHECK(fvc8::dirEntryAt(file.data(), file.size(), 0, e0));
@@ -1181,6 +1184,22 @@ static void testFileContainer() {
 	CHECK(noneOut.empty());
 
 	{
+		// Header totalNotes is two 64-bit words: values past 2^64 parse.
+		std::vector<uint8_t> bigHeader = emptyFile;
+		const uint64_t bigLo = 7;
+		const uint64_t bigHi = 1;
+		std::memcpy(bigHeader.data() + 24, &bigLo, 8);
+		std::memcpy(bigHeader.data() + 32, &bigHi, 8);
+		fvc8::U128 bigNotes;
+		CHECK(fvc8::parseFile(bigHeader.data(), bigHeader.size(), shardCount, bigNotes));
+		CHECK(bigNotes.lo == bigLo && bigNotes.hi == bigHi);
+		CHECK(bigNotes != totalNotes);
+		std::vector<fvc8::Note> bigOut;
+		CHECK(!fvc8::decodeFile(bigHeader.data(), bigHeader.size(), bigOut));
+		CHECK(bigOut.empty());
+	}
+
+	{
 		std::vector<uint8_t> bad = file;
 		bad[0] = 'X';
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
@@ -1223,56 +1242,68 @@ static void testFileContainer() {
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t weird = fvc8::getU64(bad.data() + 32) + 8;
-		std::memcpy(bad.data() + 32, &weird, 8);
+		const uint64_t weird = fvc8::getU64(bad.data() + 40) + 8;
+		std::memcpy(bad.data() + 40, &weird, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
 		const double wrongFirst = 0.5;
-		std::memcpy(bad.data() + 48 + 32, &wrongFirst, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 40, &wrongFirst, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
 		const double wrongLast = 0.6;
-		std::memcpy(bad.data() + 48 + 40, &wrongLast, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 48, &wrongLast, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
 		const uint64_t wrongSec = 1;
-		std::memcpy(bad.data() + 48, &wrongSec, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes, &wrongSec, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
 		const uint64_t wrongCount = 4;
-		std::memcpy(bad.data() + 48 + 8, &wrongCount, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 8, &wrongCount, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongBytes = fvc8::getU64(bad.data() + 48 + 24) - 8;
-		std::memcpy(bad.data() + 48 + 24, &wrongBytes, 8);
+		const uint64_t highWord = 1;
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 16, &highWord, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongOff = fvc8::getU64(bad.data() + 48 + 16) + 8;
-		std::memcpy(bad.data() + 48 + 16, &wrongOff, 8);
+		const uint64_t wrongBytes = fvc8::getU64(bad.data() + fvc8::kHeaderBytes + 32) - 8;
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 32, &wrongBytes, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		const uint64_t wrongTotal = e0.noteCount - 1;
+		const uint64_t wrongOff = fvc8::getU64(bad.data() + fvc8::kHeaderBytes + 24) + 8;
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 24, &wrongOff, 8);
+		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
+	}
+	{
+		std::vector<uint8_t> bad = file;
+		const uint64_t wrongTotal = e0.noteCount.lo - 1;
 		std::memcpy(bad.data() + 24, &wrongTotal, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
 		std::vector<uint8_t> bad = file;
 		const uint64_t huge = 0xFFFFFFFFFFFFFFFFull;
-		std::memcpy(bad.data() + 48 + 16, &huge, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + 24, &huge, 8);
+		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
+	}
+	{
+		std::vector<uint8_t> bad = file;
+		const uint64_t hugeHi = 1;
+		std::memcpy(bad.data() + 32, &hugeHi, 8);
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 }
@@ -1597,8 +1628,8 @@ static void testFuzzRoundTrip() {
 		++gChecks;
 
 		uint32_t shardCount = 0;
-		uint64_t total = 0;
-		if (!fvc8::parseFile(file.data(), file.size(), shardCount, total) || total != expect.size()) {
+		fvc8::U128 total;
+		if (!fvc8::parseFile(file.data(), file.size(), shardCount, total) || total != fvc8::U128((uint64_t)expect.size())) {
 			CHECK(!"fuzz parseFile mismatch");
 			allOk = false;
 			break;
@@ -1681,11 +1712,11 @@ static void testFuzzRoundTrip() {
 
 static void logFirstShards(const char* label, const std::vector<uint8_t>& file, uint32_t limit) {
 	uint32_t sc = 0;
-	uint64_t tn = 0;
+	fvc8::U128 tn;
 	if (!fvc8::parseFile(file.data(), file.size(), sc, tn)) return;
 	std::printf("  [shards] %s: %u shard(s), %llu notes, %llu bytes (%.3f bytes/note)\n",
-		label, sc, (unsigned long long)tn, (unsigned long long)file.size(),
-		tn ? (double)file.size() / (double)tn : 0.0);
+		label, sc, (unsigned long long)tn.lo, (unsigned long long)file.size(),
+		tn.lo ? (double)file.size() / (double)tn.lo : 0.0);
 	std::printf("  [shards] idx notes holds noteElems markers payload noteBytes payload/note\n");
 	for (uint32_t s = 0; s < sc && s < limit; ++s) {
 		fvc8::DirEntry e;
@@ -1717,7 +1748,7 @@ static void testSizeReasonable() {
 	uint64_t markers = 0, naive = 0;
 	{
 		uint32_t sc = 0;
-		uint64_t tn = 0;
+		fvc8::U128 tn;
 		CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
 		std::vector<fvc8::Note> dec;
 		CHECK(fvc8::decodeFile(file.data(), file.size(), dec));
@@ -1759,9 +1790,9 @@ static void testSizeReasonable() {
 	uint64_t nineMarkers = 0, nineNaive = 0;
 	{
 		uint32_t sc = 0;
-		uint64_t tn = 0;
+		fvc8::U128 tn;
 		CHECK(fvc8::parseFile(nineFile.data(), nineFile.size(), sc, tn));
-		CHECK(tn == nine.size());
+		CHECK(tn == fvc8::U128((uint64_t)nine.size()));
 		for (uint32_t s = 0; s < sc; ++s) {
 			fvc8::DirEntry e;
 			CHECK(fvc8::dirEntryAt(nineFile.data(), nineFile.size(), s, e));
@@ -1814,7 +1845,7 @@ static void testMultiShardContainer() {
 		CHECK(fvc8::decodeFile(file.data(), file.size(), out));
 		CHECK(notesEq(sortedByPos(out), sortedByPos(expected)));
 	}
-	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2, (uint16_t)7 }) {
+	for (uint16_t oldVer : { (uint16_t)1, (uint16_t)2, (uint16_t)7, (uint16_t)9 }) {
 		std::vector<uint8_t> old = file;
 		old[4] = (uint8_t)(oldVer & 0xFFu);
 		old[5] = 0;
@@ -1831,7 +1862,7 @@ static void testMultiShardContainer() {
 	{
 		std::vector<uint8_t> bad = file;
 		const uint64_t sharedOff = fvc8::kHeaderBytes + 3ull * fvc8::kDirEntryBytes;
-		std::memcpy(bad.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 16, &sharedOff, 8);
+		std::memcpy(bad.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 24, &sharedOff, 8);
 		std::vector<fvc8::Note> out;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), out));
 	}
@@ -1839,7 +1870,7 @@ static void testMultiShardContainer() {
 		std::vector<uint8_t> trailing = file;
 		trailing.push_back(0);
 		const uint64_t newTotal = trailing.size();
-		std::memcpy(trailing.data() + 40, &newTotal, 8);
+		std::memcpy(trailing.data() + 48, &newTotal, 8);
 		std::vector<fvc8::Note> out;
 		CHECK(!fvc8::decodeFile(trailing.data(), trailing.size(), out));
 		CHECK(out.empty());
@@ -1872,7 +1903,7 @@ static void testMultiShardContainer() {
 		std::vector<int64_t> asec = { 0, 0 };
 		std::vector<uint8_t> alias = assembleContainer(ap, as, asec);
 		const uint64_t aliasOffset = fvc8::kHeaderBytes + 2ull * fvc8::kDirEntryBytes;
-		std::memcpy(alias.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 16, &aliasOffset, 8);
+		std::memcpy(alias.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 24, &aliasOffset, 8);
 		std::vector<fvc8::Note> out = { mk(9.0, 0.0, 0, 0, 0) };
 		CHECK(!fvc8::decodeFile(alias.data(), alias.size(), out));
 		CHECK(out.empty());
@@ -1901,9 +1932,9 @@ static void testShardBudgetChunking() {
 	std::vector<uint8_t> file;
 	CHECK(fvc8::encodeFile(notes, file));
 	uint32_t sc = 0;
-	uint64_t tn = 0;
+	fvc8::U128 tn;
 	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
-	CHECK(tn == notes.size());
+	CHECK(tn == fvc8::U128((uint64_t)notes.size()));
 	CHECK(sc == 3);
 	uint64_t noteElems = 0, partMarkers = 0, markers = 0, holds = 0, sumNotes = 0;
 	for (uint32_t s = 0; s < sc; ++s) {
@@ -1913,7 +1944,7 @@ static void testShardBudgetChunking() {
 		CHECK(fvc8::parseShardHeader(file.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
 		CHECK(st.noteCount > 0 && st.noteCount <= fvc8::kShardNoteBudget);
 		CHECK(st.incrementCount <= 64);
-		CHECK(e.noteCount == st.noteCount);
+		CHECK(e.noteCount == fvc8::U128((uint64_t)st.noteCount));
 		CHECK(e.sec == fvc8::secondOf(st.firstPos));
 		CHECK(st.elemCount == (2u + st.incrementCount) * fvc8::kMarkerSlotElems + 2u * st.noteCount);
 		CHECK(fvc8::noteElemCount(st) == 2u * st.noteCount);
@@ -1955,9 +1986,9 @@ static void testShardBudgetChunking() {
 		std::vector<uint8_t> cf;
 		CHECK(fvc8::encodeFile(chordNotes, cf));
 		uint32_t csc = 0;
-		uint64_t ctn = 0;
+		fvc8::U128 ctn;
 		CHECK(fvc8::parseFile(cf.data(), cf.size(), csc, ctn));
-		CHECK(csc == 2 && ctn == chordNotes.size());
+		CHECK(csc == 2 && ctn == fvc8::U128((uint64_t)chordNotes.size()));
 		fvc8::DirEntry c0, c1;
 		CHECK(fvc8::dirEntryAt(cf.data(), cf.size(), 0, c0));
 		CHECK(fvc8::dirEntryAt(cf.data(), cf.size(), 1, c1));
@@ -1973,9 +2004,9 @@ static void testShardBudgetChunking() {
 		std::vector<uint8_t> sf;
 		CHECK(fvc8::encodeFile(samePos, sf));
 		uint32_t ssc = 0;
-		uint64_t stn = 0;
+		fvc8::U128 stn;
 		CHECK(fvc8::parseFile(sf.data(), sf.size(), ssc, stn));
-		CHECK(ssc == 1 && stn == samePos.size());
+		CHECK(ssc == 1 && stn == fvc8::U128((uint64_t)samePos.size()));
 		std::vector<fvc8::Note> sout;
 		CHECK(fvc8::decodeFile(sf.data(), sf.size(), sout));
 		CHECK(notesEq(sortedByPos(sout), sortedByPos(samePos)));
@@ -1983,7 +2014,7 @@ static void testShardBudgetChunking() {
 }
 
 static void testSpamJackConstants() {
-	CHECK(fvc8::kVersion == 9);
+	CHECK(fvc8::kVersion == 10);
 	CHECK(fvc8::kSpamJackMarker == 0x7FF0000000000002ull);
 	CHECK(fvc8::kSpamJackMarker != fvc8::kNotePosMarker);
 	CHECK(fvc8::kSpamJackMarker != fvc8::kNoteDurMarker);
@@ -2164,9 +2195,9 @@ static void testSpamJackShardSplitting() {
 	std::vector<uint8_t> file;
 	CHECK(fvc8::encodeFile(notes, file));
 	uint32_t sc = 0;
-	uint64_t tn = 0;
+	fvc8::U128 tn;
 	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
-	CHECK(tn == (uint64_t)N);
+	CHECK(tn == fvc8::U128((uint64_t)N));
 	CHECK(sc == 52u);
 	uint64_t covered = 0, jackNotes = 0, jackRecords = 0;
 	uint64_t perSec[4] = { 0, 0, 0, 0 };
@@ -2219,9 +2250,9 @@ static void testSpamJackShardSplitting() {
 		std::vector<uint8_t> f;
 		CHECK(fvc8::encodeFile(nine, f));
 		uint32_t c = 0;
-		uint64_t t = 0;
+		fvc8::U128 t;
 		CHECK(fvc8::parseFile(f.data(), f.size(), c, t));
-		CHECK(c == 3u && t == 9000ull);
+		CHECK(c == 3u && t == fvc8::U128(9000ull));
 		uint64_t cov = 0;
 		bool ok = true;
 		for (uint32_t s = 0; s < c; ++s) {
@@ -2257,9 +2288,9 @@ static void testSpamJackShardSplitting() {
 		std::vector<uint8_t> f;
 		CHECK(fvc8::encodeFile(song, f));
 		uint32_t c = 0;
-		uint64_t t = 0;
+		fvc8::U128 t;
 		CHECK(fvc8::parseFile(f.data(), f.size(), c, t));
-		CHECK(t == song.size());
+		CHECK(t == fvc8::U128((uint64_t)song.size()));
 		uint64_t totalJackNotes = 0, totalJackRecords = 0;
 		for (uint32_t s = 0; s < c; ++s) {
 			fvc8::DirEntry e;

@@ -151,6 +151,7 @@ class JudgementSystem {
 		var len = File.getLength();
 		if (len <= 0)
 			return 0;
+		var noteCount = Int128.toInt64(len);
 
 		var i = fromIndex;
 		while (i <= toIndex) {
@@ -158,7 +159,7 @@ class JudgementSystem {
 				i = i + 1;
 				continue;
 			}
-			if (i >= len)
+			if (i >= noteCount)
 				break;
 			var n = File.getNote(i);
 			if (NoteSystem.clampLane(n.lane, laneCount) == lane && n.index == index) {

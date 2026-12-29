@@ -45,7 +45,10 @@ extern class File {
 
 	@:native("editorClearSelection") static function editorClearSelection():Void;
 	@:native("editorHasSelection") static function editorHasSelection():Bool;
-	@:native("editorSelectionSize") static function editorSelectionSize():Int64;
+	@:native("editorSelectionSize") static function _editorSelectionSize():Int64;
+	@:runtime inline static function editorSelectionSize():Int128 {
+		return Int128.ofInt64(_editorSelectionSize());
+	}
 	@:native("editorSelectAll") static function editorSelectAll():Void;
 	@:native("editorToggleSelected") static function editorToggleSelected(id:Int64):Bool;
 	@:native("editorIsSelected") static function editorIsSelected(id:Int64):Bool;
@@ -58,7 +61,10 @@ extern class File {
 	@:native("editorSelectionRangeHi") static function editorSelectionRangeHi(at:Int):Int64;
 	@:native("editorAdd") static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("editorRemove") static function editorRemove(id:Int64):Bool;
-	@:native("editorRemoveStagedRanges") static function editorRemoveStagedRanges():Int64;
+	@:native("editorRemoveStagedRanges") static function _editorRemoveStagedRanges():Int64;
+	@:runtime inline static function editorRemoveStagedRanges():Int128 {
+		return Int128.ofInt64(_editorRemoveStagedRanges());
+	}
 	@:native("editorReplace") static function editorReplace(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("editorCopy") static function editorCopy():Bool;
 	@:native("editorCut") static function editorCut():Bool;
@@ -78,7 +84,10 @@ extern class File {
 	@:native("addNote") static function addNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("removeNote") static function removeNote(atIndex:Int64):Void;
 	@:native("saveChart") static function saveChart():Bool;
-	@:native("getLength") static function getLength():Int64;
+	@:native("getLength") static function _getLength():Int64;
+	@:runtime inline static function getLength():Int128 {
+		return Int128.ofInt64(_getLength());
+	}
 	@:native("destroyChart") static function destroyChart():Void;
 	@:native("getJudgement") static function getJudgement(globalIndex:Int64):Bool;
 	@:native("setJudgement") static function setJudgement(globalIndex:Int64, value:Bool):Void;
@@ -86,7 +95,10 @@ extern class File {
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
 	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
 	@:native("setJudgeState") static function setJudgeState(globalIndex:Int64, state:Int):Void;
-	@:native("noteSystemResolveSkipFollowers") static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
+	@:native("noteSystemResolveSkipFollowers") static function _resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
+	@:runtime inline static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int128 {
+		return Int128.ofInt64(_resolveSkipFollowers(globalIndex, skipGapSeconds, state));
+	}
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
@@ -103,37 +115,67 @@ extern class File {
 
 	@:native("clearJudgements") static function clearJudgements():Void;
 
-	@:native("getNotesFromRange") static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int64;
+	@:native("getNotesFromRange") static function _getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int64;
+	@:runtime inline static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:Int64, toIndex:Int64):Int128 {
+		return Int128.ofInt64(_getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex));
+	}
 	@:native("getRangeNoteAt") static function getRangeNoteAt(at:Int):Int64;
 
 	@:native("stageNote") static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void;
-	@:native("addNotes") static function addNotes():Int64;
+	@:native("addNotes") static function _addNotes():Int64;
+	@:runtime inline static function addNotes():Int128 {
+		return Int128.ofInt64(_addNotes());
+	}
 	@:native("stageRemovalRange") static function stageRemovalRange(lo:Int64, hi:Int64):Void;
-	@:native("removeNotesFromRangeArray") static function removeNotesFromRangeArray():Int64;
+	@:native("removeNotesFromRangeArray") static function _removeNotesFromRangeArray():Int64;
+	@:runtime inline static function removeNotesFromRangeArray():Int128 {
+		return Int128.ofInt64(_removeNotesFromRangeArray());
+	}
 	@:native("clearStaged") static function clearStaged():Void;
 	@:native("stageMirrorRange") static function stageMirrorRange(lo:Int64, hi:Int64):Void;
-	@:native("mirrorNotesFromSelectionRanges") static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int64;
+	@:native("mirrorNotesFromSelectionRanges") static function _mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int64;
+	@:runtime inline static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int128 {
+		return Int128.ofInt64(_mirrorNotesFromSelectionRanges(indexLo, indexHi));
+	}
 	@:native("stageShiftRange") static function stageShiftRange(lo:Int64, hi:Int64):Void;
-	@:native("shiftNotesFromSelectionRanges") static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int64;
+	@:native("shiftNotesFromSelectionRanges") static function _shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int64;
+	@:runtime inline static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount));
+	}
 	@:native("getAddedRangeCount") static function getAddedRangeCount():Int;
 	@:native("getAddedRangeLo") static function getAddedRangeLo(at:Int):Int64;
 	@:native("getAddedRangeHi") static function getAddedRangeHi(at:Int):Int64;
 
 	@:native("stageClipboardRange") static function stageClipboardRange(lo:Int64, hi:Int64):Void;
-	@:native("clipboardCopy") static function clipboardCopy():Int64;
-	@:native("clipboardPaste") static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int64;
-	@:native("clipboardCount") static function clipboardCount():Int64;
+	@:native("clipboardCopy") static function _clipboardCopy():Int64;
+	@:runtime inline static function clipboardCopy():Int128 {
+		return Int128.ofInt64(_clipboardCopy());
+	}
+	@:native("clipboardPaste") static function _clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int64;
+	@:runtime inline static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(_clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount));
+	}
+	@:native("clipboardCount") static function _clipboardCount():Int64;
+	@:runtime inline static function clipboardCount():Int128 {
+		return Int128.ofInt64(_clipboardCount());
+	}
 	@:native("clipboardHas") static function clipboardHas():Bool;
 	@:native("clipboardClear") static function clipboardClear():Void;
 
 	@:native("captureRemovalSnapshot") static function captureRemovalSnapshot():Int;
-	@:native("replayRemovalSnapshot") static function replayRemovalSnapshot(id:Int):Int64;
+	@:native("replayRemovalSnapshot") static function _replayRemovalSnapshot(id:Int):Int64;
+	@:runtime inline static function replayRemovalSnapshot(id:Int):Int128 {
+		return Int128.ofInt64(_replayRemovalSnapshot(id));
+	}
 	@:native("dropRemovalSnapshot") static function dropRemovalSnapshot(id:Int):Void;
 
 	@:native("editorFindNoteAt") static function findNoteAt(index:Int, lane:Int, position:Float, strumlineCount:Int):Int64;
 	@:native("editorFindNoteAtSlot") static function findNoteAtSlot(index:Int, lane:Int, position:Float):Int64;
 	@:native("editorFindNoteNear") static function findNoteNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
-	@:native("editorFindNotesNear") static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
+	@:native("editorFindNotesNear") static function _findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int64;
+	@:runtime inline static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(_findNotesNear(index, lane, position, tolerance, strumlineCount));
+	}
 
 	@:native("lowerBoundPos") static function lowerBoundPos(position:Float):Int64;
 	@:native("upperBoundPos") static function upperBoundPos(position:Float):Int64;
@@ -243,7 +285,8 @@ class File {
 	@:hlNative("chart_file", "editorHasSelection")
 	public static function editorHasSelection():Bool { return false; }
 	@:hlNative("chart_file", "editorSelectionSize")
-	public static function editorSelectionSize():hl.I64 { return 0; }
+	static function _editorSelectionSize():hl.I64 { return 0; }
+	public static function editorSelectionSize():Int128 { return Int128.ofInt64(cast _editorSelectionSize()); }
 	@:hlNative("chart_file", "editorSelectAll")
 	public static function editorSelectAll():Void {}
 	@:hlNative("chart_file", "editorToggleSelected")
@@ -269,7 +312,8 @@ class File {
 	@:hlNative("chart_file", "editorRemove")
 	public static function editorRemove(id:hl.I64):Bool { return false; }
 	@:hlNative("chart_file", "editorRemoveStagedRanges")
-	public static function editorRemoveStagedRanges():hl.I64 { return 0; }
+	static function _editorRemoveStagedRanges():hl.I64 { return 0; }
+	public static function editorRemoveStagedRanges():Int128 { return Int128.ofInt64(cast _editorRemoveStagedRanges()); }
 	@:hlNative("chart_file", "editorReplace")
 	public static function editorReplace(oldId:hl.I64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
 	@:hlNative("chart_file", "editorCopy")
@@ -335,8 +379,11 @@ class File {
 	}
 
 	@:hlNative("chart_file", "getLength")
-	public static function getLength():hl.I64 {
+	static function _getLength():hl.I64 {
 		return 0;
+	}
+	public static function getLength():Int128 {
+		return Int128.ofInt64(cast _getLength());
 	}
 
 	@:hlNative("chart_file", "destroyChart")
@@ -370,8 +417,11 @@ class File {
 	public static function setJudgeState(globalIndex:hl.I64, state:Int):Void {}
 
 	@:hlNative("chart_file", "resolveSkipFollowers")
-	public static function resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):hl.I64 {
+	static function _resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):hl.I64 {
 		return 0;
+	}
+	public static function resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):Int128 {
+		return Int128.ofInt64(cast _resolveSkipFollowers(globalIndex, skipGapSeconds, state));
 	}
 
 	@:hlNative("chart_file", "timePrepare")
@@ -429,8 +479,11 @@ class File {
 	public static function clearJudgements():Void {}
 
 	@:hlNative("chart_file", "getNotesFromRange")
-	public static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):hl.I64 {
+	static function _getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):hl.I64 {
 		return 0;
+	}
+	public static function getNotesFromRange(strumlineCount:Int, lane:Int, index:Int, fromIndex:hl.I64, toIndex:hl.I64):Int128 {
+		return Int128.ofInt64(cast _getNotesFromRange(strumlineCount, lane, index, fromIndex, toIndex));
 	}
 
 	@:hlNative("chart_file", "getRangeNoteAt")
@@ -443,16 +496,22 @@ class File {
 	public static function stageNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Void {}
 
 	@:hlNative("chart_file", "addNotes")
-	public static function addNotes():hl.I64 {
+	static function _addNotes():hl.I64 {
 		return 0;
+	}
+	public static function addNotes():Int128 {
+		return Int128.ofInt64(cast _addNotes());
 	}
 
 	@:hlNative("chart_file", "stageRemovalRange")
 	public static function stageRemovalRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "removeNotesFromRangeArray")
-	public static function removeNotesFromRangeArray():hl.I64 {
+	static function _removeNotesFromRangeArray():hl.I64 {
 		return 0;
+	}
+	public static function removeNotesFromRangeArray():Int128 {
+		return Int128.ofInt64(cast _removeNotesFromRangeArray());
 	}
 
 	@:hlNative("chart_file", "clearStaged")
@@ -463,8 +522,11 @@ class File {
 	public static function stageMirrorRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "mirrorNotesFromSelectionRanges")
-	public static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):hl.I64 {
+	static function _mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):hl.I64 {
 		return 0;
+	}
+	public static function mirrorNotesFromSelectionRanges(indexLo:Int, indexHi:Int):Int128 {
+		return Int128.ofInt64(cast _mirrorNotesFromSelectionRanges(indexLo, indexHi));
 	}
 
 
@@ -472,8 +534,11 @@ class File {
 	public static function stageShiftRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "shiftNotesFromSelectionRanges")
-	public static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
+	static function _shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
 		return 0;
+	}
+	public static function shiftNotesFromSelectionRanges(dIndex:Int, dLane:Int, mania:Int, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(cast _shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount));
 	}
 
 	@:hlNative("chart_file", "getAddedRangeCount")
@@ -496,18 +561,27 @@ class File {
 	public static function stageClipboardRange(lo:hl.I64, hi:hl.I64):Void {}
 
 	@:hlNative("chart_file", "clipboardCopy")
-	public static function clipboardCopy():hl.I64 {
+	static function _clipboardCopy():hl.I64 {
 		return 0;
+	}
+	public static function clipboardCopy():Int128 {
+		return Int128.ofInt64(cast _clipboardCopy());
 	}
 
 	@:hlNative("chart_file", "clipboardPaste")
-	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
+	static function _clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):hl.I64 {
 		return 0;
+	}
+	public static function clipboardPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(cast _clipboardPaste(anchorPos, originIndex, originLane, mania, strumlineCount));
 	}
 
 	@:hlNative("chart_file", "clipboardCount")
-	public static function clipboardCount():hl.I64 {
+	static function _clipboardCount():hl.I64 {
 		return 0;
+	}
+	public static function clipboardCount():Int128 {
+		return Int128.ofInt64(cast _clipboardCount());
 	}
 
 	@:hlNative("chart_file", "clipboardHas")
@@ -525,8 +599,11 @@ class File {
 	}
 
 	@:hlNative("chart_file", "replayRemovalSnapshot")
-	public static function replayRemovalSnapshot(id:Int):hl.I64 {
+	static function _replayRemovalSnapshot(id:Int):hl.I64 {
 		return 0;
+	}
+	public static function replayRemovalSnapshot(id:Int):Int128 {
+		return Int128.ofInt64(cast _replayRemovalSnapshot(id));
 	}
 
 	@:hlNative("chart_file", "dropRemovalSnapshot")
@@ -549,8 +626,11 @@ class File {
 	}
 
 	@:hlNative("chart_file", "editorFindNotesNear")
-	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
+	static function _findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):hl.I64 {
 		return 0;
+	}
+	public static function findNotesNear(index:Int, lane:Int, position:Float, tolerance:Float, strumlineCount:Int):Int128 {
+		return Int128.ofInt64(cast _findNotesNear(index, lane, position, tolerance, strumlineCount));
 	}
 
 

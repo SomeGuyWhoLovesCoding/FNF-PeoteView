@@ -98,7 +98,7 @@ class PlayField {
 	var ratingThresholds:Array<Float> = [];
 	var ratingIDs:Array<Int> = [];
 	var ratingScores:Array<Int> = [];
-	var ratingAccDeltas:Array<Int64> = [];
+	var ratingAccDeltas:Array<Int128> = [];
 	var ratingRows:Array<Judgement> = null;
 
 	function refreshRatingTables() {
@@ -116,13 +116,13 @@ class PlayField {
 			ratingThresholds[i] = row[0];
 			ratingIDs[i] = Std.int(row[1]);
 			ratingScores[i] = Std.int(row[3]);
-			ratingAccDeltas[i] = Int64.mul(haxe.Int64Helper.fromFloat(row[2] * 10000), Int64.ofInt(10000));
+			ratingAccDeltas[i] = Int128.mul(Int128.fromFloat(row[2] * 10000), Int128.ofInt(10000));
 		}
 	}
 
 	var score:Int64 = 0;
 	var misses:Int64 = 0;
-	var combo:Int64 = 0;
+	var combo:Int128 = 0;
 	var accuracy(default, null):Accuracy = new Accuracy();
 	var health:Float = 0.5;
 	var healthGain:Array<Float>;
@@ -727,7 +727,7 @@ class PlayField {
 		if (hud != null && preferences.ratingPopup)
 			hud.respondWithRatingID(judgementID);
 		playJudgementHitsound(judgementID);
-		accuracy.addScored(ratingAccDeltas[rating], 10000);
+		accuracy.addScored(ratingAccDeltas[rating], Int128.ofInt(10000));
 		score += ratingScores[rating];
 		postHitNote(notePos, note, timing);
 	}
@@ -767,7 +767,7 @@ class PlayField {
 		combo = 0;
 		score -= 50;
 		misses += 1;
-		accuracy.addMissed(10000);
+		accuracy.addMissed(Int128.ofInt(10000));
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);

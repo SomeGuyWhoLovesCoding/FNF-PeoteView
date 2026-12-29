@@ -528,7 +528,7 @@ class PlayFieldEditorMode {
 			laneStr = ' | lane: ${strumlineInput.hoverStrumline}';
 		var selStr = '';
 		if (edits != null && edits.hasSelection())
-			selStr = ' | sel: ${edits.selectionSize()}';
+			selStr = ' | sel: ${Int128.toStr(edits.selectionSize())}' ;
 		if (field.noteSystem != null && field.noteSystem.noteSpawner != null) {
 			var spawner = field.noteSystem.noteSpawner;
 			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr'

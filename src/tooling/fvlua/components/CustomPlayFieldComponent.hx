@@ -278,8 +278,8 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 		vm.set('playbackRate', Mixer.speed);
 
 		vm.set("songPosition", playField.songPosition);
-		vm.set('totalNotesHit', playField.accuracy.left);
-		vm.set('totalPlayed', playField.accuracy.right);
+		vm.set('totalNotesHit', Tools.int128ToFloat(playField.accuracy.left));
+		vm.set('totalPlayed', Tools.int128ToFloat(playField.accuracy.right));
 
 		vm.set('curMeasure', Main.conductor.curMeasure);
 		vm.set('curBeat', Main.conductor.curBeat);
@@ -287,7 +287,7 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 
 		vm.set('score', Tools.int64ToFloat(playField.score));
 		vm.set('misses', Tools.int64ToFloat(playField.misses));
-		vm.set('combo', Tools.int64ToFloat(playField.combo));
+		vm.set('combo', Tools.int128ToFloat(playField.combo));
 		vm.set('deaths', playField.deathCounter);
 
 		vm.set('inGameOver', playField.field?.isInGameOver);

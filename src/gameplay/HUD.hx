@@ -36,15 +36,15 @@ class HUD {
 	var lastScoreText:String = null;
 	var lastScore:Int64 = 0;
 	var lastMisses:Int64 = 0;
-	var lastAccEarned:Int64 = 0;
-	var lastAccTotal:Int64 = 0;
+	var lastAccEarned:Int128 = 0;
+	var lastAccTotal:Int128 = 0;
 
 	/** Last formatted time-bar string; rebuilt only when the displayed second changes. */
 	var lastTimeText:String = null;
 	var lastTimeSecond:Int = -1;
 
 	/** Last combo string; rebuilt only when the combo changes. */
-	var lastComboNum:Int64 = 0;
+	var lastComboNum:Int128 = 0;
 	var comboNumStr:String = "0";
 
 	var display(default, null):CustomDisplay;
@@ -269,7 +269,7 @@ class HUD {
 
 		if (parent.combo != lastComboNum) {
 			lastComboNum = parent.combo;
-			comboNumStr = Int64.toStr(parent.combo);
+			comboNumStr = Int128.toStr(parent.combo);
 		}
 		var numStr = comboNumStr;
 
@@ -330,8 +330,7 @@ class HUD {
 	**/
 	function updateScoreText(deltaTime:Float) {
 		//BOTTLENECK: mid [per-frame string interpolation + accuracy.toString() allocation every frame] | FIX: [cache last score/misses/accuracy and rebuild string only when any changes]
-		// Compare the Int64 counters directly: reading accuracy.left/right
-		// builds an Int128 object, which made this per-frame check allocate.
+		// Compare the Int128 counters directly instead of building strings.
 		if (lastScoreText == null || parent.score != lastScore || parent.misses != lastMisses
 			|| parent.accuracy.earned != lastAccEarned || parent.accuracy.total != lastAccTotal) {
 			lastScore = parent.score;

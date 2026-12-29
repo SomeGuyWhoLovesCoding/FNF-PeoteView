@@ -56,9 +56,10 @@ class Main extends Application {
 			Chart.load("assets/songs/god-eater");
 			var len = File.getLength();
 			File.setEditorMode(true);
-			trace('Chart Length ' + len);
+			trace('Chart Length ' + Int128.toStr(len));
+			var noteCount = Int128.toInt64(len);
 			var i:Int64 = 0;
-			while (i < len) {
+			while (i < noteCount) {
 				var note = File.getNote(i);
 				var noteTime = MetaNote.metaNotePositionToSongTime(note.position);
 				i++;

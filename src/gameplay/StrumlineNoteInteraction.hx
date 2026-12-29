@@ -338,7 +338,7 @@ class StrumlineNoteInteraction {
 		var count = File.findNotesNear(lane, strumlineIdx, target, tol,
 			parent.noteSystem.strumlines.length);
 		var ids:Array<Int64> = [];
-		for (k in 0...Int64.toInt(count))
+		for (k in 0...Int128.toInt(count))
 			ids.push(File.getRangeNoteAt(k));
 		return ids;
 	}
@@ -409,11 +409,12 @@ class StrumlineNoteInteraction {
 			return;
 
 		var len = File.getLength();
+		var noteCount = Int128.toInt64(len);
 		var loIdx:Int64 = File.lowerBoundPos(globalLo);
 
 		var ids:Array<Int64> = [];
 		var i = loIdx;
-		while (i < len) {
+		while (i < noteCount) {
 			var n = File.getNote(i);
 			if (n.position > globalHi)
 				break;
@@ -502,7 +503,6 @@ class StrumlineNoteInteraction {
 
 		var winLo = MetaNote.floatToMetaNotePosition(renderPos - 500);
 		var winHi = MetaNote.floatToMetaNotePosition(renderPos + 1500);
-		var len = File.getLength();
 		var loIdx:Int64 = File.lowerBoundPos(winLo);
 		var hiEndIdx:Int64 = File.upperBoundPos(winHi);
 

@@ -948,14 +948,36 @@ public:
 
 	bool seekSkipLanding(size_t startUi, size_t startLocal, double last, double skipGap,
 			size_t& outUi, size_t& outLocal) const {
-		size_t lo = startUi, hi = units.size();
+		// Dense spam jacks land only a few notes ahead (3 skipped notes for a
+		// 2^-16 step at the 0.05 ms gap). Check a small number of notes first
+		// so the common case avoids the unit and note binary searches.
+		size_t scanUi = startUi;
+		size_t scanLocal = startLocal;
+		const size_t linearCap = 16;
+		for (size_t scanned = 0; scanned < linearCap; ) {
+			while (scanUi < units.size() && scanLocal >= units[scanUi].notes.size()) {
+				++scanUi;
+				scanLocal = 0;
+			}
+			if (scanUi >= units.size()) return false;
+			if ((units[scanUi].notes[scanLocal].pos - last) >= skipGap) {
+				outUi = scanUi;
+				outLocal = scanLocal;
+				return true;
+			}
+			++scanLocal;
+			++scanned;
+		}
+		// Every note before (scanUi, scanLocal) is inside the gap. Binary
+		// search the rest from there.
+		size_t lo = scanUi, hi = units.size();
 		while (lo < hi) {
 			const size_t mid = lo + (hi - lo) / 2;
 			if ((unitLastPos(mid) - last) < skipGap) lo = mid + 1; else hi = mid;
 		}
 		if (lo >= units.size()) return false;
 		const std::vector<ChartNote>& notes = units[lo].notes;
-		size_t a = (lo == startUi) ? startLocal : 0;
+		size_t a = (lo == scanUi) ? scanLocal : 0;
 		size_t b = notes.size();
 		while (a < b) {
 			const size_t mid = a + (b - a) / 2;

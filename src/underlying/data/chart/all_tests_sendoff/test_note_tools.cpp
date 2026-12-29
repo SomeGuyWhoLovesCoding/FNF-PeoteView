@@ -55,14 +55,14 @@ static void testTimeConversions() {
 	CHECK(core_msToNotePosition(1234.0) == 1.234);
 	CHECK(core_notePositionToMs(1.234) == 1234.0);
 	CHECK(core_notePositionToMs(core_msToNotePosition(98765.0)) == 98765.0);
-	CHECK(core_msToNoteDuration(500.0) == 0.5);
-	CHECK(core_msToNoteDuration(16777215.0) == 16777.215);
-	CHECK(core_noteDurationToMs(0.5) == 500.0);
+	CHECK(core_msToNoteDuration(500.0) == 500.0);
+	CHECK(core_msToNoteDuration(16777215.0) == 16777215.0);
+	CHECK(core_noteDurationToMs(500.0) == 500.0);
 	CHECK(core_noteDurationToMs(core_msToNoteDuration(2500.0)) == 2500.0);
 	const double pos = core_msToNotePosition(2500.0);
 	const double dur = core_msToNoteDuration(750.0);
 	const int64_t kind = core_packNoteKind(2, 3, 1);
-	CHECK(pos == 2.5 && dur == 0.75);
+	CHECK(pos == 2.5 && dur == 750.0);
 	CHECK(core_kindIndex(kind) == 2 && core_kindType(kind) == 3 && core_kindLane(kind) == 1);
 }
 
@@ -182,7 +182,7 @@ static void testChartLoopAndNoteTools() {
 		Rec after;
 		CHECK(readRec(1, after));
 		CHECK(after.pos == before.pos);
-		CHECK(after.dur == 0.75);
+		CHECK(after.dur == 750.0);
 		CHECK(after.idx == before.idx && after.type == before.type && after.lane == before.lane);
 		Rec later;
 		CHECK(readRec(2, later));
@@ -300,7 +300,7 @@ static void testSparseShardReplace() {
 		CHECK(decoded[3].pos == 3.5 && decoded[3].dur == 0.5);
 	}
 	uint32_t shardCount = 0;
-	uint64_t totalNotes = 0;
+	fvc8::U128 totalNotes;
 	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
 	CHECK(shardCount == 1 && totalNotes == 4);
 	core_destroyChart();
@@ -442,19 +442,19 @@ static void testNativeEditorTool() {
 
 	const int64_t holdId = core_editorSetHoldDurationMs(1, 750.0, 50.0);
 	CHECK(holdId == 1);
-	CHECK(readRec(1, r) && r.dur == 0.75 && r.type == 1 && r.lane == 1);
+	CHECK(readRec(1, r) && r.dur == 750.0 && r.type == 1 && r.lane == 1);
 	CHECK(core_editorUndo());
 	CHECK(readRec(1, r) && r.dur == 0.5);
 	CHECK(core_editorRedo());
-	CHECK(readRec(1, r) && r.dur == 0.75);
+	CHECK(readRec(1, r) && r.dur == 750.0);
 	CHECK(core_editorSetHoldDurationMs(1, 750.0, 50.0) == 1);
 	CHECK(core_editorSetHoldDurationMs(1, -100.0, 50.0) == 1);
 	CHECK(readRec(1, r) && r.dur == 0.0);
 	CHECK(core_editorUndo());
-	CHECK(readRec(1, r) && r.dur == 0.75);
+	CHECK(readRec(1, r) && r.dur == 750.0);
 	const int64_t retyped = core_editorRetypeHeld(1, 7);
 	CHECK(retyped == 1);
-	CHECK(readRec(1, r) && r.type == 7 && r.dur == 0.75 && r.lane == 1 && r.idx == 1);
+	CHECK(readRec(1, r) && r.type == 7 && r.dur == 750.0 && r.lane == 1 && r.idx == 1);
 	CHECK(core_editorRetypeHeld(1, 7) == 1);
 	CHECK(core_editorUndo());
 	CHECK(readRec(1, r) && r.type == 1);

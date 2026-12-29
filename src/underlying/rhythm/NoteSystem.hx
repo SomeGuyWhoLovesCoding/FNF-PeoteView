@@ -387,7 +387,7 @@ class NoteSystem {
 	inline function resolveSkipFollowers(index:Int64, state:Int):Int {
 		if (noteSpawner == null)
 			return 0;
-		return Int64.toInt(File.resolveSkipFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state));
+		return Int128.toInt(File.resolveSkipFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state));
 	}
 
 	function findPlayerHitNote(strumline:Strumline, index:Int):Int64 {

@@ -240,25 +240,18 @@ int main(int argc, char** argv) {
 		std::printf("FAIL: chart not found: %s\n", chartPath.string().c_str());
 		return 1;
 	}
-	const std::filesystem::path tempRoot = std::filesystem::temp_directory_path(ec)
-		/ ("fvc8_spam_jack_sim_" + std::to_string((long long)_getpid()));
-	std::filesystem::remove_all(tempRoot, ec);
-	const std::filesystem::path songDir = tempRoot / "termination";
-	std::filesystem::create_directories(songDir, ec);
+	const std::filesystem::path songDir = chartPath.parent_path();
+	const std::filesystem::path fvcPath = songDir / "chart.fvc";
+	// Work in place inside the song folder. Remove the previous decoded chart
+	// so the base chart is always regenerated from chart.json (chart.fvc may
+	// hold the spam-jack output from an earlier run).
+	std::filesystem::remove(fvcPath, ec);
 	if (ec) {
-		std::printf("FAIL: cannot create temp dir: %s\n", ec.message().c_str());
-		return 1;
-	}
-	std::filesystem::copy_file(chartPath, songDir / "chart.json",
-		std::filesystem::copy_options::overwrite_existing, ec);
-	if (ec) {
-		std::printf("FAIL: cannot copy chart: %s\n", ec.message().c_str());
+		std::printf("FAIL: cannot reset %s: %s\n", fvcPath.string().c_str(), ec.message().c_str());
 		return 1;
 	}
 	auto cleanup = [&]() {
 		core_destroyChart();
-		std::error_code rec;
-		std::filesystem::remove_all(tempRoot, rec);
 	};
 	auto failExit = [&](const char* msg) {
 		std::printf("FAIL: %s\n", msg);
@@ -266,8 +259,8 @@ int main(int argc, char** argv) {
 		return 1;
 	};
 
-	// 1. Load termination from JSON through the real core reader (transpiles to FVC).
-	core_loadChart((songDir / "chart.json").string().c_str());
+	// 1. Load termination from JSON through the real core reader (transpiles to FVC in the song folder).
+	core_loadChart(chartPath.string().c_str());
 	const int64_t baseN = core_getLength();
 	if (baseN <= 0) return failExit("core_loadChart read no notes from chart.json");
 	std::vector<fvc8::Note> base;
@@ -335,9 +328,9 @@ int main(int argc, char** argv) {
 	std::vector<uint8_t> jackBytes;
 	if (!fvc8::encodeFile(all, jackBytes)) return failExit("encodeFile failed with spam jack");
 	uint32_t sc = 0;
-	uint64_t tn = 0;
+	fvc8::U128 tn;
 	CHECK(fvc8::parseFile(jackBytes.data(), jackBytes.size(), sc, tn));
-	CHECK(tn == (uint64_t)sortedAll.size());
+	CHECK(tn == fvc8::U128((uint64_t)sortedAll.size()));
 	CHECK(sc == 53u); // 50 budget shards + 3 splits at the 1-second jack boundaries
 	uint64_t nextStart = 0, jackNotes = 0, jackRecords = 0;
 	uint32_t seenSeconds = 0;
@@ -348,7 +341,7 @@ int main(int argc, char** argv) {
 		CHECK(fvc8::dirEntryAt(jackBytes.data(), jackBytes.size(), s, e));
 		const uint8_t* payload = jackBytes.data() + e.payloadOffset;
 		if (!fvc8::parseShardHeader(payload, (size_t)e.payloadBytes, st)) { statsOk = false; continue; }
-		if (st.noteCount != e.noteCount) statsOk = false;
+		if (e.noteCount != fvc8::U128((uint64_t)st.noteCount)) statsOk = false;
 		if (st.firstPos != e.firstPos || st.lastPos != e.lastPos) statsOk = false;
 		if (e.sec != fvc8::secondOf(st.firstPos)) statsOk = false;
 		if (st.elemCount != fvc8::shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount)) statsOk = false;
@@ -421,11 +414,11 @@ int main(int argc, char** argv) {
 
 	// 4. Reload the jack file through the core note reader.
 	{
-		std::ofstream outF((songDir / "chart.fvc").string(), std::ios::binary | std::ios::trunc);
+		std::ofstream outF(fvcPath.string(), std::ios::binary | std::ios::trunc);
 		outF.write(reinterpret_cast<const char*>(jackBytes.data()), (std::streamsize)jackBytes.size());
-		if (!outF) return failExit("cannot write temp chart.fvc");
+		if (!outF) return failExit("cannot write chart.fvc in the song folder");
 	}
-	core_loadChart((songDir / "chart.fvc").string().c_str());
+	core_loadChart(fvcPath.string().c_str());
 	const int64_t coreN = core_getLength();
 	CHECK(coreN == (int64_t)sortedAll.size());
 	bool coreReloadOk = (coreN == (int64_t)sortedAll.size());
@@ -575,6 +568,8 @@ int main(int argc, char** argv) {
 		got.size(), sortedAll.size(), (double)sortedAll.size() / (double)got.size(),
 		(unsigned long long)sink);
 	CHECK(skipIterUs > 0.0 && noSkipIterUs > 0.0 && skipFullUs > 0.0 && noSkipFullUs > 0.0);
+	CHECK(skipIterUs < noSkipIterUs);
+	CHECK(skipFullUs < noSkipFullUs);
 
 	// 7. No-skip whole-song pass must emit every note and match the reference.
 	refSkipRun(sortedAll, 0.0, 400.0, 0.0, ref);

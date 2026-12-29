@@ -31,7 +31,7 @@ class EditorEditSystem {
 	// Selection (native state; these are thin forwards)
 	// ===================================================================
 
-	function selectionSize():Int64
+	function selectionSize():Int128
 		return File.editorSelectionSize();
 
 	inline function isSelected(id:Int64):Bool
@@ -96,9 +96,9 @@ class EditorEditSystem {
 		return File.editorRemove(id);
 
 	/** Removes every id in the set as ONE recorded command; returns the count removed. */
-	function removeNotesByIds(ids:Array<Int64>):Int64 {
+	function removeNotesByIds(ids:Array<Int64>):Int128 {
 		if (ids.length == 0)
-			return 0;
+			return Int128.ofInt(0);
 		File.editorClearSelectionStage();
 		for (id in ids)
 			File.editorStageSelectionRange(id, id);

@@ -559,7 +559,7 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 }
 
 static void putFileHeader(uint8_t* p, uint32_t shardCount,
-		uint64_t totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
+		U128 totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
 	std::memcpy(p, kMagic, 4);
 	p[4] = (uint8_t)(kVersion & 0xFFu);
 	p[5] = (uint8_t)((kVersion >> 8u) & 0xFFu);
@@ -571,9 +571,10 @@ static void putFileHeader(uint8_t* p, uint32_t shardCount,
 	std::memcpy(p + 12, &shardCount, 4);
 	std::memcpy(p + 16, &dirBytes, 4);
 	std::memcpy(p + 20, &zero, 4);
-	std::memcpy(p + 24, &totalNotes, 8);
-	std::memcpy(p + 32, &dataOffset, 8);
-	std::memcpy(p + 40, &totalBytes, 8);
+	std::memcpy(p + 24, &totalNotes.lo, 8);
+	std::memcpy(p + 32, &totalNotes.hi, 8);
+	std::memcpy(p + 40, &dataOffset, 8);
+	std::memcpy(p + 48, &totalBytes, 8);
 }
 
 bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
@@ -623,7 +624,7 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	if (shardCount > 0xFFFFFFFFull) return false;
 	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
 	out.resize((size_t)dataOffset);
-	uint64_t totalNotes = 0;
+	U128 totalNotes;
 	size_t begin = 0;
 	for (size_t s = 0; s < shardCount; ++s) {
 		const size_t end = g_splitShardEnds[s];
@@ -636,18 +637,19 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		}
 		uint8_t* de = out.data() + kHeaderBytes + s * kDirEntryBytes;
 		const int64_t sec = secondOf(st.firstPos);
-		const uint64_t noteCount = st.noteCount;
+		const U128 noteCount(st.noteCount);
 		const uint64_t payloadOffset64 = (uint64_t)payloadOffset;
 		const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset64;
 		const double firstPos = st.firstPos;
 		const double lastPos = st.lastPos;
 		std::memcpy(de + 0, &sec, 8);
-		std::memcpy(de + 8, &noteCount, 8);
-		std::memcpy(de + 16, &payloadOffset64, 8);
-		std::memcpy(de + 24, &payloadBytes, 8);
-		std::memcpy(de + 32, &firstPos, 8);
-		std::memcpy(de + 40, &lastPos, 8);
-		totalNotes += st.noteCount;
+		std::memcpy(de + 8, &noteCount.lo, 8);
+		std::memcpy(de + 16, &noteCount.hi, 8);
+		std::memcpy(de + 24, &payloadOffset64, 8);
+		std::memcpy(de + 32, &payloadBytes, 8);
+		std::memcpy(de + 40, &firstPos, 8);
+		std::memcpy(de + 48, &lastPos, 8);
+		totalNotes += noteCount;
 		begin = end;
 	}
 	const uint64_t totalBytes = (uint64_t)out.size();

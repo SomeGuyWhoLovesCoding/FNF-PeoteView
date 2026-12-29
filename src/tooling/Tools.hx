@@ -212,6 +212,20 @@ class Tools {
 		return (value.high * 4294967296.0) + value.low;
 	}
 
+	/** Converts a 32-bit word to a float, treating it as unsigned. */
+	inline static function uint32ToFloat(value:Int):Float {
+		return value < 0 ? value + 4294967296.0 : value;
+	}
+
+	/** Converts an Int128 to a float (Lua number). */
+	inline static function int128ToFloat(value:Int128):Float {
+		final hi = value.high;
+		final lo = value.low;
+		final hiPart = (hi.high * 4294967296.0) + uint32ToFloat(hi.low);
+		final loPart = uint32ToFloat(lo.high) * 4294967296.0 + uint32ToFloat(lo.low);
+		return hiPart * 18446744073709551616.0 + loPart;
+	}
+
 	inline static function profileFrame() {
 		#if FV_PROFILE
 		cpp.vm.tracy.TracyProfiler.frameMark();

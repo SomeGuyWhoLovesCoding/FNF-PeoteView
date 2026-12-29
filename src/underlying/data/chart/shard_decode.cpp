@@ -127,7 +127,7 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	return true;
 }
 
-bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t& totalNotes) {
+bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes) {
 	if (!data || size < kHeaderBytes) return false;
 	if (std::memcmp(data, kMagic, 4) != 0) return false;
 	const uint16_t version = (uint16_t)(data[4] | ((uint16_t)data[5] << 8u));
@@ -136,9 +136,10 @@ bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t&
 	shardCount = getU32(data + 12);
 	const uint32_t dirEntryBytes = getU32(data + 16);
 	const uint32_t reserved = getU32(data + 20);
-	totalNotes = getU64(data + 24);
-	const uint64_t dataOffset = getU64(data + 32);
-	const uint64_t totalBytes = getU64(data + 40);
+	totalNotes.lo = getU64(data + 24);
+	totalNotes.hi = getU64(data + 32);
+	const uint64_t dataOffset = getU64(data + 40);
+	const uint64_t totalBytes = getU64(data + 48);
 	if (version != kVersion || headerBytes != kHeaderBytes || flags != 0u) return false;
 	if (dirEntryBytes != kDirEntryBytes || reserved != 0u) return false;
 	if (dataOffset != (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes) return false;
@@ -150,11 +151,11 @@ bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t&
 static inline void readDirEntryAt(const uint8_t* data, uint32_t idx, DirEntry& out) {
 	const uint8_t* p = data + kHeaderBytes + (size_t)idx * kDirEntryBytes;
 	out.sec = (int64_t)getU64(p + 0);
-	out.noteCount = getU64(p + 8);
-	out.payloadOffset = getU64(p + 16);
-	out.payloadBytes = getU64(p + 24);
-	out.firstPos = getF64(p + 32);
-	out.lastPos = getF64(p + 40);
+	out.noteCount = U128(getU64(p + 8), getU64(p + 16));
+	out.payloadOffset = getU64(p + 24);
+	out.payloadBytes = getU64(p + 32);
+	out.firstPos = getF64(p + 40);
+	out.lastPos = getF64(p + 48);
 }
 
 static inline bool dirEntryInBounds(const DirEntry& e, size_t size) {
@@ -166,7 +167,7 @@ static inline bool dirEntryInBounds(const DirEntry& e, size_t size) {
 
 bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
 	uint32_t shardCount = 0;
-	uint64_t totalNotes = 0;
+	U128 totalNotes;
 	if (!parseFile(data, size, shardCount, totalNotes)) return false;
 	if (idx >= shardCount) return false;
 	readDirEntryAt(data, idx, out);
@@ -266,11 +267,13 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	out.clear();
 	uint32_t shardCount = 0;
-	uint64_t totalNotes = 0;
+	U128 totalNotes;
 	if (!parseFile(data, size, shardCount, totalNotes)) return false;
-	if (totalNotes > 0xFFFFFFFFull) return false;
+	// A decoded note vector cannot hold more than 32-bit shard counts yet;
+	// reject larger headers after the directory sums were checked below.
+	const bool totalFits = totalNotes.hi == 0 && totalNotes.lo <= 0xFFFFFFFFull;
 	std::vector<DirEntry> dir(shardCount);
-	uint64_t dirNotes = 0;
+	U128 dirNotes;
 	uint64_t expectedOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
 	uint64_t prevLastBits = 0;
 	bool havePrev = false;
@@ -280,7 +283,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		if (!dirEntryInBounds(e, size)) return false;
 		if (e.payloadOffset != expectedOffset) return false;
 		expectedOffset += e.payloadBytes;
-		if (e.noteCount > e.payloadBytes / 8u) return false;
+		if (e.noteCount > U128(e.payloadBytes / 8u)) return false;
 		if (e.noteCount > totalNotes || dirNotes > totalNotes - e.noteCount) return false;
 		dirNotes += e.noteCount;
 		const uint64_t fb = dblBits(e.firstPos);
@@ -297,7 +300,8 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	}
 	if (expectedOffset != (uint64_t)size) return false;
 	if (dirNotes != totalNotes) return false;
-	const uint64_t reserveCap = std::min<uint64_t>(totalNotes, (uint64_t)size / 8u);
+	if (!totalFits) return false;
+	const uint64_t reserveCap = std::min<uint64_t>(totalNotes.lo, (uint64_t)size / 8u);
 	out.reserve((size_t)reserveCap);
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];
@@ -307,7 +311,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 			out.clear();
 			return false;
 		}
-		if (st.noteCount != e.noteCount) {
+		if (e.noteCount != U128((uint64_t)st.noteCount)) {
 			out.clear();
 			return false;
 		}
@@ -333,7 +337,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 			return false;
 		}
 	}
-	if (out.size() != totalNotes) {
+	if (U128((uint64_t)out.size()) != totalNotes) {
 		out.clear();
 		return false;
 	}
