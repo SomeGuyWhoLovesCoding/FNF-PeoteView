@@ -2401,14 +2401,38 @@ static void testSpamJackCorruption() {
 	}
 	{
 		// Handcrafted shard whose jack expansion collapses to equal positions.
-		const uint64_t L = fvc8::kLaneIncrementMarker;
 		const uint64_t P = fvc8::kNotePosMarker;
 		const uint64_t D = fvc8::kNoteDurMarker;
 		const uint64_t J = fvc8::kSpamJackMarker;
-		(void)L;
 		std::vector<uint64_t> elems = { P, 0ull, J, 0ull, fvc8::dblBits(1.0e16), fvc8::dblBits(step), 8ull, D, 0ull };
 		for (int i = 0; i < 8; ++i) elems.push_back(0ull);
 		const std::vector<uint8_t> bad = buildShard(elems, 8, 1, 1, 1, 0, 1.0e16, 1.0e16);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::parseShardHeader(bad.data(), bad.size(), st));
+		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
+	}
+	{
+		// Tiny shard with a huge declared note count is rejected before any expansion.
+		const uint64_t P = fvc8::kNotePosMarker;
+		const uint64_t J = fvc8::kSpamJackMarker;
+		std::vector<uint64_t> elems(21, 0ull);
+		elems[0] = P;
+		elems[2] = J;
+		elems[6] = 0xFFFFFFFFull;
+		const std::vector<uint8_t> bad = buildShard(elems, 0xFFFFFFFFu, 1, 1, 1, 0, 4.0, 4.0);
+		fvc8::ShardStats st;
+		std::vector<fvc8::Note> out;
+		CHECK(!fvc8::parseShardHeader(bad.data(), bad.size(), st));
+		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
+	}
+	{
+		// Huge multiplier in a tiny shard is rejected before any expansion loop.
+		const uint64_t P = fvc8::kNotePosMarker;
+		const uint64_t D = fvc8::kNoteDurMarker;
+		const uint64_t J = fvc8::kSpamJackMarker;
+		const std::vector<uint64_t> elems = { P, 0ull, J, 0ull, fvc8::dblBits(4.0), fvc8::dblBits(step), 0xFFFFFFFFull, D, 0ull, 0ull };
+		const std::vector<uint8_t> bad = buildShard(elems, 1, 1, 1, 1, 0, 4.0, 4.0);
 		fvc8::ShardStats st;
 		std::vector<fvc8::Note> out;
 		CHECK(!fvc8::parseShardHeader(bad.data(), bad.size(), st));

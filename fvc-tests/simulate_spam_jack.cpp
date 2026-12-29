@@ -395,10 +395,11 @@ int main(int argc, char** argv) {
 	std::printf("[shards] count=%u jackRecords=%llu jackNotes=%llu jackStarts=[0..%llu] secondsSplit=[4,5,6,7]\n",
 		sc, (unsigned long long)jackRecords, (unsigned long long)jackNotes,
 		(unsigned long long)nextStart);
-	std::printf("[size] jack position data stored=%llu bytes (records) vs literal=%llu bytes; saved=%llu bytes\n",
+	std::printf("[size] position-part jack records=%llu bytes vs literal positions=%llu bytes (position-part reduction=%llu bytes); total file=%zu bytes including %u shard headers and %u dir entries\n",
 		(unsigned long long)(jackRecords * (uint64_t)fvc8::kSpamJackElems * 8ull),
 		(unsigned long long)(jackNotes * 8ull),
-		(unsigned long long)(jackNotes * 8ull - jackRecords * (uint64_t)fvc8::kSpamJackElems * 8ull));
+		(unsigned long long)(jackNotes * 8ull - jackRecords * (uint64_t)fvc8::kSpamJackElems * 8ull),
+		jackBytes.size(), sc, sc);
 
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(jackBytes.data(), jackBytes.size(), decoded));
@@ -466,7 +467,7 @@ int main(int argc, char** argv) {
 			const int64_t ohi = s.skipHi;
 			if (ohi >= olo) skippedOrig += (uint64_t)(ohi - olo + 1);
 			const int64_t nextId = (i + 1 < got.size()) ? got[i + 1].id : -1;
-			const int64_t land = (s.skipLo > 0) ? s.skipHi + 1 : -1;
+			const int64_t land = s.skipHi + 1;
 			if (nextId >= 0 && nextId != land) rangeSplitOk = false;
 			if (nextId < 0 && s.skipHi != (int64_t)sortedAll.size() - 1) rangeSplitOk = false;
 		} else if (i + 1 < got.size()) {
@@ -482,6 +483,7 @@ int main(int argc, char** argv) {
 	CHECK(emittedJack + skippedJack + emittedOrig + skippedOrig == (uint64_t)sortedAll.size());
 	std::printf("[loop] constant skip gap is 0.05 ms (%.6f s). Skipped range per emitted note is [emittedId+1 .. landingId-1];\n", skipGap);
 	std::printf("[loop] landing id is the first note with (pos - emittedPos) >= 0.05 ms.\n");
+	std::printf("[loop] pass --log to print every emitted step with its exact skipped range (%zu lines).\n", got.size());
 	std::printf("[loop] whole song: emitted=%llu skipped=%llu total=%llu (match=%s) skipRanges=%llu\n",
 		(unsigned long long)got.size(), (unsigned long long)skippedTotal,
 		(unsigned long long)sortedAll.size(),
@@ -500,6 +502,16 @@ int main(int argc, char** argv) {
 	while (transition < got.size() && got[transition].id < (int64_t)JACK_N) ++transition;
 	for (size_t i = (transition > 2 ? transition - 2 : 0); i < got.size() && i <= transition + 1; ++i)
 		printStep("jack->song", got, i, sortedAll);
+	{
+		size_t origSkips = 0, lastOrigSkip = 0;
+		for (size_t i = 0; i < got.size(); ++i) {
+			if (got[i].skipLo < (int64_t)JACK_N) continue;
+			lastOrigSkip = i;
+			if (origSkips < 3) printStep("song-skip", got, i, sortedAll);
+			++origSkips;
+		}
+		if (origSkips > 0) printStep("song-skip-last", got, lastOrigSkip, sortedAll);
+	}
 	if (got.size() > 2) printStep("end", got, got.size() - 2, sortedAll);
 	if (got.size() > 1) printStep("end", got, got.size() - 1, sortedAll);
 	if (verboseLog) {
@@ -509,41 +521,59 @@ int main(int argc, char** argv) {
 
 	// 6. Skip pass vs no-skip pass timing. Two measured loops:
 	//    (a) iterator only, (b) the real note loop that reads all fields per emitted note.
+	// Runs are interleaved in pairs and the median is reported.
 	uint64_t sink = 0;
-	auto timePass = [&](double gap, int reps, bool readAllFields) {
-		double totalUs = 0.0;
-		for (int r = 0; r < reps; ++r) {
-			const auto t0 = std::chrono::steady_clock::now();
-			core_timePrepare(0.0, 400.0, gap);
-			uint64_t local = 0;
-			size_t n = 0;
-			while (core_timeNext()) {
-				local += (uint64_t)core_timeId();
-				if (readAllFields) {
-					local += (uint64_t)(core_timePos() * 1000.0);
-					local += (uint64_t)(core_timeDur() * 1000.0);
-					local += (uint64_t)core_timeKind();
-					local += (uint64_t)core_timeSkipLo();
-					local += (uint64_t)core_timeSkipHi();
-				}
-				++n;
+	auto timeOne = [&](double gap, bool readAllFields) {
+		const auto t0 = std::chrono::steady_clock::now();
+		core_timePrepare(0.0, 400.0, gap);
+		uint64_t local = 0;
+		size_t n = 0;
+		while (core_timeNext()) {
+			local += (uint64_t)core_timeId();
+			if (readAllFields) {
+				local += (uint64_t)(core_timePos() * 1000.0);
+				local += (uint64_t)(core_timeDur() * 1000.0);
+				local += (uint64_t)core_timeKind();
+				local += (uint64_t)core_timeSkipLo();
+				local += (uint64_t)core_timeSkipHi();
 			}
-			const auto t1 = std::chrono::steady_clock::now();
-			totalUs += std::chrono::duration<double, std::micro>(t1 - t0).count();
-			sink += local + n;
+			++n;
 		}
-		return totalUs / (double)reps;
+		const auto t1 = std::chrono::steady_clock::now();
+		sink += local + n;
+		return std::chrono::duration<double, std::micro>(t1 - t0).count();
 	};
-	const double skipIterUs = timePass(skipGap, 40, false);
-	const double noSkipIterUs = timePass(0.0, 5, false);
-	const double skipFullUs = timePass(skipGap, 40, true);
-	const double noSkipFullUs = timePass(0.0, 5, true);
-	std::printf("[time] iterator only (measured): with 0.05 ms skip %.1f us/pass (%zu emits); without skip %.1f us/pass (%zu emits); %.2fx\n",
+	auto medianOf = [](std::vector<double> v) {
+		std::sort(v.begin(), v.end());
+		return v[v.size() / 2];
+	};
+	auto measurePair = [&](bool readAllFields, int pairs, double& skipMed, double& noSkipMed) {
+		std::vector<double> skipTimes, noSkipTimes;
+		skipTimes.reserve((size_t)pairs);
+		noSkipTimes.reserve((size_t)pairs);
+		for (int p = 0; p < pairs; ++p) {
+			if ((p & 1) == 0) {
+				skipTimes.push_back(timeOne(skipGap, readAllFields));
+				noSkipTimes.push_back(timeOne(0.0, readAllFields));
+			} else {
+				noSkipTimes.push_back(timeOne(0.0, readAllFields));
+				skipTimes.push_back(timeOne(skipGap, readAllFields));
+			}
+		}
+		skipMed = medianOf(skipTimes);
+		noSkipMed = medianOf(noSkipTimes);
+	};
+	double skipIterUs = 0.0, noSkipIterUs = 0.0, skipFullUs = 0.0, noSkipFullUs = 0.0;
+	measurePair(false, 21, skipIterUs, noSkipIterUs);
+	measurePair(true, 15, skipFullUs, noSkipFullUs);
+	std::printf("[time] iterator only (median of 21 interleaved pairs): with 0.05 ms skip %.1f us/pass (%zu emits); without skip %.1f us/pass (%zu emits); %.2fx\n",
 		skipIterUs, got.size(), noSkipIterUs, sortedAll.size(),
 		skipIterUs > 0.0 ? noSkipIterUs / skipIterUs : 0.0);
-	std::printf("[time] full field-read note loop (measured): with 0.05 ms skip %.1f us/pass; without skip %.1f us/pass; %.2fx\n",
+	std::printf("[time] full field-read note loop (median of 15 interleaved pairs): with 0.05 ms skip %.1f us/pass; without skip %.1f us/pass; %.2fx\n",
 		skipFullUs, noSkipFullUs, skipFullUs > 0.0 ? noSkipFullUs / skipFullUs : 0.0);
-	std::printf("[time] checksum=%llu\n", (unsigned long long)sink);
+	std::printf("[time] emitted iterations: skip=%zu, no-skip=%zu (%.2fx fewer with skip); checksum=%llu\n",
+		got.size(), sortedAll.size(), (double)sortedAll.size() / (double)got.size(),
+		(unsigned long long)sink);
 	CHECK(skipIterUs > 0.0 && noSkipIterUs > 0.0 && skipFullUs > 0.0 && noSkipFullUs > 0.0);
 
 	// 7. No-skip whole-song pass must emit every note and match the reference.

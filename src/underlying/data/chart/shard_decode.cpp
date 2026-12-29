@@ -26,6 +26,28 @@ static inline bool markerSlotOk(const uint8_t* elems, uint32_t at, uint64_t mark
 	return true;
 }
 
+// Validates one spam jack record and expands every note it claims to restore.
+// remainingNotes is the number of notes still expected in the shard. The
+// record is accepted only when all mult positions are valid, finite, strictly
+// increasing and fit the exact float64 restoration rule.
+static bool spamJackRecordOk(uint64_t startIndex, uint64_t baseBits, uint64_t stepBits,
+		uint64_t mult, uint64_t remainingNotes) {
+	if (mult < 2ull || mult > remainingNotes) return false;
+	if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
+	if (baseBits >= 0x7FF0000000000000ull || stepBits >= 0x7FF0000000000000ull) return false;
+	const double basePos = bitsDbl(baseBits);
+	const double step = bitsDbl(stepBits);
+	if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
+	double prev = 0.0;
+	for (uint64_t j = 0; j < mult; ++j) {
+		const double pos = spamJackPos(basePos, step, startIndex + j);
+		if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
+		if (j > 0 && !(pos > prev)) return false;
+		prev = pos;
+	}
+	return true;
+}
+
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	st = ShardStats();
 	if (!data || size < kShardHeaderBytes) return false;
@@ -42,6 +64,9 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
 	if (st.elemCount < kFixedMarkerElems) return false;
+	// Every note needs at least one element (its duration entry), so bound the
+	// declared note count before scanning or expanding any jack record.
+	if ((uint64_t)st.noteCount + (uint64_t)kFixedMarkerElems > (uint64_t)st.elemCount) return false;
 	const uint8_t* elems = data + kShardHeaderBytes;
 	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
 	uint64_t cursor = kMarkerSlotElems;
@@ -68,23 +93,10 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 			const uint64_t baseBits = getU64(q + 16);
 			const uint64_t stepBits = getU64(q + 24);
 			const uint64_t mult = getU64(q + 32);
-			if (mult < 2ull) return false;
-			if (produced > (uint64_t)st.noteCount || mult > (uint64_t)st.noteCount - produced) return false;
-			if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
-			if (baseBits >= 0x7FF0000000000000ull) return false;
-			if (stepBits >= 0x7FF0000000000000ull) return false;
-			const double basePos = bitsDbl(baseBits);
-			const double step = bitsDbl(stepBits);
-			if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
+			if (produced > (uint64_t)st.noteCount) return false;
 			// Verify every expanded note now, so a shard that passes parse
 			// will decode all mult notes in full.
-			double prev = 0.0;
-			for (uint64_t j = 0; j < mult; ++j) {
-				const double pos = spamJackPos(basePos, step, startIndex + j);
-				if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
-				if (j > 0 && !(pos > prev)) return false;
-				prev = pos;
-			}
+			if (!spamJackRecordOk(startIndex, baseBits, stepBits, mult, (uint64_t)st.noteCount - produced)) return false;
 			produced += mult;
 			jackNotes += mult;
 			++jackCount;
@@ -213,20 +225,15 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 		if (bits == kSpamJackMarker) {
 			if (p + (size_t)kSpamJackElems * 8u > end) return false;
 			const uint64_t startIndex = getU64(p + 8);
-			const double basePos = getF64(p + 16);
-			const double step = getF64(p + 24);
+			const uint64_t baseBits = getU64(p + 16);
+			const uint64_t stepBits = getU64(p + 24);
 			const uint64_t mult = getU64(p + 32);
-			if (mult < 2ull || mult > (uint64_t)(st.noteCount - k)) return false;
-			if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
-			if (dblBits(basePos) >= 0x7FF0000000000000ull) return false;
-			if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
-			double prev = 0.0;
+			if (k > st.noteCount) return false;
+			if (!spamJackRecordOk(startIndex, baseBits, stepBits, mult, (uint64_t)st.noteCount - k)) return false;
+			const double basePos = bitsDbl(baseBits);
+			const double step = bitsDbl(stepBits);
 			for (uint64_t j = 0; j < mult; ++j) {
-				const double pos = spamJackPos(basePos, step, startIndex + j);
-				if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
-				if (j > 0 && !(pos > prev)) return false;
-				prev = pos;
-				if (!emitNote(pos)) return false;
+				if (!emitNote(spamJackPos(basePos, step, startIndex + j))) return false;
 			}
 			p += (size_t)kSpamJackElems * 8u;
 			continue;
