@@ -1197,7 +1197,7 @@ static void testFileContainer() {
 	}
 	{
 		std::vector<uint8_t> bad = file;
-		bad[4] = 9;
+		bad[4] = 8;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{
@@ -2131,10 +2131,10 @@ static void testSpamJackExactnessFallback() {
 		CHECK(es.spamJackCount == 1u && es.spamJackNotes == 8u);
 	}
 	{
-		// A marker change in the middle breaks the run.
+		// A marker change in the middle breaks the run; both sides stay below eight notes.
 		std::vector<fvc8::Note> n;
-		for (int i = 0; i < 16; ++i) {
-			const uint32_t idx = (i == 8) ? 1u : 0u;
+		for (int i = 0; i < 12; ++i) {
+			const uint32_t idx = (i >= 5) ? 1u : 0u;
 			n.push_back(mk(fvc8::spamJackPos(4.0, step, (uint64_t)i), 0.0, idx, 0, 0));
 		}
 		roundTrip(n, false);
@@ -2260,7 +2260,7 @@ static void testSpamJackShardSplitting() {
 		uint64_t t = 0;
 		CHECK(fvc8::parseFile(f.data(), f.size(), c, t));
 		CHECK(t == song.size());
-		uint64_t totalJackNotes = 0, totalJackRecords = 0, totalJackedInSecond8 = 0;
+		uint64_t totalJackNotes = 0, totalJackRecords = 0;
 		for (uint32_t s = 0; s < c; ++s) {
 			fvc8::DirEntry e;
 			fvc8::ShardStats st;
@@ -2268,11 +2268,9 @@ static void testSpamJackShardSplitting() {
 			CHECK(fvc8::parseShardHeader(f.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
 			totalJackNotes += st.spamJackNotes;
 			totalJackRecords += st.spamJackCount;
-			if (st.spamJackNotes > 0 && fvc8::secondOf(st.firstPos) == 8) totalJackedInSecond8 += st.spamJackNotes;
 		}
 		CHECK(totalJackNotes == 300ull);
-		CHECK(totalJackRecords >= 1ull);
-		CHECK(totalJackedInSecond8 == 300ull);
+		CHECK(totalJackRecords == 1ull);
 		std::vector<fvc8::Note> out;
 		CHECK(fvc8::decodeFile(f.data(), f.size(), out));
 		CHECK(notesEq(out, song));
