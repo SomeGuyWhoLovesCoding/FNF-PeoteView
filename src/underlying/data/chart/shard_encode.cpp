@@ -25,8 +25,9 @@ static inline uint32_t incHitsBounded(uint32_t cur, uint32_t target, uint32_t ra
 }
 static inline uint64_t markerHits(uint32_t lane, uint32_t type, uint32_t idx, const Note& n,
 		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange) {
-	return (uint64_t)incHitsBounded(lane, n.lane, laneRange)
-		+ (uint64_t)incHitsBounded(type, n.type, typeRange)
+	const uint32_t kind = n.kindLo;
+	return (uint64_t)incHitsBounded(lane, kind & 0xFFu, laneRange)
+		+ (uint64_t)incHitsBounded(type, kind >> 8, typeRange)
 		+ (uint64_t)incHitsBounded(idx, n.idx, indexRange);
 }
 
@@ -37,8 +38,9 @@ static uint64_t markerCostPtr(const Note* seq, size_t count,
 	for (size_t i = 0; i < count; ++i) {
 		const Note& n = seq[i];
 		cost += markerHits(lane, type, idx, n, laneRange, typeRange, indexRange);
-		lane = n.lane;
-		type = n.type;
+		const uint32_t kind = n.kindLo;
+		lane = kind & 0xFFu;
+		type = kind >> 8;
 		idx = n.idx;
 	}
 	return cost;
@@ -58,11 +60,14 @@ uint64_t markerCost(const std::vector<Note>& seq,
 	uint32_t lane = 0, type = 0, idx = 0;
 	uint64_t cost = 0;
 	for (const Note& n : seq) {
-		cost += (uint64_t)incHitsWrapped(lane, n.lane, laneRange)
-			+ (uint64_t)incHitsWrapped(type, n.type, typeRange)
+		const uint32_t kind = n.kindLo;
+		const uint32_t nl = kind & 0xFFu;
+		const uint32_t nt = kind >> 8;
+		cost += (uint64_t)incHitsWrapped(lane, nl, laneRange)
+			+ (uint64_t)incHitsWrapped(type, nt, typeRange)
 			+ (uint64_t)incHitsWrapped(idx, n.idx, indexRange);
-		lane = incCounter(n.lane, laneRange);
-		type = incCounter(n.type, typeRange);
+		lane = incCounter(nl, laneRange);
+		type = incCounter(nt, typeRange);
 		idx = incCounter(n.idx, indexRange);
 	}
 	return cost;
@@ -96,11 +101,12 @@ static void orderShardForIncrements(Note* notes, size_t n,
 				const uint32_t cur = dp[(size_t)mask * n + last];
 				if (cur == INF || ((mask >> last) & 1u) == 0u) continue;
 				const Note& a = notes[last];
+				const uint32_t ak = a.kindLo;
 				for (size_t k = 0; k < n; ++k) {
 					if ((mask >> k) & 1u) continue;
 					const int8_t p = pred[k];
 					if (p >= 0 && ((mask >> (unsigned)p) & 1u) == 0u) continue;
-					const uint32_t nc = satAdd(cur, markerHits(a.lane, a.type, a.idx, notes[k], laneRange, typeRange, indexRange));
+					const uint32_t nc = satAdd(cur, markerHits(ak & 0xFFu, ak >> 8, a.idx, notes[k], laneRange, typeRange, indexRange));
 					const size_t at = (size_t)(mask | (1u << k)) * n + k;
 					if (nc < dp[at]) {
 						dp[at] = nc;
@@ -164,8 +170,9 @@ static void orderShardForIncrements(Note* notes, size_t n,
 		uint64_t c = 0;
 		for (size_t i = runStart(r); i < runStop(r); ++i) {
 			c += markerHits(lane, type, idx, notes[i], laneRange, typeRange, indexRange);
-			lane = notes[i].lane;
-			type = notes[i].type;
+			const uint32_t kind = notes[i].kindLo;
+			lane = kind & 0xFFu;
+			type = kind >> 8;
 			idx = notes[i].idx;
 		}
 		endLane = lane;
@@ -187,8 +194,9 @@ static void orderShardForIncrements(Note* notes, size_t n,
 			startCost[r] = satAdd(0u, runCost(0, 0, 0, r, el, et, ei));
 		for (size_t a = 0; a < runs; ++a) {
 			const Note& ln = notes[runStop(a) - 1];
-			const uint32_t cl = ln.lane;
-			const uint32_t ct = ln.type;
+			const uint32_t lk = ln.kindLo;
+			const uint32_t cl = lk & 0xFFu;
+			const uint32_t ct = lk >> 8;
 			const uint32_t ci = ln.idx;
 			for (size_t b = 0; b < runs; ++b)
 				trans[a * runs + b] = satAdd(0u, runCost(cl, ct, ci, b, el, et, ei));
@@ -264,7 +272,8 @@ static void orderShardForIncrements(Note* notes, size_t n,
 			uint64_t used = 0;
 			for (size_t r = 0; r < runs; ++r) {
 				const Note& x = notes[runStart(r)];
-				const uint64_t k = ((uint64_t)x.lane << 56) | ((uint64_t)x.type << 32) | (uint64_t)x.idx;
+				const uint32_t xk = x.kindLo;
+				const uint64_t k = ((uint64_t)(xk & 0xFFu) << 56) | ((uint64_t)(xk >> 8) << 32) | (uint64_t)x.idx;
 				keys[r] = k;
 				used |= k;
 				ord[r] = r;
@@ -317,8 +326,11 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 	for (size_t i = 0; i < count; ++i) {
 		const Note& n = sorted[i];
-		if (n.lane + 1u > laneRange) laneRange = n.lane + 1u;
-		if (n.type + 1u > typeRange) typeRange = n.type + 1u;
+		const uint32_t kind = n.kindLo;
+		const uint32_t lane = kind & 0xFFu;
+		const uint32_t type = kind >> 8;
+		if (lane + 1u > laneRange) laneRange = lane + 1u;
+		if (type + 1u > typeRange) typeRange = type + 1u;
 		if (n.idx + 1u > indexRange) indexRange = n.idx + 1u;
 	}
 	const double firstPos = count ? sorted[0].pos : 0.0;
@@ -329,8 +341,9 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	for (size_t i = 0; i < count; ++i) {
 		const Note& n = sorted[i];
 		incrementCount += markerHits(curLane, curType, curIdx, n, laneRange, typeRange, indexRange);
-		curLane = n.lane;
-		curType = n.type;
+		const uint32_t kind = n.kindLo;
+		curLane = kind & 0xFFu;
+		curType = kind >> 8;
 		curIdx = n.idx;
 	}
 	const uint64_t elemCount = shardElemCount(incrementCount, (uint64_t)count);
@@ -365,12 +378,15 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	curLane = curType = curIdx = 0;
 	for (size_t i = 0; i < count; ++i) {
 		const Note& n = sorted[i];
-		const uint32_t laneHits = incHitsBounded(curLane, n.lane, laneRange);
+		const uint32_t kind = n.kindLo;
+		const uint32_t lane = kind & 0xFFu;
+		const uint32_t type = kind >> 8;
+		const uint32_t laneHits = incHitsBounded(curLane, lane, laneRange);
 		storeMarkers(kLaneIncrementMarker, laneHits);
-		curLane = n.lane;
-		const uint32_t typeHits = incHitsBounded(curType, n.type, typeRange);
+		curLane = lane;
+		const uint32_t typeHits = incHitsBounded(curType, type, typeRange);
 		storeMarkers(kTypeIncrementMarker, typeHits);
-		curType = n.type;
+		curType = type;
 		const uint32_t idxHits = incHitsBounded(curIdx, n.idx, indexRange);
 		storeMarkers(kIndexIncrementMarker, idxHits);
 		curIdx = n.idx;
@@ -394,18 +410,20 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	return ok;
 }
 
+static inline bool normalizeNote(Note& n) {
+	n.pos = normPos(n.pos);
+	if (dblBits(n.pos) == kIndexIncrementMarker) return false;
+	n.dur = normDur(n.dur);
+	return n.idx != 0xFFFFFFFFu;
+}
+
 bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		ShardStats* statsOut) {
 	out.clear();
 	g_workNotes.resize(count);
 	for (size_t i = 0; i < count; ++i) {
 		Note n = notes[i];
-		n.pos = normPos(n.pos);
-		if (dblBits(n.pos) == kIndexIncrementMarker) return false;
-		n.dur = normDur(n.dur);
-		n.lane &= kMaxLane;
-		n.type &= kMaxType;
-		if (n.idx == 0xFFFFFFFFu) return false;
+		if (!normalizeNote(n)) return false;
 		g_workNotes[i] = n;
 	}
 	sortByPos(g_workNotes);
@@ -434,21 +452,11 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	out.clear();
 	std::vector<Note>& notes = g_workNotes;
 	notes.assign(in.begin(), in.end());
-	for (Note& n : notes) {
-		n.pos = normPos(n.pos);
-		if (dblBits(n.pos) == kIndexIncrementMarker) return false;
-		n.dur = normDur(n.dur);
-		n.lane &= kMaxLane;
-		n.type &= kMaxType;
-		if (n.idx == 0xFFFFFFFFu) return false;
-	}
+	for (Note& n : notes)
+		if (!normalizeNote(n)) return false;
 	sortByPos(notes);
-	struct ShardRange {
-		size_t begin;
-		size_t end;
-	};
-	static thread_local std::vector<ShardRange> ranges;
-	ranges.clear();
+	static thread_local std::vector<size_t> shardEnds;
+	shardEnds.clear();
 	if (!notes.empty()) {
 		const size_t plannedShards = (notes.size() + kShardNoteBudget - 1) / kShardNoteBudget;
 		const size_t perShard = (notes.size() + plannedShards - 1) / plannedShards;
@@ -456,20 +464,20 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		while (i < notes.size()) {
 			size_t j = std::min(notes.size(), i + perShard);
 			while (j < notes.size() && notes[j].pos == notes[j - 1].pos) ++j;
-			ranges.push_back({ i, j });
+			shardEnds.push_back(j);
 			i = j;
 		}
 	}
-	const size_t shardCount = ranges.size();
+	const size_t shardCount = shardEnds.size();
 	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
 	out.resize((size_t)dataOffset);
 	uint64_t totalNotes = 0;
+	size_t begin = 0;
 	for (size_t s = 0; s < shardCount; ++s) {
-		const size_t i = ranges[s].begin;
-		const size_t j = ranges[s].end;
+		const size_t end = shardEnds[s];
 		const size_t payloadOffset = out.size();
 		ShardStats st;
-		if (!encodeShardSorted(notes.data() + i, j - i, out, payloadOffset, &st)) {
+		if (!encodeShardSorted(notes.data() + begin, end - begin, out, payloadOffset, &st)) {
 			out.clear();
 			return false;
 		}
@@ -487,10 +495,11 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		std::memcpy(de + 32, &firstPos, 8);
 		std::memcpy(de + 40, &lastPos, 8);
 		totalNotes += st.noteCount;
+		begin = end;
 	}
 	const uint64_t totalBytes = (uint64_t)out.size();
 	putFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
-	return out.size() == totalBytes;
+	return true;
 }
 
 }

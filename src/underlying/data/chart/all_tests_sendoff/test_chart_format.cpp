@@ -16,11 +16,11 @@ static int gFailures = 0;
 
 static fvc8::Note mk(double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
 	fvc8::Note n;
-	n.pos = pos; n.dur = dur; n.idx = idx; n.type = type; n.lane = lane;
+	n.pos = pos; n.dur = dur; n.idx = idx; n.setKind(type, lane);
 	return n;
 }
 static bool noteEq(const fvc8::Note& a, const fvc8::Note& b) {
-	return a.pos == b.pos && a.dur == b.dur && a.idx == b.idx && a.type == b.type && a.lane == b.lane;
+	return a.pos == b.pos && a.dur == b.dur && a.idx == b.idx && a.kindLo == b.kindLo;
 }
 static bool notesEq(const std::vector<fvc8::Note>& a, const std::vector<fvc8::Note>& b) {
 	if (a.size() != b.size()) return false;
@@ -36,8 +36,6 @@ static std::vector<fvc8::Note> normalized(std::vector<fvc8::Note> notes) {
 	for (fvc8::Note& n : notes) {
 		n.pos = fvc8::normPos(n.pos);
 		n.dur = fvc8::normDur(n.dur);
-		n.lane &= fvc8::kMaxLane;
-		n.type &= fvc8::kMaxType;
 	}
 	return notes;
 }
@@ -190,7 +188,7 @@ static void testLiteralInterleavedShape() {
 		static const uint32_t expLane[11] = { 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0 };
 		bool fieldsOk = true;
 		for (int i = 0; i < 11; ++i)
-			if (out[(size_t)i].idx != expIdx[i] || out[(size_t)i].type != expType[i] || out[(size_t)i].lane != expLane[i]) fieldsOk = false;
+			if (out[(size_t)i].idx != expIdx[i] || out[(size_t)i].type() != expType[i] || out[(size_t)i].lane() != expLane[i]) fieldsOk = false;
 		CHECK(fieldsOk);
 		CHECK(out[3].dur == 0.25 && out[6].dur == 0.5);
 		bool othersPlain = true;
@@ -453,8 +451,8 @@ static void testRangeWrapAndDurationPart() {
 	CHECK(fvc8::decodeShard(payload.data(), payload.size(), out));
 	CHECK(out.size() == 3);
 	CHECK(out[0].idx == 0 && out[1].idx == 2 && out[2].idx == 3);
-	CHECK(out[0].lane == 0 && out[1].lane == 0 && out[2].lane == 0);
-	CHECK(out[0].type == 0 && out[1].type == 0 && out[2].type == 0);
+	CHECK(out[0].lane() == 0 && out[1].lane() == 0 && out[2].lane() == 0);
+	CHECK(out[0].type() == 0 && out[1].type() == 0 && out[2].type() == 0);
 	CHECK(notesEq(sortedByPos(out), notes));
 
 	std::vector<fvc8::Note> cyc = {
@@ -588,8 +586,8 @@ static void testRangesFromActualValues() {
 	CHECK(cout[0].pos == 0.0 && cout[0].dur == 0.0);
 	CHECK(cout[1].pos == 0.0 && cout[1].dur == 0.0);
 	CHECK(cout[2].pos == 0.25 && cout[2].dur == 0.0);
-	CHECK(cout[2].type == 5u);
-	CHECK(cout[2].lane == 0xFFu);
+	CHECK(cout[2].type() == 5u);
+	CHECK(cout[2].lane() == 0xFFu);
 
 	{
 		std::vector<fvc8::Note> huge = { mk(1.0, 0.0, 0xFFFFFFFEu, 0, 0) };
@@ -919,7 +917,7 @@ static void testCorruptionRejected() {
 		std::vector<uint8_t> b = buildShard({ P, 0ull, L, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) },
 			1, 2, 1, 1, 1, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
-		CHECK(out.size() == 1 && out[0].lane == 1 && out[0].pos == 1.0 && out[0].dur == 0.0);
+		CHECK(out.size() == 1 && out[0].lane() == 1 && out[0].pos == 1.0 && out[0].dur == 0.0);
 	}
 	{
 		std::vector<uint8_t> b = buildShard({ P, 0ull, fvc8::dblBits(1.0), D, 0ull, fvc8::dblBits(0.0) },
@@ -970,10 +968,54 @@ static void testCorruptionRejected() {
 		std::vector<uint8_t> b = buildShard({ P, 0ull, I, 0ull, fvc8::dblBits(1.0), T, 0ull, D, 0ull,
 			fvc8::dblBits(0.0) }, 1, 1, 1, 2, 2, 1.0, 1.0);
 		CHECK(fvc8::decodeShard(b.data(), b.size(), out));
-		CHECK(out.size() == 1 && out[0].idx == 1 && out[0].type == 0);
+		CHECK(out.size() == 1 && out[0].idx == 1 && out[0].type() == 0);
 		std::vector<uint8_t> bad = buildShard({ P, 0ull, I, 0ull, fvc8::dblBits(1.0), T, 0ull, D, 0ull,
 			fvc8::dblBits(0.0) }, 1, 1, 1, 2, 1, 1.0, 1.0);
 		CHECK(!fvc8::decodeShard(bad.data(), bad.size(), out));
+	}
+}
+
+static void testNotePacking() {
+	CHECK(sizeof(fvc8::Note) == 24);
+	fvc8::Note n = mk(1.5, 0.25, 0x11223344u, 0xABCDEFu, 0x5Au);
+	CHECK(n.pos == 1.5 && n.dur == 0.25 && n.idx == 0x11223344u);
+	CHECK(n.kindLo == ((0xABCDEFu << 8) | 0x5Au));
+	CHECK(n.lane() == 0x5Au && n.type() == 0xABCDEFu);
+	n.kindLo = 0x12345678u;
+	CHECK(n.lane() == 0x78u && n.type() == 0x123456u);
+	fvc8::Note t;
+	t.setKind(0x1FFFFFFu, 0x1FFu);
+	CHECK(t.type() == 0xFFFFFFu && t.lane() == 0xFFu && t.idx == 0u);
+}
+
+static uint32_t refMarkerHits(uint32_t cur, uint32_t target, uint32_t range) {
+	if (range <= 1u) return 0u;
+	return target >= cur ? target - cur : (uint32_t)(range - (cur - target));
+}
+static uint32_t refMarkerCounter(uint32_t target, uint32_t range) {
+	if (range <= 1u) return 0u;
+	return target < range ? target : target % range;
+}
+static void testMarkerCostParity() {
+	const std::vector<fvc8::Note> seq = {
+		mk(0.1, 0.0, 3, 5, 2), mk(0.2, 0.0, 1, 0, 0), mk(0.3, 0.0, 7, 2, 1)
+	};
+	for (uint32_t lr : { 0u, 1u, 2u, 3u, 8u }) {
+		for (uint32_t tr : { 0u, 1u, 2u, 3u, 8u }) {
+			for (uint32_t ir : { 0u, 1u, 2u, 4u, 8u }) {
+				uint32_t lane = 0, type = 0, idx = 0;
+				uint64_t cost = 0;
+				for (const fvc8::Note& n : seq) {
+					cost += (uint64_t)refMarkerHits(lane, n.lane(), lr)
+						+ (uint64_t)refMarkerHits(type, n.type(), tr)
+						+ (uint64_t)refMarkerHits(idx, n.idx, ir);
+					lane = refMarkerCounter(n.lane(), lr);
+					type = refMarkerCounter(n.type(), tr);
+					idx = refMarkerCounter(n.idx, ir);
+				}
+				CHECK(fvc8::markerCost(seq, lr, tr, ir) == cost);
+			}
+		}
 	}
 }
 
@@ -1383,8 +1425,8 @@ static void testOrderOptimality() {
 		const std::vector<fvc8::Note> posOrder = sortedByPos(notes);
 		uint32_t lr = 1, tr = 1, ir = 1;
 		for (const fvc8::Note& q : posOrder) {
-			lr = std::max(lr, q.lane + 1u);
-			tr = std::max(tr, q.type + 1u);
+			lr = std::max(lr, q.lane() + 1u);
+			tr = std::max(tr, q.type() + 1u);
 			ir = std::max(ir, q.idx + 1u);
 		}
 		std::vector<uint8_t> payload;
@@ -1416,8 +1458,8 @@ static void testOrderOptimality() {
 		const std::vector<fvc8::Note> posOrder = sortedByPos(notes);
 		uint32_t lr = 1, tr = 1, ir = 1;
 		for (const fvc8::Note& q : posOrder) {
-			lr = std::max(lr, q.lane + 1u);
-			tr = std::max(tr, q.type + 1u);
+			lr = std::max(lr, q.lane() + 1u);
+			tr = std::max(tr, q.type() + 1u);
 			ir = std::max(ir, q.idx + 1u);
 		}
 		std::vector<uint8_t> payload;
@@ -1524,8 +1566,8 @@ static void testFuzzRoundTrip() {
 			const std::vector<fvc8::Note> shardSorted = sortedByPos(shardNotes);
 			uint32_t maxLane = 0, maxType = 0, maxIdx = 0;
 			for (const fvc8::Note& x : shardSorted) {
-				maxLane = std::max(maxLane, x.lane);
-				maxType = std::max(maxType, x.type);
+				maxLane = std::max(maxLane, x.lane());
+				maxType = std::max(maxType, x.type());
 				maxIdx = std::max(maxIdx, x.idx);
 			}
 			if (shardSorted.empty() || fvc8::secondOf(shardSorted.front().pos) != e.sec) {
@@ -1851,7 +1893,7 @@ static void testShardBudgetChunking() {
 	}
 	{
 		std::vector<fvc8::Note> samePos;
-		for (int i = 0; i < 5000; ++i)
+		for (size_t i = 0; i <= fvc8::kShardNoteBudget; ++i)
 			samePos.push_back(mk(1.5, 0.0, (uint32_t)(i % 4), 0, (uint32_t)(i % 2)));
 		std::vector<uint8_t> sf;
 		CHECK(fvc8::encodeFile(samePos, sf));
@@ -1867,6 +1909,8 @@ static void testShardBudgetChunking() {
 
 int main() {
 	testIncrementMarkerIds();
+	testNotePacking();
+	testMarkerCostParity();
 	testLiteralInterleavedShape();
 	testMarkerSweep();
 	testRoundTrip();

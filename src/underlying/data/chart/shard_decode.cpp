@@ -139,8 +139,7 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 		note.pos = pos;
 		note.dur = dur;
 		note.idx = curIdx;
-		note.type = curType;
-		note.lane = curLane;
+		note.kindLo = (curType << 8) | curLane;
 		++k;
 		p += 8;
 	}

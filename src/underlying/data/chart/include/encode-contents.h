@@ -4,8 +4,7 @@
 		n.pos = cn.pos;
 		n.dur = cn.dur;
 		n.idx = cn.idx;
-		n.type = chart_typeOf(cn);
-		n.lane = chart_laneOf(cn);
+		n.kindLo = cn.kindLo;
 		return n;
 	}
 

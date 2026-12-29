@@ -36,9 +36,13 @@ struct Note {
 	double pos = 0.0;
 	double dur = 0.0;
 	uint32_t idx = 0;
-	uint32_t type = 0;
-	uint32_t lane = 0;
+	uint32_t kindLo = 0;
+
+	uint32_t lane() const { return kindLo & 0xFFu; }
+	uint32_t type() const { return kindLo >> 8; }
+	void setKind(uint32_t t, uint32_t l) { kindLo = ((t & kMaxType) << 8) | (l & kMaxLane); }
 };
+static_assert(sizeof(Note) == 24, "Note must stay 24 bytes");
 
 struct ShardStats {
 	uint32_t noteCount = 0;

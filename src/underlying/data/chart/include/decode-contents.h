@@ -17,7 +17,7 @@ private:
 		std::vector<ChartNote> notes;
 		notes.reserve(decoded.size());
 		for (const fvc8::Note& n : decoded) {
-			notes.push_back(packNote(n.pos, n.dur, n.idx, n.type, n.lane));
+			notes.push_back(packNote(n.pos, n.dur, n.idx, n.type(), n.lane()));
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);

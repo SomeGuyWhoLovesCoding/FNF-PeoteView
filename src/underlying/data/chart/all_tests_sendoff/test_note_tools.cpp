@@ -19,7 +19,7 @@ static int gFailures = 0;
 
 static fvc8::Note mk(double pos, double dur, uint32_t idx, uint32_t type, uint32_t lane) {
 	fvc8::Note n;
-	n.pos = pos; n.dur = dur; n.idx = idx; n.type = type; n.lane = lane;
+	n.pos = pos; n.dur = dur; n.idx = idx; n.setKind(type, lane);
 	return n;
 }
 
@@ -228,8 +228,8 @@ static void testChartLoopAndNoteTools() {
 		CHECK(decoded[i].pos == all[i].pos);
 		CHECK(decoded[i].dur == all[i].dur);
 		CHECK((int32_t)decoded[i].idx == all[i].idx);
-		CHECK((int32_t)decoded[i].type == all[i].type);
-		CHECK((int32_t)decoded[i].lane == all[i].lane);
+		CHECK((int32_t)decoded[i].type() == all[i].type);
+		CHECK((int32_t)decoded[i].lane() == all[i].lane);
 	}
 	core_destroyChart();
 	core_loadChart(path.c_str());
@@ -294,9 +294,9 @@ static void testSparseShardReplace() {
 	std::stable_sort(decoded.begin(), decoded.end(), [](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });
 	CHECK(decoded.size() == 4);
 	if (decoded.size() == 4) {
-		CHECK(decoded[0].pos == 0.75 && decoded[0].dur == 0.75 && decoded[0].type == 2);
-		CHECK(decoded[1].pos == 1.5 && decoded[1].type == 5 && decoded[1].lane == 1);
-		CHECK(decoded[2].pos == 2.5 && decoded[2].type == 0);
+		CHECK(decoded[0].pos == 0.75 && decoded[0].dur == 0.75 && decoded[0].type() == 2);
+		CHECK(decoded[1].pos == 1.5 && decoded[1].type() == 5 && decoded[1].lane() == 1);
+		CHECK(decoded[2].pos == 2.5 && decoded[2].type() == 0);
 		CHECK(decoded[3].pos == 3.5 && decoded[3].dur == 0.5);
 	}
 	uint32_t shardCount = 0;
@@ -1651,7 +1651,7 @@ static void testEditorRandomModel() {
 			for (const fvc8::Note& n : dec) {
 				Rec rr;
 				rr.pos = n.pos; rr.dur = n.dur;
-				rr.idx = (int32_t)n.idx; rr.type = (int32_t)n.type; rr.lane = (int32_t)n.lane;
+				rr.idx = (int32_t)n.idx; rr.type = (int32_t)n.type(); rr.lane = (int32_t)n.lane();
 				decRec.push_back(rr);
 			}
 			std::stable_sort(decRec.begin(), decRec.end(), [](const Rec& a, const Rec& b) { return a.pos < b.pos; });
