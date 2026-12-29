@@ -631,6 +631,13 @@ static void testCorruptionRejected() {
 		b.insert(b.end(), 8, 0u);
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
 	}
+	{
+		std::vector<uint8_t> b = p;
+		fvc8::writeU32At(b, 0, 2u + good.incrementCount + 2u * good.noteCount);
+		b.resize(b.size() - 8u);
+		CHECK(!fvc8::decodeShard(b.data(), b.size(), out));
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), st));
+	}
 	CHECK(!fvc8::decodeShard(p.data(), 16, out));
 	CHECK(!fvc8::parseShardHeader(p.data(), p.size() - 1, st));
 
@@ -877,7 +884,7 @@ static void testFileContainer() {
 	CHECK(std::search(file.begin(), file.end(), zstdMagic, zstdMagic + 4) == file.end());
 	CHECK((uint16_t)(file[4] | ((uint16_t)file[5] << 8)) == fvc8::kVersion);
 	CHECK(fvc8::kVersion == 3);
-	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4 }) {
+	for (uint16_t badVersion : { (uint16_t)0, (uint16_t)1, (uint16_t)2, (uint16_t)4, (uint16_t)6 }) {
 		std::vector<uint8_t> bad = file;
 		bad[4] = (uint8_t)(badVersion & 0xFFu);
 		bad[5] = (uint8_t)(badVersion >> 8);
