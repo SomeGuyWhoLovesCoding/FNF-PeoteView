@@ -3,19 +3,26 @@
 namespace fvc8 {
 
 uint32_t getU32(const uint8_t* p) {
-	return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) | ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+	uint32_t v = 0;
+	std::memcpy(&v, p, 4);
+	return v;
 }
 uint64_t getU64(const uint8_t* p) {
 	uint64_t v = 0;
-	for (int i = 0; i < 8; ++i) v |= (uint64_t)p[i] << (8u * (unsigned)i);
+	std::memcpy(&v, p, 8);
 	return v;
 }
-double getF64(const uint8_t* p) { return bitsDbl(getU64(p)); }
+double getF64(const uint8_t* p) {
+	double d = 0.0;
+	std::memcpy(&d, p, 8);
+	return d;
+}
 
 static inline bool markerSlotOk(const uint8_t* elems, uint32_t at, uint64_t markerBits) {
-	if (getU64(elems + (size_t)at * 8u) != markerBits) return false;
+	const uint8_t* p = elems + (size_t)at * 8u;
+	if (getU64(p) != markerBits) return false;
 	for (uint32_t k = 1u; k < kMarkerSlotElems; ++k)
-		if (getU64(elems + (size_t)(at + k) * 8u) != 0ull) return false;
+		if (getU64(p + (size_t)k * 8u) != 0ull) return false;
 	return true;
 }
 
@@ -57,6 +64,7 @@ bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t&
 	if (version != kVersion || headerBytes != kHeaderBytes || flags != 0u) return false;
 	if (dirEntryBytes != kDirEntryBytes || reserved != 0u) return false;
 	if (dataOffset != (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes) return false;
+	if (dataOffset > (uint64_t)size) return false;
 	if (totalBytes != (uint64_t)size) return false;
 	return true;
 }
@@ -78,11 +86,7 @@ bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
 	return true;
 }
 
-bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
-		ShardStats* statsOut) {
-	out.clear();
-	ShardStats st;
-	if (!parseShardHeader(data, size, st)) return false;
+static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst) {
 	const uint8_t* elems = data + kShardHeaderBytes;
 	const uint32_t n = st.elemCount;
 	const uint32_t durStart = partStartElem(st, kDurationPart);
@@ -90,17 +94,22 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 	if ((uint64_t)durStart + (uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount != (uint64_t)n) return false;
 	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
 	if (!markerSlotOk(elems, durStart, kNoteDurMarker)) return false;
+	const uint8_t* durData = elems + (size_t)(durStart + kMarkerSlotElems) * 8u;
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
 	uint32_t seenMarkers = 0;
-	out.reserve(st.noteCount);
-	uint32_t i = kMarkerSlotElems;
+	uint32_t k = 0;
+	const uint8_t* p = elems + (size_t)kMarkerSlotElems * 8u;
+	const uint8_t* end = elems + (size_t)durStart * 8u;
 	bool havePos = false;
 	double minPos = 0.0, maxPos = 0.0;
-	while (i < durStart) {
-		const uint64_t bits = getU64(elems + (size_t)i * 8u);
+	while (p < end) {
+		uint64_t bits = 0;
+		std::memcpy(&bits, p, 8);
 		if (bits == kLaneIncrementMarker || bits == kTypeIncrementMarker || bits == kIndexIncrementMarker) {
-			if ((uint64_t)i + (uint64_t)kMarkerSlotElems > (uint64_t)durStart) return false;
-			if (!markerSlotOk(elems, i, bits)) return false;
+			if (p + (size_t)kMarkerSlotElems * 8u > end) return false;
+			uint64_t pad = 0;
+			std::memcpy(&pad, p + 8, 8);
+			if (pad != 0ull) return false;
 			if (bits == kLaneIncrementMarker)
 				curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
 			else if (bits == kTypeIncrementMarker)
@@ -108,12 +117,17 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 			else
 				curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
 			++seenMarkers;
-			i += kMarkerSlotElems;
+			p += (size_t)kMarkerSlotElems * 8u;
 			continue;
 		}
-		if ((bits & kSignBit) != 0ull) return false;
-		const double pos = bitsDbl(bits);
-		if (!std::isfinite(pos)) return false;
+		if (bits >= 0x7FF0000000000000ull) return false;
+		if (k >= st.noteCount) return false;
+		uint64_t dbits = 0;
+		std::memcpy(&dbits, durData + (size_t)k * 8u, 8);
+		if (dbits >= 0x7FF0000000000000ull) return false;
+		double pos = 0.0, dur = 0.0;
+		std::memcpy(&pos, &bits, 8);
+		std::memcpy(&dur, &dbits, 8);
 		if (!havePos) {
 			havePos = true;
 			minPos = maxPos = pos;
@@ -121,25 +135,31 @@ bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
 			if (pos < minPos) minPos = pos;
 			if (pos > maxPos) maxPos = pos;
 		}
-		if (out.size() >= st.noteCount) return false;
-		Note note;
+		Note& note = dst[k];
 		note.pos = pos;
+		note.dur = dur;
 		note.idx = curIdx;
 		note.type = curType;
 		note.lane = curLane;
-		out.push_back(note);
-		++i;
+		++k;
+		p += 8;
 	}
-	if (out.size() != st.noteCount) return false;
+	if (k != st.noteCount) return false;
 	if (seenMarkers != st.incrementCount) return false;
-	for (uint32_t k = 0; k < st.noteCount; ++k) {
-		const uint64_t dbits = getU64(elems + (size_t)(durStart + kMarkerSlotElems + k) * 8u);
-		if ((dbits & kSignBit) != 0ull) return false;
-		const double dur = bitsDbl(dbits);
-		if (!std::isfinite(dur)) return false;
-		out[(size_t)k].dur = dur;
-	}
 	if (havePos && (st.firstPos != minPos || st.lastPos != maxPos)) return false;
+	return true;
+}
+
+bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
+		ShardStats* statsOut) {
+	out.clear();
+	ShardStats st;
+	if (!parseShardHeader(data, size, st)) return false;
+	out.resize(st.noteCount);
+	if (!decodeShardBody(data, st, out.data())) {
+		out.clear();
+		return false;
+	}
 	if (statsOut) *statsOut = st;
 	return true;
 }
@@ -150,9 +170,10 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	uint64_t totalNotes = 0;
 	if (!parseFile(data, size, shardCount, totalNotes)) return false;
 	if (totalNotes > 0xFFFFFFFFull) return false;
+	std::vector<DirEntry> dir(shardCount);
 	uint64_t dirNotes = 0;
 	for (uint32_t s = 0; s < shardCount; ++s) {
-		DirEntry e;
+		DirEntry& e = dir[s];
 		if (!dirEntryAt(data, size, s, e)) return false;
 		if (e.noteCount > e.payloadBytes / 8u) return false;
 		if (e.noteCount > totalNotes || dirNotes > totalNotes - e.noteCount) return false;
@@ -161,24 +182,21 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	if (dirNotes != totalNotes) return false;
 	const uint64_t reserveCap = std::min<uint64_t>(totalNotes, (uint64_t)size / 8u);
 	out.reserve((size_t)reserveCap);
-	std::vector<Note> tmp;
 	for (uint32_t s = 0; s < shardCount; ++s) {
-		DirEntry e;
-		if (!dirEntryAt(data, size, s, e)) return false;
-		if (!decodeShard(data + e.payloadOffset, (size_t)e.payloadBytes, tmp)) return false;
-		if (tmp.size() != e.noteCount) return false;
-		if (tmp.empty()) {
+		const DirEntry& e = dir[s];
+		const uint8_t* payload = data + e.payloadOffset;
+		ShardStats st;
+		if (!parseShardHeader(payload, (size_t)e.payloadBytes, st)) return false;
+		if (st.noteCount != e.noteCount) return false;
+		if (st.noteCount == 0) {
 			if (e.firstPos != 0.0 || e.lastPos != 0.0) return false;
 		} else {
-			double mn = tmp[0].pos, mx = tmp[0].pos;
-			for (const Note& n : tmp) {
-				if (n.pos < mn) mn = n.pos;
-				if (n.pos > mx) mx = n.pos;
-			}
-			if (mn != e.firstPos || mx != e.lastPos) return false;
-			if (secondOf(mn) != e.sec) return false;
+			if (st.firstPos != e.firstPos || st.lastPos != e.lastPos) return false;
+			if (secondOf(st.firstPos) != e.sec) return false;
 		}
-		out.insert(out.end(), tmp.begin(), tmp.end());
+		const size_t base = out.size();
+		out.resize(base + st.noteCount);
+		if (!decodeShardBody(payload, st, out.data() + base)) return false;
 	}
 	if (out.size() != totalNotes) return false;
 	return true;
