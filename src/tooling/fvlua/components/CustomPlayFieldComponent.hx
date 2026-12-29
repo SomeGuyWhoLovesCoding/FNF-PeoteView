@@ -65,9 +65,15 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 		// regular old bullshit from psych engine
 		//BOTTLENECK: mid dynamic reflection (string->field lookup via Reflect) on every getProperty/setProperty call, typically fired per frame from Lua mod update loops | FIX: resolve and cache typed getters/setters per property name (e.g. Map<String, Getter/Setter>) at registration
 		vm.addCallback("getProperty", (name:String) -> {
+			if (name == "combo")
+				return Tools.int128ToFloat(playField.combo);
 			return Reflect.getProperty(playField, name);
 		});
 		vm.addCallback("setProperty", (name:String, value:Dynamic) -> {
+			if (name == "combo") {
+				playField.combo = Int128.fromFloat(cast value);
+				return null;
+			}
 			return Reflect.setProperty(playField, name, value);
 		});
 

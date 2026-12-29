@@ -1184,6 +1184,14 @@ static void testFileContainer() {
 	CHECK(noneOut.empty());
 
 	{
+		// 128-bit count arithmetic carries and borrows across the 2^64 boundary.
+		CHECK(fvc8::U128(0xFFFFFFFFFFFFFFFFull, 0) + fvc8::U128(1) == fvc8::U128(0, 1));
+		CHECK(fvc8::U128(0, 1) - fvc8::U128(1) == fvc8::U128(0xFFFFFFFFFFFFFFFFull, 0));
+		CHECK(fvc8::U128(5, 1) > fvc8::U128(0xFFFFFFFFFFFFFFFFull, 0));
+		CHECK(fvc8::U128(5, 0) < fvc8::U128(0, 1));
+	}
+
+	{
 		// Header totalNotes is two 64-bit words: values past 2^64 parse.
 		std::vector<uint8_t> bigHeader = emptyFile;
 		const uint64_t bigLo = 7;
@@ -1274,6 +1282,9 @@ static void testFileContainer() {
 		std::vector<uint8_t> bad = file;
 		const uint64_t highWord = 1;
 		std::memcpy(bad.data() + fvc8::kHeaderBytes + 16, &highWord, 8);
+		fvc8::DirEntry heavy;
+		CHECK(fvc8::dirEntryAt(bad.data(), bad.size(), 0, heavy));
+		CHECK(heavy.noteCount == fvc8::U128(5, 1));
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), decoded));
 	}
 	{

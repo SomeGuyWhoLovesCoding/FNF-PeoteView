@@ -14,6 +14,10 @@ static constexpr uint16_t kVersion = 10;
 static constexpr size_t kShardNoteBudget = 4096;
 // v10 widens the header totalNotes and directory noteCount to unsigned
 // 128-bit counts (two 64-bit words: low word first, then high word).
+// parseFile/dirEntryAt read the full 128-bit fields. A decoded in-memory
+// note vector, shard element array and per-shard header count stay bounded
+// to 32-bit sizes, so decodeFile rejects counts larger than it can materialize
+// while still validating directory sums in 128-bit arithmetic.
 static constexpr uint32_t kHeaderBytes = 56;
 static constexpr uint32_t kDirEntryBytes = 56;
 static constexpr uint32_t kShardHeaderBytes = 40;

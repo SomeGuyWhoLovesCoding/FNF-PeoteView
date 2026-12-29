@@ -10,7 +10,6 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <process.h>
 #include <string>
 #include <vector>
 
@@ -245,10 +244,12 @@ int main(int argc, char** argv) {
 	// Work in place inside the song folder. Remove the previous decoded chart
 	// so the base chart is always regenerated from chart.json (chart.fvc may
 	// hold the spam-jack output from an earlier run).
-	std::filesystem::remove(fvcPath, ec);
-	if (ec) {
-		std::printf("FAIL: cannot reset %s: %s\n", fvcPath.string().c_str(), ec.message().c_str());
-		return 1;
+	if (chartPath != fvcPath) {
+		std::filesystem::remove(fvcPath, ec);
+		if (ec) {
+			std::printf("FAIL: cannot reset %s: %s\n", fvcPath.string().c_str(), ec.message().c_str());
+			return 1;
+		}
 	}
 	auto cleanup = [&]() {
 		core_destroyChart();
