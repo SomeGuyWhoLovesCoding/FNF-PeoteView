@@ -2,6 +2,9 @@
 
 namespace fvc8 {
 
+static thread_local std::vector<Note> g_workNotes;
+static thread_local std::vector<Note> g_orderNotes;
+
 void putU32(std::vector<uint8_t>& o, uint32_t v) {
 	const size_t at = o.size();
 	o.resize(at + 4);
@@ -152,7 +155,8 @@ static void orderShardForIncrements(Note* notes, size_t n,
 		return c;
 	};
 
-	std::vector<size_t> bestOrder(runs);
+	static thread_local std::vector<size_t> bestOrder;
+	bestOrder.resize(runs);
 	for (size_t r = 0; r < runs; ++r) bestOrder[r] = r;
 	uint64_t bestCost = baseCost;
 
@@ -216,10 +220,15 @@ static void orderShardForIncrements(Note* notes, size_t n,
 			bestOrder.swap(ord);
 		}
 	} else {
-		auto consider = [&](std::vector<size_t>&& ord) {
+	static thread_local std::vector<size_t> ord, tmp;
+		static thread_local std::vector<uint64_t> keys;
+		ord.resize(runs);
+		tmp.resize(runs);
+		keys.resize(runs);
+		auto consider = [&](const std::vector<size_t>& order) {
 			uint32_t cl = 0, ct = 0, ci = 0;
 			uint64_t c = 0;
-			for (size_t r : ord) {
+			for (size_t r : order) {
 				uint32_t el = 0, et = 0, ei = 0;
 				c += runCost(cl, ct, ci, r, el, et, ei);
 				if (c >= bestCost) return;
@@ -229,24 +238,14 @@ static void orderShardForIncrements(Note* notes, size_t n,
 			}
 			if (c < bestCost) {
 				bestCost = c;
-				bestOrder = std::move(ord);
+				std::memcpy(bestOrder.data(), order.data(), runs * sizeof(size_t));
 			}
 		};
-		std::vector<uint64_t> keys(runs);
-		std::vector<size_t> ord(runs);
-		std::vector<size_t> tmp(runs);
-		auto sortedRuns = [&](int key) {
-			ord.resize(runs);
+		auto sortedRuns = [&]() {
 			uint64_t used = 0;
 			for (size_t r = 0; r < runs; ++r) {
 				const Note& x = notes[runStart(r)];
-				uint64_t k;
-				if (key == 0)
-					k = ((uint64_t)x.lane << 56) | ((uint64_t)x.type << 32) | (uint64_t)x.idx;
-				else if (key == 1)
-					k = ((uint64_t)x.idx << 32) | ((uint64_t)x.type << 8) | (uint64_t)x.lane;
-				else
-					k = ((uint64_t)x.idx << 32) | ((uint64_t)x.lane << 24) | (uint64_t)x.type;
+				const uint64_t k = ((uint64_t)x.lane << 56) | ((uint64_t)x.type << 32) | (uint64_t)x.idx;
 				keys[r] = k;
 				used |= k;
 				ord[r] = r;
@@ -270,22 +269,19 @@ static void orderShardForIncrements(Note* notes, size_t n,
 				ord.swap(tmp);
 			}
 		};
-		for (int key = 0; key < 3; ++key) {
-			sortedRuns(key);
-			consider(std::move(ord));
-		}
+		sortedRuns();
+		consider(ord);
 	}
 	if (bestCost >= baseCost) return;
-	static thread_local std::vector<Note> ordered;
-	ordered.resize(n);
-	Note* dst = ordered.data();
+	g_orderNotes.resize(n);
+	Note* dst = g_orderNotes.data();
 	for (size_t r : bestOrder) {
 		const size_t begin = runStart(r);
 		const size_t len = runStop(r) - begin;
 		std::memcpy(dst, notes + begin, len * sizeof(Note));
 		dst += len;
 	}
-	std::memcpy(notes, ordered.data(), n * sizeof(Note));
+	std::memcpy(notes, g_orderNotes.data(), n * sizeof(Note));
 }
 
 static void sortByPos(std::vector<Note>& notes) {
@@ -298,8 +294,7 @@ static void sortByPos(std::vector<Note>& notes) {
 }
 
 static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& out,
-		ShardStats* statsOut) {
-	out.clear();
+		size_t outBase, ShardStats* statsOut) {
 	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 	for (size_t i = 0; i < count; ++i) {
 		const Note& n = sorted[i];
@@ -322,8 +317,8 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	const uint64_t elemCount = shardElemCount(incrementCount, (uint64_t)count);
 	if (incrementCount > 0xFFFFFFFFull || elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
 	const size_t totalBytes = (size_t)kShardHeaderBytes + (size_t)elemCount * 8u;
-	out.resize(totalBytes);
-	uint8_t* const base = out.data();
+	out.resize(outBase + totalBytes);
+	uint8_t* const base = out.data() + outBase;
 	const uint32_t elem32 = (uint32_t)elemCount;
 	const uint32_t count32 = (uint32_t)count;
 	const uint32_t inc32 = (uint32_t)incrementCount;
@@ -386,8 +381,7 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		ShardStats* statsOut) {
 	out.clear();
-	std::vector<Note> sorted;
-	sorted.reserve(count);
+	g_workNotes.resize(count);
 	for (size_t i = 0; i < count; ++i) {
 		Note n = notes[i];
 		n.pos = normPos(n.pos);
@@ -396,31 +390,34 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		n.lane &= kMaxLane;
 		n.type &= kMaxType;
 		if (n.idx == 0xFFFFFFFFu) return false;
-		sorted.push_back(n);
+		g_workNotes[i] = n;
 	}
-	sortByPos(sorted);
-	return encodeShardSorted(sorted.data(), sorted.size(), out, statsOut);
+	sortByPos(g_workNotes);
+	return encodeShardSorted(g_workNotes.data(), g_workNotes.size(), out, 0u, statsOut);
 }
 
-static void putFileHeader(std::vector<uint8_t>& out, uint32_t shardCount,
+static void putFileHeader(uint8_t* p, uint32_t shardCount,
 		uint64_t totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
-	for (int i = 0; i < 4; ++i) out.push_back((uint8_t)kMagic[i]);
-	out.push_back((uint8_t)(kVersion & 0xFFu));
-	out.push_back((uint8_t)((kVersion >> 8u) & 0xFFu));
-	out.push_back((uint8_t)(kHeaderBytes & 0xFFu));
-	out.push_back((uint8_t)((kHeaderBytes >> 8u) & 0xFFu));
-	putU32(out, 0u);
-	putU32(out, shardCount);
-	putU32(out, kDirEntryBytes);
-	putU32(out, 0u);
-	putU64(out, totalNotes);
-	putU64(out, dataOffset);
-	putU64(out, totalBytes);
+	std::memcpy(p, kMagic, 4);
+	p[4] = (uint8_t)(kVersion & 0xFFu);
+	p[5] = (uint8_t)((kVersion >> 8u) & 0xFFu);
+	p[6] = (uint8_t)(kHeaderBytes & 0xFFu);
+	p[7] = (uint8_t)((kHeaderBytes >> 8u) & 0xFFu);
+	const uint32_t zero = 0u;
+	const uint32_t dirBytes = kDirEntryBytes;
+	std::memcpy(p + 8, &zero, 4);
+	std::memcpy(p + 12, &shardCount, 4);
+	std::memcpy(p + 16, &dirBytes, 4);
+	std::memcpy(p + 20, &zero, 4);
+	std::memcpy(p + 24, &totalNotes, 8);
+	std::memcpy(p + 32, &dataOffset, 8);
+	std::memcpy(p + 40, &totalBytes, 8);
 }
 
 bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	out.clear();
-	std::vector<Note> notes = in;
+	std::vector<Note>& notes = g_workNotes;
+	notes.assign(in.begin(), in.end());
 	for (Note& n : notes) {
 		n.pos = normPos(n.pos);
 		if (dblBits(n.pos) == kIndexIncrementMarker) return false;
@@ -430,51 +427,43 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		if (n.idx == 0xFFFFFFFFu) return false;
 	}
 	sortByPos(notes);
-	struct BuiltShard {
-		DirEntry e;
-		std::vector<uint8_t> payload;
-	};
-	std::vector<BuiltShard> shards;
+	const size_t shardCount = notes.empty() ? 0 : (notes.size() + kShardNoteBudget - 1) / kShardNoteBudget;
+	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
+	out.resize((size_t)dataOffset);
+	uint64_t totalNotes = 0;
 	if (!notes.empty()) {
-		const size_t shardCount = (notes.size() + kShardNoteBudget - 1) / kShardNoteBudget;
 		const size_t perShard = (notes.size() + shardCount - 1) / shardCount;
 		size_t i = 0;
+		uint32_t s = 0;
 		while (i < notes.size()) {
 			size_t j = std::min(notes.size(), i + perShard);
 			while (j < notes.size() && notes[j].pos == notes[j - 1].pos) ++j;
-			BuiltShard bs;
+			const size_t payloadOffset = out.size();
 			ShardStats st;
-			if (!encodeShardSorted(notes.data() + i, j - i, bs.payload, &st)) return false;
-			bs.e.sec = secondOf(st.firstPos);
-			bs.e.noteCount = st.noteCount;
-			bs.e.payloadBytes = bs.payload.size();
-			bs.e.firstPos = st.firstPos;
-			bs.e.lastPos = st.lastPos;
-			shards.push_back(std::move(bs));
+			if (!encodeShardSorted(notes.data() + i, j - i, out, payloadOffset, &st)) {
+				out.clear();
+				return false;
+			}
+			uint8_t* de = out.data() + kHeaderBytes + (size_t)s * kDirEntryBytes;
+			const int64_t sec = secondOf(st.firstPos);
+			const uint64_t noteCount = st.noteCount;
+			const uint64_t payloadOffset64 = (uint64_t)payloadOffset;
+			const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset64;
+			const double firstPos = st.firstPos;
+			const double lastPos = st.lastPos;
+			std::memcpy(de + 0, &sec, 8);
+			std::memcpy(de + 8, &noteCount, 8);
+			std::memcpy(de + 16, &payloadOffset64, 8);
+			std::memcpy(de + 24, &payloadBytes, 8);
+			std::memcpy(de + 32, &firstPos, 8);
+			std::memcpy(de + 40, &lastPos, 8);
+			totalNotes += st.noteCount;
+			++s;
 			i = j;
 		}
 	}
-	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shards.size() * kDirEntryBytes;
-	uint64_t totalBytes = dataOffset;
-	uint64_t totalNotes = 0;
-	for (const BuiltShard& bs : shards) {
-		totalBytes += bs.payload.size();
-		totalNotes += bs.e.noteCount;
-	}
-	out.reserve((size_t)totalBytes);
-	putFileHeader(out, (uint32_t)shards.size(), totalNotes, dataOffset, totalBytes);
-	uint64_t off = dataOffset;
-	for (BuiltShard& bs : shards) {
-		bs.e.payloadOffset = off;
-		off += bs.e.payloadBytes;
-		putU64(out, (uint64_t)bs.e.sec);
-		putU64(out, bs.e.noteCount);
-		putU64(out, bs.e.payloadOffset);
-		putU64(out, bs.e.payloadBytes);
-		putF64(out, bs.e.firstPos);
-		putF64(out, bs.e.lastPos);
-	}
-	for (const BuiltShard& bs : shards) out.insert(out.end(), bs.payload.begin(), bs.payload.end());
+	const uint64_t totalBytes = (uint64_t)out.size();
+	putFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
 	return out.size() == totalBytes;
 }
 
