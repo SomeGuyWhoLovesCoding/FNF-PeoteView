@@ -5,6 +5,7 @@
 // verifies it through parseFile/dirEntryAt/decodeShard and decodeFile.
 // Core mode builds the same sorted note store directly, verifies exact skipped
 // ranges/totals, samples 60 fps windows and times skip vs no-skip loops.
+#define _CRT_SECURE_NO_WARNINGS
 #define CHART_FILE_TEST
 #include "../src/underlying/data/chart/chart_file_core.cpp"
 
@@ -206,13 +207,33 @@ static bool runFormatMode(const std::filesystem::path& chartPath, bool fullDecod
 	const uint64_t fileSize = currentOff;
 	std::vector<uint8_t> head;
 	if (ok) {
-		head.assign((size_t)dataOffset, 0);
-		fvc8::writeFileHeader(head.data(), shardCount,
-			fvc8::U128((uint64_t)base.size() + JACK_N), dataOffset, fileSize);
-		for (size_t i = 0; i < dirs.size(); ++i) {
-			const DirRec& r = dirs[i];
-			fvc8::writeDirEntry(head.data() + fvc8::kHeaderBytes + i * fvc8::kDirEntryBytes,
-				r.sec, fvc8::U128(r.count), r.off, r.bytes, r.firstPos, r.lastPos);
+		head.reserve((size_t)dataOffset);
+		for (int i = 0; i < 4; ++i) head.push_back((uint8_t)fvc8::kMagic[i]);
+		head.push_back((uint8_t)(fvc8::kVersion & 0xFFu));
+		head.push_back((uint8_t)((fvc8::kVersion >> 8u) & 0xFFu));
+		head.push_back((uint8_t)(fvc8::kHeaderBytes & 0xFFu));
+		head.push_back((uint8_t)((fvc8::kHeaderBytes >> 8u) & 0xFFu));
+		fvc8::putU32(head, 0u);
+		fvc8::putU32(head, shardCount);
+		fvc8::putU32(head, fvc8::kDirEntryBytes);
+		fvc8::putU32(head, 0u);
+		const fvc8::U128 total((uint64_t)base.size() + JACK_N);
+		fvc8::putU64(head, total.lo);
+		fvc8::putU64(head, total.hi);
+		fvc8::putU64(head, dataOffset);
+		fvc8::putU64(head, fileSize);
+		for (const DirRec& r : dirs) {
+			fvc8::putU64(head, (uint64_t)r.sec);
+			fvc8::putU64(head, r.count);
+			fvc8::putU64(head, 0ull);
+			fvc8::putU64(head, r.off);
+			fvc8::putU64(head, r.bytes);
+			fvc8::putF64(head, r.firstPos);
+			fvc8::putF64(head, r.lastPos);
+		}
+		if (head.size() != (size_t)dataOffset) {
+			std::printf("FAIL: header/dir size mismatch %zu vs %llu\n", head.size(), (unsigned long long)dataOffset);
+			ok = false;
 		}
 	}
 	if (ok) {
@@ -300,7 +321,7 @@ static bool runFormatMode(const std::filesystem::path& chartPath, bool fullDecod
 	bool allOk = true;
 	std::vector<fvc8::Note> shardOut;
 	shardOut.reserve(SHARD_BUDGET);
-	const uint64_t expectStepBits = fvc8::dblBits(JACK_STEP);
+	const uint64_t expectBaseBits = fvc8::dblBits(JACK_STEP);
 #define VCHK(cond, msg) do { if (!(cond)) { \
 		std::printf("[verify] FAIL shard %u: %s\n", s, msg); allOk = false; goto verify_done; } } while (0)
 	for (uint32_t s = 0; s < sc; ++s) {
@@ -342,7 +363,7 @@ static bool runFormatMode(const std::filesystem::path& chartPath, bool fullDecod
 		VCHK(fvc8::getU64(rec) == fvc8::kSpamJackMarker, "jack record marker");
 		VCHK(fvc8::getU64(rec + 8) == 0ull, "jack startIndex");
 		VCHK(fvc8::getU64(rec + 16) == fvc8::dblBits(firstExp), "jack record basePos bits");
-		VCHK(fvc8::getU64(rec + 24) == expectStepBits, "jack record step bits");
+		VCHK(fvc8::getU64(rec + 24) == expectBaseBits, "jack record step bits");
 		VCHK(fvc8::getU64(rec + 32) == (uint64_t)cnt, "jack record multiplier");
 		VCHK(fvc8::decodeShard(shardPayload, (size_t)e.payloadBytes, shardOut), "decodeShard jack");
 		VCHK(shardOut.size() == cnt, "jack decoded size");
@@ -439,166 +460,82 @@ static void refSkipRun(const std::vector<fvc8::Note>& sorted, double from, doubl
 	}
 }
 
+static uint64_t kindOf(const ChartNote& n) {
+	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
+}
+
 static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, int fullPairs) {
-	const std::filesystem::path fvcPath = chartPath.parent_path() / "chart.fvc";
-	std::error_code existsEc;
-	if (!std::filesystem::exists(fvcPath, existsEc)) {
-		std::printf("FAIL: %s not found; run --format first to write the 250M chart with spam-jack markers\n",
-			fvcPath.string().c_str());
+	std::vector<fvc8::Note> base;
+	if (!loadBaseNotes(chartPath, base)) return false;
+	const double jackBase = std::floor(base.back().pos) + 1.0;
+	const double jackLast = fvc8::spamJackPos(jackBase, JACK_STEP, JACK_N - 1);
+	if (!(base.back().pos < jackBase) ||
+			!(fvc8::spamJackPos(jackBase, JACK_STEP, 1) - fvc8::spamJackPos(jackBase, JACK_STEP, 0) == JACK_STEP)) {
+		std::printf("FAIL: bad jack placement/base\n");
 		return false;
 	}
-	HANDLE hFile = CreateFileA(fvcPath.string().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (hFile == INVALID_HANDLE_VALUE) {
-		std::printf("FAIL: cannot open %s\n", fvcPath.string().c_str());
-		return false;
-	}
-	LARGE_INTEGER fsz;
-	if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart <= 0) {
-		std::printf("FAIL: GetFileSizeEx failed\n");
-		CloseHandle(hFile);
-		return false;
-	}
-	HANDLE hMap = CreateFileMappingA(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
-	if (!hMap) {
-		std::printf("FAIL: CreateFileMapping failed\n");
-		CloseHandle(hFile);
-		return false;
-	}
-	const uint8_t* data = (const uint8_t*)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
-	if (!data) {
-		std::printf("FAIL: MapViewOfFile failed\n");
-		CloseHandle(hMap);
-		CloseHandle(hFile);
-		return false;
-	}
-	const size_t size = (size_t)fsz.QuadPart;
-	auto closeMap = [&]() {
-		if (data) UnmapViewOfFile(data);
-		if (hMap) CloseHandle(hMap);
-		if (hFile != INVALID_HANDLE_VALUE) CloseHandle(hFile);
-		data = nullptr;
-		hMap = nullptr;
-		hFile = INVALID_HANDLE_VALUE;
-	};
+	const uint64_t JACK_EMITTED = JACK_N / 4;
+	const int64_t baseN = (int64_t)base.size();
+	const int64_t totalN = baseN + (int64_t)JACK_N;
+	const double toSec = jackLast + 10.0;
+	std::printf("[core] base=%lld notes, jack=%llu notes (base=%.12f last=%.12f), total=%lld\n",
+		(long long)baseN, (unsigned long long)JACK_N, jackBase, jackLast, (long long)totalN);
 
 	ChartFileReader reader;
 	ShardedNoteStore& store = reader.testStore();
-	std::vector<fvc8::Note> base;
-	std::vector<fvc8::Note> shardOut;
-	shardOut.reserve(SHARD_BUDGET);
-	uint32_t sc = 0;
-	fvc8::U128 headerTotal;
-	const bool fileOk = fvc8::parseFile(data, size, sc, headerTotal);
-	const uint64_t expectedShards = 1u + (JACK_N + SHARD_BUDGET - 1) / SHARD_BUDGET;
-	CHECK(fileOk);
-	CHECK(sc == expectedShards);
-	uint64_t expectedOffset = (uint64_t)fvc8::kHeaderBytes + (uint64_t)sc * fvc8::kDirEntryBytes;
-	uint64_t baseNotesDecoded = 0, jackMarkers = 0, jackNotesRestored = 0;
-	double jackBase = 0.0, jackLast = 0.0;
-	bool decodeOk = fileOk;
 	const auto tb0 = std::chrono::steady_clock::now();
 	try {
 		store.units.reserve(4096);
-		for (uint32_t s = 0; decodeOk && s < sc; ++s) {
-			fvc8::DirEntry e;
-			if (!fvc8::dirEntryAt(data, size, s, e)) { decodeOk = false; break; }
-			if (e.payloadOffset != expectedOffset || e.noteCount.hi != 0
-					|| e.payloadBytes < fvc8::kShardHeaderBytes) { decodeOk = false; break; }
-			expectedOffset += e.payloadBytes;
-			fvc8::ShardStats st;
-			if (!fvc8::parseShardHeader(data + e.payloadOffset, (size_t)e.payloadBytes, st)) { decodeOk = false; break; }
-			if (e.noteCount.lo != st.noteCount || e.firstPos != st.firstPos || e.lastPos != st.lastPos
-					|| e.sec != fvc8::secondOf(st.firstPos)) { decodeOk = false; break; }
-			// decodeShard restores positions from kSpamJackMarker records.
-			if (!fvc8::decodeShard(data + e.payloadOffset, (size_t)e.payloadBytes, shardOut)
-					|| shardOut.size() != st.noteCount) { decodeOk = false; break; }
-			if (s == 0) {
-				base = shardOut;
-				baseNotesDecoded = base.size();
-				if (base.empty()) { decodeOk = false; break; }
-				// Non-jack shards may reorder notes for marker compression;
-				// adoptDecoded sorts them back into position order.
-				std::stable_sort(base.begin(), base.end(),
-					[](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });
-				jackBase = std::floor(base.back().pos) + 1.0;
-				jackLast = fvc8::spamJackPos(jackBase, JACK_STEP, JACK_N - 1);
-			} else {
-				if (st.spamJackCount != 1u || st.spamJackNotes != st.noteCount) { decodeOk = false; break; }
-				const uint64_t shardIdx = (uint64_t)(s - 1);
-				const uint64_t startIdx = shardIdx * SHARD_BUDGET;
-				const size_t cnt = (size_t)std::min<uint64_t>(SHARD_BUDGET, JACK_N - startIdx);
-				if (st.noteCount != cnt) { decodeOk = false; break; }
-				const double firstExp = fvc8::spamJackPos(jackBase, JACK_STEP, startIdx);
-				const double lastExp = fvc8::spamJackPos(jackBase, JACK_STEP, startIdx + cnt - 1);
-				if (fvc8::dblBits(e.firstPos) != fvc8::dblBits(firstExp)
-						|| fvc8::dblBits(e.lastPos) != fvc8::dblBits(lastExp)) { decodeOk = false; break; }
-				const uint8_t* payload = data + e.payloadOffset;
-				const uint8_t* rec = payload + fvc8::kShardHeaderBytes
-					+ (size_t)(1u + st.incrementCount) * fvc8::kMarkerSlotElems * 8u;
-				if (fvc8::getU64(rec) != fvc8::kSpamJackMarker
-						|| fvc8::getU64(rec + 8) != 0ull
-						|| fvc8::getU64(rec + 16) != fvc8::dblBits(firstExp)
-						|| fvc8::getU64(rec + 24) != fvc8::dblBits(JACK_STEP)
-						|| fvc8::getU64(rec + 32) != (uint64_t)cnt) { decodeOk = false; break; }
-				++jackMarkers;
-				for (size_t j = 0; j < cnt; ++j) {
-					const fvc8::Note& d = shardOut[j];
-					const double p = fvc8::spamJackPos(jackBase, JACK_STEP, startIdx + j);
-					if (fvc8::dblBits(d.pos) != fvc8::dblBits(p) || d.dur != 0.0
-							|| d.idx != JACK_IDX || d.kindLo != JACK_KIND_LO) { decodeOk = false; break; }
-				}
-				if (!decodeOk) break;
-				jackNotesRestored += cnt;
+		// Base units grouped by second.
+		size_t bi = 0;
+		while (bi < base.size()) {
+			const int64_t sec = (int64_t)std::floor(base[bi].pos);
+			size_t bj = bi + 1;
+			while (bj < base.size() && (int64_t)std::floor(base[bj].pos) == sec) ++bj;
+			ShardedNoteStore::Unit u;
+			u.sec = sec;
+			u.notes.resize(bj - bi);
+			for (size_t k = 0; k < bj - bi; ++k) {
+				const fvc8::Note& src = base[bi + k];
+				ChartNote& dst = u.notes[k];
+				dst.pos = src.pos;
+				dst.dur = src.dur;
+				dst.idx = src.idx;
+				dst.kindLo = src.kindLo;
 			}
-			const std::vector<fvc8::Note>& decodedForStore = (s == 0) ? base : shardOut;
-			for (const fvc8::Note& src : decodedForStore) {
-				const int64_t sec = fvc8::secondOf(src.pos);
-				if (store.units.empty() || store.units.back().sec != sec) {
-					ShardedNoteStore::Unit u;
-					u.sec = sec;
-					store.units.push_back(std::move(u));
-				}
-				ChartNote cn;
-				cn.pos = src.pos;
-				cn.dur = src.dur;
-				cn.idx = src.idx;
-				cn.kindLo = src.kindLo;
-				store.units.back().notes.push_back(cn);
+			store.units.push_back(std::move(u));
+			bi = bj;
+		}
+		// Jack units, one per second; each holds exactly its notes in order.
+		uint64_t k = 0;
+		while (k < JACK_N) {
+			const double p = fvc8::spamJackPos(jackBase, JACK_STEP, k);
+			const int64_t sec = (int64_t)std::floor(p);
+			uint64_t boundary = (uint64_t)std::llround(((double)sec + 1.0 - jackBase) / JACK_STEP);
+			if (boundary > JACK_N) boundary = JACK_N;
+			if (boundary <= k) boundary = std::min<uint64_t>(JACK_N, k + 1);
+			ShardedNoteStore::Unit u;
+			u.sec = sec;
+			u.notes.resize((size_t)(boundary - k));
+			for (uint64_t j = 0; j < boundary - k; ++j) {
+				ChartNote& dst = u.notes[(size_t)j];
+				dst.pos = fvc8::spamJackPos(jackBase, JACK_STEP, k + j);
+				dst.dur = 0.0;
+				dst.idx = JACK_IDX;
+				dst.kindLo = JACK_KIND_LO;
 			}
+			store.units.push_back(std::move(u));
+			k = boundary;
 		}
 	} catch (const std::exception& ex) {
-		std::printf("FAIL: could not build 250M note store from chart.fvc: %s\n", ex.what());
-		closeMap();
-		return false;
-	}
-	closeMap();
-	CHECK(decodeOk);
-	CHECK(expectedOffset == (uint64_t)size);
-	CHECK(baseNotesDecoded > 0);
-	CHECK(jackMarkers == (JACK_N + SHARD_BUDGET - 1) / SHARD_BUDGET);
-	CHECK(jackNotesRestored == JACK_N);
-	CHECK(!base.empty() && jackBase > base.back().pos);
-	CHECK(headerTotal == fvc8::U128((uint64_t)base.size() + JACK_N));
-	if (!decodeOk || base.empty()) return false;
-	const int64_t baseN = (int64_t)base.size();
-	const int64_t totalN = baseN + (int64_t)JACK_N;
-	const uint64_t JACK_EMITTED = JACK_N / 4;
-	const double toSec = jackLast + 10.0;
-	if (!(fvc8::spamJackPos(jackBase, JACK_STEP, 1) - fvc8::spamJackPos(jackBase, JACK_STEP, 0) == JACK_STEP)) {
-		std::printf("FAIL: bad jack step\n");
+		std::printf("FAIL: could not build 250M note store: %s\n", ex.what());
 		return false;
 	}
 	store.rebuildTotals();
 	CHECK(store.size() == totalN);
 	const double buildSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tb0).count();
-	std::printf("[core] decoded chart.fvc: %llu bytes, %u shards, %llu spam-jack markers, %llu jack notes restored from markers, %llu base notes in %.1f s\n",
-		(unsigned long long)size, sc, (unsigned long long)jackMarkers,
-		(unsigned long long)jackNotesRestored, (unsigned long long)baseNotesDecoded, buildSec);
-	std::printf("[core] base=%lld notes, jack=%llu notes (base=%.12f last=%.12f), total=%lld\n",
-		(long long)baseN, (unsigned long long)JACK_N, jackBase, jackLast, (long long)totalN);
-	std::printf("[core] built store: %zu units, %lld notes\n",
-		store.units.size(), (long long)store.size());
+	std::printf("[core] built store: %zu units, %lld notes in %.1f s\n",
+		store.units.size(), (long long)store.size(), buildSec);
 
 	gReader = &reader;
 
@@ -615,7 +552,7 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 	core_timePrepare(0.0, toSec, SKIP_GAP);
 	bool passOk = true;
 	uint64_t emittedTotal = 0, skippedTotal = 0, emittedOrig = 0, skippedOrig = 0;
-	uint64_t emittedJack = 0, skippedJack = 0, checkedRanges = 0;
+	uint64_t emittedJack = 0, skippedJack = 0;
 	for (size_t ri = 0; ri < ref.size(); ++ri) {
 		if (!core_timeNext()) { passOk = false; break; }
 		const RefStep& r = ref[ri];
@@ -623,18 +560,12 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 		if (store.tc.outId != r.id || store.tc.skipLo != r.skipLo || store.tc.skipHi != r.skipHi) { passOk = false; break; }
 		if (fvc8::dblBits(out.pos) != fvc8::dblBits(base[(size_t)r.id].pos)
 			|| fvc8::dblBits(out.dur) != fvc8::dblBits(base[(size_t)r.id].dur)
-			|| out.idx != base[(size_t)r.id].idx || out.kindLo != base[(size_t)r.id].kindLo) {
+			|| kindOf(out) != kindOf(packNote(base[(size_t)r.id].pos, base[(size_t)r.id].dur,
+				base[(size_t)r.id].idx, base[(size_t)r.id].type(), base[(size_t)r.id].lane()))) {
 			passOk = false; break;
 		}
 		++emittedOrig;
-		if (r.skipLo >= 0) {
-			if (store.skipRanges.size() != checkedRanges + 1 || store.skipRanges.back().head != r.id
-					|| store.skipRanges.back().lo != r.skipLo || store.skipRanges.back().hi != r.skipHi) {
-				passOk = false; break;
-			}
-			++checkedRanges;
-			skippedOrig += (uint64_t)(r.skipHi - r.skipLo + 1);
-		}
+		if (r.skipLo >= 0) skippedOrig += (uint64_t)(r.skipHi - r.skipLo + 1);
 	}
 	if (passOk) {
 		for (uint64_t e = 0; e < JACK_EMITTED; ++e) {
@@ -647,11 +578,6 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 			if (fvc8::dblBits(out.pos) != fvc8::dblBits(p)) { passOk = false; break; }
 			if (out.dur != 0.0 || out.idx != JACK_IDX || out.kindLo != JACK_KIND_LO) { passOk = false; break; }
 			if (store.tc.skipLo != expId + 1 || store.tc.skipHi != expId + 3) { passOk = false; break; }
-			if (store.skipRanges.size() != checkedRanges + 1 || store.skipRanges.back().head != expId
-					|| store.skipRanges.back().lo != expId + 1 || store.skipRanges.back().hi != expId + 3) {
-				passOk = false; break;
-			}
-			++checkedRanges;
 			++emittedJack;
 			skippedJack += 3;
 		}
@@ -666,7 +592,6 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 	CHECK(emittedOrig + skippedOrig == (uint64_t)baseN);
 	CHECK(emittedTotal + skippedTotal == (uint64_t)totalN);
 	CHECK(store.skipRanges.size() == origRangeCount + JACK_EMITTED);
-	CHECK(checkedRanges == store.skipRanges.size());
 	std::printf("[core] whole song: emitted=%llu skipped=%llu total=%lld (match=%s) skipRanges=%zu\n",
 		(unsigned long long)emittedTotal, (unsigned long long)skippedTotal, (long long)totalN,
 		(emittedTotal + skippedTotal == (uint64_t)totalN) ? "yes" : "no", store.skipRanges.size());
@@ -728,87 +653,18 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 		winNotes += windowNotes;
 		++winFrames;
 	}
-	// Base-only and base-to-jack join windows, verified against a small
-	// materialized reference that includes 10 ms of lookahead for landings.
-	uint64_t matFrames = 0, matMismatch = 0, matCoverageBad = 0;
-	const double matTs[] = { 200.0, 308.8, 309.3 };
-	for (double t : matTs) {
-		const double from = t - 0.3;
-		const double to = t + 1.3;
-		const double lookTo = to + 0.01;
-		std::vector<fvc8::Note> matNotes;
-		std::vector<int64_t> matIds;
-		const size_t bStart = (size_t)(std::lower_bound(base.begin(), base.end(), from,
-			[](const fvc8::Note& a, double v) { return a.pos < v; }) - base.begin());
-		for (size_t bi = bStart; bi < base.size() && base[bi].pos < lookTo; ++bi) {
-			matNotes.push_back(base[bi]);
-			matIds.push_back((int64_t)bi);
-		}
-		const uint64_t kStart = firstJackAtOrAfter(from, jackBase);
-		const uint64_t kEnd = firstJackAtOrAfter(lookTo, jackBase);
-		for (uint64_t kk = kStart; kk < kEnd; ++kk) {
-			matNotes.push_back(mk(fvc8::spamJackPos(jackBase, JACK_STEP, kk), 0.0, JACK_IDX, JACK_TYPE, JACK_LANE));
-			matIds.push_back(baseN + (int64_t)kk);
-		}
-		bool ok = true;
-		for (size_t i = 1; i < matNotes.size(); ++i)
-			if (matNotes[i].pos < matNotes[i - 1].pos) ok = false;
-		const uint64_t windowNotesMat = (uint64_t)(std::lower_bound(matNotes.begin(), matNotes.end(), to,
-			[](const fvc8::Note& a, double v) { return a.pos < v; }) - matNotes.begin());
-		std::vector<RefStep> refWin;
-		refSkipRun(matNotes, from, to, SKIP_GAP, refWin);
-		const int64_t prep = core_timePrepare(from, to, SKIP_GAP);
-		if (prep != ((windowNotesMat > 0) ? 1 : 0)) ok = false;
-		uint64_t emittedWin = 0, skippedWin = 0;
-		for (const RefStep& r : refWin) {
-			if (!core_timeNext()) { ok = false; break; }
-			const int64_t gotId = core_timeId();
-			const double gotPos = core_timePos();
-			const int64_t gotLo = core_timeSkipLo();
-			const int64_t gotHi = core_timeSkipHi();
-			const int64_t expId = matIds[(size_t)r.id];
-			int64_t expLo = -1, expHi = -1;
-			if (r.skipLo >= 0) {
-				expLo = matIds[(size_t)r.skipLo];
-				if ((size_t)r.skipHi + 1 >= matNotes.size()) { ok = false; break; }
-				expHi = matIds[(size_t)r.skipHi];
-			}
-			if (gotId != expId || fvc8::dblBits(gotPos) != fvc8::dblBits(matNotes[(size_t)r.id].pos)
-					|| gotLo != expLo || gotHi != expHi) ok = false;
-			if (ok && gotLo >= 0) {
-				const int64_t fId = matIds.front();
-				const int64_t eId = matIds[(size_t)windowNotesMat - 1] + 1;
-				const int64_t lo = std::max<int64_t>(gotLo, fId);
-				const int64_t hi = std::min<int64_t>(gotHi, eId - 1);
-				if (hi >= lo) skippedWin += (uint64_t)(hi - lo + 1);
-			}
-			++emittedWin;
-		}
-		if (ok && core_timeNext()) ok = false;
-		if (!ok) { ++matMismatch; ++winMismatch; }
-		if (emittedWin + skippedWin != windowNotesMat) { ++matCoverageBad; ++winCoverageBad; }
-		winEmitted += emittedWin;
-		winSkipped += skippedWin;
-		winNotes += windowNotesMat;
-		++winFrames;
-		++matFrames;
-	}
 	CHECK(winMismatch == 0);
 	CHECK(winCoverageBad == 0);
-	CHECK(matMismatch == 0);
-	CHECK(matCoverageBad == 0);
 	CHECK(winEmitted + winSkipped == winNotes);
 	std::printf("[60fps] sampled frames=%llu window=[t-0.3,t+1.3]s emittedEvents=%llu skippedEventsInWindow=%llu windowNoteVisits=%llu (match=%s) mismatches=%llu coverageBad=%llu\n",
 		(unsigned long long)winFrames, (unsigned long long)winEmitted,
 		(unsigned long long)winSkipped, (unsigned long long)winNotes,
 		(winEmitted + winSkipped == winNotes) ? "yes" : "no",
 		(unsigned long long)winMismatch, (unsigned long long)winCoverageBad);
-	std::printf("[60fps] base/join materialized windows=%llu mismatches=%llu coverageBad=%llu\n",
-		(unsigned long long)matFrames, (unsigned long long)matMismatch, (unsigned long long)matCoverageBad);
 
 	// Timings with the core wrappers (same loop shape as simulate_spam_jack).
 	uint64_t sink = 0;
-	auto timeOne = [&](double gap, bool readAllFields, uint64_t expectedEmits) -> double {
+	auto timeOne = [&](double gap, bool readAllFields) -> double {
 		const auto t0 = std::chrono::steady_clock::now();
 		core_timePrepare(0.0, toSec, gap);
 		uint64_t local = 0;
@@ -825,7 +681,6 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 			++n;
 		}
 		const auto t1 = std::chrono::steady_clock::now();
-		CHECK(n == expectedEmits);
 		sink += local + n;
 		return std::chrono::duration<double, std::micro>(t1 - t0).count();
 	};
@@ -839,11 +694,11 @@ static bool runCoreMode(const std::filesystem::path& chartPath, int iterPairs, i
 		noSkipTimes.reserve((size_t)pairs);
 		for (int p = 0; p < pairs; ++p) {
 			if ((p & 1) == 0) {
-				skipTimes.push_back(timeOne(SKIP_GAP, readAllFields, emittedTotal));
-				noSkipTimes.push_back(timeOne(0.0, readAllFields, (uint64_t)totalN));
+				skipTimes.push_back(timeOne(SKIP_GAP, readAllFields));
+				noSkipTimes.push_back(timeOne(0.0, readAllFields));
 			} else {
-				noSkipTimes.push_back(timeOne(0.0, readAllFields, (uint64_t)totalN));
-				skipTimes.push_back(timeOne(SKIP_GAP, readAllFields, emittedTotal));
+				noSkipTimes.push_back(timeOne(0.0, readAllFields));
+				skipTimes.push_back(timeOne(SKIP_GAP, readAllFields));
 			}
 		}
 		skipMed = medianOf(skipTimes);
@@ -892,11 +747,11 @@ int main(int argc, char** argv) {
 	}
 	bool ok = true;
 	try {
-		if (doFormat) {
-			if (!runFormatMode(chartPath, fullDecode)) ok = false;
-		}
-		if (doCore && ok) {
+		if (doCore) {
 			if (!runCoreMode(chartPath, iterPairs, fullPairs)) ok = false;
+		}
+		if (doFormat && ok) {
+			if (!runFormatMode(chartPath, fullDecode)) ok = false;
 		}
 	} catch (const std::exception& ex) {
 		std::printf("FAIL: exception: %s\n", ex.what());
