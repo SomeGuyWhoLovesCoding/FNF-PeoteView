@@ -7,9 +7,27 @@
 		<compilerflag value="-I${PROJECT_DIR}/data/chart" />
 		<compilerflag value="-I${PROJECT_DIR}/data/chart/include" />
 		<compilerflag value="-fpermissive" if="linux" />
-		<file name="${PROJECT_DIR}/data/chart/chart_file.cpp" />
-		<file name="${PROJECT_DIR}/data/chart/shard_encode.cpp" />
-		<file name="${PROJECT_DIR}/data/chart/shard_decode.cpp" />
+		<file name="${PROJECT_DIR}/data/chart/chart_file.cpp">
+			<depend name="${PROJECT_DIR}/data/chart/chart_file_core.cpp" />
+			<depend name="${PROJECT_DIR}/data/chart/include/chart_file.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/chart_format.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/convert-dummy.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/convert-og.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/decode-contents.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/delete-contents.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/editor-contents.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/editor-copypaste.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/editor-delete.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/editor-select-contents.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/editor-undoredo.h" />
+			<depend name="${PROJECT_DIR}/data/chart/include/encode-contents.h" />
+		</file>
+		<file name="${PROJECT_DIR}/data/chart/shard_encode.cpp">
+			<depend name="${PROJECT_DIR}/data/chart/include/chart_format.h" />
+		</file>
+		<file name="${PROJECT_DIR}/data/chart/shard_decode.cpp">
+			<depend name="${PROJECT_DIR}/data/chart/include/chart_format.h" />
+		</file>
 	</files>
 	
 	<target id="haxe">

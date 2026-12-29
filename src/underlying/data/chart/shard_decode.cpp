@@ -18,33 +18,20 @@ double getF64(const uint8_t* p) {
 	return d;
 }
 
-static inline bool markerSlotOk(const uint8_t* elems, uint32_t at, uint64_t markerBits) {
-	const uint8_t* p = elems + (size_t)at * 8u;
-	if (getU64(p) != markerBits) return false;
-	for (uint32_t k = 1u; k < kMarkerSlotElems; ++k)
-		if (getU64(p + (size_t)k * 8u) != 0ull) return false;
-	return true;
-}
-
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
-	if (!data || size < kShardHeaderBytes) return false;
-	st.elemCount = getU32(data + 0);
-	st.noteCount = getU32(data + 4);
-	st.laneRange = getU32(data + 8);
-	st.typeRange = getU32(data + 12);
-	st.indexRange = getU32(data + 16);
-	st.incrementCount = getU32(data + 20);
-	st.firstPos = getF64(data + 24);
-	st.lastPos = getF64(data + 32);
-	if (st.laneRange < 1u || st.laneRange > kMaxLane + 1u) return false;
-	if (st.typeRange < 1u || st.typeRange > kMaxType + 1u) return false;
-	if (st.indexRange < 1u) return false;
-	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
-	const uint64_t expectedElems = shardElemCount(st.incrementCount, st.noteCount);
-	if ((uint64_t)st.elemCount != expectedElems) return false;
+	st = ShardStats();
+	if (!data || size < kShardPrefixBytes) return false;
+	st.noteCount = getU32(data + 0);
+	const uint32_t reserved = getU32(data + 4);
+	if (reserved != 0u) return false;
+	st.firstPos = getF64(data + 8);
+	st.lastPos = getF64(data + 16);
+	if (shardPayloadBytes((uint64_t)st.noteCount) != (uint64_t)size) return false;
+	if (dblBits(st.firstPos) >= kInfBits || dblBits(st.lastPos) >= kInfBits) return false;
 	if (st.noteCount == 0) {
-		if (st.elemCount != kFixedMarkerElems || st.incrementCount != 0u) return false;
-		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
+		if (dblBits(st.firstPos) != 0ull || dblBits(st.lastPos) != 0ull) return false;
+	} else if (st.firstPos > st.lastPos) {
+		return false;
 	}
 	return true;
 }
@@ -69,11 +56,7 @@ bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t&
 	return true;
 }
 
-bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
-	uint32_t shardCount = 0;
-	uint64_t totalNotes = 0;
-	if (!parseFile(data, size, shardCount, totalNotes)) return false;
-	if (idx >= shardCount) return false;
+static inline void readDirEntryAt(const uint8_t* data, uint32_t idx, DirEntry& out) {
 	const uint8_t* p = data + kHeaderBytes + (size_t)idx * kDirEntryBytes;
 	out.sec = (int64_t)getU64(p + 0);
 	out.noteCount = getU64(p + 8);
@@ -81,72 +64,44 @@ bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
 	out.payloadBytes = getU64(p + 24);
 	out.firstPos = getF64(p + 32);
 	out.lastPos = getF64(p + 40);
-	if (out.payloadOffset > (uint64_t)size) return false;
-	if (out.payloadBytes > (uint64_t)size - out.payloadOffset) return false;
+}
+
+static inline bool dirEntryInBounds(const DirEntry& e, size_t size) {
+	if (e.payloadOffset > (uint64_t)size) return false;
+	if (e.payloadBytes > (uint64_t)size - e.payloadOffset) return false;
+	if (e.payloadBytes < kShardPrefixBytes) return false;
+	if (e.noteCount > (e.payloadBytes - kShardPrefixBytes) / kNoteBytes) return false;
 	return true;
 }
 
+bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
+	uint32_t shardCount = 0;
+	uint64_t totalNotes = 0;
+	if (!parseFile(data, size, shardCount, totalNotes)) return false;
+	if (idx >= shardCount) return false;
+	readDirEntryAt(data, idx, out);
+	return dirEntryInBounds(out, size);
+}
+
 static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst) {
-	const uint8_t* elems = data + kShardHeaderBytes;
-	const uint32_t n = st.elemCount;
-	const uint32_t durStart = partStartElem(st, kDurationPart);
-	if (n < kFixedMarkerElems || durStart < kMarkerSlotElems || durStart >= n) return false;
-	if ((uint64_t)durStart + (uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount != (uint64_t)n) return false;
-	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
-	if (!markerSlotOk(elems, durStart, kNoteDurMarker)) return false;
-	const uint8_t* durData = elems + (size_t)(durStart + kMarkerSlotElems) * 8u;
-	uint32_t curLane = 0, curType = 0, curIdx = 0;
-	uint32_t seenMarkers = 0;
-	uint32_t k = 0;
-	const uint8_t* p = elems + (size_t)kMarkerSlotElems * 8u;
-	const uint8_t* end = elems + (size_t)durStart * 8u;
-	bool havePos = false;
-	double minPos = 0.0, maxPos = 0.0;
-	while (p < end) {
-		uint64_t bits = 0;
-		std::memcpy(&bits, p, 8);
-		if (bits == kLaneIncrementMarker || bits == kTypeIncrementMarker || bits == kIndexIncrementMarker) {
-			if (p + (size_t)kMarkerSlotElems * 8u > end) return false;
-			uint64_t pad = 0;
-			std::memcpy(&pad, p + 8, 8);
-			if (pad != 0ull) return false;
-			if (bits == kLaneIncrementMarker)
-				curLane = (curLane + 1u >= st.laneRange) ? 0u : curLane + 1u;
-			else if (bits == kTypeIncrementMarker)
-				curType = (curType + 1u >= st.typeRange) ? 0u : curType + 1u;
-			else
-				curIdx = (curIdx + 1u >= st.indexRange) ? 0u : curIdx + 1u;
-			++seenMarkers;
-			p += (size_t)kMarkerSlotElems * 8u;
-			continue;
-		}
-		if (bits >= 0x7FF0000000000000ull) return false;
-		if (k >= st.noteCount) return false;
-		uint64_t dbits = 0;
-		std::memcpy(&dbits, durData + (size_t)k * 8u, 8);
-		if (dbits >= 0x7FF0000000000000ull) return false;
-		double pos = 0.0, dur = 0.0;
-		std::memcpy(&pos, &bits, 8);
-		std::memcpy(&dur, &dbits, 8);
-		if (!havePos) {
-			havePos = true;
-			minPos = maxPos = pos;
-		} else {
-			if (pos < minPos) minPos = pos;
-			if (pos > maxPos) maxPos = pos;
-		}
-		Note& note = dst[k];
-		note.pos = pos;
-		note.dur = dur;
-		note.idx = curIdx;
-		note.kindLo = (curType << 8) | curLane;
-		++k;
-		p += 8;
+	if (getU64(data + kShardHeaderBytes) != kShardMarker) return false;
+	const uint32_t n = st.noteCount;
+	if (n == 0) return true;
+	const uint8_t* const p = data + kShardPrefixBytes;
+	std::memcpy(dst, p, (size_t)n * kNoteBytes);
+	const uint64_t firstBits = dblBits(st.firstPos);
+	const uint64_t lastBits = dblBits(st.lastPos);
+	uint64_t prev = dblBits(dst[0].pos);
+	if (prev != firstBits) return false;
+	for (uint32_t k = 0; k < n; ++k) {
+		const Note& note = dst[k];
+		const uint64_t pb = dblBits(note.pos);
+		const uint64_t db = dblBits(note.dur);
+		if (pb >= kInfBits || db >= kInfBits) return false;
+		if (k && pb < prev) return false;
+		prev = pb;
 	}
-	if (k != st.noteCount) return false;
-	if (seenMarkers != st.incrementCount) return false;
-	if (havePos && (st.firstPos != minPos || st.lastPos != maxPos)) return false;
-	return true;
+	return prev == lastBits;
 }
 
 bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
@@ -173,13 +128,13 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	uint64_t dirNotes = 0;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		DirEntry& e = dir[s];
-		if (!dirEntryAt(data, size, s, e)) return false;
-		if (e.noteCount > e.payloadBytes / 8u) return false;
+		readDirEntryAt(data, s, e);
+		if (!dirEntryInBounds(e, size)) return false;
 		if (e.noteCount > totalNotes || dirNotes > totalNotes - e.noteCount) return false;
 		dirNotes += e.noteCount;
 	}
 	if (dirNotes != totalNotes) return false;
-	const uint64_t reserveCap = std::min<uint64_t>(totalNotes, (uint64_t)size / 8u);
+	const uint64_t reserveCap = std::min<uint64_t>(totalNotes, (uint64_t)size / kNoteBytes);
 	out.reserve((size_t)reserveCap);
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];
@@ -188,9 +143,9 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		if (!parseShardHeader(payload, (size_t)e.payloadBytes, st)) return false;
 		if (st.noteCount != e.noteCount) return false;
 		if (st.noteCount == 0) {
-			if (e.firstPos != 0.0 || e.lastPos != 0.0) return false;
+			if (dblBits(e.firstPos) != 0ull || dblBits(e.lastPos) != 0ull) return false;
 		} else {
-			if (st.firstPos != e.firstPos || st.lastPos != e.lastPos) return false;
+			if (dblBits(st.firstPos) != dblBits(e.firstPos) || dblBits(st.lastPos) != dblBits(e.lastPos)) return false;
 			if (secondOf(st.firstPos) != e.sec) return false;
 		}
 		const size_t base = out.size();

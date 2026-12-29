@@ -17,9 +17,27 @@
 	<files id="chart_file">
 		<compilerflag value="-I${PROJECT_DIR}" />
 		<compilerflag value="-I${PROJECT_DIR}/include" />
-		<file name="${PROJECT_DIR}/chart_file_hl.cpp" />
-		<file name="${PROJECT_DIR}/shard_encode.cpp" />
-		<file name="${PROJECT_DIR}/shard_decode.cpp" />
+		<file name="${PROJECT_DIR}/chart_file_hl.cpp">
+			<depend name="${PROJECT_DIR}/chart_file_core.cpp" />
+			<depend name="${PROJECT_DIR}/include/chart_file.h" />
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
+			<depend name="${PROJECT_DIR}/include/convert-dummy.h" />
+			<depend name="${PROJECT_DIR}/include/convert-og.h" />
+			<depend name="${PROJECT_DIR}/include/decode-contents.h" />
+			<depend name="${PROJECT_DIR}/include/delete-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-copypaste.h" />
+			<depend name="${PROJECT_DIR}/include/editor-delete.h" />
+			<depend name="${PROJECT_DIR}/include/editor-select-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-undoredo.h" />
+			<depend name="${PROJECT_DIR}/include/encode-contents.h" />
+		</file>
+		<file name="${PROJECT_DIR}/shard_encode.cpp">
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
+		</file>
+		<file name="${PROJECT_DIR}/shard_decode.cpp">
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
+		</file>
 		<compilerflag value="-I${HASHLINK}/include" />
 	</files>
 
