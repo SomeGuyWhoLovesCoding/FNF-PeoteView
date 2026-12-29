@@ -14,13 +14,13 @@ if errorlevel 1 (
 )
 if /I "%~1"=="build" goto done
 
-rem Core mode first (uses chart.json), then format mode writes the 250M chart.fvc in the song folder.
-.\simulate_spam_jack_250m.exe --core "..\bin\windows\bin\assets\songs\termination\chart.json"
+rem Format mode writes the 250M chart.fvc with spam-jack markers; core mode reads it back.
+.\simulate_spam_jack_250m.exe --format "..\bin\windows\bin\assets\songs\termination\chart.json"
 if errorlevel 1 (
   popd
   exit /b 1
 )
-.\simulate_spam_jack_250m.exe --format "..\bin\windows\bin\assets\songs\termination\chart.json"
+.\simulate_spam_jack_250m.exe --core "..\bin\windows\bin\assets\songs\termination\chart.json"
 set RC=%ERRORLEVEL%
 popd
 exit /b %RC%
