@@ -1,4 +1,5 @@
 #include "include/chart_format.h"
+#include <limits>
 
 namespace fvc8 {
 
@@ -15,9 +16,6 @@ void putU64(std::vector<uint8_t>& o, uint64_t v) {
 	std::memcpy(o.data() + at, &v, 8);
 }
 void putF64(std::vector<uint8_t>& o, double d) { putU64(o, dblBits(d)); }
-void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v) {
-	std::memcpy(o.data() + at, &v, 4);
-}
 
 static void sortByPos(std::vector<Note>& notes) {
 	for (size_t i = 1; i < notes.size(); ++i) {
@@ -37,7 +35,7 @@ static bool encodeShardSorted(const Note* sorted, size_t count, std::vector<uint
 		size_t outBase, ShardStats* statsOut) {
 	if (count > 0xFFFFFFFFull) return false;
 	const uint64_t totalBytes = shardPayloadBytes((uint64_t)count);
-	if (outBase > (size_t)(~(uint64_t)0) - (size_t)totalBytes) return false;
+	if (totalBytes > (uint64_t)(std::numeric_limits<size_t>::max)() - (uint64_t)outBase) return false;
 	out.resize(outBase + (size_t)totalBytes);
 	uint8_t* const base = out.data() + outBase;
 	const uint32_t count32 = (uint32_t)count;

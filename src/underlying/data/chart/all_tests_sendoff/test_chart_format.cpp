@@ -51,6 +51,42 @@ static bool payloadShape(const std::vector<uint8_t>& payload, uint32_t count) {
 	if (fvc8::getU32(payload.data() + 4) != 0u) return false;
 	return rawElem(payload, 3) == fvc8::kShardMarker;
 }
+static std::vector<uint8_t> assembleFile(const std::vector<std::vector<uint8_t>>& payloads,
+		const std::vector<fvc8::ShardStats>& stats, const std::vector<int64_t>& secs) {
+	const size_t sc = payloads.size();
+	const uint64_t dataOffset = fvc8::kHeaderBytes + (uint64_t)sc * fvc8::kDirEntryBytes;
+	uint64_t totalBytes = dataOffset;
+	uint64_t totalNotes = 0;
+	for (size_t i = 0; i < sc; ++i) {
+		totalBytes += payloads[i].size();
+		totalNotes += stats[i].noteCount;
+	}
+	std::vector<uint8_t> file;
+	for (int i = 0; i < 4; ++i) file.push_back((uint8_t)fvc8::kMagic[i]);
+	file.push_back((uint8_t)(fvc8::kVersion & 0xFFu));
+	file.push_back((uint8_t)((fvc8::kVersion >> 8u) & 0xFFu));
+	file.push_back((uint8_t)(fvc8::kHeaderBytes & 0xFFu));
+	file.push_back((uint8_t)((fvc8::kHeaderBytes >> 8u) & 0xFFu));
+	fvc8::putU32(file, 0u);
+	fvc8::putU32(file, (uint32_t)sc);
+	fvc8::putU32(file, fvc8::kDirEntryBytes);
+	fvc8::putU32(file, 0u);
+	fvc8::putU64(file, totalNotes);
+	fvc8::putU64(file, dataOffset);
+	fvc8::putU64(file, totalBytes);
+	uint64_t off = dataOffset;
+	for (size_t i = 0; i < sc; ++i) {
+		fvc8::putU64(file, (uint64_t)secs[i]);
+		fvc8::putU64(file, stats[i].noteCount);
+		fvc8::putU64(file, off);
+		fvc8::putU64(file, payloads[i].size());
+		fvc8::putF64(file, stats[i].firstPos);
+		fvc8::putF64(file, stats[i].lastPos);
+		off += payloads[i].size();
+	}
+	for (size_t i = 0; i < sc; ++i) file.insert(file.end(), payloads[i].begin(), payloads[i].end());
+	return file;
+}
 
 static void testFormatConstants() {
 	CHECK(std::memcmp(fvc8::kMagic, "FVC8", 4) == 0);
@@ -292,6 +328,23 @@ static void testMarkerPerShard() {
 		payloadSum += e.payloadBytes;
 	}
 	CHECK(file.size() == (uint64_t)fvc8::kHeaderBytes + (uint64_t)sc * fvc8::kDirEntryBytes + payloadSum);
+	{
+		std::vector<uint8_t> ep;
+		fvc8::ShardStats es;
+		CHECK(fvc8::encodeShard(nullptr, 0, ep, &es));
+		std::vector<std::vector<uint8_t>> epv = { ep };
+		std::vector<fvc8::ShardStats> esv = { es };
+		std::vector<int64_t> esec = { 0 };
+		std::vector<uint8_t> ef = assembleFile(epv, esv, esec);
+		std::vector<fvc8::Note> eout = { mk(1.0, 0.0, 0, 0, 0) };
+		CHECK(fvc8::decodeFile(ef.data(), ef.size(), eout));
+		CHECK(eout.empty());
+		CHECK(ef.size() == (uint64_t)fvc8::kHeaderBytes + fvc8::kDirEntryBytes + fvc8::kShardPrefixBytes);
+		std::vector<int64_t> badSec = { 4 };
+		std::vector<uint8_t> ebad = assembleFile(epv, esv, badSec);
+		CHECK(!fvc8::decodeFile(ebad.data(), ebad.size(), eout));
+		CHECK(eout.empty());
+	}
 }
 
 static void testCorruptionRejected() {
@@ -386,6 +439,8 @@ static void testCorruptionRejected() {
 		std::vector<uint8_t> b = shardPayload;
 		b[fvc8::kShardHeaderBytes] ^= 1u;
 		CHECK(!fvc8::decodeShard(b.data(), b.size(), sout));
+		fvc8::ShardStats bst;
+		CHECK(!fvc8::parseShardHeader(b.data(), b.size(), bst));
 	}
 	{
 		std::vector<uint8_t> b = shardPayload;
@@ -397,6 +452,22 @@ static void testCorruptionRejected() {
 	CHECK(!fvc8::parseShardHeader(shardPayload.data(), fvc8::kShardPrefixBytes - 1, st));
 	CHECK(!fvc8::parseShardHeader(shardPayload.data(), shardPayload.size() - 1, st));
 	CHECK(fvc8::parseShardHeader(shardPayload.data(), shardPayload.size(), st));
+
+	{
+		const fvc8::Note dn = mk(0.5, 0.0, 1, 0, 0);
+		std::vector<uint8_t> dp;
+		fvc8::ShardStats ds;
+		CHECK(fvc8::encodeShard(&dn, 1, dp, &ds));
+		std::vector<std::vector<uint8_t>> dps = { dp, dp };
+		std::vector<fvc8::ShardStats> dss = { ds, ds };
+		std::vector<int64_t> dsecs = { 0, 0 };
+		std::vector<uint8_t> alias = assembleFile(dps, dss, dsecs);
+		const uint64_t dataOffset = fvc8::kHeaderBytes + 2ull * fvc8::kDirEntryBytes;
+		std::memcpy(alias.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 16, &dataOffset, 8);
+		std::vector<fvc8::Note> ao;
+		CHECK(!fvc8::decodeFile(alias.data(), alias.size(), ao));
+		CHECK(ao.empty());
+	}
 
 	const fvc8::Note extreme = mk(0.125, 0.25, 0xFFFFFFFFu, 0xFFFFFFu, 0xFFu);
 	std::vector<uint8_t> extremePayload;
@@ -495,6 +566,22 @@ static void testFileContainer() {
 	std::vector<fvc8::Note> noneOut;
 	CHECK(fvc8::decodeFile(emptyFile.data(), emptyFile.size(), noneOut));
 	CHECK(noneOut.empty());
+	{
+		std::vector<uint8_t> trailingEmpty = emptyFile;
+		trailingEmpty.push_back(0);
+		const uint64_t newTotal = trailingEmpty.size();
+		std::memcpy(trailingEmpty.data() + 40, &newTotal, 8);
+		std::vector<fvc8::Note> badOut;
+		CHECK(!fvc8::decodeFile(trailingEmpty.data(), trailingEmpty.size(), badOut));
+	}
+	{
+		std::vector<uint8_t> trailing = file;
+		trailing.push_back(0);
+		const uint64_t newTotal = trailing.size();
+		std::memcpy(trailing.data() + 40, &newTotal, 8);
+		std::vector<fvc8::Note> badOut;
+		CHECK(!fvc8::decodeFile(trailing.data(), trailing.size(), badOut));
+	}
 }
 
 static void testMultiShardContainer() {
@@ -514,36 +601,7 @@ static void testMultiShardContainer() {
 		CHECK(stats[g].lastPos == groups[g].back().pos);
 	}
 	const uint64_t dataOffset = fvc8::kHeaderBytes + 3ull * fvc8::kDirEntryBytes;
-	uint64_t totalBytes = dataOffset;
-	uint64_t totalNotes = 0;
-	for (size_t g = 0; g < 3; ++g) {
-		totalBytes += payloads[g].size();
-		totalNotes += stats[g].noteCount;
-	}
-	std::vector<uint8_t> file;
-	for (int i = 0; i < 4; ++i) file.push_back((uint8_t)fvc8::kMagic[i]);
-	file.push_back((uint8_t)(fvc8::kVersion & 0xFFu));
-	file.push_back((uint8_t)((fvc8::kVersion >> 8u) & 0xFFu));
-	file.push_back((uint8_t)(fvc8::kHeaderBytes & 0xFFu));
-	file.push_back((uint8_t)((fvc8::kHeaderBytes >> 8u) & 0xFFu));
-	fvc8::putU32(file, 0u);
-	fvc8::putU32(file, 3u);
-	fvc8::putU32(file, fvc8::kDirEntryBytes);
-	fvc8::putU32(file, 0u);
-	fvc8::putU64(file, totalNotes);
-	fvc8::putU64(file, dataOffset);
-	fvc8::putU64(file, totalBytes);
-	uint64_t off = dataOffset;
-	for (size_t g = 0; g < 3; ++g) {
-		fvc8::putU64(file, (uint64_t)secs[g]);
-		fvc8::putU64(file, stats[g].noteCount);
-		fvc8::putU64(file, off);
-		fvc8::putU64(file, payloads[g].size());
-		fvc8::putF64(file, stats[g].firstPos);
-		fvc8::putF64(file, stats[g].lastPos);
-		off += payloads[g].size();
-	}
-	for (size_t g = 0; g < 3; ++g) file.insert(file.end(), payloads[g].begin(), payloads[g].end());
+	std::vector<uint8_t> file = assembleFile(payloads, stats, secs);
 	std::vector<fvc8::Note> expected = s0;
 	expected.insert(expected.end(), s1.begin(), s1.end());
 	expected.insert(expected.end(), s2.begin(), s2.end());
@@ -572,6 +630,23 @@ static void testMultiShardContainer() {
 		std::memcpy(bad.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes + 16, &sharedOff, 8);
 		std::vector<fvc8::Note> out;
 		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), out));
+	}
+	{
+		std::vector<std::vector<uint8_t>> op = { payloads[1], payloads[0] };
+		std::vector<fvc8::ShardStats> os = { stats[1], stats[0] };
+		std::vector<int64_t> osec = { 1, 0 };
+		std::vector<uint8_t> swapped = assembleFile(op, os, osec);
+		std::vector<fvc8::Note> out = { mk(9.0, 0.0, 0, 0, 0) };
+		CHECK(!fvc8::decodeFile(swapped.data(), swapped.size(), out));
+		CHECK(out.empty());
+	}
+	{
+		std::vector<uint8_t> bad = file;
+		const size_t thirdOff = (size_t)(dataOffset + payloads[0].size() + payloads[1].size());
+		bad[thirdOff + fvc8::kShardHeaderBytes] ^= 1u;
+		std::vector<fvc8::Note> out = { mk(9.0, 0.0, 0, 0, 0) };
+		CHECK(!fvc8::decodeFile(bad.data(), bad.size(), out));
+		CHECK(out.empty());
 	}
 }
 

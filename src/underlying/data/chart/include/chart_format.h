@@ -76,7 +76,6 @@ double getF64(const uint8_t* p);
 void putU32(std::vector<uint8_t>& o, uint32_t v);
 void putU64(std::vector<uint8_t>& o, uint64_t v);
 void putF64(std::vector<uint8_t>& o, double d);
-void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v);
 
 static inline double normPos(double pos) {
 	if (!(pos > 0.0)) return 0.0;

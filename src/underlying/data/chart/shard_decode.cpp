@@ -26,6 +26,7 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (reserved != 0u) return false;
 	st.firstPos = getF64(data + 8);
 	st.lastPos = getF64(data + 16);
+	if (getU64(data + kShardHeaderBytes) != kShardMarker) return false;
 	if (shardPayloadBytes((uint64_t)st.noteCount) != (uint64_t)size) return false;
 	if (dblBits(st.firstPos) >= kInfBits || dblBits(st.lastPos) >= kInfBits) return false;
 	if (st.noteCount == 0) {
@@ -71,6 +72,7 @@ static inline bool dirEntryInBounds(const DirEntry& e, size_t size) {
 	if (e.payloadBytes > (uint64_t)size - e.payloadOffset) return false;
 	if (e.payloadBytes < kShardPrefixBytes) return false;
 	if (e.noteCount > (e.payloadBytes - kShardPrefixBytes) / kNoteBytes) return false;
+	if (e.payloadBytes != shardPayloadBytes(e.noteCount)) return false;
 	return true;
 }
 
@@ -84,7 +86,6 @@ bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
 }
 
 static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst) {
-	if (getU64(data + kShardHeaderBytes) != kShardMarker) return false;
 	const uint32_t n = st.noteCount;
 	if (n == 0) return true;
 	const uint8_t* const p = data + kShardPrefixBytes;
@@ -126,13 +127,30 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	if (totalNotes > 0xFFFFFFFFull) return false;
 	std::vector<DirEntry> dir(shardCount);
 	uint64_t dirNotes = 0;
+	uint64_t expectedOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
+	uint64_t prevLastBits = 0;
+	bool havePrev = false;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		DirEntry& e = dir[s];
 		readDirEntryAt(data, s, e);
 		if (!dirEntryInBounds(e, size)) return false;
+		if (e.payloadOffset != expectedOffset) return false;
+		expectedOffset += e.payloadBytes;
 		if (e.noteCount > totalNotes || dirNotes > totalNotes - e.noteCount) return false;
 		dirNotes += e.noteCount;
+		const uint64_t fb = dblBits(e.firstPos);
+		const uint64_t lb = dblBits(e.lastPos);
+		if (fb >= kInfBits || lb >= kInfBits) return false;
+		if (e.noteCount == 0) {
+			if (fb != 0ull || lb != 0ull || e.sec != 0) return false;
+		} else {
+			if (e.firstPos > e.lastPos) return false;
+			if (havePrev && fb < prevLastBits) return false;
+			havePrev = true;
+			prevLastBits = lb;
+		}
 	}
+	if (expectedOffset != (uint64_t)size) return false;
 	if (dirNotes != totalNotes) return false;
 	const uint64_t reserveCap = std::min<uint64_t>(totalNotes, (uint64_t)size / kNoteBytes);
 	out.reserve((size_t)reserveCap);
@@ -140,19 +158,40 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		const DirEntry& e = dir[s];
 		const uint8_t* payload = data + e.payloadOffset;
 		ShardStats st;
-		if (!parseShardHeader(payload, (size_t)e.payloadBytes, st)) return false;
-		if (st.noteCount != e.noteCount) return false;
+		if (!parseShardHeader(payload, (size_t)e.payloadBytes, st)) {
+			out.clear();
+			return false;
+		}
+		if (st.noteCount != e.noteCount) {
+			out.clear();
+			return false;
+		}
 		if (st.noteCount == 0) {
-			if (dblBits(e.firstPos) != 0ull || dblBits(e.lastPos) != 0ull) return false;
+			if (dblBits(e.firstPos) != 0ull || dblBits(e.lastPos) != 0ull) {
+				out.clear();
+				return false;
+			}
 		} else {
-			if (dblBits(st.firstPos) != dblBits(e.firstPos) || dblBits(st.lastPos) != dblBits(e.lastPos)) return false;
-			if (secondOf(st.firstPos) != e.sec) return false;
+			if (dblBits(st.firstPos) != dblBits(e.firstPos) || dblBits(st.lastPos) != dblBits(e.lastPos)) {
+				out.clear();
+				return false;
+			}
+			if (secondOf(st.firstPos) != e.sec) {
+				out.clear();
+				return false;
+			}
 		}
 		const size_t base = out.size();
 		out.resize(base + st.noteCount);
-		if (!decodeShardBody(payload, st, out.data() + base)) return false;
+		if (!decodeShardBody(payload, st, out.data() + base)) {
+			out.clear();
+			return false;
+		}
 	}
-	if (out.size() != totalNotes) return false;
+	if (out.size() != totalNotes) {
+		out.clear();
+		return false;
+	}
 	return true;
 }
 
