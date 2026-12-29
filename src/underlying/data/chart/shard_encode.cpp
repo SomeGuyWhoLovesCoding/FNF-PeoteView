@@ -558,6 +558,25 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 	return encodeShardSorted(g_workNotes.data(), g_workNotes.size(), out, 0u, statsOut, &g_jackRuns, 0u);
 }
 
+static void putFileHeader(uint8_t* p, uint32_t shardCount,
+		U128 totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
+	std::memcpy(p, kMagic, 4);
+	p[4] = (uint8_t)(kVersion & 0xFFu);
+	p[5] = (uint8_t)((kVersion >> 8u) & 0xFFu);
+	p[6] = (uint8_t)(kHeaderBytes & 0xFFu);
+	p[7] = (uint8_t)((kHeaderBytes >> 8u) & 0xFFu);
+	const uint32_t zero = 0u;
+	const uint32_t dirBytes = kDirEntryBytes;
+	std::memcpy(p + 8, &zero, 4);
+	std::memcpy(p + 12, &shardCount, 4);
+	std::memcpy(p + 16, &dirBytes, 4);
+	std::memcpy(p + 20, &zero, 4);
+	std::memcpy(p + 24, &totalNotes.lo, 8);
+	std::memcpy(p + 32, &totalNotes.hi, 8);
+	std::memcpy(p + 40, &dataOffset, 8);
+	std::memcpy(p + 48, &totalBytes, 8);
+}
+
 bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	out.clear();
 	std::vector<Note>& notes = g_workNotes;
@@ -623,12 +642,18 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset64;
 		const double firstPos = st.firstPos;
 		const double lastPos = st.lastPos;
-		writeDirEntry(de, sec, noteCount, payloadOffset64, payloadBytes, firstPos, lastPos);
+		std::memcpy(de + 0, &sec, 8);
+		std::memcpy(de + 8, &noteCount.lo, 8);
+		std::memcpy(de + 16, &noteCount.hi, 8);
+		std::memcpy(de + 24, &payloadOffset64, 8);
+		std::memcpy(de + 32, &payloadBytes, 8);
+		std::memcpy(de + 40, &firstPos, 8);
+		std::memcpy(de + 48, &lastPos, 8);
 		totalNotes += noteCount;
 		begin = end;
 	}
 	const uint64_t totalBytes = (uint64_t)out.size();
-	writeFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
+	putFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
 	return true;
 }
 

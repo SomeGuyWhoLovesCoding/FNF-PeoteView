@@ -182,36 +182,6 @@ static inline double bitsDbl(uint64_t b) {
 	std::memcpy(&d, &b, 8);
 	return d;
 }
-// Header and directory entry serialization is shared by encodeFile and the
-// streaming 250M-note test harness so the v10 layout has one owner.
-static inline void writeFileHeader(uint8_t* p, uint32_t shardCount,
-		U128 totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
-	std::memcpy(p, kMagic, 4);
-	p[4] = (uint8_t)(kVersion & 0xFFu);
-	p[5] = (uint8_t)((kVersion >> 8u) & 0xFFu);
-	p[6] = (uint8_t)(kHeaderBytes & 0xFFu);
-	p[7] = (uint8_t)((kHeaderBytes >> 8u) & 0xFFu);
-	const uint32_t zero = 0u;
-	const uint32_t dirBytes = kDirEntryBytes;
-	std::memcpy(p + 8, &zero, 4);
-	std::memcpy(p + 12, &shardCount, 4);
-	std::memcpy(p + 16, &dirBytes, 4);
-	std::memcpy(p + 20, &zero, 4);
-	std::memcpy(p + 24, &totalNotes.lo, 8);
-	std::memcpy(p + 32, &totalNotes.hi, 8);
-	std::memcpy(p + 40, &dataOffset, 8);
-	std::memcpy(p + 48, &totalBytes, 8);
-}
-static inline void writeDirEntry(uint8_t* p, int64_t sec, U128 noteCount,
-		uint64_t payloadOffset, uint64_t payloadBytes, double firstPos, double lastPos) {
-	std::memcpy(p + 0, &sec, 8);
-	std::memcpy(p + 8, &noteCount.lo, 8);
-	std::memcpy(p + 16, &noteCount.hi, 8);
-	std::memcpy(p + 24, &payloadOffset, 8);
-	std::memcpy(p + 32, &payloadBytes, 8);
-	std::memcpy(p + 40, &firstPos, 8);
-	std::memcpy(p + 48, &lastPos, 8);
-}
 uint32_t getU32(const uint8_t* p);
 uint64_t getU64(const uint8_t* p);
 double getF64(const uint8_t* p);
