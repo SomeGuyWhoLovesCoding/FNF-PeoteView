@@ -1,0 +1,27 @@
+debug_spam.cpp
+shard_encode.cpp
+shard_decode.cpp
+Generating Code...
+naive tracks=0
+slow tracks=0
+edge tracks=1
+seven tracks=0
+eight tracks=1
+mid idx tracks=0
+kind half tracks=2
+nextafter tracks=0
+equal tracks=0
+dur16 tracks=0
+dur12 tracks=0
+mixed enc=1 dec=1 full=200082 notes=200082
+mismatch 1: full(3.2400000000000002,0,0,0) want(3.02,0,1,257)
+mismatch 2: full(3.48,0,0,0) want(3.04,0,2,2)
+mismatch 3: full(3.7199999999999998,0,0,0) want(3.0600000000000001,0,3,256)
+mismatch 4: full(3.1200000000000001,0,2,0) want(3.0800000000000001,0,0,1)
+mismatch 5: full(3.3599999999999999,0,2,0) want(3.1000000000000001,0.5,1,258)
+mismatch 6: full(3.6000000000000001,0.5,2,0) want(3.1200000000000001,0,2,0)
+mismatch 7: full(3.1800000000000002,0,1,256) want(3.1400000000000001,0,3,257)
+mismatch 8: full(3.4199999999999999,0,1,256) want(3.1600000000000001,0,0,2)
+mismatch 9: full(3.6600000000000001,0,1,256) want(3.1800000000000002,0,1,256)
+mismatch 10: full(3.0600000000000001,0,3,256) want(3.2000000000000002,0.5,2,1)
+mixed mismatches=80

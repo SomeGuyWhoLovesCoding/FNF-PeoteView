@@ -26,26 +26,39 @@ static inline bool markerSlotOk(const uint8_t* elems, uint32_t at, uint64_t mark
 	return true;
 }
 
-// Validates one spam jack record and expands every note it claims to restore.
-// remainingNotes is the number of notes still expected in the shard. The
-// record is accepted only when all mult positions are valid, finite, strictly
-// increasing and fit the exact float64 restoration rule.
-static bool spamJackRecordOk(uint64_t startIndex, uint64_t baseBits, uint64_t stepBits,
-		uint64_t mult, uint64_t remainingNotes) {
-	if (mult < 2ull || mult > remainingNotes) return false;
-	if (startIndex >= kMaxExactIndex || mult > kMaxExactIndex - startIndex) return false;
-	if (baseBits >= 0x7FF0000000000000ull || stepBits >= 0x7FF0000000000000ull) return false;
-	const double basePos = bitsDbl(baseBits);
-	const double step = bitsDbl(stepBits);
-	if (!(step > 0.0) || !(step < kSpamJackMaxStep)) return false;
-	double prev = 0.0;
-	for (uint64_t j = 0; j < mult; ++j) {
-		const double pos = spamJackPos(basePos, step, startIndex + j);
-		if (dblBits(pos) >= 0x7FF0000000000000ull) return false;
-		if (j > 0 && !(pos > prev)) return false;
-		prev = pos;
+static inline SpamTrack readSpamTrack(const uint8_t* p) {
+	SpamTrack t;
+	t.basePos = bitsDbl(getU64(p + 0));
+	t.step = bitsDbl(getU64(p + 8));
+	t.dur = bitsDbl(getU64(p + 16));
+	t.count = getU64(p + 24);
+	spamTrackSetKindWord(t, getU64(p + 32));
+	return t;
+}
+
+static inline bool isSpamShardHeaderWords(const uint8_t* elems, uint32_t elemCount) {
+	if (elemCount < kSpamShardBaseElems) return false;
+	return getU64(elems + (size_t)kMarkerSlotElems * 8u) == kSpamTrackMarker;
+}
+
+static bool readSpamShardTracks(const uint8_t* elems, const ShardStats& st,
+		std::vector<SpamTrack>& out) {
+	if (!st.spamShard || st.spamTrackCount == 0u) return false;
+	out.clear();
+	out.reserve(st.spamTrackCount);
+	double prevLast = 0.0;
+	uint64_t totalNotes = 0;
+	for (uint32_t i = 0; i < st.spamTrackCount; ++i) {
+		const size_t at = (size_t)kSpamShardBaseElems + (size_t)i * kSpamTrackStructElems;
+		const SpamTrack t = readSpamTrack(elems + at * 8u);
+		if (!spamTrackValid(t, false)) return false;
+		if (i > 0 && !(t.basePos > prevLast)) return false;
+		prevLast = spamTrackLastPos(t);
+		totalNotes += t.count;
+		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
+		out.push_back(t);
 	}
-	return true;
+	return totalNotes == (uint64_t)st.noteCount;
 }
 
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
@@ -64,13 +77,48 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (st.indexRange < 1u) return false;
 	if ((uint64_t)st.elemCount * 8u != (uint64_t)(size - kShardHeaderBytes)) return false;
 	if (st.elemCount < kFixedMarkerElems) return false;
-	// Every note needs at least one element (its duration entry), so bound the
-	// declared note count before scanning or expanding any jack record.
-	if ((uint64_t)st.noteCount + (uint64_t)kFixedMarkerElems > (uint64_t)st.elemCount) return false;
 	const uint8_t* elems = data + kShardHeaderBytes;
 	if (!markerSlotOk(elems, 0u, kNotePosMarker)) return false;
+
+	if (isSpamShardHeaderWords(elems, st.elemCount)) {
+		// Spam track shard: the marker opens an array of SpamTrack structs.
+		if (st.elemCount < kSpamShardBaseElems) return false;
+		if (!markerSlotOk(elems, kMarkerSlotElems, kSpamTrackMarker)) return false;
+		if (st.incrementCount != 0u) return false;
+		const uint64_t trackCount = getU64(elems + (size_t)kFixedMarkerElems * 8u);
+		if (trackCount == 0ull || trackCount > 0xFFFFFFFFull) return false;
+		if (spamShardElemCount(trackCount) != (uint64_t)st.elemCount) return false;
+		if (dblBits(st.firstPos) >= 0x7FF0000000000000ull) return false;
+		if (dblBits(st.lastPos) >= 0x7FF0000000000000ull) return false;
+		if (!(st.firstPos >= 0.0) || !(st.lastPos >= st.firstPos)) return false;
+		if ((dblBits(st.firstPos) & kSignBit) != 0ull) return false;
+		if ((dblBits(st.lastPos) & kSignBit) != 0ull) return false;
+		st.spamShard = true;
+		st.spamTrackCount = (uint32_t)trackCount;
+		st.spamTrackNotes = st.noteCount;
+		std::vector<SpamTrack> tracks;
+		if (!readSpamShardTracks(elems, st, tracks)) return false;
+		if (dblBits(tracks.front().basePos) != dblBits(st.firstPos)) return false;
+		if (dblBits(spamTrackLastPos(tracks.back())) != dblBits(st.lastPos)) return false;
+		uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
+		for (const SpamTrack& t : tracks) {
+			if (t.lane() + 1u > laneRange) laneRange = t.lane() + 1u;
+			if (t.type() + 1u > typeRange) typeRange = t.type() + 1u;
+			if (t.idx + 1u > indexRange) indexRange = t.idx + 1u;
+		}
+		if (laneRange != st.laneRange || typeRange != st.typeRange || indexRange != st.indexRange)
+			return false;
+		return true;
+	}
+
+	if ((uint64_t)st.noteCount + (uint64_t)kFixedMarkerElems > (uint64_t)st.elemCount) return false;
+	if (dblBits(st.firstPos) >= 0x7FF0000000000000ull) return false;
+	if (dblBits(st.lastPos) >= 0x7FF0000000000000ull) return false;
+	if ((dblBits(st.firstPos) & kSignBit) != 0ull) return false;
+	if ((dblBits(st.lastPos) & kSignBit) != 0ull) return false;
+
 	uint64_t cursor = kMarkerSlotElems;
-	uint64_t produced = 0, seenMarkers = 0, jackCount = 0, jackNotes = 0;
+	uint64_t produced = 0, seenMarkers = 0;
 	bool foundDur = false;
 	while (cursor + (uint64_t)kMarkerSlotElems <= (uint64_t)st.elemCount) {
 		const uint8_t* q = elems + (size_t)cursor * 8u;
@@ -87,22 +135,6 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 			cursor += kMarkerSlotElems;
 			break;
 		}
-		if (word == kSpamJackMarker) {
-			if (cursor + (uint64_t)kSpamJackElems > (uint64_t)st.elemCount) return false;
-			const uint64_t startIndex = getU64(q + 8);
-			const uint64_t baseBits = getU64(q + 16);
-			const uint64_t stepBits = getU64(q + 24);
-			const uint64_t mult = getU64(q + 32);
-			if (produced > (uint64_t)st.noteCount) return false;
-			// Verify every expanded note now, so a shard that passes parse
-			// will decode all mult notes in full.
-			if (!spamJackRecordOk(startIndex, baseBits, stepBits, mult, (uint64_t)st.noteCount - produced)) return false;
-			produced += mult;
-			jackNotes += mult;
-			++jackCount;
-			cursor += kSpamJackElems;
-			continue;
-		}
 		if (word >= 0x7FF0000000000000ull) return false;
 		if (produced >= (uint64_t)st.noteCount) return false;
 		++produced;
@@ -112,10 +144,7 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 	if (produced != (uint64_t)st.noteCount) return false;
 	if (seenMarkers != (uint64_t)st.incrementCount) return false;
 	if (cursor + (uint64_t)st.noteCount != (uint64_t)st.elemCount) return false;
-	if (jackCount > 0xFFFFFFFFull || jackNotes > 0xFFFFFFFFull) return false;
-	st.spamJackCount = (uint32_t)jackCount;
-	st.spamJackNotes = (uint32_t)jackNotes;
-	if ((uint64_t)st.elemCount != shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount)) return false;
+	if ((uint64_t)st.elemCount != shardElemCount(st.incrementCount, st.noteCount)) return false;
 	if (st.noteCount == 0) {
 		if (st.elemCount != kFixedMarkerElems || st.incrementCount != 0u) return false;
 		if (st.firstPos != 0.0 || st.lastPos != 0.0) return false;
@@ -174,7 +203,7 @@ bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
 	return dirEntryInBounds(out, size);
 }
 
-static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst) {
+static bool decodeRegularShardBody(const uint8_t* data, const ShardStats& st, Note* dst) {
 	const uint8_t* elems = data + kShardHeaderBytes;
 	const uint32_t n = st.elemCount;
 	const uint32_t durStart = partStartElem(st, kDurationPart);
@@ -223,22 +252,6 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 			p += (size_t)kMarkerSlotElems * 8u;
 			continue;
 		}
-		if (bits == kSpamJackMarker) {
-			if (p + (size_t)kSpamJackElems * 8u > end) return false;
-			const uint64_t startIndex = getU64(p + 8);
-			const uint64_t baseBits = getU64(p + 16);
-			const uint64_t stepBits = getU64(p + 24);
-			const uint64_t mult = getU64(p + 32);
-			if (k > st.noteCount) return false;
-			if (!spamJackRecordOk(startIndex, baseBits, stepBits, mult, (uint64_t)st.noteCount - k)) return false;
-			const double basePos = bitsDbl(baseBits);
-			const double step = bitsDbl(stepBits);
-			for (uint64_t j = 0; j < mult; ++j) {
-				if (!emitNote(spamJackPos(basePos, step, startIndex + j))) return false;
-			}
-			p += (size_t)kSpamJackElems * 8u;
-			continue;
-		}
 		if (bits >= 0x7FF0000000000000ull) return false;
 		if (!emitNote(bitsDbl(bits))) return false;
 		p += 8;
@@ -250,29 +263,68 @@ static bool decodeShardBody(const uint8_t* data, const ShardStats& st, Note* dst
 	return true;
 }
 
-bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
-		ShardStats* statsOut) {
-	out.clear();
+bool decodeShardCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+		std::vector<SpamTrack>& tracks, ShardStats* statsOut) {
+	notes.clear();
+	tracks.clear();
 	ShardStats st;
 	if (!parseShardHeader(data, size, st)) return false;
-	out.resize(st.noteCount);
-	if (!decodeShardBody(data, st, out.data())) {
-		out.clear();
-		return false;
+	const uint8_t* elems = data + kShardHeaderBytes;
+	if (st.spamShard) {
+		if (!readSpamShardTracks(elems, st, tracks)) {
+			tracks.clear();
+			return false;
+		}
+	} else {
+		notes.resize(st.noteCount);
+		if (!decodeRegularShardBody(data, st, notes.data())) {
+			notes.clear();
+			return false;
+		}
 	}
 	if (statsOut) *statsOut = st;
 	return true;
 }
 
-bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
+		ShardStats* statsOut) {
 	out.clear();
-	uint32_t shardCount = 0;
-	U128 totalNotes;
+	std::vector<Note> notes;
+	std::vector<SpamTrack> tracks;
+	ShardStats st;
+	if (!decodeShardCompact(data, size, notes, tracks, &st)) return false;
+	if (st.spamShard) {
+		if ((uint64_t)st.noteCount > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
+		out.reserve(st.noteCount);
+		for (const SpamTrack& t : tracks) {
+			for (uint64_t j = 0; j < t.count; ++j) {
+				Note n;
+				n.pos = spamTrackPos(t.basePos, t.step, j);
+				n.dur = t.dur;
+				n.idx = t.idx;
+				n.kindLo = t.kindLo;
+				out.push_back(n);
+			}
+		}
+		if (out.size() != (size_t)st.noteCount) {
+			out.clear();
+			return false;
+		}
+	} else {
+		out.swap(notes);
+	}
+	if (statsOut) *statsOut = st;
+	return true;
+}
+
+// Shared directory validation for compact and full file decode.
+static bool decodePrepass(const uint8_t* data, size_t size, uint32_t& shardCount,
+		U128& totalNotes, std::vector<DirEntry>& dir, std::vector<ShardStats>& stats) {
+	dir.clear();
+	stats.clear();
 	if (!parseFile(data, size, shardCount, totalNotes)) return false;
-	// A decoded note vector cannot hold more than 32-bit shard counts yet;
-	// reject larger headers after the directory sums were checked below.
-	const bool totalFits = totalNotes.hi == 0 && totalNotes.lo <= 0xFFFFFFFFull;
-	std::vector<DirEntry> dir(shardCount);
+	dir.resize(shardCount);
+	stats.resize(shardCount);
 	U128 dirNotes;
 	uint64_t expectedOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
 	uint64_t prevLastBits = 0;
@@ -283,16 +335,21 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		if (!dirEntryInBounds(e, size)) return false;
 		if (e.payloadOffset != expectedOffset) return false;
 		expectedOffset += e.payloadBytes;
-		if (e.noteCount > U128(e.payloadBytes / 8u)) return false;
+		ShardStats& st = stats[s];
+		if (!parseShardHeader(data + e.payloadOffset, (size_t)e.payloadBytes, st)) return false;
+		if (e.noteCount != U128((uint64_t)st.noteCount)) return false;
 		if (e.noteCount > totalNotes || dirNotes > totalNotes - e.noteCount) return false;
 		dirNotes += e.noteCount;
 		const uint64_t fb = dblBits(e.firstPos);
 		const uint64_t lb = dblBits(e.lastPos);
 		if (fb >= 0x7FF0000000000000ull || lb >= 0x7FF0000000000000ull) return false;
-		if (e.noteCount == 0) {
+		if (e.noteCount.lo == 0ull && e.noteCount.hi == 0ull) {
 			if (fb != 0ull || lb != 0ull || e.sec != 0) return false;
+			if (st.noteCount != 0u || st.spamShard) return false;
 		} else {
+			if (fb != dblBits(st.firstPos) || lb != dblBits(st.lastPos)) return false;
 			if (e.firstPos > e.lastPos) return false;
+			if (secondOf(st.firstPos) != e.sec) return false;
 			if (havePrev && fb < prevLastBits) return false;
 			havePrev = true;
 			prevLastBits = lb;
@@ -300,41 +357,97 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	}
 	if (expectedOffset != (uint64_t)size) return false;
 	if (dirNotes != totalNotes) return false;
-	if (!totalFits) return false;
-	const uint64_t reserveCap = std::min<uint64_t>(totalNotes.lo, (uint64_t)size / 8u);
-	out.reserve((size_t)reserveCap);
+	return true;
+}
+
+bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+		std::vector<SpamTrack>& tracks) {
+	notes.clear();
+	tracks.clear();
+	uint32_t shardCount = 0;
+	U128 totalNotes;
+	std::vector<DirEntry> dir;
+	std::vector<ShardStats> stats;
+	if (!decodePrepass(data, size, shardCount, totalNotes, dir, stats)) return false;
+	uint64_t regularTotal = 0, trackTotal = 0;
+	for (const ShardStats& st : stats) {
+		if (st.spamShard) trackTotal += st.spamTrackNotes;
+		else regularTotal += st.noteCount;
+	}
+	if (regularTotal > (uint64_t)SIZE_MAX || trackTotal > 0xFFFFFFFFull) return false;
+	notes.reserve((size_t)regularTotal);
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];
+		const ShardStats& st = stats[s];
 		const uint8_t* payload = data + e.payloadOffset;
-		ShardStats st;
-		if (!parseShardHeader(payload, (size_t)e.payloadBytes, st)) {
-			out.clear();
-			return false;
+		const uint8_t* elems = payload + kShardHeaderBytes;
+		if (st.spamShard) {
+			std::vector<SpamTrack> local;
+			if (!readSpamShardTracks(elems, st, local)) {
+				notes.clear();
+				tracks.clear();
+				return false;
+			}
+			tracks.insert(tracks.end(), local.begin(), local.end());
+		} else {
+			const size_t base = notes.size();
+			notes.resize(base + st.noteCount);
+			if (!decodeRegularShardBody(payload, st, notes.data() + base)) {
+				notes.clear();
+				tracks.clear();
+				return false;
+			}
 		}
-		if (e.noteCount != U128((uint64_t)st.noteCount)) {
-			out.clear();
-			return false;
-		}
-		if (st.noteCount == 0) {
-			if (e.firstPos != 0.0 || e.lastPos != 0.0) {
+	}
+	U128 got((uint64_t)notes.size());
+	for (const SpamTrack& t : tracks) got += U128(t.count);
+	if (got != totalNotes) {
+		notes.clear();
+		tracks.clear();
+		return false;
+	}
+	return true;
+}
+
+bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	out.clear();
+	uint32_t shardCount = 0;
+	U128 totalNotes;
+	std::vector<DirEntry> dir;
+	std::vector<ShardStats> stats;
+	if (!decodePrepass(data, size, shardCount, totalNotes, dir, stats)) return false;
+	// A full in-memory note vector is bounded to 32-bit sizes.
+	if (totalNotes.hi != 0 || totalNotes.lo > 0xFFFFFFFFull) return false;
+	if (totalNotes.lo > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
+	out.reserve((size_t)totalNotes.lo);
+	for (uint32_t s = 0; s < shardCount; ++s) {
+		const DirEntry& e = dir[s];
+		const ShardStats& st = stats[s];
+		const uint8_t* payload = data + e.payloadOffset;
+		if (st.spamShard) {
+			const uint8_t* elems = payload + kShardHeaderBytes;
+			std::vector<SpamTrack> tracks;
+			if (!readSpamShardTracks(elems, st, tracks)) {
 				out.clear();
 				return false;
+			}
+			for (const SpamTrack& t : tracks) {
+				for (uint64_t j = 0; j < t.count; ++j) {
+					Note n;
+					n.pos = spamTrackPos(t.basePos, t.step, j);
+					n.dur = t.dur;
+					n.idx = t.idx;
+					n.kindLo = t.kindLo;
+					out.push_back(n);
+				}
 			}
 		} else {
-			if (st.firstPos != e.firstPos || st.lastPos != e.lastPos) {
+			const size_t base = out.size();
+			out.resize(base + st.noteCount);
+			if (!decodeRegularShardBody(payload, st, out.data() + base)) {
 				out.clear();
 				return false;
 			}
-			if (secondOf(st.firstPos) != e.sec) {
-				out.clear();
-				return false;
-			}
-		}
-		const size_t base = out.size();
-		out.resize(base + st.noteCount);
-		if (!decodeShardBody(payload, st, out.data() + base)) {
-			out.clear();
-			return false;
 		}
 	}
 	if (U128((uint64_t)out.size()) != totalNotes) {

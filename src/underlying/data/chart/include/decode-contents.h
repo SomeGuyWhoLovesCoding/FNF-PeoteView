@@ -13,7 +13,8 @@ private:
 
 		if (std::memcmp(bytes.data(), "FVC8", 4) != 0) return false;
 		std::vector<fvc8::Note> decoded;
-		if (!fvc8::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
+		std::vector<fvc8::SpamTrack> tracks;
+		if (!fvc8::decodeFileCompact(bytes.data(), bytes.size(), decoded, tracks)) return false;
 		std::vector<ChartNote> notes;
 		notes.reserve(decoded.size());
 		for (const fvc8::Note& n : decoded) {
@@ -21,7 +22,7 @@ private:
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		return store.adoptDecoded(std::move(notes));
+		return store.adoptChart(std::move(notes), tracks);
 	}
 
 public:

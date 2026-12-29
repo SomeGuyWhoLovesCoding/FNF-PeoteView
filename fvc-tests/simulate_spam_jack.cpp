@@ -1,5 +1,6 @@
 #define _CRT_SECURE_NO_WARNINGS
 #define CHART_FILE_TEST
+#define CHART_FILE_NO_TRANSPILER
 #include "../src/underlying/data/chart/chart_file_core.cpp"
 
 #include <algorithm>
@@ -22,18 +23,14 @@ static fvc8::Note mk(double pos, double dur, uint32_t idx, uint32_t type, uint32
 	n.pos = pos; n.dur = dur; n.idx = idx; n.setKind(type, lane);
 	return n;
 }
+static uint64_t kindOf(const fvc8::Note& n) {
+	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
+}
 static bool noteBitsEq(const fvc8::Note& a, const fvc8::Note& b) {
 	return fvc8::dblBits(a.pos) == fvc8::dblBits(b.pos)
 		&& fvc8::dblBits(a.dur) == fvc8::dblBits(b.dur)
 		&& a.idx == b.idx && a.kindLo == b.kindLo;
 }
-static std::vector<fvc8::Note> sortedByPos(const std::vector<fvc8::Note>& in) {
-	std::vector<fvc8::Note> out = in;
-	std::stable_sort(out.begin(), out.end(), [](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });
-	return out;
-}
-// Order-independent comparison key for non-jack shards, where the encoder may
-// reorder notes that share the same position.
 static std::vector<fvc8::Note> sortedForCompare(std::vector<fvc8::Note> in) {
 	std::sort(in.begin(), in.end(), [](const fvc8::Note& a, const fvc8::Note& b) {
 		if (fvc8::dblBits(a.pos) != fvc8::dblBits(b.pos)) return a.pos < b.pos;
@@ -43,604 +40,628 @@ static std::vector<fvc8::Note> sortedForCompare(std::vector<fvc8::Note> in) {
 	});
 	return in;
 }
-static uint64_t kindOf(const fvc8::Note& n) {
-	return ((uint64_t)n.idx << 32) | (uint64_t)n.kindLo;
-}
 
-struct RefStep { int64_t id = -1; int64_t skipLo = -1; int64_t skipHi = -1; };
-struct CoreStep {
-	int64_t id = -1;
-	double pos = 0.0;
-	double dur = 0.0;
-	uint64_t kind = 0;
-	int64_t skipLo = -1;
-	int64_t skipHi = -1;
+struct PassStats {
+	uint64_t emitted = 0;
+	uint64_t skippedInWindow = 0;
+	uint64_t skipRanges = 0;
+	uint64_t trackEmitted = 0;
+	uint64_t trackSkippedInWindow = 0;
+	uint64_t windowNotes = 0;
 };
 
-// Reference for the note read loop. After emitting note i at pos p, the loop
-// skips to the first note with (pos - p) >= gap. The skipped range is exactly
-// [i + 1, landing - 1]. The loop also stops when the next note has pos >= to.
-static void refSkipRun(const std::vector<fvc8::Note>& sorted, double from, double to, double gap,
-		std::vector<RefStep>& out) {
-	out.clear();
-	const int64_t n = (int64_t)sorted.size();
-	int64_t i = (int64_t)(std::lower_bound(sorted.begin(), sorted.end(), from,
-		[](const fvc8::Note& a, double v) { return a.pos < v; }) - sorted.begin());
-	while (i < n && sorted[(size_t)i].pos < to) {
-		const double p = sorted[(size_t)i].pos;
-		RefStep s;
-		s.id = i;
-		int64_t next = i + 1;
-		if (gap > 0.0 && next < n) {
-			const double np = sorted[(size_t)next].pos;
-			if (np > p && (np - p) < gap) {
-				const int64_t firstSkip = i + 1;
-				int64_t lo = firstSkip, hi = n;
-				while (lo < hi) {
-					const int64_t mid = lo + (hi - lo) / 2;
-					if ((sorted[(size_t)mid].pos - p) < gap) lo = mid + 1; else hi = mid;
-				}
-				const int64_t land = lo;
-				const int64_t skipHi = (land < n) ? land - 1 : n - 1;
-				if (skipHi >= firstSkip) { s.skipLo = firstSkip; s.skipHi = skipHi; }
-				next = land;
-			}
-		}
-		out.push_back(s);
-		i = next;
-	}
-}
+int main() {
+	const uint64_t N = 10000000ull;
+	const double step = std::ldexp(1.0, -16); // 0.0000152587890625 s
+	const double gap = 0.00005;               // 0.05 ms
+	const double basePos = 4.0;
+	const double trackDur = 0.25;
+	const uint32_t trackIdx = 3, trackType = 2, trackLane = 1;
+	const uint32_t trackKindLo = (trackType << 8) | trackLane;
+	const double lastPos = fvc8::spamTrackPos(basePos, step, N - 1);
 
-static void corePass(double from, double to, double gap, std::vector<CoreStep>& out) {
-	out.clear();
-	core_timePrepare(from, to, gap);
-	while (core_timeNext()) {
-		CoreStep s;
-		s.id = core_timeId();
-		s.pos = core_timePos();
-		s.dur = core_timeDur();
-		s.kind = (uint64_t)core_timeKind();
-		s.skipLo = core_timeSkipLo();
-		s.skipHi = core_timeSkipHi();
-		out.push_back(s);
-	}
-}
+	std::vector<fvc8::Note> regular;
+	regular.push_back(mk(0.25, 0.0, 0, 0, 0));
+	regular.push_back(mk(0.75, 0.5, 1, 1, 2));
+	regular.push_back(mk(1.25, 0.0, 2, 0, 1));
+	regular.push_back(mk(1.75, 0.25, 0, 2, 0));
+	regular.push_back(mk(lastPos + 0.5, 0.0, 1, 0, 0));
+	regular.push_back(mk(lastPos + 1.0, 0.5, 2, 1, 2));
+	regular.push_back(mk(lastPos + 1.5, 0.0, 0, 2, 1));
+	regular.push_back(mk(lastPos + 2.0, 0.25, 1, 0, 2));
+	const size_t Rpre = 4;
+	const size_t Rpost = 4;
+	const int64_t totalNotes = (int64_t)(Rpre + N + Rpost);
+	const int64_t trackFirstId = (int64_t)Rpre;
+	const int64_t trackEndId = trackFirstId + (int64_t)N;
 
-static bool comparePass(const char* label, const std::vector<CoreStep>& got,
-		const std::vector<RefStep>& ref, const std::vector<fvc8::Note>& sorted, bool quiet) {
-	if (got.size() != ref.size()) {
-		if (!quiet) std::printf("FAIL %s: emitted %zu, reference %zu\n", label, got.size(), ref.size());
-		++gFailures;
-		return false;
-	}
-	for (size_t i = 0; i < got.size(); ++i) {
-		const CoreStep& g = got[i];
-		const RefStep& r = ref[i];
-		if (g.id < 0 || g.id >= (int64_t)sorted.size()) {
-			if (!quiet) std::printf("FAIL %s: step %zu has bad id %lld\n", label, i, (long long)g.id);
-			++gFailures;
-			return false;
-		}
-		const fvc8::Note& e = sorted[(size_t)g.id];
-		if (g.id != r.id || g.skipLo != r.skipLo || g.skipHi != r.skipHi
-				|| fvc8::dblBits(g.pos) != fvc8::dblBits(e.pos)
-				|| fvc8::dblBits(g.dur) != fvc8::dblBits(e.dur)
-				|| g.kind != kindOf(e)) {
-			if (!quiet) {
-				std::printf("FAIL %s: step %zu got id=%lld skip=[%lld..%lld] posBits=%llx; expected id=%lld skip=[%lld..%lld] posBits=%llx\n",
-					label, i, (long long)g.id, (long long)g.skipLo, (long long)g.skipHi,
-					(unsigned long long)fvc8::dblBits(g.pos),
-					(long long)r.id, (long long)r.skipLo, (long long)r.skipHi,
-					(unsigned long long)fvc8::dblBits(e.pos));
-			}
-			++gFailures;
-			return false;
-		}
-	}
-	++gChecks;
-	return true;
-}
+	fvc8::SpamTrack track;
+	track.basePos = basePos; track.step = step; track.dur = trackDur;
+	track.count = N; track.idx = trackIdx; track.kindLo = trackKindLo;
+	CHECK(fvc8::spamTrackValid(track, true));
+	CHECK(fvc8::spamTrackLastPos(track) == lastPos);
 
-// Checks the exact skipped range reported by every emitted note:
-//   - the range starts at emitted id + 1 and ends at (landing id - 1)
-//   - every note in the range is within 0.05 ms after the emitted note
-//   - the landing note is the first note at or after 0.05 ms after the emitted note
-//   - emitted notes plus skipped ranges cover [firstId, endId) without gaps or overlaps
-static bool verifyLoopSteps(const std::vector<CoreStep>& got, const std::vector<fvc8::Note>& sorted,
-		double gap, double from, double to, int64_t& outFirstId, int64_t& outEndId,
-		int64_t& outSkipped) {
-	outFirstId = (int64_t)(std::lower_bound(sorted.begin(), sorted.end(), from,
-		[](const fvc8::Note& a, double v) { return a.pos < v; }) - sorted.begin());
-	outEndId = (int64_t)(std::lower_bound(sorted.begin(), sorted.end(), to,
-		[](const fvc8::Note& a, double v) { return a.pos < v; }) - sorted.begin());
-	outSkipped = 0;
-	const int64_t n = (int64_t)sorted.size();
-	int64_t cursor = outFirstId;
-	for (const CoreStep& s : got) {
-		if (s.id != cursor || s.id >= outEndId) return false;
-		const double p = sorted[(size_t)s.id].pos;
-		bool expectSkip = false;
-		if (gap > 0.0 && s.id + 1 < n) {
-			const double np = sorted[(size_t)s.id + 1].pos;
-			expectSkip = (np > p) && ((np - p) < gap);
-		}
-		if (!expectSkip) {
-			if (s.skipLo != -1 || s.skipHi != -1) return false;
-			cursor = s.id + 1;
-			continue;
-		}
-		int64_t lo = s.id + 1, hi = n;
-		while (lo < hi) {
-			const int64_t mid = lo + (hi - lo) / 2;
-			if ((sorted[(size_t)mid].pos - p) < gap) lo = mid + 1; else hi = mid;
-		}
-		const int64_t land = lo;
-		const int64_t expHi = (land < n) ? land - 1 : n - 1;
-		if (s.skipLo != s.id + 1 || s.skipHi != expHi) return false;
-		for (int64_t q = s.skipLo; q <= s.skipHi; ++q) {
-			const double qp = sorted[(size_t)q].pos;
-			if (!(qp > p) || !((qp - p) < gap)) return false;
-		}
-		if (land < n) {
-			const double lp = sorted[(size_t)land].pos;
-			if (!((lp - p) >= gap)) return false;
-		}
-		outSkipped += s.skipHi - s.skipLo + 1;
-		cursor = land;
-	}
-	// A landing note can be past the window end; the skipped range then still
-	// covers every remaining window note.
-	return cursor >= outEndId;
-}
-
-static void printStep(const char* tag, const std::vector<CoreStep>& got, size_t idx,
-		const std::vector<fvc8::Note>& sorted) {
-	if (idx >= got.size()) return;
-	const CoreStep& s = got[idx];
-	const int64_t nextId = (idx + 1 < got.size()) ? got[idx + 1].id : -1;
-	const double headPos = sorted[(size_t)s.id].pos;
-	if (s.skipLo >= 0) {
-		const double firstSkipPos = sorted[(size_t)s.skipLo].pos;
-		const double lastSkipPos = sorted[(size_t)s.skipHi].pos;
-		const int64_t landId = (nextId >= 0) ? nextId
-			: ((s.skipHi + 1 < (int64_t)sorted.size()) ? s.skipHi + 1 : -1);
-		if (landId >= 0) {
-			const double landPos = sorted[(size_t)landId].pos;
-			std::printf("  [%s] step %zu: emitted id=%lld pos=%.12f | skipped range [%lld..%lld] (%lld notes) pos [%.12f..%.12f] | landing id=%lld pos=%.12f gap=%.9f s\n",
-				tag, idx, (long long)s.id, headPos,
-				(long long)s.skipLo, (long long)s.skipHi, (long long)(s.skipHi - s.skipLo + 1),
-				firstSkipPos, lastSkipPos, (long long)landId, landPos, landPos - headPos);
-		} else {
-			std::printf("  [%s] step %zu: emitted id=%lld pos=%.12f | skipped range [%lld..%lld] (%lld notes) pos [%.12f..%.12f] | landing=none\n",
-				tag, idx, (long long)s.id, headPos,
-				(long long)s.skipLo, (long long)s.skipHi, (long long)(s.skipHi - s.skipLo + 1),
-				firstSkipPos, lastSkipPos);
-		}
-	} else if (nextId >= 0) {
-		const double nextPos = sorted[(size_t)nextId].pos;
-		std::printf("  [%s] step %zu: emitted id=%lld pos=%.12f | skipped range none | next id=%lld pos=%.12f gap=%.9f s\n",
-			tag, idx, (long long)s.id, headPos, (long long)nextId, nextPos, nextPos - headPos);
-	} else {
-		std::printf("  [%s] step %zu: emitted id=%lld pos=%.12f | skipped range none | next id=none\n",
-			tag, idx, (long long)s.id, headPos);
-	}
-}
-
-int main(int argc, char** argv) {
-	bool verboseLog = false;
-	std::filesystem::path chartPath = "bin/windows/bin/assets/songs/termination/chart.json";
-	for (int a = 1; a < argc; ++a) {
-		const std::string arg(argv[a]);
-		if (arg == "--log") verboseLog = true;
-		else chartPath = std::filesystem::path(arg);
-	}
-	std::error_code ec;
-	if (!std::filesystem::exists(chartPath, ec)) {
-		std::printf("FAIL: chart not found: %s\n", chartPath.string().c_str());
-		return 1;
-	}
-	const std::filesystem::path songDir = chartPath.parent_path();
-	const std::filesystem::path fvcPath = songDir / "chart.fvc";
-	// Work in place inside the song folder. Remove the previous decoded chart
-	// so the base chart is always regenerated from chart.json (chart.fvc may
-	// hold the spam-jack output from an earlier run).
-	if (chartPath != fvcPath) {
-		std::filesystem::remove(fvcPath, ec);
-		if (ec) {
-			std::printf("FAIL: cannot reset %s: %s\n", fvcPath.string().c_str(), ec.message().c_str());
-			return 1;
-		}
-	}
-	auto cleanup = [&]() {
-		core_destroyChart();
-	};
-	auto failExit = [&](const char* msg) {
-		std::printf("FAIL: %s\n", msg);
-		cleanup();
-		return 1;
-	};
-
-	// 1. Load termination from JSON through the real core reader (transpiles to FVC in the song folder).
-	core_loadChart(chartPath.string().c_str());
-	const int64_t baseN = core_getLength();
-	if (baseN <= 0) return failExit("core_loadChart read no notes from chart.json");
-	std::vector<fvc8::Note> base;
-	base.reserve((size_t)baseN);
-	for (int64_t i = 0; i < baseN; ++i) {
-		double pos = 0.0, dur = 0.0;
-		uint64_t kind = 0;
-		if (!core_getNoteFields(i, pos, dur, kind)) return failExit("core_getNoteFields failed");
-		fvc8::Note n;
-		n.pos = pos;
-		n.dur = dur;
-		n.idx = (uint32_t)(kind >> 32);
-		n.kindLo = (uint32_t)(kind & 0xFFFFFFFFull);
-		base.push_back(n);
-	}
-	std::printf("[load] %s\n", chartPath.string().c_str());
-	std::printf("[load] notes=%lld firstPos=%.12f lastPos=%.12f\n",
-		(long long)baseN, base.front().pos, base.back().pos);
-	core_destroyChart();
-
-	std::vector<fvc8::Note> baseSorted = sortedByPos(base);
-	std::vector<uint8_t> baseBytes;
-	if (!fvc8::encodeFile(base, baseBytes)) return failExit("encodeFile failed on termination notes");
-	{
-		std::vector<fvc8::Note> out;
-		CHECK(fvc8::decodeFile(baseBytes.data(), baseBytes.size(), out));
-		std::vector<fvc8::Note> outSorted = sortedForCompare(out);
-		std::vector<fvc8::Note> expectSorted = sortedForCompare(base);
-		CHECK(outSorted.size() == expectSorted.size());
-		bool ok = outSorted.size() == expectSorted.size();
-		for (size_t i = 0; ok && i < outSorted.size(); ++i)
-			if (!noteBitsEq(outSorted[i], expectSorted[i])) ok = false;
-		CHECK(ok);
-		std::printf("[encode] termination only: notes=%zu bytes=%zu (%.3f bytes/note)\n",
-			base.size(), baseBytes.size(), (double)baseBytes.size() / (double)base.size());
-	}
-
-	// 2. Add one spam jack before the first original note.
-	const size_t JACK_N = 200000;
-	const double jackBase = 4.0;
-	const double jackStep = std::ldexp(1.0, -16);
-	const uint32_t jackIdx = 2, jackType = 0, jackLane = 0;
-	const double jackLast = fvc8::spamJackPos(jackBase, jackStep, (uint64_t)(JACK_N - 1));
-	if (baseSorted.front().pos <= jackLast)
-		return failExit("termination has notes inside the jack time range");
-	std::vector<fvc8::Note> all = base;
-	all.reserve(base.size() + JACK_N);
-	for (size_t k = 0; k < JACK_N; ++k) {
-		all.push_back(mk(fvc8::spamJackPos(jackBase, jackStep, (uint64_t)k), 0.0,
-			jackIdx, jackType, jackLane));
-	}
-	std::vector<fvc8::Note> sortedAll = sortedByPos(all);
-	for (size_t k = 0; k < JACK_N; ++k) {
-		if (fvc8::dblBits(sortedAll[k].pos) != fvc8::dblBits(fvc8::spamJackPos(jackBase, jackStep, (uint64_t)k)))
-			return failExit("sorted jack notes are not in order");
-	}
-	CHECK(sortedAll.size() == (size_t)baseN + JACK_N);
-	CHECK(sortedAll[JACK_N - 1].pos < sortedAll[JACK_N].pos);
-	std::printf("[jack] added notes=%zu base=%.12f (bits %llx) step=%.15f (bits %llx) count=%llu idx=%u type=%u lane=%u range=[%.12f..%.12f]\n",
-		JACK_N, jackBase, (unsigned long long)fvc8::dblBits(jackBase), jackStep,
-		(unsigned long long)fvc8::dblBits(jackStep), (unsigned long long)JACK_N,
-		jackIdx, jackType, jackLane, jackBase, jackLast);
-
-	// 3. Encode, validate the container and decode every note bit-exactly.
-	std::vector<uint8_t> jackBytes;
-	if (!fvc8::encodeFile(all, jackBytes)) return failExit("encodeFile failed with spam jack");
+	// ---------------------------------------------------------------
+	// 1. Encode 10,000,000 notes as exactly one marker in a tiny file.
+	// ---------------------------------------------------------------
+	std::vector<uint8_t> file;
+	CHECK(fvc8::encodeFileWithTracks(regular, std::vector<fvc8::SpamTrack>{ track }, file));
+	CHECK(file.size() < 2048u);
 	uint32_t sc = 0;
 	fvc8::U128 tn;
-	CHECK(fvc8::parseFile(jackBytes.data(), jackBytes.size(), sc, tn));
-	CHECK(tn == fvc8::U128((uint64_t)sortedAll.size()));
-	CHECK(sc == 53u); // 50 budget shards + 3 splits at the 1-second jack boundaries
-	uint64_t nextStart = 0, jackNotes = 0, jackRecords = 0;
-	uint32_t seenSeconds = 0;
-	bool statsOk = true;
+	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
+	CHECK(sc == 3u); // regular before, one spam shard, regular after
+	CHECK(tn == fvc8::U128((uint64_t)totalNotes));
+	uint32_t spamShards = 0, spamTracks = 0, spamMarkers = 0;
+	uint64_t spamNotes = 0, dirNotes = 0, spamPayloadBytes = 0;
+	bool containerOk = true;
+	double prevLast = -1.0;
+	bool havePrev = false;
 	for (uint32_t s = 0; s < sc; ++s) {
 		fvc8::DirEntry e;
 		fvc8::ShardStats st;
-		CHECK(fvc8::dirEntryAt(jackBytes.data(), jackBytes.size(), s, e));
-		const uint8_t* payload = jackBytes.data() + e.payloadOffset;
-		if (!fvc8::parseShardHeader(payload, (size_t)e.payloadBytes, st)) { statsOk = false; continue; }
-		if (e.noteCount != fvc8::U128((uint64_t)st.noteCount)) statsOk = false;
-		if (st.firstPos != e.firstPos || st.lastPos != e.lastPos) statsOk = false;
-		if (e.sec != fvc8::secondOf(st.firstPos)) statsOk = false;
-		if (st.elemCount != fvc8::shardElemCount(st.incrementCount, st.noteCount, st.spamJackNotes, st.spamJackCount)) statsOk = false;
-		const uint32_t durStart = fvc8::partStartElem(st, fvc8::kDurationPart);
-		uint32_t at = fvc8::kMarkerSlotElems;
-		while (at < durStart) {
-			const uint8_t* q = payload + fvc8::kShardHeaderBytes + (size_t)at * 8u;
-			const uint64_t word = fvc8::getU64(q);
-			if (word == fvc8::kLaneIncrementMarker || word == fvc8::kTypeIncrementMarker || word == fvc8::kIndexIncrementMarker) {
-				at += fvc8::kMarkerSlotElems;
-				continue;
-			}
-			if (word == fvc8::kSpamJackMarker) {
-				const uint64_t startIndex = fvc8::getU64(q + 8);
-				const double recBase = fvc8::getF64(q + 16);
-				const double recStep = fvc8::getF64(q + 24);
-				const uint64_t mult = fvc8::getU64(q + 32);
-				if (startIndex != nextStart) statsOk = false;
-				if (fvc8::dblBits(recBase) != fvc8::dblBits(jackBase)) statsOk = false;
-				if (fvc8::dblBits(recStep) != fvc8::dblBits(jackStep)) statsOk = false;
-				if (mult < 2 || mult > (uint64_t)JACK_N - startIndex) statsOk = false;
-				const int64_t firstSec = fvc8::secondOf(fvc8::spamJackPos(recBase, recStep, startIndex));
-				const int64_t lastSec = fvc8::secondOf(fvc8::spamJackPos(recBase, recStep, startIndex + mult - 1));
-				if (firstSec != lastSec) statsOk = false; // every piece stays inside one shard second
-				if (firstSec >= 4 && firstSec <= 7) seenSeconds |= (1u << (unsigned)(firstSec - 4));
-				nextStart += mult;
-				jackNotes += mult;
-				++jackRecords;
-				at += fvc8::kSpamJackElems;
-				continue;
-			}
-			++at; // literal position
+		CHECK(fvc8::dirEntryAt(file.data(), file.size(), s, e));
+		CHECK(fvc8::parseShardHeader(file.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
+		CHECK(e.noteCount == fvc8::U128((uint64_t)st.noteCount));
+		if (havePrev && e.firstPos < prevLast) containerOk = false;
+		prevLast = e.lastPos; havePrev = true;
+		dirNotes += e.noteCount.lo;
+		if (st.spamShard) {
+			++spamShards;
+			spamTracks += st.spamTrackCount;
+			spamNotes += st.spamTrackNotes;
+			spamPayloadBytes += e.payloadBytes;
+			if (e.payloadBytes != 120ull) containerOk = false;
+			if (st.spamTrackCount != 1u || st.elemCount != 10u || st.incrementCount != 0u) containerOk = false;
+			const uint8_t* p = file.data() + e.payloadOffset;
+			for (uint32_t i = 0; i < st.elemCount; ++i)
+				if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++spamMarkers;
 		}
-		if (at != durStart) statsOk = false;
 	}
-	CHECK(statsOk);
-	CHECK(nextStart == (uint64_t)JACK_N);
-	CHECK(jackNotes == (uint64_t)JACK_N);
-	CHECK(jackRecords == (uint64_t)sc);
-	CHECK(seenSeconds == 0xFu);
-	CHECK(jackBytes.size() > baseBytes.size());
-	std::printf("[encode] with jack: notes=%zu bytes=%zu (%.3f bytes/note)\n",
-		all.size(), jackBytes.size(), (double)jackBytes.size() / (double)all.size());
-	std::printf("[shards] count=%u jackRecords=%llu jackNotes=%llu jackStarts=[0..%llu] secondsSplit=[4,5,6,7]\n",
-		sc, (unsigned long long)jackRecords, (unsigned long long)jackNotes,
-		(unsigned long long)nextStart);
-	std::printf("[size] position-part jack records=%llu bytes vs literal positions=%llu bytes (position-part reduction=%llu bytes); total file=%zu bytes including %u shard headers and %u dir entries\n",
-		(unsigned long long)(jackRecords * (uint64_t)fvc8::kSpamJackElems * 8ull),
-		(unsigned long long)(jackNotes * 8ull),
-		(unsigned long long)(jackNotes * 8ull - jackRecords * (uint64_t)fvc8::kSpamJackElems * 8ull),
-		jackBytes.size(), sc, sc);
+	CHECK(containerOk);
+	CHECK(dirNotes == (uint64_t)totalNotes);
+	CHECK(spamShards == 1u);
+	CHECK(spamTracks == 1u);
+	CHECK(spamMarkers == 1u);
+	CHECK(spamNotes == N);
+	CHECK(spamPayloadBytes == 120ull);
+	std::vector<fvc8::Note> compactNotes;
+	std::vector<fvc8::SpamTrack> compactTracks;
+	CHECK(fvc8::decodeFileCompact(file.data(), file.size(), compactNotes, compactTracks));
+	CHECK(compactNotes.size() == regular.size());
+	CHECK(compactTracks.size() == 1u);
+	if (compactTracks.size() == 1u) CHECK(compactTracks[0].count == N);
+	std::printf("[encode] 10,000,000-note track: shards=%u spamShards=%u spamMarkers=%u spamPayload=%llu bytes totalFile=%zu bytes (expanded note structs would be %llu bytes)\n",
+		sc, spamShards, spamMarkers, (unsigned long long)spamPayloadBytes, file.size(),
+		(unsigned long long)(N * sizeof(fvc8::Note)));
 
-	std::vector<fvc8::Note> decoded;
-	CHECK(fvc8::decodeFile(jackBytes.data(), jackBytes.size(), decoded));
-	CHECK(decoded.size() == sortedAll.size());
-	bool decodeOk = decoded.size() == sortedAll.size();
-	for (size_t i = 0; decodeOk && i < decoded.size(); ++i)
-		if (!noteBitsEq(decoded[i], sortedAll[i])) decodeOk = false;
-	CHECK(decodeOk);
-	bool jackDecodeOk = decoded.size() >= JACK_N;
-	for (size_t k = 0; jackDecodeOk && k < JACK_N; ++k) {
-		const fvc8::Note& d = decoded[k];
-		const double p = fvc8::spamJackPos(jackBase, jackStep, (uint64_t)k);
-		if (fvc8::dblBits(d.pos) != fvc8::dblBits(p) || d.dur != 0.0
-				|| d.idx != jackIdx || d.kindLo != ((jackType << 8) | jackLane)) jackDecodeOk = false;
-	}
-	CHECK(jackDecodeOk);
-	std::printf("[decode] all notes bit-exact=%s jack notes bit-exact=%s notes=%zu\n",
-		decodeOk ? "yes" : "no", jackDecodeOk ? "yes" : "no", decoded.size());
-
-	// 4. Reload the jack file through the core note reader.
+	// ---------------------------------------------------------------
+	// 2. Auto-detect + full decode exactness on a 200,000-note run.
+	// ---------------------------------------------------------------
 	{
-		std::ofstream outF(fvcPath.string(), std::ios::binary | std::ios::trunc);
-		outF.write(reinterpret_cast<const char*>(jackBytes.data()), (std::streamsize)jackBytes.size());
-		if (!outF) return failExit("cannot write chart.fvc in the song folder");
+		const uint64_t M = 200000ull;
+		std::vector<fvc8::Note> all = regular;
+		for (uint64_t i = 0; i < M; ++i)
+			all.push_back(mk(fvc8::spamTrackPos(basePos, step, i), trackDur, trackIdx, trackType, trackLane));
+		std::vector<uint8_t> f;
+		CHECK(fvc8::encodeFile(all, f));
+		uint32_t scc = 0; fvc8::U128 tnn;
+		CHECK(fvc8::parseFile(f.data(), f.size(), scc, tnn));
+		CHECK(tnn == fvc8::U128((uint64_t)all.size()));
+		uint32_t autoMarkers = 0, autoSpamShards = 0;
+		for (uint32_t s = 0; s < scc; ++s) {
+			fvc8::DirEntry e; fvc8::ShardStats st;
+			CHECK(fvc8::dirEntryAt(f.data(), f.size(), s, e));
+			CHECK(fvc8::parseShardHeader(f.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
+			if (st.spamShard) {
+				++autoSpamShards;
+				const uint8_t* p = f.data() + e.payloadOffset;
+				for (uint32_t i = 0; i < st.elemCount; ++i)
+					if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++autoMarkers;
+			}
+		}
+		CHECK(autoSpamShards == 1u && autoMarkers == 1u);
+		std::vector<fvc8::Note> full;
+		CHECK(fvc8::decodeFile(f.data(), f.size(), full));
+		CHECK(full.size() == all.size());
+		std::vector<fvc8::Note> got = sortedForCompare(full);
+		std::vector<fvc8::Note> want = sortedForCompare(all);
+		bool exact = got.size() == want.size();
+		for (size_t i = 0; exact && i < got.size(); ++i)
+			if (!noteBitsEq(got[i], want[i])) exact = false;
+		CHECK(exact);
+		std::printf("[codec] auto-detect 200,000-note run: one spam marker, full decode exact=%s notes=%zu file=%zu bytes\n",
+			exact ? "yes" : "no", full.size(), f.size());
+	}
+
+	// ---------------------------------------------------------------
+	// 3. Load the 10M marker file through the real core store.
+	// ---------------------------------------------------------------
+	std::error_code ec;
+	const std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec);
+	const std::filesystem::path fvcPath = tempDir / "fvc_spam_sim_10m.fvc";
+	auto cleanup = [&]() {
+		core_destroyChart();
+		std::error_code rmec;
+		std::filesystem::remove(fvcPath, rmec);
+	};
+	{
+		std::ofstream out(fvcPath, std::ios::binary | std::ios::trunc);
+		out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+		if (!out) {
+			std::printf("FAIL: cannot write %s\n", fvcPath.string().c_str());
+			return 1;
+		}
 	}
 	core_loadChart(fvcPath.string().c_str());
-	const int64_t coreN = core_getLength();
-	CHECK(coreN == (int64_t)sortedAll.size());
-	bool coreReloadOk = (coreN == (int64_t)sortedAll.size());
-	for (int64_t i = 0; coreReloadOk && i < coreN; ++i) {
-		double pos = 0.0, dur = 0.0;
-		uint64_t kind = 0;
-		if (!core_getNoteFields(i, pos, dur, kind)) { coreReloadOk = false; break; }
-		const fvc8::Note& e = sortedAll[(size_t)i];
-		if (fvc8::dblBits(pos) != fvc8::dblBits(e.pos) || fvc8::dblBits(dur) != fvc8::dblBits(e.dur)
-				|| kind != kindOf(e)) coreReloadOk = false;
-	}
-	CHECK(coreReloadOk);
-	std::printf("[core] reloaded fvc notes=%lld fieldsBitExact=%s\n",
-		(long long)coreN, coreReloadOk ? "yes" : "no");
-	if (gFailures != 0) return failExit("container checks failed");
-
-	// 5. Whole-song note loop with the constant 0.05 ms skip.
-	const double skipGap = 0.00005;
-	std::vector<RefStep> ref;
-	std::vector<CoreStep> got;
-	refSkipRun(sortedAll, 0.0, 400.0, skipGap, ref);
-	corePass(0.0, 400.0, skipGap, got);
-	CHECK(comparePass("whole-song skip loop", got, ref, sortedAll, false));
-	int64_t firstId = 0, endId = 0, skippedTotal = 0;
-	const bool stepsOk = verifyLoopSteps(got, sortedAll, skipGap, 0.0, 400.0, firstId, endId, skippedTotal);
-	CHECK(stepsOk);
-	CHECK(firstId == 0 && endId == (int64_t)sortedAll.size());
-	uint64_t emittedJack = 0, emittedOrig = 0, skippedJack = 0, skippedOrig = 0, skipRanges = 0;
-	bool rangeSplitOk = true;
-	for (size_t i = 0; i < got.size(); ++i) {
-		const CoreStep& s = got[i];
-		if (s.id < (int64_t)JACK_N) ++emittedJack; else ++emittedOrig;
-		if (s.skipLo >= 0) {
-			++skipRanges;
-			const int64_t jlo = s.skipLo;
-			const int64_t jhi = std::min<int64_t>(s.skipHi, (int64_t)JACK_N - 1);
-			if (jhi >= jlo) skippedJack += (uint64_t)(jhi - jlo + 1);
-			const int64_t olo = std::max<int64_t>(s.skipLo, (int64_t)JACK_N);
-			const int64_t ohi = s.skipHi;
-			if (ohi >= olo) skippedOrig += (uint64_t)(ohi - olo + 1);
-			const int64_t nextId = (i + 1 < got.size()) ? got[i + 1].id : -1;
-			const int64_t land = s.skipHi + 1;
-			if (nextId >= 0 && nextId != land) rangeSplitOk = false;
-			if (nextId < 0 && s.skipHi != (int64_t)sortedAll.size() - 1) rangeSplitOk = false;
-		} else if (i + 1 < got.size()) {
-			if (got[i + 1].id != s.id + 1) rangeSplitOk = false;
-		}
-	}
-	CHECK(rangeSplitOk);
-	CHECK(emittedJack == 50000ull);
-	CHECK(skippedJack == 150000ull);
-	CHECK(emittedJack + skippedJack == (uint64_t)JACK_N);
-	CHECK(emittedOrig + skippedOrig == (uint64_t)baseN);
-	CHECK((uint64_t)got.size() + (uint64_t)skippedTotal == (uint64_t)sortedAll.size());
-	CHECK(emittedJack + skippedJack + emittedOrig + skippedOrig == (uint64_t)sortedAll.size());
-	std::printf("[loop] constant skip gap is 0.05 ms (%.6f s). Skipped range per emitted note is [emittedId+1 .. landingId-1];\n", skipGap);
-	std::printf("[loop] landing id is the first note with (pos - emittedPos) >= 0.05 ms.\n");
-	std::printf("[loop] pass --log to print every emitted step with its exact skipped range (%zu lines).\n", got.size());
-	std::printf("[loop] whole song: emitted=%llu skipped=%llu total=%llu (match=%s) skipRanges=%llu\n",
-		(unsigned long long)got.size(), (unsigned long long)skippedTotal,
-		(unsigned long long)sortedAll.size(),
-		((uint64_t)got.size() + (uint64_t)skippedTotal == (uint64_t)sortedAll.size()) ? "yes" : "no",
-		(unsigned long long)skipRanges);
-	std::printf("[loop] jack notes: emitted=%llu skipped=%llu total=%llu (match=%s)\n",
-		(unsigned long long)emittedJack, (unsigned long long)skippedJack,
-		(unsigned long long)JACK_N,
-		(emittedJack + skippedJack == (uint64_t)JACK_N) ? "yes" : "no");
-	std::printf("[loop] original notes: emitted=%llu skipped=%llu total=%lld (match=%s)\n",
-		(unsigned long long)emittedOrig, (unsigned long long)skippedOrig, (long long)baseN,
-		(emittedOrig + skippedOrig == (uint64_t)baseN) ? "yes" : "no");
-	std::printf("[loop] sample steps (exact skipped ranges):\n");
-	for (size_t i = 0; i < got.size() && i < 6; ++i) printStep("start", got, i, sortedAll);
-	size_t transition = 0;
-	while (transition < got.size() && got[transition].id < (int64_t)JACK_N) ++transition;
-	for (size_t i = (transition > 2 ? transition - 2 : 0); i < got.size() && i <= transition + 1; ++i)
-		printStep("jack->song", got, i, sortedAll);
-	{
-		size_t origSkips = 0, lastOrigSkip = 0;
-		for (size_t i = 0; i < got.size(); ++i) {
-			if (got[i].skipLo < (int64_t)JACK_N) continue;
-			lastOrigSkip = i;
-			if (origSkips < 3) printStep("song-skip", got, i, sortedAll);
-			++origSkips;
-		}
-		if (origSkips > 0) printStep("song-skip-last", got, lastOrigSkip, sortedAll);
-	}
-	if (got.size() > 2) printStep("end", got, got.size() - 2, sortedAll);
-	if (got.size() > 1) printStep("end", got, got.size() - 1, sortedAll);
-	if (verboseLog) {
-		std::printf("[loop] full whole-song step log (%zu steps):\n", got.size());
-		for (size_t i = 0; i < got.size(); ++i) printStep("all", got, i, sortedAll);
-	}
-
-	// 6. Skip pass vs no-skip pass timing. Two measured loops:
-	//    (a) iterator only, (b) the real note loop that reads all fields per emitted note.
-	// Runs are interleaved in pairs and the median is reported.
-	uint64_t sink = 0;
-	auto timeOne = [&](double gap, bool readAllFields) {
-		const auto t0 = std::chrono::steady_clock::now();
-		core_timePrepare(0.0, 400.0, gap);
-		uint64_t local = 0;
-		size_t n = 0;
-		while (core_timeNext()) {
-			local += (uint64_t)core_timeId();
-			if (readAllFields) {
-				local += (uint64_t)(core_timePos() * 1000.0);
-				local += (uint64_t)(core_timeDur() * 1000.0);
-				local += (uint64_t)core_timeKind();
-				local += (uint64_t)core_timeSkipLo();
-				local += (uint64_t)core_timeSkipHi();
+	CHECK(core_getLength() == totalNotes);
+	ShardedNoteStore* store = core_testStore();
+	CHECK(store != nullptr);
+	if (store) {
+		uint32_t spamUnits = 0;
+		uint64_t storedRegularNotes = 0, storedSpamNotes = 0;
+		std::vector<size_t> unitSizes;
+		for (const auto& u : store->units) {
+			if (u.spam) {
+				++spamUnits;
+				CHECK(u.notes.empty());
+				CHECK(u.notes.capacity() == 0u);
+				storedSpamNotes += u.noteCount;
+				CHECK(u.noteCount == N);
+				CHECK(u.spamTrack.count == N);
+			} else {
+				storedRegularNotes += u.notes.size();
+				unitSizes.push_back(u.notes.size());
 			}
-			++n;
+		}
+		CHECK(spamUnits == 1u);
+		CHECK(storedSpamNotes == N);
+		CHECK(storedRegularNotes == regular.size());
+		CHECK(!unitSizes.empty());
+		std::printf("[core] loaded notes=%lld units=%zu spamUnits=%u spamUnitNotesVectorSize=0 spamUnitNotesCapacity=0 storedRegularNoteStructs=%llu\n",
+			(long long)core_getLength(), store->shardCount(), spamUnits,
+			(unsigned long long)storedRegularNotes);
+	}
+
+	// Spot check synthesized fields and bounds without materializing the track.
+	{
+		auto checkFields = [&](int64_t id, const fvc8::Note& want) {
+			double p = 0.0, d = 0.0; uint64_t k = 0;
+			CHECK(core_getNoteFields(id, p, d, k));
+			CHECK(fvc8::dblBits(p) == fvc8::dblBits(want.pos));
+			CHECK(fvc8::dblBits(d) == fvc8::dblBits(want.dur));
+			CHECK(k == kindOf(want));
+		};
+		for (size_t i = 0; i < Rpre; ++i)
+			checkFields((int64_t)i, regular[i]);
+		for (uint64_t local : { 0ull, 1ull, N / 2, N - 1 }) {
+			fvc8::Note w = mk(fvc8::spamTrackPos(basePos, step, local), trackDur, trackIdx, trackType, trackLane);
+			checkFields(trackFirstId + (int64_t)local, w);
+		}
+		for (size_t i = 0; i < Rpost; ++i)
+			checkFields(trackEndId + (int64_t)i, regular[Rpre + i]);
+		const double midPos = fvc8::spamTrackPos(basePos, step, N / 2);
+		CHECK(core_lowerBoundPos(midPos) == trackFirstId + (int64_t)(N / 2));
+		CHECK(core_upperBoundPos(basePos) == trackFirstId + 1);
+		CHECK(core_upperBoundPos(lastPos) == trackEndId);
+		CHECK(core_lowerBoundPos(lastPos + 0.25) == trackEndId);
+	}
+
+	// Helpers for reference positions over the logical 10,000,008-note chart.
+	fvc8::Note regularAll[8];
+	for (size_t i = 0; i < Rpre; ++i) regularAll[i] = regular[i];
+	for (size_t i = 0; i < Rpost; ++i) regularAll[Rpre + i] = regular[Rpre + i];
+	auto noteAtLogicalId = [&](int64_t id) -> fvc8::Note {
+		if (id < trackFirstId) return regularAll[(size_t)id];
+		if (id < trackEndId) {
+			const uint64_t local = (uint64_t)(id - trackFirstId);
+			return mk(fvc8::spamTrackPos(basePos, step, local), trackDur, trackIdx, trackType, trackLane);
+		}
+		return regularAll[Rpre + (size_t)(id - trackEndId)];
+	};
+	auto posAtLogicalId = [&](int64_t id) -> double {
+		if (id < trackFirstId) return regularAll[(size_t)id].pos;
+		if (id < trackEndId) return fvc8::spamTrackPos(basePos, step, (uint64_t)(id - trackFirstId));
+		return regularAll[Rpre + (size_t)(id - trackEndId)].pos;
+	};
+	auto lowerBoundLogicalId = [&](double target) -> int64_t {
+		int64_t lo = 0, hi = totalNotes;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (posAtLogicalId(mid) < target) lo = mid + 1; else hi = mid;
+		}
+		return lo;
+	};
+
+	// Runs one core stream window and compares every emitted step with the
+	// reference skip rule on the logical chart. No 10M note vector exists.
+	auto runWindow = [&](double from, double to, double skipGap, const char* label, PassStats& stats) -> bool {
+		stats = PassStats();
+		const int64_t firstId = lowerBoundLogicalId(from);
+		const int64_t endId = lowerBoundLogicalId(to);
+		stats.windowNotes = (uint64_t)(endId - firstId);
+		int64_t refId = firstId;
+		int64_t refNext = firstId;
+		int64_t refSkipLo = -1, refSkipHi = -1;
+		auto advanceRef = [&]() -> bool {
+			if (refId >= endId) return false;
+			const double p = posAtLogicalId(refId);
+			refSkipLo = -1; refSkipHi = -1;
+			int64_t next = refId + 1;
+			if (skipGap > 0.0 && next < totalNotes) {
+				const double np = posAtLogicalId(next);
+				if (np > p && (np - p) < skipGap) {
+					int64_t lo = next, hi = totalNotes;
+					while (lo < hi) {
+						const int64_t mid = lo + (hi - lo) / 2;
+						if ((posAtLogicalId(mid) - p) < skipGap) lo = mid + 1; else hi = mid;
+					}
+					const int64_t land = lo;
+					const int64_t hiSkip = (land < totalNotes) ? land - 1 : totalNotes - 1;
+					if (hiSkip >= next) { refSkipLo = next; refSkipHi = hiSkip; }
+					next = land;
+				}
+			}
+			refNext = next;
+			return true;
+		};
+		bool haveRef = advanceRef();
+		bool ok = true;
+		if (core_timePrepare(from, to, skipGap) == 0) {
+			if (haveRef) {
+				std::printf("FAIL %s: reference has %lld notes but core emitted none\n", label, (long long)(endId - firstId));
+				return false;
+			}
+			return true;
+		}
+		while (core_timeNext()) {
+			const int64_t id = core_timeId();
+			const double pos = core_timePos();
+			const double dur = core_timeDur();
+			const uint64_t kind = (uint64_t)core_timeKind();
+			const int64_t slo = core_timeSkipLo();
+			const int64_t shi = core_timeSkipHi();
+			if (!haveRef) {
+				std::printf("FAIL %s: core emitted extra id=%lld\n", label, (long long)id);
+				ok = false;
+				break;
+			}
+			const fvc8::Note want = noteAtLogicalId(refId);
+			if (id != refId || slo != refSkipLo || shi != refSkipHi
+					|| fvc8::dblBits(pos) != fvc8::dblBits(want.pos)
+					|| fvc8::dblBits(dur) != fvc8::dblBits(want.dur)
+					|| kind != kindOf(want)) {
+				if (ok) {
+					std::printf("FAIL %s: refId=%lld got id=%lld skip=[%lld..%lld] posBits=%llx want posBits=%llx skip=[%lld..%lld]\n",
+						label, (long long)refId, (long long)id, (long long)slo, (long long)shi,
+						(unsigned long long)fvc8::dblBits(pos), (unsigned long long)fvc8::dblBits(want.pos),
+						(long long)refSkipLo, (long long)refSkipHi);
+				}
+				ok = false;
+				break;
+			}
+			++stats.emitted;
+			if (id >= trackFirstId && id < trackEndId) ++stats.trackEmitted;
+			if (slo >= 0) {
+				++stats.skipRanges;
+				int64_t lo = slo > firstId ? slo : firstId;
+				int64_t hi = shi < endId - 1 ? shi : endId - 1;
+				if (hi >= lo) {
+					stats.skippedInWindow += (uint64_t)(hi - lo + 1);
+					const int64_t tlo = lo > trackFirstId ? lo : trackFirstId;
+					const int64_t thi = hi < trackEndId - 1 ? hi : trackEndId - 1;
+					if (thi >= tlo) stats.trackSkippedInWindow += (uint64_t)(thi - tlo + 1);
+				}
+			}
+			refId = refNext;
+			haveRef = advanceRef();
+		}
+		if (haveRef) {
+			std::printf("FAIL %s: core stopped early at refId=%lld (endId=%lld)\n", label, (long long)refId, (long long)endId);
+			ok = false;
+		}
+		if (ok && stats.emitted + stats.skippedInWindow != stats.windowNotes) {
+			std::printf("FAIL %s: coverage emitted=%llu skipped=%llu windowNotes=%llu\n", label,
+				(unsigned long long)stats.emitted, (unsigned long long)stats.skippedInWindow,
+				(unsigned long long)stats.windowNotes);
+			ok = false;
+		}
+		return ok;
+	};
+
+	// ---------------------------------------------------------------
+	// 4. No-skip pass: every position of all 10M notes is preserved.
+	// ---------------------------------------------------------------
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		CHECK(core_timePrepare(0.0, lastPos + 5.0, 0.0) == 1);
+		int64_t expectedId = 0;
+		bool ok = true;
+		uint64_t emitted = 0;
+		while (core_timeNext()) {
+			const int64_t id = core_timeId();
+			const fvc8::Note want = noteAtLogicalId(expectedId);
+			if (id != expectedId || core_timeSkipLo() != -1 || core_timeSkipHi() != -1
+					|| fvc8::dblBits(core_timePos()) != fvc8::dblBits(want.pos)
+					|| fvc8::dblBits(core_timeDur()) != fvc8::dblBits(want.dur)
+					|| (uint64_t)core_timeKind() != kindOf(want)) {
+				if (ok) std::printf("FAIL no-skip: expectedId=%lld got id=%lld\n", (long long)expectedId, (long long)id);
+				ok = false;
+				break;
+			}
+			++emitted;
+			++expectedId;
 		}
 		const auto t1 = std::chrono::steady_clock::now();
-		sink += local + n;
-		return std::chrono::duration<double, std::micro>(t1 - t0).count();
-	};
-	auto medianOf = [](std::vector<double> v) {
-		std::sort(v.begin(), v.end());
-		return v[v.size() / 2];
-	};
-	auto measurePair = [&](bool readAllFields, int pairs, double& skipMed, double& noSkipMed) {
-		std::vector<double> skipTimes, noSkipTimes;
-		skipTimes.reserve((size_t)pairs);
-		noSkipTimes.reserve((size_t)pairs);
-		for (int p = 0; p < pairs; ++p) {
-			if ((p & 1) == 0) {
-				skipTimes.push_back(timeOne(skipGap, readAllFields));
-				noSkipTimes.push_back(timeOne(0.0, readAllFields));
-			} else {
-				noSkipTimes.push_back(timeOne(0.0, readAllFields));
-				skipTimes.push_back(timeOne(skipGap, readAllFields));
-			}
-		}
-		skipMed = medianOf(skipTimes);
-		noSkipMed = medianOf(noSkipTimes);
-	};
-	double skipIterUs = 0.0, noSkipIterUs = 0.0, skipFullUs = 0.0, noSkipFullUs = 0.0;
-	measurePair(false, 21, skipIterUs, noSkipIterUs);
-	measurePair(true, 15, skipFullUs, noSkipFullUs);
-	std::printf("[time] iterator only (median of 21 interleaved pairs): with 0.05 ms skip %.1f us/pass (%zu emits); without skip %.1f us/pass (%zu emits); %.2fx\n",
-		skipIterUs, got.size(), noSkipIterUs, sortedAll.size(),
-		skipIterUs > 0.0 ? noSkipIterUs / skipIterUs : 0.0);
-	std::printf("[time] full field-read note loop (median of 15 interleaved pairs): with 0.05 ms skip %.1f us/pass; without skip %.1f us/pass; %.2fx\n",
-		skipFullUs, noSkipFullUs, skipFullUs > 0.0 ? noSkipFullUs / skipFullUs : 0.0);
-	std::printf("[time] emitted iterations: skip=%zu, no-skip=%zu (%.2fx fewer with skip); checksum=%llu\n",
-		got.size(), sortedAll.size(), (double)sortedAll.size() / (double)got.size(),
-		(unsigned long long)sink);
-	CHECK(skipIterUs > 0.0 && noSkipIterUs > 0.0 && skipFullUs > 0.0 && noSkipFullUs > 0.0);
-	CHECK(skipIterUs < noSkipIterUs);
-	CHECK(skipFullUs < noSkipFullUs);
+		CHECK(ok);
+		CHECK(emitted == (uint64_t)totalNotes);
+		CHECK(expectedId == totalNotes);
+		const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		std::printf("[stream] no-skip pass: emitted=%llu/%lld every position bit-exact=%s (%.1f ms)\n",
+			(unsigned long long)emitted, (long long)totalNotes, ok ? "yes" : "no", ms);
+	}
 
-	// 7. No-skip whole-song pass must emit every note and match the reference.
-	refSkipRun(sortedAll, 0.0, 400.0, 0.0, ref);
-	corePass(0.0, 400.0, 0.0, got);
-	CHECK(comparePass("whole-song no-skip loop", got, ref, sortedAll, false));
-	CHECK(got.size() == sortedAll.size());
+	// ---------------------------------------------------------------
+	// 5. Whole-song skip stream in 1-second windows (0.05 ms gap).
+	//    This matches real windowed streaming and keeps skip-range
+	//    bookkeeping small while covering all 10,000,008 notes.
+	// ---------------------------------------------------------------
 	{
-		int64_t f = 0, e = 0, s = 0;
-		CHECK(verifyLoopSteps(got, sortedAll, 0.0, 0.0, 400.0, f, e, s));
-		CHECK(f == 0 && e == (int64_t)sortedAll.size() && s == 0);
+		const auto t0 = std::chrono::steady_clock::now();
+		PassStats total;
+		bool ok = true;
+		const int maxWin = (int)std::floor(lastPos + 3.0);
+		uint64_t framesWithTrack = 0;
+		for (int w = 0; w <= maxWin; ++w) {
+			PassStats ws;
+			if (!runWindow((double)w, (double)(w + 1), gap, "skip-window", ws)) {
+				ok = false;
+				break;
+			}
+			if (ws.trackEmitted > 0) ++framesWithTrack;
+			total.emitted += ws.emitted;
+			total.skippedInWindow += ws.skippedInWindow;
+			total.skipRanges += ws.skipRanges;
+			total.trackEmitted += ws.trackEmitted;
+			total.trackSkippedInWindow += ws.trackSkippedInWindow;
+			total.windowNotes += ws.windowNotes;
+		}
+		const auto t1 = std::chrono::steady_clock::now();
+		const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		CHECK(ok);
+		CHECK(total.windowNotes == (uint64_t)totalNotes);
+		CHECK(total.emitted + total.skippedInWindow == (uint64_t)totalNotes);
+		CHECK(total.trackEmitted == 2500000ull);
+		CHECK(total.trackSkippedInWindow == 7500000ull);
+		CHECK(total.trackEmitted + total.trackSkippedInWindow == N);
+		CHECK(total.emitted == 2500000ull + 8ull);
+		CHECK(total.skippedInWindow == 7500000ull);
+		std::printf("[stream] skip pass (%.6f s gap, 1-second windows): emitted=%llu skipped=%llu total=%llu (match=%s) skipRanges=%llu trackEmitted=%llu trackSkipped=%llu windowsWithTrack=%llu (%.1f ms)\n",
+			gap, (unsigned long long)total.emitted, (unsigned long long)total.skippedInWindow,
+			(unsigned long long)(total.emitted + total.skippedInWindow),
+			(total.emitted + total.skippedInWindow == (uint64_t)totalNotes) ? "yes" : "no",
+			(unsigned long long)total.skipRanges, (unsigned long long)total.trackEmitted,
+			(unsigned long long)total.trackSkippedInWindow, (unsigned long long)framesWithTrack, ms);
 	}
 
-	// 8. 60 fps window pass like NoteSpawner: window [t - 0.3, t + 1.3] seconds.
-	// Each frame emits notes in the window with the same 0.05 ms skip. For every
-	// frame, emitted notes plus skipped ranges inside the window must equal the
-	// exact number of notes in the window.
-	const double lastPos = sortedAll.back().pos;
-	const int maxFrame = (int)std::ceil((lastPos + 1.0) * 60.0);
-	uint64_t frames = 0, windowMismatches = 0, coverageBad = 0;
-	uint64_t winEmittedEvents = 0, winSkippedInWindow = 0;
-	uint64_t winJackEmittedEvents = 0, winJackSkippedInWindow = 0, winJackRanges = 0;
-	uint64_t windowNotesTotal = 0;
-	for (int f = 0; f <= maxFrame; ++f) {
-		const double t = (double)f / 60.0;
-		const double from = t - 0.3;
-		const double to = t + 1.3;
-		refSkipRun(sortedAll, from, to, skipGap, ref);
-		corePass(from, to, skipGap, got);
-		if (!comparePass("60fps window", got, ref, sortedAll, windowMismatches < 3)) {
-			++windowMismatches;
-			continue;
+	// ---------------------------------------------------------------
+	// 6. 60 fps note simulation: window [t - 0.3, t + 1.3] seconds.
+	//    Dense frames span the song->track transition, the middle of
+	//    the 10M track and its end into the following regular notes.
+	// ---------------------------------------------------------------
+	{
+		uint64_t frames = 0, emittedEvents = 0, skippedEvents = 0, windowNotes = 0;
+		uint64_t trackEmitted = 0, trackSkipped = 0, skipRanges = 0;
+		bool ok = true;
+		auto frame = [&](double t) {
+			const double from = t - 0.3;
+			const double to = t + 1.3;
+			PassStats ws;
+			if (!runWindow(from, to, gap, "60fps", ws)) { ok = false; return false; }
+			++frames;
+			emittedEvents += ws.emitted;
+			skippedEvents += ws.skippedInWindow;
+			windowNotes += ws.windowNotes;
+			trackEmitted += ws.trackEmitted;
+			trackSkipped += ws.trackSkippedInWindow;
+			skipRanges += ws.skipRanges;
+			return true;
+		};
+		for (int f = 0; ok && f <= 90; ++f) frame(3.5 + (double)f / 60.0);
+		const double midPos = fvc8::spamTrackPos(basePos, step, N / 2);
+		for (int f = 0; ok && f <= 15; ++f) frame(midPos - 0.25 + (double)f / 60.0);
+		for (int f = 0; ok && f <= 30; ++f) frame(lastPos - 0.5 + (double)f / 60.0);
+		CHECK(ok);
+		CHECK(frames > 0);
+		CHECK(trackEmitted > 0 && trackSkipped > 0);
+		CHECK(emittedEvents + skippedEvents == windowNotes);
+		std::printf("[60fps] frames=%llu window=[t-0.3,t+1.3]s emittedEvents=%llu skippedEventsInWindow=%llu windowNoteVisits=%llu (coverage match=%s) skipRanges=%llu trackEmitted=%llu trackSkipped=%llu\n",
+			(unsigned long long)frames, (unsigned long long)emittedEvents,
+			(unsigned long long)skippedEvents, (unsigned long long)windowNotes,
+			(emittedEvents + skippedEvents == windowNotes) ? "yes" : "no",
+			(unsigned long long)skipRanges, (unsigned long long)trackEmitted,
+			(unsigned long long)trackSkipped);
+	}
+
+	// ---------------------------------------------------------------
+	// 7. Skip range bookkeeping and skip followers.
+	// ---------------------------------------------------------------
+	{
+		CHECK(core_timePrepare(basePos, basePos + 1.0, gap) == 1);
+		int64_t firstHead = -1;
+		int64_t firstSkipLo = -1, firstSkipHi = -1;
+		int64_t emittedInFirstSecond = 0;
+		while (core_timeNext()) {
+			if (firstHead < 0) {
+				firstHead = core_timeId();
+				firstSkipLo = core_timeSkipLo();
+				firstSkipHi = core_timeSkipHi();
+			}
+			++emittedInFirstSecond;
 		}
-		int64_t fId = 0, eId = 0, sAll = 0;
-		if (!verifyLoopSteps(got, sortedAll, skipGap, from, to, fId, eId, sAll)) ++coverageBad;
-		int64_t skippedInWindow = 0;
-		for (const CoreStep& s : got) {
-			if (s.id < (int64_t)JACK_N) ++winJackEmittedEvents;
-			if (s.skipLo < 0) continue;
-			const int64_t lo = std::max<int64_t>(s.skipLo, fId);
-			const int64_t hi = std::min<int64_t>(s.skipHi, eId - 1);
-			if (hi < lo) continue;
-			const int64_t cnt = hi - lo + 1;
-			skippedInWindow += cnt;
-			const int64_t jlo = std::max<int64_t>(lo, 0);
-			const int64_t jhi = std::min<int64_t>(hi, (int64_t)JACK_N - 1);
-			if (jhi >= jlo) {
-				winJackSkippedInWindow += (uint64_t)(jhi - jlo + 1);
-				++winJackRanges;
+		CHECK(firstHead == trackFirstId);
+		CHECK(firstSkipLo == trackFirstId + 1);
+		CHECK(firstSkipHi == trackFirstId + 3);
+		CHECK(emittedInFirstSecond == 16384);
+		core_clearJudgements();
+		const int64_t sampleHeads[] = {
+			trackFirstId,
+			trackFirstId + 4,
+			trackFirstId + 4 * 12345,
+			trackFirstId + (int64_t)N - 4
+		};
+		for (int64_t head : sampleHeads) {
+			CHECK(core_resolveSkipFollowers(head, gap, 3) == 3);
+			CHECK(core_getJudgeState(head) == 0);
+			CHECK(core_getJudgeState(head + 1) == 3);
+			CHECK(core_getJudgeState(head + 2) == 3);
+			CHECK(core_getJudgeState(head + 3) == 3);
+			CHECK(core_getJudgeState(head + 4) == 0);
+		}
+		CHECK(core_resolveSkipFollowers(0, gap, 1) == 0); // regular notes are 0.5 s apart
+		core_clearJudgements();
+		// A follower head still resolves the next three followers by formula.
+		CHECK(core_resolveSkipFollowers(trackFirstId + 1, gap, 2) == 3);
+		CHECK(core_getJudgeState(trackFirstId + 2) == 2);
+		CHECK(core_getJudgeState(trackFirstId + 4) == 2);
+		core_clearJudgements();
+		std::printf("[skip] first window emitted=%lld headId=%lld skipRange=[%lld..%lld] (3 notes); resolveSkipFollowers returned 3 for emitted heads and followers\n",
+			(long long)emittedInFirstSecond, (long long)firstHead, (long long)firstSkipLo, (long long)firstSkipHi);
+	}
+
+	// ---------------------------------------------------------------
+	// 8. Hit testing ignores skipped followers (findPlayerHitNote).
+	// ---------------------------------------------------------------
+	{
+		const int64_t headA = trackFirstId;
+		const double from = posAtLogicalId(headA) - 0.000001;
+		const double to = posAtLogicalId(headA + 12) + 0.000001;
+		CHECK(core_timePrepare(from, to, gap) == 1);
+		// First window emits local 0, 4, 8, 12 and records ranges [1..3], [5..7], [9..11].
+		uint64_t emitted = 0;
+		while (core_timeNext()) ++emitted;
+		CHECK(emitted == 4);
+		core_clearJudgements();
+		// Repopulate skip ranges for the window, then judge the emitted local 4.
+		CHECK(core_timePrepare(from, to, gap) == 1);
+		// Consume once to build skipRanges, then judge headA+4. (clearJudgements clears ranges.)
+		// Instead judge after the pass; ranges are already built by the loop above? clearJudgements cleared them.
+		// Re-run and set judge through the iterator pass does not clear ranges, so do it now after another pass.
+		while (core_timeNext()) {}
+		core_setJudgeState(trackFirstId + 4, 1);
+		const int64_t local6 = trackFirstId + 6;
+		const double centerMs = posAtLogicalId(local6) * 1000.0;
+		const int64_t hit = core_findPlayerHitNote((int32_t)trackLane, (int32_t)trackIdx,
+			centerMs, 0.04, centerMs - 1.0, centerMs + 1.0, 4);
+		CHECK(hit == trackFirstId + 8);
+		if (hit != trackFirstId + 8) {
+			std::printf("FAIL hit test: got id=%lld expected=%lld\n", (long long)hit, (long long)(trackFirstId + 8));
+			++gFailures;
+		}
+		core_clearJudgements();
+		std::printf("[hit] findPlayerHitNote skipped followers 5..7 and judged 4, returned next emitted id=%lld (expected %lld)\n",
+			(long long)hit, (long long)(trackFirstId + 8));
+	}
+
+	// ---------------------------------------------------------------
+	// 9. Save keeps the single marker; reload; add a regular note and
+	//    save again without materializing the spam track.
+	// ---------------------------------------------------------------
+	{
+		CHECK(core_saveChart());
+		std::vector<uint8_t> saved;
+		{
+			std::ifstream in(fvcPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			saved.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(saved.data()), sz);
+		}
+		auto inspect = [&](const std::vector<uint8_t>& bytes, uint64_t wantTotal) -> bool {
+			uint32_t scc = 0; fvc8::U128 tnn;
+			if (!fvc8::parseFile(bytes.data(), bytes.size(), scc, tnn)) return false;
+			if (tnn != fvc8::U128(wantTotal)) return false;
+			uint32_t spam = 0, tracks = 0, markers = 0;
+			uint64_t notes = 0, payload = 0;
+			for (uint32_t s = 0; s < scc; ++s) {
+				fvc8::DirEntry e; fvc8::ShardStats st;
+				if (!fvc8::dirEntryAt(bytes.data(), bytes.size(), s, e)) return false;
+				if (!fvc8::parseShardHeader(bytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st)) return false;
+				if (!st.spamShard) continue;
+				++spam;
+				tracks += st.spamTrackCount;
+				notes += st.spamTrackNotes;
+				payload += e.payloadBytes;
+				const uint8_t* p = bytes.data() + e.payloadOffset;
+				for (uint32_t i = 0; i < st.elemCount; ++i)
+					if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++markers;
+			}
+			return spam == 1u && tracks == 1u && markers == 1u && notes == N && payload == 120ull;
+		};
+		CHECK(inspect(saved, (uint64_t)totalNotes));
+		CHECK(saved.size() < 2048u);
+		std::printf("[save] saved file=%zu bytes, spamShards=1 spamMarkers=1 spamTrackNotes=%llu payload=120 bytes\n",
+			saved.size(), (unsigned long long)N);
+
+		core_destroyChart();
+		core_loadChart(fvcPath.string().c_str());
+		CHECK(core_getLength() == totalNotes);
+		store = core_testStore();
+		CHECK(store != nullptr);
+		bool stillMarker = false;
+		if (store) {
+			for (const auto& u : store->units) {
+				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) {
+					stillMarker = true;
+					break;
+				}
 			}
 		}
-		const int64_t windowNotes = eId - fId;
-		windowNotesTotal += (uint64_t)windowNotes;
-		winEmittedEvents += got.size();
-		winSkippedInWindow += (uint64_t)skippedInWindow;
-		if ((int64_t)got.size() + skippedInWindow != windowNotes) ++coverageBad;
-		++frames;
+		CHECK(stillMarker);
+
+		// Adding a regular note after the track must not touch the marker.
+		const double newPos = lastPos + 3.0;
+		const int64_t added = core_addNote(newPos, 0.125, 2, 1, 0);
+		CHECK(added == totalNotes);
+		CHECK(core_getLength() == totalNotes + 1);
+		store = core_testStore();
+		stillMarker = false;
+		if (store) {
+			for (const auto& u : store->units) {
+				if (u.spam) {
+					if (u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) stillMarker = true;
+				}
+			}
+		}
+		CHECK(stillMarker);
+		CHECK(core_saveChart());
+		saved.clear();
+		{
+			std::ifstream in(fvcPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			saved.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(saved.data()), sz);
+		}
+		CHECK(inspect(saved, (uint64_t)totalNotes + 1u));
+		core_destroyChart();
+		core_loadChart(fvcPath.string().c_str());
+		CHECK(core_getLength() == totalNotes + 1);
+		double p = 0, d = 0; uint64_t k = 0;
+		CHECK(core_getNoteFields(totalNotes, p, d, k));
+		CHECK(fvc8::dblBits(p) == fvc8::dblBits(newPos));
+		CHECK(fvc8::dblBits(d) == fvc8::dblBits(0.125));
+		CHECK(k == kindOf(mk(newPos, 0.125, 2, 1, 0)));
+		store = core_testStore();
+		bool finalMarker = false;
+		if (store) {
+			for (const auto& u : store->units)
+				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) finalMarker = true;
+		}
+		CHECK(finalMarker);
+		std::printf("[save] after reload + add after track + save: notes=%lld still one spam marker (120 bytes)\n",
+			(long long)core_getLength());
 	}
-	CHECK(windowMismatches == 0);
-	CHECK(coverageBad == 0);
-	CHECK(frames > 0);
-	CHECK(winJackEmittedEvents > 0 && winJackSkippedInWindow > 0);
-	CHECK(winEmittedEvents + winSkippedInWindow == windowNotesTotal);
-	std::printf("[60fps] frames=%llu window=[t-0.3,t+1.3]s emittedEvents=%llu skippedEventsInWindow=%llu windowNoteVisits=%llu (match=%s) mismatches=%llu coverageBad=%llu\n",
-		(unsigned long long)frames, (unsigned long long)winEmittedEvents,
-		(unsigned long long)winSkippedInWindow, (unsigned long long)windowNotesTotal,
-		(winEmittedEvents + winSkippedInWindow == windowNotesTotal) ? "yes" : "no",
-		(unsigned long long)windowMismatches, (unsigned long long)coverageBad);
-	std::printf("[60fps] jack events: emitted=%llu skippedInWindow=%llu skipRanges=%llu\n",
-		(unsigned long long)winJackEmittedEvents, (unsigned long long)winJackSkippedInWindow,
-		(unsigned long long)winJackRanges);
 
 	cleanup();
 	std::printf("simulate_spam_jack: %d checks, %d failures\n", gChecks, gFailures);

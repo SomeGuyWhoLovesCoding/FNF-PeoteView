@@ -317,6 +317,10 @@ public:
 		double lastPos = 0.0;
 		int64_t baseId = 0;
 		std::vector<ChartNote> notes;
+		// A spam track unit keeps only the marker descriptor. Its notes are
+		// synthesized while streaming and are never materialized in RAM.
+		bool spam = false;
+		fvc8::SpamTrack spamTrack;
 		bool bitsInit = false;
 		FlagBits judge;
 		FlagBits hit;
@@ -330,7 +334,7 @@ public:
 		bool active = false;
 		double to = 0.0, skipGap = 0.0;
 		size_t ui = 0;
-		size_t local = 0;
+		uint64_t local = 0;
 		ChartNote out{};
 		int64_t outId = -1;
 		int64_t skipLo = -1;
@@ -355,20 +359,74 @@ public:
 
 	static inline bool posLess(const ChartNote& n, double v) { return n.pos < v; }
 
+	static inline uint64_t unitLocalCount(const Unit& u) {
+		return u.spam ? u.spamTrack.count : (uint64_t)u.notes.size();
+	}
+	static inline double unitPosAtLocal(const Unit& u, uint64_t local) {
+		if (u.spam) return fvc8::spamTrackPos(u.spamTrack.basePos, u.spamTrack.step, local);
+		return u.notes[(size_t)local].pos;
+	}
+	static inline ChartNote unitNoteAtLocal(const Unit& u, uint64_t local) {
+		if (!u.spam) return u.notes[(size_t)local];
+		ChartNote cn;
+		cn.pos = fvc8::spamTrackPos(u.spamTrack.basePos, u.spamTrack.step, local);
+		cn.dur = u.spamTrack.dur;
+		cn.idx = u.spamTrack.idx;
+		cn.kindLo = u.spamTrack.kindLo;
+		return cn;
+	}
+	static inline double unitLastPosOf(const Unit& u) {
+		if (u.spam) return fvc8::spamTrackLastPos(u.spamTrack);
+		return u.notes.empty() ? u.lastPos : u.notes.back().pos;
+	}
+	static inline uint64_t spamLowerBoundLocal(const fvc8::SpamTrack& t, double target, bool strictGreater) {
+		uint64_t lo = 0, hi = t.count;
+		while (lo < hi) {
+			const uint64_t mid = lo + (hi - lo) / 2;
+			const double p = fvc8::spamTrackPos(t.basePos, t.step, mid);
+			const bool atOrPast = strictGreater ? (p > target) : (p >= target);
+			if (atOrPast) hi = mid; else lo = mid + 1;
+		}
+		return lo;
+	}
+
 	void rebuildTotals() {
 		skipRanges.clear();
 		int64_t base = 0;
 		for (auto& u : units) {
-			u.noteCount = u.notes.size();
-			if (!u.notes.empty()) {
-				u.firstPos = u.notes.front().pos;
-				u.lastPos = u.notes.back().pos;
+			if (u.spam) {
+				u.noteCount = u.spamTrack.count;
+				u.firstPos = u.spamTrack.basePos;
+				u.lastPos = fvc8::spamTrackLastPos(u.spamTrack);
+			} else {
+				u.noteCount = u.notes.size();
+				if (!u.notes.empty()) {
+					u.firstPos = u.notes.front().pos;
+					u.lastPos = u.notes.back().pos;
+				}
 			}
 			u.baseId = base;
 			base += (int64_t)u.noteCount;
 		}
 		totalNotes = base;
 		lastUnit = 0;
+	}
+
+	void materializeSpam(Unit& u) {
+		if (!u.spam) return;
+		const uint64_t n = u.spamTrack.count;
+		u.notes.resize((size_t)n);
+		for (uint64_t i = 0; i < n; ++i) {
+			ChartNote& cn = u.notes[(size_t)i];
+			cn.pos = fvc8::spamTrackPos(u.spamTrack.basePos, u.spamTrack.step, i);
+			cn.dur = u.spamTrack.dur;
+			cn.idx = u.spamTrack.idx;
+			cn.kindLo = u.spamTrack.kindLo;
+		}
+		u.spam = false;
+		u.noteCount = n;
+		u.firstPos = u.notes.front().pos;
+		u.lastPos = u.notes.back().pos;
 	}
 
 	size_t findUnitBySec(int64_t sec) const {
@@ -396,17 +454,20 @@ public:
 
 	double unitFirstPos(size_t ui) const {
 		const Unit& u = units[ui];
+		if (u.spam) return u.spamTrack.basePos;
 		return u.notes.empty() ? u.firstPos : u.notes.front().pos;
 	}
 	double unitLastPos(size_t ui) const {
 		const Unit& u = units[ui];
+		if (u.spam) return fvc8::spamTrackLastPos(u.spamTrack);
 		return u.notes.empty() ? u.lastPos : u.notes.back().pos;
 	}
 
 	bool ensureBits(Unit& u) {
 		if (!u.bitsInit) {
-			u.judge.reset(u.notes.size());
-			u.hit.reset(u.notes.size());
+			const uint64_t count = unitLocalCount(u);
+			u.judge.reset(count);
+			u.hit.reset(count);
 			u.bitsInit = true;
 		}
 		return true;
@@ -429,6 +490,11 @@ public:
 	}
 
 	bool adoptDecoded(std::vector<ChartNote>&& all) {
+		std::vector<fvc8::SpamTrack> none;
+		return adoptChart(std::move(all), none);
+	}
+
+	bool adoptChart(std::vector<ChartNote>&& all, const std::vector<fvc8::SpamTrack>& tracks) {
 		clear();
 		std::vector<ChartNote> notes = std::move(all);
 		bool sorted = true;
@@ -437,20 +503,49 @@ public:
 		if (!sorted) {
 			std::stable_sort(notes.begin(), notes.end(), [](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
 		}
-		size_t i = 0;
-		while (i < notes.size()) {
-			const int64_t sec = secondOf(notes[i].pos);
-			size_t j = i + 1;
-			while (j < notes.size() && secondOf(notes[j].pos) == sec) ++j;
-			Unit u;
-			u.sec = sec;
-			u.notes.assign(notes.begin() + (long)i, notes.begin() + (long)j);
-			u.noteCount = u.notes.size();
-			u.firstPos = u.notes.front().pos;
-			u.lastPos = u.notes.back().pos;
-			units.push_back(std::move(u));
-			i = j;
+		std::vector<fvc8::SpamTrack> tr = tracks;
+		std::stable_sort(tr.begin(), tr.end(), [](const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
+			return a.basePos < b.basePos;
+		});
+		size_t ni = 0, ti = 0;
+		Unit cur;
+		bool haveCur = false;
+		auto flushCur = [&]() {
+			if (!haveCur) return;
+			cur.noteCount = cur.notes.size();
+			if (!cur.notes.empty()) {
+				cur.firstPos = cur.notes.front().pos;
+				cur.lastPos = cur.notes.back().pos;
+			}
+			units.push_back(std::move(cur));
+			cur = Unit();
+			haveCur = false;
+		};
+		while (ni < notes.size() || ti < tr.size()) {
+			if (ti < tr.size() && (ni >= notes.size() || notes[ni].pos > tr[ti].basePos)) {
+				flushCur();
+				Unit u;
+				u.spam = true;
+				u.spamTrack = tr[ti];
+				u.sec = secondOf(tr[ti].basePos);
+				u.noteCount = tr[ti].count;
+				u.firstPos = tr[ti].basePos;
+				u.lastPos = fvc8::spamTrackLastPos(tr[ti]);
+				units.push_back(std::move(u));
+				++ti;
+				continue;
+			}
+			const ChartNote& n = notes[ni++];
+			const int64_t sec = secondOf(n.pos);
+			if (!haveCur || cur.sec != sec) {
+				flushCur();
+				haveCur = true;
+				cur = Unit();
+				cur.sec = sec;
+			}
+			cur.notes.push_back(n);
 		}
+		flushCur();
 		rebuildTotals();
 		return true;
 	}
@@ -462,8 +557,8 @@ public:
 		if (ui >= units.size()) return false;
 		const Unit& u = units[ui];
 		const uint64_t local = (uint64_t)(id - u.baseId);
-		if (local >= u.notes.size()) return false;
-		const ChartNote& n = u.notes[(size_t)local];
+		if (local >= unitLocalCount(u)) return false;
+		const ChartNote n = unitNoteAtLocal(u, local);
 		pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
 		return true;
 	}
@@ -473,9 +568,9 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		const Unit& u = units[ui];
-		const size_t local = (size_t)(id - u.baseId);
-		if (local >= u.notes.size()) return false;
-		out = u.notes[local];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (local >= unitLocalCount(u)) return false;
+		out = unitNoteAtLocal(u, local);
 		return true;
 	}
 
@@ -492,11 +587,16 @@ public:
 			if (unitLastPos(mid) < target) lo = mid + 1; else hi = mid;
 		}
 		for (size_t ui = lo; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
+			const Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), target, posLess);
-			const int64_t idx = (int64_t)(it - u.notes.begin());
-			if (idx < (int64_t)u.notes.size()) return base + idx;
+			if (u.spam) {
+				const uint64_t local = spamLowerBoundLocal(u.spamTrack, target, false);
+				if (local < u.spamTrack.count) return base + (int64_t)local;
+			} else {
+				const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), target, posLess);
+				const int64_t idx = (int64_t)(it - u.notes.begin());
+				if (idx < (int64_t)u.notes.size()) return base + idx;
+			}
 		}
 		return totalNotes;
 	}
@@ -509,19 +609,35 @@ public:
 			if (unitLastPos(mid) <= target) lo = mid + 1; else hi = mid;
 		}
 		for (size_t ui = lo; ui < units.size(); ++ui) {
-			Unit& u = units[ui];
+			const Unit& u = units[ui];
 			const int64_t base = u.baseId;
-			const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), target, [](double v, const ChartNote& n) { return v < n.pos; });
-			const int64_t idx = (int64_t)(it - u.notes.begin());
-			if (idx < (int64_t)u.notes.size()) return base + idx;
+			if (u.spam) {
+				const uint64_t local = spamLowerBoundLocal(u.spamTrack, target, true);
+				if (local < u.spamTrack.count) return base + (int64_t)local;
+			} else {
+				const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), target, [](double v, const ChartNote& n) { return v < n.pos; });
+				const int64_t idx = (int64_t)(it - u.notes.begin());
+				if (idx < (int64_t)u.notes.size()) return base + idx;
+			}
 		}
 		return totalNotes;
 	}
 
-	size_t routeOf(double pos) const { return findUnitBySec(secondOf(pos)); }
+	size_t routeOf(double pos) const {
+		const int64_t sec = secondOf(pos);
+		size_t lo = 0, hi = units.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (units[mid].sec < sec) lo = mid + 1; else hi = mid;
+		}
+		for (size_t i = lo; i < units.size() && units[i].sec == sec; ++i)
+			if (!units[i].spam) return i;
+		return units.size();
+	}
 
 	size_t shardLowerBound(size_t ui, double pos) {
 		if (ui >= units.size()) return 0;
+		if (units[ui].spam) materializeSpam(units[ui]);
 		const auto it = std::lower_bound(units[ui].notes.begin(), units[ui].notes.end(), pos, posLess);
 		return (size_t)(it - units[ui].notes.begin());
 	}
@@ -543,8 +659,65 @@ public:
 
 	int64_t add(const ChartNote& cn) {
 		const int64_t sec = secondOf(cn.pos);
-		size_t ui = findUnitBySec(sec);
-		if (ui == units.size()) ui = createUnit(sec);
+		bool hasSpam = false;
+		for (const Unit& u : units) if (u.spam) { hasSpam = true; break; }
+		size_t ui = units.size();
+		if (!hasSpam) {
+			ui = findUnitBySec(sec);
+			if (ui == units.size()) ui = createUnit(sec);
+		} else {
+			// A regular note inside a spam track materializes that track.
+			// Otherwise place the note in the nearest same-second regular unit
+			// without crossing a track.
+			size_t lo = 0, hi = units.size();
+			while (lo < hi) {
+				const size_t mid = lo + (hi - lo) / 2;
+				if (unitLastPos(mid) < cn.pos) lo = mid + 1; else hi = mid;
+			}
+			for (size_t i = lo; i < units.size(); ++i) {
+				Unit& u = units[i];
+				if (u.firstPos > cn.pos) break;
+				if (u.spam) {
+					if (cn.pos <= unitLastPosOf(u)) {
+						materializeSpam(u);
+						ui = i;
+						break;
+					}
+				}
+			}
+			if (ui == units.size()) {
+				for (size_t i = 0; i < units.size(); ++i) {
+					const Unit& u = units[i];
+					if (u.spam || u.sec != sec) continue;
+					const double loP = unitFirstPos(i), hiP = unitLastPos(i);
+					if (cn.pos >= loP && cn.pos <= hiP) { ui = i; break; }
+				}
+			}
+			if (ui == units.size()) {
+				// Find the same-second regular unit with no spam track between.
+				for (size_t i = 0; i < units.size(); ++i) {
+					const Unit& u = units[i];
+					if (u.spam || u.sec != sec) continue;
+					bool blocked = false;
+					const double loP = cn.pos < unitFirstPos(i) ? cn.pos : unitFirstPos(i);
+					const double hiP = cn.pos > unitLastPos(i) ? cn.pos : unitLastPos(i);
+					for (const Unit& s : units) {
+						if (!s.spam) continue;
+						if (unitLastPosOf(s) > loP && s.firstPos < hiP) { blocked = true; break; }
+					}
+					if (!blocked) { ui = i; break; }
+				}
+			}
+			if (ui == units.size()) {
+				Unit nu;
+				nu.sec = sec;
+				size_t at = 0;
+				while (at < units.size() && unitFirstPos(at) <= cn.pos) ++at;
+				units.insert(units.begin() + (long)at, std::move(nu));
+				rebuildTotals();
+				ui = at;
+			}
+		}
 		Unit& u = units[ui];
 		const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), cn.pos, [](double v, const ChartNote& n) { return v < n.pos; });
 		const size_t slot = (size_t)(it - u.notes.begin());
@@ -560,6 +733,11 @@ public:
 		if (id >= totalNotes) return add(cn);
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return add(cn);
+		if (units[ui].spam) {
+			const bool inside = cn.pos >= units[ui].firstPos && cn.pos <= unitLastPosOf(units[ui]);
+			if (!inside) return add(cn);
+			materializeSpam(units[ui]);
+		}
 		if (units[ui].sec != secondOf(cn.pos)) return add(cn);
 		Unit& u = units[ui];
 		size_t slot = (size_t)(id - u.baseId);
@@ -574,6 +752,7 @@ public:
 	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m) {
 		if (ui >= units.size() || m == 0) return;
 		Unit& u = units[ui];
+		if (u.spam) materializeSpam(u);
 		if (slot > u.notes.size()) slot = u.notes.size();
 		u.notes.insert(u.notes.begin() + (long)slot, cns, cns + m);
 		if (u.bitsInit) { u.judge.insertBlock(slot, m); u.hit.insertBlock(slot, m); }
@@ -641,6 +820,18 @@ public:
 		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			if (u.baseId > hi) break;
+			if (u.spam) {
+				const int64_t uLo = u.baseId;
+				const int64_t uHi = u.baseId + (int64_t)u.spamTrack.count - 1;
+				const int64_t sLo = lo > uLo ? lo : uLo;
+				const int64_t sHi = hi < uHi ? hi : uHi;
+				if (sLo > sHi) continue;
+				const uint32_t v = u.spamTrack.idx;
+				if (v < minIdx) minIdx = v;
+				if (v > maxIdx) maxIdx = v;
+				seen += sHi - sLo + 1;
+				continue;
+			}
 			size_t a = 0, n = 0;
 			if (!edSegment(u, lo, hi, a, n)) continue;
 			const ChartNote* notes = u.notes.data() + a;
@@ -663,6 +854,7 @@ public:
 		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			if (u.baseId > hi) break;
+			if (u.spam) materializeSpam(u);
 			size_t a = 0, n = 0;
 			if (!edSegment(u, lo, hi, a, n)) continue;
 			ChartNote* notes = u.notes.data() + a;
@@ -698,6 +890,7 @@ public:
 		for (size_t ui = unitById(lo); ui < units.size(); ++ui) {
 			Unit& u = units[ui];
 			if (u.baseId > hi) break;
+			if (u.spam) materializeSpam(u);
 			size_t a = 0, n = 0;
 			if (!edSegment(u, lo, hi, a, n)) continue;
 			ChartNote* notes = u.notes.data() + a;
@@ -748,6 +941,7 @@ public:
 		if (id < 0 || id >= totalNotes) return;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
+		if (units[ui].spam) materializeSpam(units[ui]);
 		{
 			Unit& u = units[ui];
 			const size_t local = (size_t)(id - u.baseId);
@@ -765,6 +959,7 @@ public:
 		if (id < 0 || id >= totalNotes) return -1;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return -1;
+		if (units[ui].spam) materializeSpam(units[ui]);
 		Unit& u = units[ui];
 		const size_t local = (size_t)(id - u.baseId);
 		if (local >= u.notes.size()) return -1;
@@ -860,7 +1055,7 @@ public:
 		while (id <= hi && ui < units.size()) {
 			Unit& u = units[ui];
 			const int64_t uStart = u.baseId;
-			const int64_t uEnd = u.baseId + (int64_t)u.notes.size() - 1;
+			const int64_t uEnd = u.baseId + (int64_t)unitLocalCount(u) - 1;
 			if (uEnd < id) { ++ui; continue; }
 			const int64_t a = id > uStart ? id : uStart;
 			const int64_t b = hi < uEnd ? hi : uEnd;
@@ -902,15 +1097,17 @@ public:
 			size_t hUi = unitById(headId);
 			if (hUi >= units.size()) return 0;
 			const Unit& hu = units[hUi];
-			const size_t hLocal = (size_t)(headId - hu.baseId);
-			if (hLocal >= hu.notes.size()) return 0;
-			const double p = hu.notes[hLocal].pos;
-			size_t nUi = hUi, nLocal = hLocal + 1;
-			while (nUi < units.size() && nLocal >= units[nUi].notes.size()) { ++nUi; nLocal = 0; }
+			const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
+			if (hLocal >= unitLocalCount(hu)) return 0;
+			const double p = unitPosAtLocal(hu, hLocal);
+			size_t nUi = hUi;
+			uint64_t nLocal = hLocal + 1;
+			while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) { ++nUi; nLocal = 0; }
 			if (nUi >= units.size()) return 0;
-			const double np = units[nUi].notes[nLocal].pos;
+			const double np = unitPosAtLocal(units[nUi], nLocal);
 			if (!(np > p) || !((np - p) < skipGapSec)) return 0;
-			size_t lUi = 0, lLocal = 0;
+			size_t lUi = 0;
+			uint64_t lLocal = 0;
 			lo = headId + 1;
 			if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
 				hi = units[lUi].baseId + (int64_t)lLocal - 1;
@@ -925,7 +1122,7 @@ public:
 
 
 
-	bool seekFirstAtOrAfter(double target, size_t& outUi, size_t& outLocal) const {
+	bool seekFirstAtOrAfter(double target, size_t& outUi, uint64_t& outLocal) const {
 		if (units.empty()) return false;
 		size_t lo = 0, hi = units.size();
 		while (lo < hi) {
@@ -934,72 +1131,90 @@ public:
 		}
 		while (lo < units.size()) {
 			const Unit& u = units[lo];
-			const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), target, posLess);
-			const size_t local = (size_t)(it - u.notes.begin());
-			if (local < u.notes.size()) {
-				outUi = lo;
-				outLocal = local;
-				return true;
+			if (u.spam) {
+				const uint64_t local = spamLowerBoundLocal(u.spamTrack, target, false);
+				if (local < u.spamTrack.count) {
+					outUi = lo;
+					outLocal = local;
+					return true;
+				}
+			} else {
+				const auto it = std::lower_bound(u.notes.begin(), u.notes.end(), target, posLess);
+				const uint64_t local = (uint64_t)(it - u.notes.begin());
+				if (local < u.notes.size()) {
+					outUi = lo;
+					outLocal = local;
+					return true;
+				}
 			}
 			++lo;
 		}
 		return false;
 	}
 
-	bool seekSkipLanding(size_t startUi, size_t startLocal, double last, double skipGap,
-			size_t& outUi, size_t& outLocal) const {
-		// Dense spam jacks land only a few notes ahead (3 skipped notes for a
-		// 2^-16 step at the 0.05 ms gap). Check a small number of notes first
-		// so the common case avoids the unit and note binary searches.
-		size_t scanUi = startUi;
-		size_t scanLocal = startLocal;
-		const size_t linearCap = 16;
-		for (size_t scanned = 0; scanned < linearCap; ) {
-			while (scanUi < units.size() && scanLocal >= units[scanUi].notes.size()) {
-				++scanUi;
-				scanLocal = 0;
+	static uint64_t spamSkipLowerBound(const fvc8::SpamTrack& t, uint64_t begin,
+			double last, double skipGap) {
+		if (begin >= t.count) return t.count;
+		uint64_t lo = begin, hi = t.count;
+		while (lo < hi) {
+			const uint64_t mid = lo + (hi - lo) / 2;
+			const double p = fvc8::spamTrackPos(t.basePos, t.step, mid);
+			if ((p - last) < skipGap) lo = mid + 1; else hi = mid;
+		}
+		return lo;
+	}
+
+	bool seekSkipLanding(size_t startUi, uint64_t startLocal, double last, double skipGap,
+			size_t& outUi, uint64_t& outLocal) const {
+		size_t ui = startUi;
+		uint64_t local = startLocal;
+		for (;;) {
+			while (ui < units.size() && local >= unitLocalCount(units[ui])) {
+				++ui;
+				local = 0;
 			}
-			if (scanUi >= units.size()) return false;
-			if ((units[scanUi].notes[scanLocal].pos - last) >= skipGap) {
-				outUi = scanUi;
-				outLocal = scanLocal;
+			if (ui >= units.size()) return false;
+			const Unit& u = units[ui];
+			if (u.spam) {
+				const uint64_t lb = spamSkipLowerBound(u.spamTrack, local, last, skipGap);
+				if (lb < u.spamTrack.count) {
+					outUi = ui;
+					outLocal = lb;
+					return true;
+				}
+				++ui;
+				local = 0;
+				continue;
+			}
+			if (!((unitLastPosOf(u) - last) >= skipGap)) {
+				++ui;
+				local = 0;
+				continue;
+			}
+			size_t a = (size_t)local;
+			size_t b = u.notes.size();
+			while (a < b) {
+				const size_t mid = a + (b - a) / 2;
+				if ((u.notes[mid].pos - last) < skipGap) a = mid + 1; else b = mid;
+			}
+			if (a < u.notes.size()) {
+				outUi = ui;
+				outLocal = (uint64_t)a;
 				return true;
 			}
-			++scanLocal;
-			++scanned;
+			++ui;
+			local = 0;
 		}
-		// Every note before (scanUi, scanLocal) is inside the gap. Binary
-		// search the rest from there.
-		size_t lo = scanUi, hi = units.size();
-		while (lo < hi) {
-			const size_t mid = lo + (hi - lo) / 2;
-			if ((unitLastPos(mid) - last) < skipGap) lo = mid + 1; else hi = mid;
-		}
-		if (lo >= units.size()) return false;
-		const std::vector<ChartNote>& notes = units[lo].notes;
-		size_t a = (lo == scanUi) ? scanLocal : 0;
-		size_t b = notes.size();
-		while (a < b) {
-			const size_t mid = a + (b - a) / 2;
-			if ((notes[mid].pos - last) < skipGap) a = mid + 1; else b = mid;
-		}
-		while (lo < units.size() && a >= units[lo].notes.size()) {
-			++lo;
-			a = 0;
-		}
-		if (lo >= units.size()) return false;
-		outUi = lo;
-		outLocal = a;
-		return true;
 	}
 
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
 		skipRanges.clear();
 		tc = TimeCursor();
 		if (units.empty() || !(toSec > fromSec)) return 0;
-		size_t ui = 0, local = 0;
+		size_t ui = 0;
+		uint64_t local = 0;
 		if (!seekFirstAtOrAfter(fromSec, ui, local)) return 0;
-		if (!(units[ui].notes[local].pos < toSec)) return 0;
+		if (!(unitPosAtLocal(units[ui], local) < toSec)) return 0;
 		tc.to = toSec;
 		tc.skipGap = skipGapSec > 0.0 ? skipGapSec : 0.0;
 		tc.ui = ui;
@@ -1012,7 +1227,7 @@ public:
 		tc.skipLo = -1;
 		tc.skipHi = -1;
 		if (!tc.active) return false;
-		while (tc.ui < units.size() && tc.local >= units[tc.ui].notes.size()) {
+		while (tc.ui < units.size() && tc.local >= unitLocalCount(units[tc.ui])) {
 			++tc.ui;
 			tc.local = 0;
 		}
@@ -1021,7 +1236,7 @@ public:
 			return false;
 		}
 		const Unit& u = units[tc.ui];
-		const ChartNote& n = u.notes[tc.local];
+		const ChartNote n = unitNoteAtLocal(u, tc.local);
 		const double p = n.pos;
 		if (!(p < tc.to)) {
 			tc.active = false;
@@ -1031,16 +1246,17 @@ public:
 		tc.outId = u.baseId + (int64_t)tc.local;
 		const int64_t emittedId = tc.outId;
 		size_t nUi = tc.ui;
-		size_t nLocal = tc.local + 1;
-		while (nUi < units.size() && nLocal >= units[nUi].notes.size()) {
+		uint64_t nLocal = tc.local + 1;
+		while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) {
 			++nUi;
 			nLocal = 0;
 		}
 		if (tc.skipGap > 0.0 && nUi < units.size()) {
-			const double np = units[nUi].notes[nLocal].pos;
+			const double np = unitPosAtLocal(units[nUi], nLocal);
 			if (np > p && (np - p) < tc.skipGap) {
 				const int64_t firstSkipped = emittedId + 1;
-				size_t landUi = 0, landLocal = 0;
+				size_t landUi = 0;
+				uint64_t landLocal = 0;
 				const bool landed = seekSkipLanding(nUi, nLocal, p, tc.skipGap, landUi, landLocal);
 				int64_t hi;
 				if (landed) {
@@ -1282,6 +1498,9 @@ private:
 #include "./include/decode-contents.h"
 
 public:
+#ifdef CHART_FILE_TEST
+	ShardedNoteStore* testStore() { return &store; }
+#endif
 	ChartFileReader() = default;
 	~ChartFileReader() {
 		if (dirty && loadedFromDisk && !filename.empty()) {
@@ -1993,4 +2212,8 @@ int64_t core_editorFindNoteByData(double position, double duration, int32_t inde
 	if (!gReader) return -1;
 	return gReader->edFindNoteByFields(position, duration, index, type, lane);
 }
+
+#ifdef CHART_FILE_TEST
+ShardedNoteStore* core_testStore() { return gReader ? gReader->testStore() : nullptr; }
+#endif
 

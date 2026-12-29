@@ -321,77 +321,16 @@ static void sortByPos(std::vector<Note>& notes) {
 	}
 }
 
-struct SpamJackRun {
-	size_t begin = 0;
-	size_t end = 0;
-	double basePos = 0.0;
-	double stepDuration = 0.0;
-};
-
-struct EncPiece {
+struct RegularPiece {
 	uint32_t local = 0;
-	uint32_t len = 1;
 	uint32_t laneHits = 0;
 	uint32_t typeHits = 0;
 	uint32_t idxHits = 0;
-	uint64_t startIndex = 0;
-	uint8_t jack = 0;
-	const SpamJackRun* run = nullptr;
 };
-
-static thread_local std::vector<SpamJackRun> g_jackRuns;
-static thread_local std::vector<size_t> g_shardEnds;
-static thread_local std::vector<size_t> g_splitShardEnds;
-static thread_local std::vector<EncPiece> g_encPieces;
-
-static inline bool sameJackMarkers(const Note& a, const Note& b) {
-	return a.kindLo == b.kindLo && a.idx == b.idx;
-}
-
-// Finds maximal runs of notes that form an exact spam jack: same lane/type/
-// index, strictly increasing positions, step below the 0.05 ms skip gap, and
-// every position must equal spamJackPos(basePos, step, k) bit-for-bit.
-static void detectSpamJacks(const std::vector<Note>& sorted, std::vector<SpamJackRun>& out) {
-	out.clear();
-	const size_t n = sorted.size();
-	size_t i = 0;
-	while (i + 1 < n) {
-		const Note& first = sorted[i];
-		const Note& second = sorted[i + 1];
-		const double step = second.pos - first.pos;
-		if (!(step > 0.0) || !(step < kSpamJackMaxStep)) {
-			++i;
-			continue;
-		}
-		if (!sameJackMarkers(first, second)
-				|| dblBits(second.pos) != dblBits(spamJackPos(first.pos, step, 1))) {
-			++i;
-			continue;
-		}
-		size_t j = i + 2;
-		while (j < n && (uint64_t)(j - i) < kMaxExactIndex
-				&& sameJackMarkers(first, sorted[j])
-				&& sorted[j].pos > sorted[j - 1].pos
-				&& dblBits(sorted[j].pos) == dblBits(spamJackPos(first.pos, step, (uint64_t)(j - i)))) {
-			++j;
-		}
-		if (j - i >= (size_t)kSpamJackMinNotes) {
-			SpamJackRun run;
-			run.begin = i;
-			run.end = j;
-			run.basePos = first.pos;
-			run.stepDuration = step;
-			out.push_back(run);
-			i = j;
-			continue;
-		}
-		++i;
-	}
-}
+static thread_local std::vector<RegularPiece> g_pieces;
 
 static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& out,
-		size_t outBase, ShardStats* statsOut,
-		const std::vector<SpamJackRun>* jackRuns = nullptr, size_t sliceBegin = 0) {
+		size_t outBase, ShardStats* statsOut) {
 	if (count > 0xFFFFFFFFull) return false;
 	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 	for (size_t i = 0; i < count; ++i) {
@@ -406,72 +345,31 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	const double firstPos = count ? sorted[0].pos : 0.0;
 	const double lastPos = count ? sorted[count - 1].pos : 0.0;
 
-	const size_t sliceEnd = sliceBegin + count;
-	size_t runCursor = 0;
-	bool hasJackPiece = false;
-	if (jackRuns && !jackRuns->empty()) {
-		while (runCursor < jackRuns->size() && (*jackRuns)[runCursor].end <= sliceBegin) ++runCursor;
-		if (runCursor < jackRuns->size() && (*jackRuns)[runCursor].begin < sliceEnd) hasJackPiece = true;
-	}
-	// Reordering notes would break a jack's position run, so keep position
-	// order for every shard that owns a piece of a spam jack.
-	if (!hasJackPiece) orderShardForIncrements(sorted, count, laneRange, typeRange, indexRange);
+	orderShardForIncrements(sorted, count, laneRange, typeRange, indexRange);
 
-	g_encPieces.clear();
-	if (count) g_encPieces.reserve(count);
+	g_pieces.clear();
+	if (count) g_pieces.reserve(count);
 	uint32_t curLane = 0, curType = 0, curIdx = 0;
-	uint64_t incrementCount = 0, jackCount = 0, jackNotes = 0;
-	size_t cursor = 0;
-	while (cursor < count) {
-		const size_t globalIdx = sliceBegin + cursor;
-		const SpamJackRun* run = nullptr;
-		if (hasJackPiece && jackRuns) {
-			while (runCursor < jackRuns->size() && (*jackRuns)[runCursor].end <= globalIdx) ++runCursor;
-			if (runCursor < jackRuns->size()) {
-				const SpamJackRun& r = (*jackRuns)[runCursor];
-				if (r.begin <= globalIdx && globalIdx < r.end) run = &r;
-			}
-		}
-		const Note& n = sorted[cursor];
-		uint32_t len = 1;
-		bool isJack = false;
-		uint64_t startIndex = 0;
-		if (run) {
-			const size_t pieceEnd = std::min(run->end, sliceEnd);
-			const size_t remaining = pieceEnd - globalIdx;
-			if (remaining >= 2) {
-				len = (uint32_t)remaining;
-				isJack = true;
-				startIndex = (uint64_t)(globalIdx - run->begin);
-			}
-		}
+	uint64_t incrementCount = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const Note& n = sorted[i];
 		const uint32_t kind = n.kindLo;
 		const uint32_t lane = kind & 0xFFu;
 		const uint32_t type = kind >> 8;
-		EncPiece piece;
-		piece.local = (uint32_t)cursor;
-		piece.len = len;
+		RegularPiece piece;
+		piece.local = (uint32_t)i;
 		piece.laneHits = incHitsBounded(curLane, lane, laneRange);
 		piece.typeHits = incHitsBounded(curType, type, typeRange);
 		piece.idxHits = incHitsBounded(curIdx, n.idx, indexRange);
-		piece.startIndex = startIndex;
-		piece.jack = isJack ? 1u : 0u;
-		piece.run = run;
 		incrementCount += (uint64_t)piece.laneHits + (uint64_t)piece.typeHits + (uint64_t)piece.idxHits;
-		if (isJack) {
-			++jackCount;
-			jackNotes += (uint64_t)len;
-		}
 		curLane = lane;
 		curType = type;
 		curIdx = n.idx;
-		g_encPieces.push_back(piece);
-		cursor += (size_t)len;
+		g_pieces.push_back(piece);
 	}
 
-	const uint64_t elemCount = shardElemCount(incrementCount, (uint64_t)count, jackNotes, jackCount);
-	if (incrementCount > 0xFFFFFFFFull || jackCount > 0xFFFFFFFFull || jackNotes > 0xFFFFFFFFull
-			|| elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
+	const uint64_t elemCount = shardElemCount(incrementCount, (uint64_t)count);
+	if (incrementCount > 0xFFFFFFFFull || elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
 	const size_t totalBytes = (size_t)kShardHeaderBytes + (size_t)elemCount * 8u;
 	out.resize(outBase + totalBytes);
 	uint8_t* const base = out.data() + outBase;
@@ -499,25 +397,15 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 		for (uint32_t k = 0; k < hits; ++k) storeMarkerBits(m);
 	};
 	storeMarkerBits(kNotePosMarker);
-	for (const EncPiece& piece : g_encPieces) {
+	for (const RegularPiece& piece : g_pieces) {
 		storeMarkers(kLaneIncrementMarker, piece.laneHits);
 		storeMarkers(kTypeIncrementMarker, piece.typeHits);
 		storeMarkers(kIndexIncrementMarker, piece.idxHits);
-		if (piece.jack) {
-			storeU64(kSpamJackMarker);
-			storeU64(piece.startIndex);
-			storeU64(dblBits(piece.run->basePos));
-			storeU64(dblBits(piece.run->stepDuration));
-			storeU64((uint64_t)piece.len);
-		} else {
-			storeU64(dblBits(sorted[piece.local].pos));
-		}
+		storeU64(dblBits(sorted[piece.local].pos));
 	}
 	storeMarkerBits(kNoteDurMarker);
-	for (const EncPiece& piece : g_encPieces) {
-		for (uint32_t k = 0; k < piece.len; ++k)
-			storeU64(dblBits(sorted[piece.local + k].dur));
-	}
+	for (size_t i = 0; i < count; ++i)
+		storeU64(dblBits(sorted[i].dur));
 	const bool ok = (size_t)(p - base) == totalBytes;
 	if (ok && statsOut) {
 		ShardStats st;
@@ -527,8 +415,81 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 		st.laneRange = laneRange;
 		st.typeRange = typeRange;
 		st.indexRange = indexRange;
-		st.spamJackCount = (uint32_t)jackCount;
-		st.spamJackNotes = (uint32_t)jackNotes;
+		st.firstPos = firstPos;
+		st.lastPos = lastPos;
+		*statsOut = st;
+	}
+	return ok;
+}
+
+static bool encodeSpamShardAt(const SpamTrack* tracks, size_t count, std::vector<uint8_t>& out,
+		size_t outBase, ShardStats* statsOut) {
+	if (count == 0 || count > 0xFFFFFFFFull || !tracks) return false;
+	const uint64_t elemCount = spamShardElemCount((uint64_t)count);
+	if (elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
+	uint64_t totalNotes = 0;
+	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
+	double firstPos = 0.0, lastPos = 0.0;
+	double prevLast = 0.0;
+	for (size_t i = 0; i < count; ++i) {
+		const SpamTrack& t = tracks[i];
+		if (!spamTrackValid(t, true)) return false;
+		if (i > 0 && !(t.basePos > prevLast)) return false;
+		if (i == 0) firstPos = t.basePos;
+		lastPos = spamTrackLastPos(t);
+		prevLast = lastPos;
+		totalNotes += t.count;
+		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
+		if (t.lane() + 1u > laneRange) laneRange = t.lane() + 1u;
+		if (t.type() + 1u > typeRange) typeRange = t.type() + 1u;
+		if (t.idx + 1u > indexRange) indexRange = t.idx + 1u;
+	}
+	const size_t totalBytes = (size_t)kShardHeaderBytes + (size_t)elemCount * 8u;
+	out.resize(outBase + totalBytes);
+	uint8_t* const base = out.data() + outBase;
+	const uint32_t elem32 = (uint32_t)elemCount;
+	const uint32_t notes32 = (uint32_t)totalNotes;
+	const uint32_t zero = 0u;
+	std::memcpy(base + 0, &elem32, 4);
+	std::memcpy(base + 4, &notes32, 4);
+	std::memcpy(base + 8, &laneRange, 4);
+	std::memcpy(base + 12, &typeRange, 4);
+	std::memcpy(base + 16, &indexRange, 4);
+	std::memcpy(base + 20, &zero, 4);
+	std::memcpy(base + 24, &firstPos, 8);
+	std::memcpy(base + 32, &lastPos, 8);
+	uint8_t* p = base + kShardHeaderBytes;
+	auto storeU64 = [&p](uint64_t v) {
+		std::memcpy(p, &v, 8);
+		p += 8;
+	};
+	// Position part: the regular position marker, then the spam track marker
+	// for the array of SpamTrack structs.
+	storeU64(kNotePosMarker);
+	storeU64(0ull);
+	storeU64(kSpamTrackMarker);
+	storeU64(0ull);
+	storeU64((uint64_t)count);
+	for (size_t i = 0; i < count; ++i) {
+		const SpamTrack& t = tracks[i];
+		storeU64(dblBits(t.basePos));
+		storeU64(dblBits(t.step));
+		storeU64(dblBits(t.dur));
+		storeU64(t.count);
+		storeU64(spamTrackKindWord(t));
+	}
+	const bool ok = (size_t)(p - base) == totalBytes;
+	if (ok && statsOut) {
+		ShardStats st;
+		st.noteCount = notes32;
+		st.elemCount = elem32;
+		st.incrementCount = 0u;
+		st.laneRange = laneRange;
+		st.typeRange = typeRange;
+		st.indexRange = indexRange;
+		st.spamTrackCount = (uint32_t)count;
+		st.spamTrackNotes = notes32;
+		st.spamShard = true;
 		st.firstPos = firstPos;
 		st.lastPos = lastPos;
 		*statsOut = st;
@@ -554,11 +515,67 @@ bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
 		g_workNotes[i] = n;
 	}
 	sortByPos(g_workNotes);
-	detectSpamJacks(g_workNotes, g_jackRuns);
-	return encodeShardSorted(g_workNotes.data(), g_workNotes.size(), out, 0u, statsOut, &g_jackRuns, 0u);
+	return encodeShardSorted(g_workNotes.data(), g_workNotes.size(), out, 0u, statsOut);
 }
 
-static void putFileHeader(uint8_t* p, uint32_t shardCount,
+bool encodeSpamShard(const SpamTrack* tracks, size_t count, std::vector<uint8_t>& out,
+		ShardStats* statsOut) {
+	out.clear();
+	return encodeSpamShardAt(tracks, count, out, 0u, statsOut);
+}
+
+struct DetectedRun {
+	size_t begin = 0;
+	size_t end = 0;
+	SpamTrack track;
+};
+
+static inline bool sameTrackStyle(const Note& a, const Note& b) {
+	return a.kindLo == b.kindLo && a.idx == b.idx && dblBits(a.dur) == dblBits(b.dur);
+}
+
+// Finds maximal runs of notes that form an exact spam track: same lane, type,
+// index and duration; strictly increasing positions; step below the 0.05 ms
+// skip gap; every position equals spamTrackPos(basePos, step, k) bit-for-bit.
+static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<DetectedRun>& out) {
+	out.clear();
+	const size_t n = sorted.size();
+	size_t i = 0;
+	while (i + 1 < n) {
+		const Note& first = sorted[i];
+		const Note& second = sorted[i + 1];
+		const double step = second.pos - first.pos;
+		if (!(step > 0.0) || !(step < kSpamTrackMaxStep) || !sameTrackStyle(first, second)
+				|| dblBits(second.pos) != dblBits(spamTrackPos(first.pos, step, 1))) {
+			++i;
+			continue;
+		}
+		size_t j = i + 2;
+		while (j < n && (uint64_t)(j - i) < (uint64_t)kSpamTrackMaxNotes32
+				&& sameTrackStyle(first, sorted[j])
+				&& sorted[j].pos > sorted[j - 1].pos
+				&& dblBits(sorted[j].pos) == dblBits(spamTrackPos(first.pos, step, (uint64_t)(j - i)))) {
+			++j;
+		}
+		if (j - i >= (size_t)kSpamTrackMinNotes) {
+			DetectedRun run;
+			run.begin = i;
+			run.end = j;
+			run.track.basePos = first.pos;
+			run.track.step = step;
+			run.track.dur = first.dur;
+			run.track.count = (uint64_t)(j - i);
+			run.track.idx = first.idx;
+			run.track.kindLo = first.kindLo;
+			out.push_back(run);
+			i = j;
+			continue;
+		}
+		++i;
+	}
+}
+
+static uint64_t writeFileHeader(uint8_t* p, uint32_t shardCount,
 		U128 totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
 	std::memcpy(p, kMagic, 4);
 	p[4] = (uint8_t)(kVersion & 0xFFu);
@@ -575,6 +592,119 @@ static void putFileHeader(uint8_t* p, uint32_t shardCount,
 	std::memcpy(p + 32, &totalNotes.hi, 8);
 	std::memcpy(p + 40, &dataOffset, 8);
 	std::memcpy(p + 48, &totalBytes, 8);
+	return 56u;
+}
+
+static void writeDirEntry(uint8_t* de, int64_t sec, U128 noteCount,
+		uint64_t payloadOffset, uint64_t payloadBytes, double firstPos, double lastPos) {
+	std::memcpy(de + 0, &sec, 8);
+	std::memcpy(de + 8, &noteCount.lo, 8);
+	std::memcpy(de + 16, &noteCount.hi, 8);
+	std::memcpy(de + 24, &payloadOffset, 8);
+	std::memcpy(de + 32, &payloadBytes, 8);
+	std::memcpy(de + 40, &firstPos, 8);
+	std::memcpy(de + 48, &lastPos, 8);
+}
+
+bool encodeFileWithTracks(const std::vector<Note>& notes,
+		const std::vector<SpamTrack>& tracks, std::vector<uint8_t>& out) {
+	out.clear();
+	std::vector<Note> regular;
+	regular.reserve(notes.size());
+	for (Note n : notes) {
+		if (!normalizeNote(n)) return false;
+		regular.push_back(n);
+	}
+	sortByPos(regular);
+	std::vector<SpamTrack> tr = tracks;
+	for (SpamTrack& t : tr) {
+		if (!spamTrackValid(t, true)) return false;
+	}
+	std::stable_sort(tr.begin(), tr.end(), [](const SpamTrack& a, const SpamTrack& b) {
+		return a.basePos < b.basePos;
+	});
+	for (size_t i = 1; i < tr.size(); ++i) {
+		if (!(tr[i].basePos > spamTrackLastPos(tr[i - 1]))) return false;
+	}
+	// Regular notes may not sit inside a spam track span. Notes at the exact
+	// first or last track position are allowed and ordered around the track.
+	for (const Note& n : regular) {
+		for (const SpamTrack& t : tr) {
+			if (n.pos < t.basePos) break;
+			const double last = spamTrackLastPos(t);
+			if (n.pos <= last) {
+				if (n.pos != t.basePos && n.pos != last) return false;
+			}
+		}
+	}
+
+	struct PlanShard {
+		bool spam = false;
+		size_t begin = 0;
+		size_t end = 0;
+		SpamTrack track;
+	};
+	std::vector<PlanShard> plan;
+	const size_t R = regular.size();
+	const size_t plannedShards = R ? (R + kShardNoteBudget - 1) / kShardNoteBudget : 0;
+	const size_t perShard = plannedShards ? (R + plannedShards - 1) / plannedShards : 1;
+	size_t ri = 0, ti = 0;
+	while (ri < R || ti < tr.size()) {
+		if (ti < tr.size() && (ri >= R || regular[ri].pos > tr[ti].basePos)) {
+			PlanShard ps;
+			ps.spam = true;
+			ps.track = tr[ti];
+			plan.push_back(ps);
+			++ti;
+			continue;
+		}
+		const double nextTrackBase = ti < tr.size() ? tr[ti].basePos : 0.0;
+		auto allowed = [&](size_t idx) {
+			return ti >= tr.size() || regular[idx].pos <= nextTrackBase;
+		};
+		const size_t start = ri;
+		const size_t limit = std::min(R, start + perShard);
+		while (ri < limit && allowed(ri)) ++ri;
+		if (ri > start) {
+			while (ri < R && allowed(ri) && regular[ri].pos == regular[ri - 1].pos) ++ri;
+			PlanShard ps;
+			ps.spam = false;
+			ps.begin = start;
+			ps.end = ri;
+			plan.push_back(ps);
+		}
+	}
+	const size_t shardCount = plan.size();
+	if (shardCount > 0xFFFFFFFFull) return false;
+	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
+	out.resize((size_t)dataOffset);
+	U128 totalNotes;
+	for (size_t s = 0; s < shardCount; ++s) {
+		const PlanShard& ps = plan[s];
+		const size_t payloadOffset = out.size();
+		ShardStats st;
+		if (ps.spam) {
+			if (!encodeSpamShardAt(&ps.track, 1, out, payloadOffset, &st)) {
+				out.clear();
+				return false;
+			}
+		} else {
+			if (!encodeShardSorted(regular.data() + ps.begin, ps.end - ps.begin, out, payloadOffset, &st)) {
+				out.clear();
+				return false;
+			}
+		}
+		uint8_t* de = out.data() + kHeaderBytes + s * kDirEntryBytes;
+		const int64_t sec = secondOf(st.firstPos);
+		const U128 noteCount((uint64_t)st.noteCount);
+		const uint64_t payloadOffset64 = (uint64_t)payloadOffset;
+		const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset64;
+		writeDirEntry(de, sec, noteCount, payloadOffset64, payloadBytes, st.firstPos, st.lastPos);
+		totalNotes += noteCount;
+	}
+	const uint64_t totalBytes = (uint64_t)out.size();
+	writeFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
+	return true;
 }
 
 bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
@@ -584,77 +714,20 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 	for (Note& n : notes)
 		if (!normalizeNote(n)) return false;
 	sortByPos(notes);
-	detectSpamJacks(notes, g_jackRuns);
-	g_shardEnds.clear();
-	if (!notes.empty()) {
-		const size_t plannedShards = (notes.size() + kShardNoteBudget - 1) / kShardNoteBudget;
-		const size_t perShard = (notes.size() + plannedShards - 1) / plannedShards;
-		size_t i = 0;
-		while (i < notes.size()) {
-			size_t j = std::min(notes.size(), i + perShard);
-			while (j < notes.size() && notes[j].pos == notes[j - 1].pos) ++j;
-			g_shardEnds.push_back(j);
-			i = j;
-		}
+	std::vector<DetectedRun> runs;
+	detectSpamTracks(notes, runs);
+	std::vector<Note> regular;
+	regular.reserve(notes.size());
+	std::vector<SpamTrack> tracks;
+	tracks.reserve(runs.size());
+	size_t cursor = 0;
+	for (const DetectedRun& run : runs) {
+		for (size_t i = cursor; i < run.begin; ++i) regular.push_back(notes[i]);
+		tracks.push_back(run.track);
+		cursor = run.end;
 	}
-	// A spam jack that would cross a 1-second shard cell boundary is split
-	// there. Every piece keeps the original base position, step and its
-	// start index inside the jack, so all split pieces stay bit-exact.
-	g_splitShardEnds.clear();
-	if (g_jackRuns.empty()) {
-		g_splitShardEnds = g_shardEnds;
-	} else {
-		size_t rc = 0;
-		size_t shardBegin = 0;
-		for (size_t e : g_shardEnds) {
-			for (size_t k = shardBegin + 1; k < e; ++k) {
-				while (rc < g_jackRuns.size() && g_jackRuns[rc].end <= k) ++rc;
-				if (rc >= g_jackRuns.size()) break;
-				const SpamJackRun& run = g_jackRuns[rc];
-				if (k > run.begin && k < run.end
-						&& secondOf(notes[k].pos) != secondOf(notes[k - 1].pos)) {
-					g_splitShardEnds.push_back(k);
-				}
-			}
-			g_splitShardEnds.push_back(e);
-			shardBegin = e;
-		}
-	}
-	const size_t shardCount = g_splitShardEnds.size();
-	if (shardCount > 0xFFFFFFFFull) return false;
-	const uint64_t dataOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
-	out.resize((size_t)dataOffset);
-	U128 totalNotes;
-	size_t begin = 0;
-	for (size_t s = 0; s < shardCount; ++s) {
-		const size_t end = g_splitShardEnds[s];
-		const size_t payloadOffset = out.size();
-		ShardStats st;
-		if (!encodeShardSorted(notes.data() + begin, end - begin, out, payloadOffset, &st,
-				&g_jackRuns, begin)) {
-			out.clear();
-			return false;
-		}
-		uint8_t* de = out.data() + kHeaderBytes + s * kDirEntryBytes;
-		const int64_t sec = secondOf(st.firstPos);
-		const U128 noteCount(st.noteCount);
-		const uint64_t payloadOffset64 = (uint64_t)payloadOffset;
-		const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset64;
-		const double firstPos = st.firstPos;
-		const double lastPos = st.lastPos;
-		std::memcpy(de + 0, &sec, 8);
-		std::memcpy(de + 8, &noteCount.lo, 8);
-		std::memcpy(de + 16, &noteCount.hi, 8);
-		std::memcpy(de + 24, &payloadOffset64, 8);
-		std::memcpy(de + 32, &payloadBytes, 8);
-		std::memcpy(de + 40, &firstPos, 8);
-		std::memcpy(de + 48, &lastPos, 8);
-		totalNotes += noteCount;
-		begin = end;
-	}
-	const uint64_t totalBytes = (uint64_t)out.size();
-	putFileHeader(out.data(), (uint32_t)shardCount, totalNotes, dataOffset, totalBytes);
-	return true;
+	for (size_t i = cursor; i < notes.size(); ++i) regular.push_back(notes[i]);
+	return encodeFileWithTracks(regular, tracks, out);
 }
 
 }

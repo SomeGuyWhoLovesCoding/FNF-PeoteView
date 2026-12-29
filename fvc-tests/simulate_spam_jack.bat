@@ -12,7 +12,7 @@ if errorlevel 1 (
   popd
   exit /b 1
 )
-.\simulate_spam_jack.exe "..\bin\windows\bin\assets\songs\termination\chart.json"
+.\simulate_spam_jack.exe
 set RC=%ERRORLEVEL%
 popd
 exit /b %RC%

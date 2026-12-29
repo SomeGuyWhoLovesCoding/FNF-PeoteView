@@ -18,13 +18,18 @@
 	bool encodeStoreContents(std::vector<uint8_t>& out) {
 		out.clear();
 		std::vector<fvc8::Note> all;
+		std::vector<fvc8::SpamTrack> tracks;
 		size_t total = 0;
-		for (const auto& u : store.units) total += u.notes.size();
+		for (const auto& u : store.units) total += u.spam ? 0 : u.notes.size();
 		all.reserve(total);
 		for (const auto& u : store.units) {
+			if (u.spam) {
+				tracks.push_back(u.spamTrack);
+				continue;
+			}
 			for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
 		}
-		return fvc8::encodeFile(all, out);
+		return fvc8::encodeFileWithTracks(all, tracks, out);
 	}
 
 	bool save() {
