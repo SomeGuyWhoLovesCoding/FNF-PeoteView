@@ -1296,6 +1296,11 @@ public:
 
 	void setEditorMode(bool enabled) { (void)enabled; }
 
+#ifdef CHART_FILE_TEST
+	// Test-only access to the in-memory store; not compiled in production.
+	ShardedNoteStore& testStore() { return store; }
+#endif
+
 	int64_t getLength() const { return store.size(); }
 
 	double getNote_pos(int64_t index) {
