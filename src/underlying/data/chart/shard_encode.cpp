@@ -575,7 +575,7 @@ static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<Detect
 	}
 }
 
-static uint64_t writeFileHeader(uint8_t* p, uint32_t shardCount,
+static void writeFileHeader(uint8_t* p, uint32_t shardCount,
 		U128 totalNotes, uint64_t dataOffset, uint64_t totalBytes) {
 	std::memcpy(p, kMagic, 4);
 	p[4] = (uint8_t)(kVersion & 0xFFu);
@@ -592,7 +592,6 @@ static uint64_t writeFileHeader(uint8_t* p, uint32_t shardCount,
 	std::memcpy(p + 32, &totalNotes.hi, 8);
 	std::memcpy(p + 40, &dataOffset, 8);
 	std::memcpy(p + 48, &totalBytes, 8);
-	return 56u;
 }
 
 static void writeDirEntry(uint8_t* de, int64_t sec, U128 noteCount,
@@ -625,6 +624,41 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	});
 	for (size_t i = 1; i < tr.size(); ++i) {
 		if (!(tr[i].basePos > spamTrackLastPos(tr[i - 1]))) return false;
+	}
+	// Compress exact spam runs still present in regular notes (for example after
+	// an editor materialized a track). Runs that collide with an explicit track
+	// stay literal.
+	{
+		std::vector<DetectedRun> detected;
+		detectSpamTracks(regular, detected);
+		std::vector<DetectedRun> keep;
+		for (const DetectedRun& run : detected) {
+			const double runLast = spamTrackLastPos(run.track);
+			bool overlaps = false;
+			for (const SpamTrack& t : tr) {
+				if (run.track.basePos <= spamTrackLastPos(t) && runLast >= t.basePos) { overlaps = true; break; }
+			}
+			if (!overlaps) keep.push_back(run);
+		}
+		if (!keep.empty()) {
+			std::vector<Note> newRegular;
+			newRegular.reserve(regular.size());
+			size_t cursor = 0;
+			for (const DetectedRun& run : keep) {
+				for (size_t i = cursor; i < run.begin; ++i) newRegular.push_back(regular[i]);
+				SpamTrack t = run.track;
+				tr.push_back(t);
+				cursor = run.end;
+			}
+			for (size_t i = cursor; i < regular.size(); ++i) newRegular.push_back(regular[i]);
+			regular.swap(newRegular);
+			std::stable_sort(tr.begin(), tr.end(), [](const SpamTrack& a, const SpamTrack& b) {
+				return a.basePos < b.basePos;
+			});
+			for (size_t i = 1; i < tr.size(); ++i) {
+				if (!(tr[i].basePos > spamTrackLastPos(tr[i - 1]))) return false;
+			}
+		}
 	}
 	// Regular notes may not sit inside a spam track span. Notes at the exact
 	// first or last track position are allowed and ordered around the track.

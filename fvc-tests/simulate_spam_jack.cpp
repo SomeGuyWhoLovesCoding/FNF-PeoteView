@@ -180,10 +180,12 @@ int main() {
 	std::error_code ec;
 	const std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec);
 	const std::filesystem::path fvcPath = tempDir / "fvc_spam_sim_10m.fvc";
+	const std::filesystem::path editPath = tempDir / "fvc_spam_sim_edit.fvc";
 	auto cleanup = [&]() {
 		core_destroyChart();
 		std::error_code rmec;
 		std::filesystem::remove(fvcPath, rmec);
+		std::filesystem::remove(editPath, rmec);
 	};
 	{
 		std::ofstream out(fvcPath, std::ios::binary | std::ios::trunc);
@@ -445,6 +447,46 @@ int main() {
 	}
 
 	// ---------------------------------------------------------------
+	// 5b. Whole-span skip pass: one timePrepare over the entire 10M
+	//     track uses a ~1.25 MB skipped-follower bitset, not 60 MB of
+	//     range records and not 240 MB of note structs.
+	// ---------------------------------------------------------------
+	{
+		const auto t0 = std::chrono::steady_clock::now();
+		CHECK(core_timePrepare(0.0, lastPos + 5.0, gap) == 1);
+		uint64_t emitted = 0, skipped = 0, trackEmitted = 0, trackSkipped = 0;
+		bool ok = true;
+		while (core_timeNext()) {
+			const int64_t id = core_timeId();
+			if (id >= trackFirstId && id < trackEndId) ++trackEmitted;
+			++emitted;
+			if (core_timeSkipLo() >= 0) {
+				const int64_t lo = core_timeSkipLo(), hi = core_timeSkipHi();
+				if (hi < lo) ok = false;
+				else {
+					skipped += (uint64_t)(hi - lo + 1);
+					const int64_t tlo = lo > trackFirstId ? lo : trackFirstId;
+					const int64_t thi = hi < trackEndId - 1 ? hi : trackEndId - 1;
+					if (thi >= tlo) trackSkipped += (uint64_t)(thi - tlo + 1);
+				}
+			}
+		}
+		const auto t1 = std::chrono::steady_clock::now();
+		const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+		const size_t bitBytes = core_testStore() ? core_testStore()->debugSkipBitBytes() : (size_t)-1;
+		CHECK(ok);
+		CHECK(emitted == 2500000ull + 8ull);
+		CHECK(trackEmitted == 2500000ull);
+		CHECK(skipped == 7500000ull);
+		CHECK(trackSkipped == 7500000ull);
+		CHECK(bitBytes > 0u && bitBytes <= 2000000u);
+		std::printf("[stream] whole-span skip pass: emitted=%llu trackEmitted=%llu skipped=%llu trackSkipped=%llu memory=skippedBits %zu bytes (%.2f MB) (%.1f ms)\n",
+			(unsigned long long)emitted, (unsigned long long)trackEmitted,
+			(unsigned long long)skipped, (unsigned long long)trackSkipped,
+			bitBytes, (double)bitBytes / (1024.0 * 1024.0), ms);
+	}
+
+	// ---------------------------------------------------------------
 	// 6. 60 fps note simulation: window [t - 0.3, t + 1.3] seconds.
 	//    Dense frames span the song->track transition, the middle of
 	//    the 10M track and its end into the following regular notes.
@@ -537,16 +579,14 @@ int main() {
 		const double from = posAtLogicalId(headA) - 0.000001;
 		const double to = posAtLogicalId(headA + 12) + 0.000001;
 		CHECK(core_timePrepare(from, to, gap) == 1);
-		// First window emits local 0, 4, 8, 12 and records ranges [1..3], [5..7], [9..11].
+		// This window emits local 0, 4, 8 and 12; skipped followers are
+		// local 1..3, 5..7 and 9..11 in the pass bitset.
 		uint64_t emitted = 0;
 		while (core_timeNext()) ++emitted;
 		CHECK(emitted == 4);
 		core_clearJudgements();
-		// Repopulate skip ranges for the window, then judge the emitted local 4.
+		// Repopulate the pass bitset and judge the emitted local 4.
 		CHECK(core_timePrepare(from, to, gap) == 1);
-		// Consume once to build skipRanges, then judge headA+4. (clearJudgements clears ranges.)
-		// Instead judge after the pass; ranges are already built by the loop above? clearJudgements cleared them.
-		// Re-run and set judge through the iterator pass does not clear ranges, so do it now after another pass.
 		while (core_timeNext()) {}
 		core_setJudgeState(trackFirstId + 4, 1);
 		const int64_t local6 = trackFirstId + 6;
@@ -661,6 +701,141 @@ int main() {
 		CHECK(finalMarker);
 		std::printf("[save] after reload + add after track + save: notes=%lld still one spam marker (120 bytes)\n",
 			(long long)core_getLength());
+	}
+
+	// ---------------------------------------------------------------
+	// 10. Small spam-track editing paths: materialize on explicit edit,
+	//     then save recompresses the unchanged run back into one marker.
+	// ---------------------------------------------------------------
+	{
+		const uint64_t M = 64;
+		fvc8::SpamTrack smallTrack;
+		smallTrack.basePos = 2.0; smallTrack.step = step; smallTrack.dur = 0.0;
+		smallTrack.count = M; smallTrack.idx = 5; smallTrack.setKind(0, 1);
+		const double smallLast = fvc8::spamTrackLastPos(smallTrack);
+		std::vector<fvc8::Note> editRegular = {
+			mk(1.5, 0.0, 0, 0, 0),
+			mk(smallLast + 0.5, 0.0, 0, 0, 0)
+		};
+		std::vector<uint8_t> editBytes;
+		CHECK(fvc8::encodeFileWithTracks(editRegular, std::vector<fvc8::SpamTrack>{ smallTrack }, editBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(editBytes.data()), (std::streamsize)editBytes.size());
+		}
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(M + 2));
+		store = core_testStore();
+		CHECK(store != nullptr);
+		bool marker = false;
+		if (store) {
+			for (const auto& u : store->units)
+				if (u.spam && u.notes.empty() && u.spamTrack.count == M) marker = true;
+		}
+		CHECK(marker);
+		if (store) {
+			uint32_t mn = 0, mx = 0;
+			CHECK(store->indexBoundsRange(0, (int64_t)M + 1, mn, mx) == (int64_t)(M + 2));
+			CHECK(mn == 0u && mx == 5u);
+			CHECK(store->mirrorIndexRange(1, (int64_t)M, 12) == (int64_t)M);
+			CHECK(!store->units[1].spam && store->units[1].notes.size() == (size_t)M);
+			CHECK(store->indexBoundsRange(1, (int64_t)M, mn, mx) == (int64_t)M);
+			CHECK(mn == 7u && mx == 7u);
+			double p = 0.0, d = 0.0; uint64_t k = 0;
+			CHECK(core_getNoteFields(1 + 10, p, d, k));
+			CHECK(fvc8::dblBits(p) == fvc8::dblBits(fvc8::spamTrackPos(2.0, step, 10)));
+			CHECK(k == kindOf(mk(0.0, 0.0, 7, 0, 1)));
+			CHECK(store->shiftRange(1, (int64_t)M, 1, 1, 4, 4) == (int64_t)M);
+			CHECK(core_getNoteFields(1 + 10, p, d, k));
+			CHECK(fvc8::dblBits(p) == fvc8::dblBits(fvc8::spamTrackPos(2.0, step, 10)));
+			CHECK(k == kindOf(mk(0.0, 0.0, 0, 0, 2)));
+			CHECK(store->routeOf(2.5009) < store->shardCount());
+			CHECK(store->shardLowerBound(1, 2.0005) > 0u);
+		}
+		auto inspectSaved = [&](const std::filesystem::path& path, uint64_t wantTotal,
+				uint64_t wantTrackNotes, uint64_t wantKindWord) -> bool {
+			std::vector<uint8_t> bytes;
+			{
+				std::ifstream in(path, std::ios::binary | std::ios::ate);
+				if (!in) return false;
+				const std::streamsize sz = in.tellg();
+				in.seekg(0, std::ios::beg);
+				bytes.resize((size_t)sz);
+				in.read(reinterpret_cast<char*>(bytes.data()), sz);
+			}
+			uint32_t scc = 0; fvc8::U128 tnn;
+			if (!fvc8::parseFile(bytes.data(), bytes.size(), scc, tnn)) return false;
+			if (tnn != fvc8::U128(wantTotal)) return false;
+			uint32_t spam = 0, markers = 0;
+			uint64_t notes = 0;
+			bool descOk = false;
+			for (uint32_t s = 0; s < scc; ++s) {
+				fvc8::DirEntry e; fvc8::ShardStats st;
+				if (!fvc8::dirEntryAt(bytes.data(), bytes.size(), s, e)) return false;
+				if (!fvc8::parseShardHeader(bytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st)) return false;
+				if (!st.spamShard) continue;
+				++spam;
+				notes += st.spamTrackNotes;
+				const uint8_t* q = bytes.data() + e.payloadOffset + fvc8::kShardHeaderBytes;
+				for (uint32_t i = 0; i < st.elemCount; ++i)
+					if (fvc8::getU64(q + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++markers;
+				if (st.spamTrackCount == 1u) {
+					fvc8::SpamTrack rt;
+					rt.basePos = fvc8::getF64(q + 5u * 8u);
+					rt.step = fvc8::getF64(q + 6u * 8u);
+					rt.dur = fvc8::getF64(q + 7u * 8u);
+					rt.count = fvc8::getU64(q + 8u * 8u);
+					fvc8::spamTrackSetKindWord(rt, fvc8::getU64(q + 9u * 8u));
+					descOk = rt.count == wantTrackNotes && fvc8::spamTrackKindWord(rt) == wantKindWord;
+				}
+			}
+			return spam == 1u && markers == 1u && notes == wantTrackNotes && descOk;
+		};
+		CHECK(core_saveChart());
+		const uint64_t kindAfterShift = ((uint64_t)0 << 32) | ((0u << 8) | 2u);
+		CHECK(inspectSaved(editPath, M + 2, M, kindAfterShift));
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(M + 2));
+		store = core_testStore();
+		marker = false;
+		if (store) {
+			for (const auto& u : store->units) {
+				if (u.spam && u.notes.empty() && u.spamTrack.count == M
+						&& u.spamTrack.idx == 0u && u.spamTrack.lane() == 2u) marker = true;
+			}
+		}
+		CHECK(marker);
+		// Remove the first track note, insert a regular note before it, then save.
+		core_removeNote(1);
+		CHECK(core_getLength() == (int64_t)(M + 1));
+		double p = 0.0, d = 0.0; uint64_t k = 0;
+		CHECK(core_getNoteFields(1, p, d, k));
+		CHECK(fvc8::dblBits(p) == fvc8::dblBits(fvc8::spamTrackPos(2.0, step, 1)));
+		CHECK(k == kindAfterShift);
+		CHECK(core_insertNoteAtId(0, 1.25, 0.0, 0, 0, 0) == 0);
+		CHECK(core_getLength() == (int64_t)(M + 2));
+		CHECK(core_getNoteFields(0, p, d, k));
+		CHECK(fvc8::dblBits(p) == fvc8::dblBits(1.25));
+		CHECK(core_getNoteFields(1, p, d, k));
+		CHECK(fvc8::dblBits(p) == fvc8::dblBits(1.5));
+		CHECK(core_saveChart());
+		CHECK(inspectSaved(editPath, M + 2, M - 1, kindAfterShift));
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(M + 2));
+		store = core_testStore();
+		bool remMarker = false;
+		if (store) {
+			for (const auto& u : store->units) {
+				if (u.spam && u.notes.empty() && u.spamTrack.count == M - 1
+						&& u.spamTrack.basePos == fvc8::spamTrackPos(2.0, step, 1)) remMarker = true;
+			}
+		}
+		CHECK(remMarker);
+		std::printf("[edit] small 64-note track: mirror+shift edits materialized then saved back as one %llu-note marker; remove+insert saved back as one %llu-note marker\n",
+			(unsigned long long)M, (unsigned long long)(M - 1));
 	}
 
 	cleanup();

@@ -341,13 +341,12 @@ public:
 		int64_t skipHi = -1;
 	};
 	TimeCursor tc;
-
-	struct SkipRange {
-		int64_t head = -1;
-		int64_t lo = -1;
-		int64_t hi = -1;
-	};
-	std::vector<SkipRange> skipRanges;
+	// One bit per note in the current timePrepare window marks skipped
+	// followers. This replaces per-emitted-note skip range records: a
+	// whole-span 10M skip pass uses ~1.25 MB instead of 60+ MB.
+	std::vector<uint64_t> skippedBits;
+	int64_t skipPassFirstId = 0;
+	int64_t skipPassEndId = 0;
 
 	static inline int64_t secondOf(double pos) {
 		const double f = std::floor(pos);
@@ -391,7 +390,9 @@ public:
 	}
 
 	void rebuildTotals() {
-		skipRanges.clear();
+		skippedBits.clear();
+		skipPassFirstId = 0;
+		skipPassEndId = 0;
 		int64_t base = 0;
 		for (auto& u : units) {
 			if (u.spam) {
@@ -487,6 +488,9 @@ public:
 		totalNotes = 0;
 		lastUnit = 0;
 		tc = TimeCursor();
+		skippedBits.clear();
+		skipPassFirstId = 0;
+		skipPassEndId = 0;
 	}
 
 	bool adoptDecoded(std::vector<ChartNote>&& all) {
@@ -643,6 +647,10 @@ public:
 	}
 
 	int64_t shardBaseId(size_t ui) const { return ui < units.size() ? units[ui].baseId : totalNotes; }
+
+#ifdef CHART_FILE_TEST
+	size_t debugSkipBitBytes() const { return skippedBits.size() * sizeof(uint64_t); }
+#endif
 
 	size_t createUnit(int64_t sec) {
 		Unit u;
@@ -1041,7 +1049,9 @@ public:
 	}
 	void clearJudged() {
 		for (auto& u : units) if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
-		skipRanges.clear();
+		skippedBits.clear();
+		skipPassFirstId = 0;
+		skipPassEndId = 0;
 	}
 	void setJudgeStateRange(int64_t lo, int64_t hi, int state) {
 		if (totalNotes <= 0) return;
@@ -1072,50 +1082,60 @@ public:
 		}
 	}
 	bool isSkippedFollower(int64_t id) const {
-		if (id < 0 || skipRanges.empty()) return false;
-		size_t lo = 0, hi = skipRanges.size();
-		while (lo < hi) {
-			const size_t mid = lo + (hi - lo) / 2;
-			if (skipRanges[mid].lo <= id) lo = mid + 1; else hi = mid;
-		}
-		if (lo == 0) return false;
-		const SkipRange& r = skipRanges[lo - 1];
-		return id >= r.lo && id <= r.hi;
+		if (id < skipPassFirstId || id >= skipPassEndId || skippedBits.empty()) return false;
+		const uint64_t off = (uint64_t)(id - skipPassFirstId);
+		const size_t w = (size_t)(off >> 6);
+		if (w >= skippedBits.size()) return false;
+		return ((skippedBits[w] >> (off & 63)) & 1ull) != 0ull;
 	}
+
+	void markSkippedRange(int64_t lo, int64_t hi) {
+		if (hi < lo || skipPassEndId <= skipPassFirstId || skippedBits.empty()) return;
+		if (lo < skipPassFirstId) lo = skipPassFirstId;
+		if (hi >= skipPassEndId) hi = skipPassEndId - 1;
+		if (hi < lo) return;
+		const uint64_t a = (uint64_t)(lo - skipPassFirstId);
+		const uint64_t b = (uint64_t)(hi - skipPassFirstId);
+		const size_t wa = (size_t)(a >> 6);
+		const size_t wb = (size_t)(b >> 6);
+		if (wa >= skippedBits.size()) return;
+		const size_t wbC = wb < skippedBits.size() ? wb : skippedBits.size() - 1;
+		const uint64_t loMask = ~0ull << (a & 63u);
+		const uint64_t hiMask = (b & 63u) == 63u ? ~0ull : ((1ull << ((b & 63u) + 1u)) - 1ull);
+		if (wa == wbC) {
+			skippedBits[wa] |= loMask & hiMask;
+			return;
+		}
+		skippedBits[wa] |= loMask;
+		for (size_t w = wa + 1; w < wbC; ++w) skippedBits[w] = ~0ull;
+		skippedBits[wbC] |= hiMask;
+	}
+
 	int64_t resolveSkipFollowers(int64_t headId, double skipGapSec, int state) {
 		if (headId < 0 || headId >= totalNotes) return 0;
-		int64_t lo = -1, hi = -1;
-		size_t a = 0, b = skipRanges.size();
-		while (a < b) {
-			const size_t mid = a + (b - a) / 2;
-			if (skipRanges[mid].head < headId) a = mid + 1; else b = mid;
-		}
-		if (a < skipRanges.size() && skipRanges[a].head == headId) {
-			lo = skipRanges[a].lo;
-			hi = skipRanges[a].hi;
-		} else if (skipGapSec > 0.0 && headId + 1 < totalNotes) {
-			size_t hUi = unitById(headId);
-			if (hUi >= units.size()) return 0;
-			const Unit& hu = units[hUi];
-			const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
-			if (hLocal >= unitLocalCount(hu)) return 0;
-			const double p = unitPosAtLocal(hu, hLocal);
-			size_t nUi = hUi;
-			uint64_t nLocal = hLocal + 1;
-			while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) { ++nUi; nLocal = 0; }
-			if (nUi >= units.size()) return 0;
-			const double np = unitPosAtLocal(units[nUi], nLocal);
-			if (!(np > p) || !((np - p) < skipGapSec)) return 0;
-			size_t lUi = 0;
-			uint64_t lLocal = 0;
-			lo = headId + 1;
-			if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
-				hi = units[lUi].baseId + (int64_t)lLocal - 1;
-			else
-				hi = totalNotes - 1;
-			if (hi >= totalNotes) hi = totalNotes - 1;
-		}
-		if (lo < 0 || hi < lo) return 0;
+		if (!(skipGapSec > 0.0) || headId + 1 >= totalNotes) return 0;
+		size_t hUi = unitById(headId);
+		if (hUi >= units.size()) return 0;
+		const Unit& hu = units[hUi];
+		const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
+		if (hLocal >= unitLocalCount(hu)) return 0;
+		const double p = unitPosAtLocal(hu, hLocal);
+		size_t nUi = hUi;
+		uint64_t nLocal = hLocal + 1;
+		while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) { ++nUi; nLocal = 0; }
+		if (nUi >= units.size()) return 0;
+		const double np = unitPosAtLocal(units[nUi], nLocal);
+		if (!(np > p) || !((np - p) < skipGapSec)) return 0;
+		size_t lUi = 0;
+		uint64_t lLocal = 0;
+		const int64_t lo = headId + 1;
+		int64_t hi;
+		if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
+			hi = units[lUi].baseId + (int64_t)lLocal - 1;
+		else
+			hi = totalNotes - 1;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (hi < lo) return 0;
 		setJudgeStateRange(lo, hi, state);
 		return hi - lo + 1;
 	}
@@ -1208,7 +1228,10 @@ public:
 	}
 
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
-		skipRanges.clear();
+		// Each pass keeps only a compact skipped-follower bitset, never notes.
+		skippedBits.clear();
+		skipPassFirstId = 0;
+		skipPassEndId = 0;
 		tc = TimeCursor();
 		if (units.empty() || !(toSec > fromSec)) return 0;
 		size_t ui = 0;
@@ -1220,6 +1243,15 @@ public:
 		tc.ui = ui;
 		tc.local = local;
 		tc.active = true;
+		skipPassFirstId = units[ui].baseId + (int64_t)local;
+		const int64_t endId = lowerBoundPos(toSec);
+		skipPassEndId = endId > skipPassFirstId ? endId : skipPassFirstId;
+		if (tc.skipGap > 0.0 && skipPassEndId > skipPassFirstId) {
+			const uint64_t passNotes = (uint64_t)(skipPassEndId - skipPassFirstId);
+			const uint64_t words = (passNotes + 63ull) >> 6;
+			if (words <= (uint64_t)SIZE_MAX / sizeof(uint64_t))
+				skippedBits.assign((size_t)words, 0ull);
+		}
 		return 1;
 	}
 
@@ -1272,7 +1304,7 @@ public:
 				if (hi >= firstSkipped) {
 					tc.skipLo = firstSkipped;
 					tc.skipHi = hi;
-					skipRanges.push_back(SkipRange{ emittedId, firstSkipped, hi });
+					if (tc.skipGap > 0.0) markSkippedRange(firstSkipped, hi);
 				}
 			} else {
 				tc.ui = nUi;

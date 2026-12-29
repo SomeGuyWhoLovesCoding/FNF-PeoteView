@@ -369,12 +369,11 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 	std::vector<DirEntry> dir;
 	std::vector<ShardStats> stats;
 	if (!decodePrepass(data, size, shardCount, totalNotes, dir, stats)) return false;
-	uint64_t regularTotal = 0, trackTotal = 0;
+	uint64_t regularTotal = 0;
 	for (const ShardStats& st : stats) {
-		if (st.spamShard) trackTotal += st.spamTrackNotes;
-		else regularTotal += st.noteCount;
+		if (!st.spamShard) regularTotal += st.noteCount;
 	}
-	if (regularTotal > (uint64_t)SIZE_MAX || trackTotal > 0xFFFFFFFFull) return false;
+	if (regularTotal > (uint64_t)SIZE_MAX) return false;
 	notes.reserve((size_t)regularTotal);
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];

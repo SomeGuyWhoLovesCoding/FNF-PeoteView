@@ -2027,7 +2027,6 @@ static void testShardBudgetChunking() {
 static void testSpamTrackConstants() {
 	CHECK(fvc8::kVersion == 11);
 	CHECK(fvc8::kSpamTrackMarker == 0x7FF0000000000002ull);
-	CHECK(fvc8::kSpamJackMarker == fvc8::kSpamTrackMarker);
 	CHECK(fvc8::kSpamTrackMarker != fvc8::kNotePosMarker);
 	CHECK(fvc8::kSpamTrackMarker != fvc8::kNoteDurMarker);
 	CHECK(fvc8::kSpamTrackMarker != fvc8::kLaneIncrementMarker);
@@ -2041,7 +2040,6 @@ static void testSpamTrackConstants() {
 	CHECK(fvc8::kSpamTrackMinNotes == 8u);
 	CHECK(fvc8::kSpamTrackMaxNotes32 == 0xFFFFFFFFu);
 	CHECK(fvc8::kSpamTrackMaxStep == 0.00005);
-	CHECK(fvc8::kSpamJackMaxStep == 0.00005);
 	CHECK(fvc8::kNoteSkipGapSec == 0.00005);
 	CHECK(fvc8::kMaxExactIndex == 9007199254740992ull);
 	CHECK(fvc8::kShardDurationSec == 1.0);
@@ -2068,6 +2066,12 @@ static void testSpamTrackConstants() {
 	t.basePos = 4.0; t.step = s; t.dur = 0.25; t.count = 16; t.idx = 3; t.setKind(2, 1);
 	CHECK(fvc8::spamTrackValid(t, true));
 	CHECK(fvc8::spamTrackValid(t, false));
+	{
+		fvc8::SpamTrack badIdx = t;
+		badIdx.idx = 0xFFFFFFFFu;
+		CHECK(!fvc8::spamTrackValid(badIdx, true));
+		CHECK(!fvc8::spamTrackValid(badIdx, false));
+	}
 	CHECK(fvc8::spamTrackLastPos(t) == fvc8::spamTrackPos(4.0, s, 15));
 	CHECK(fvc8::spamTrackKindWord(t) == (((uint64_t)3 << 32) | ((2u << 8) | 1u)));
 	fvc8::SpamTrack back;
@@ -2252,6 +2256,56 @@ static void testSpamTrackTenMillionMarker() {
 	std::vector<fvc8::SpamTrack> wt;
 	CHECK(!fvc8::decodeFileCompact(wrong.data(), wrong.size(), wn, wt));
 	CHECK(!fvc8::decodeFile(wrong.data(), wrong.size(), wn));
+
+	// Two tracks can total more than 32 bits; compact decode keeps descriptors
+	// only, while full expansion is refused above the 32-bit vector bound.
+	{
+		fvc8::SpamTrack a = t;
+		a.basePos = 0.0; a.dur = 0.0; a.count = 0xFFFFFFFFull; a.idx = 1;
+		fvc8::SpamTrack b = a;
+		b.basePos = fvc8::spamTrackLastPos(a) + 1.0; b.idx = 2;
+		std::vector<fvc8::Note> none;
+		std::vector<fvc8::SpamTrack> bigTracks{ a, b };
+		std::vector<uint8_t> bigFile;
+		CHECK(fvc8::encodeFileWithTracks(none, bigTracks, bigFile));
+		uint32_t bsc = 0;
+		fvc8::U128 btn;
+		CHECK(fvc8::parseFile(bigFile.data(), bigFile.size(), bsc, btn));
+		CHECK(bsc == 2u);
+		CHECK(btn == fvc8::U128(0x1FFFFFFFEull));
+		std::vector<fvc8::Note> bn;
+		std::vector<fvc8::SpamTrack> bt;
+		CHECK(fvc8::decodeFileCompact(bigFile.data(), bigFile.size(), bn, bt));
+		CHECK(bn.empty() && bt.size() == 2u);
+		if (bt.size() == 2u) {
+			CHECK(bt[0].count == 0xFFFFFFFFull && bt[1].count == 0xFFFFFFFFull);
+			CHECK(bt[0].idx == 1u && bt[1].idx == 2u);
+		}
+		std::vector<fvc8::Note> full;
+		CHECK(!fvc8::decodeFile(bigFile.data(), bigFile.size(), full));
+	}
+
+	// encodeFileWithTracks compresses a spam run still present in regular notes
+	// (for example after an editor materialized a track).
+	{
+		std::vector<fvc8::Note> mat;
+		for (int i = 0; i < 64; ++i)
+			mat.push_back(mk(fvc8::spamTrackPos(6.0, step, (uint64_t)i), 0.125, 2, 1, 0));
+		std::vector<uint8_t> f;
+		CHECK(fvc8::encodeFileWithTracks(mat, std::vector<fvc8::SpamTrack>(), f));
+		uint32_t msc = 0;
+		fvc8::U128 mtn;
+		CHECK(fvc8::parseFile(f.data(), f.size(), msc, mtn));
+		CHECK(msc == 1u && mtn == fvc8::U128(64ull));
+		fvc8::ShardStats mst;
+		CHECK(fvc8::decodeShardCompact(f.data() + fvc8::kHeaderBytes + fvc8::kDirEntryBytes,
+			f.size() - fvc8::kHeaderBytes - fvc8::kDirEntryBytes, wn, wt, &mst));
+		CHECK(mst.spamShard && mst.spamTrackNotes == 64u);
+		CHECK(wn.empty() && wt.size() == 1u);
+		std::vector<fvc8::Note> mfull;
+		CHECK(fvc8::decodeFile(f.data(), f.size(), mfull));
+		CHECK(notesEq(mfull, mat));
+	}
 }
 
 static void testSpamTrackExactnessFallback() {

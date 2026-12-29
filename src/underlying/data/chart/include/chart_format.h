@@ -34,8 +34,6 @@ static constexpr uint64_t kLaneIncrementMarker  = 0x7FF000007FF00000ull;
 static constexpr uint64_t kTypeIncrementMarker  = 0x7FF0000000000000ull;
 static constexpr uint64_t kIndexIncrementMarker = 0x000000007FF00000ull;
 static constexpr uint64_t kSpamTrackMarker = 0x7FF0000000000002ull;
-// Backwards-compatible alias: the marker is the spam track marker.
-static constexpr uint64_t kSpamJackMarker = kSpamTrackMarker;
 static constexpr uint32_t kPositionPart = 0;
 static constexpr uint32_t kDurationPart = 1;
 
@@ -62,11 +60,10 @@ static constexpr uint64_t kMaxExactIndex = 9007199254740992ull; // 2^53
 static constexpr uint32_t kSpamTrackStructElems = 5u;
 static constexpr uint32_t kSpamTrackMinNotes = 8u;
 static constexpr double kSpamTrackMaxStep = kNoteSkipGapSec;
-static constexpr double kSpamJackMaxStep = kSpamTrackMaxStep;
 // A spam shard carries the position marker slot, the spam track marker slot,
 // the track array length word and the track structs. It has no duration part.
 static constexpr uint32_t kSpamShardBaseElems = kFixedMarkerElems + 1u;
-// Highest note index that can be addressed exactly as a double integer.
+// Maximum notes carried by one spam track and by one shard header count.
 static constexpr uint32_t kSpamTrackMaxNotes32 = 0xFFFFFFFFu;
 
 struct Note {
@@ -140,9 +137,6 @@ static inline const uint8_t* partData(const uint8_t* shard, const ShardStats& st
 static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 	const double offset = (double)index * step;
 	return basePos + offset;
-}
-static inline double spamJackPos(double basePos, double step, uint64_t index) {
-	return spamTrackPos(basePos, step, index);
 }
 static inline double spamTrackLastPos(const SpamTrack& t) {
 	return t.count ? spamTrackPos(t.basePos, t.step, t.count - 1) : t.basePos;
@@ -253,6 +247,7 @@ static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	if (!(t.dur >= 0.0) || !std::isfinite(t.dur) || std::signbit(t.dur)) return false;
 	if (t.count < (forEncode ? (uint64_t)kSpamTrackMinNotes : 2ull)) return false;
 	if (t.count > (uint64_t)kSpamTrackMaxNotes32) return false;
+	if (t.idx == 0xFFFFFFFFu) return false;
 	if ((t.kindLo >> 8) > kMaxType) return false;
 	if ((t.kindLo & 0xFFu) > kMaxLane) return false;
 	const double last = spamTrackPos(t.basePos, t.step, t.count - 1);
