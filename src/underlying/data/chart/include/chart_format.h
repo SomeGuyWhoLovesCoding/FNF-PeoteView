@@ -183,12 +183,6 @@ static inline double normDur(double dur) {
 	if (!(dur > 0.0) || !std::isfinite(dur)) return 0.0;
 	return dur;
 }
-static inline int64_t secondOf(double pos) {
-	const double p = normPos(pos);
-	if (p >= 9.0e15) return 9000000000000000LL;
-	return (int64_t)p;
-}
-
 static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 	const double offset = (double)index * step;
 	return basePos + offset;

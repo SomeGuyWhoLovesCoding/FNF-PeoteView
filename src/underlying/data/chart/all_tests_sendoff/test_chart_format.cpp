@@ -39,37 +39,41 @@ static bool notesEq(const std::vector<fvc8::Note>& a, const std::vector<fvc8::No
 	return true;
 }
 
-static bool findIndexRaw(const std::vector<uint8_t>& d, uint32_t lane, uint32_t type, uint32_t idx,
-		uint32_t& shardCount, uint64_t& shardTableOff) {
-	if (d.size() < fvc8::kHeaderBytes) return false;
+static uint64_t findIndexEntryRaw(const std::vector<uint8_t>& d, uint32_t lane, uint32_t type, uint32_t idx) {
+	if (d.size() < fvc8::kHeaderBytes) return 0;
 	const uint64_t lr = fvc8::getU64(d.data() + fvc8::kHeaderLaneRootOffset);
-	if (lr == 0 || lr > d.size() - 8) return false;
+	if (lr == 0 || lr > d.size() - 8) return 0;
 	const uint64_t lc = fvc8::getU64(d.data() + lr);
 	for (uint64_t li = 0; li < lc; ++li) {
 		const uint64_t le = lr + fvc8::kTableHeaderBytes + li * fvc8::kLaneEntryBytes;
-		if (le + fvc8::kLaneEntryBytes > d.size()) return false;
+		if (le + fvc8::kLaneEntryBytes > d.size()) return 0;
 		if (fvc8::getU32(d.data() + le) != lane) continue;
 		const uint64_t to = fvc8::getU64(d.data() + le + 8);
-		if (to > d.size() - 8) return false;
+		if (to > d.size() - 8) return 0;
 		const uint64_t tc = fvc8::getU64(d.data() + to);
 		for (uint64_t ti = 0; ti < tc; ++ti) {
 			const uint64_t te = to + fvc8::kTableHeaderBytes + ti * fvc8::kTypeEntryBytes;
-			if (te + fvc8::kTypeEntryBytes > d.size()) return false;
+			if (te + fvc8::kTypeEntryBytes > d.size()) return 0;
 			if (fvc8::getU32(d.data() + te) != type) continue;
 			const uint64_t io = fvc8::getU64(d.data() + te + 8);
-			if (io > d.size() - 8) return false;
+			if (io > d.size() - 8) return 0;
 			const uint64_t ic = fvc8::getU64(d.data() + io);
 			for (uint64_t ii = 0; ii < ic; ++ii) {
 				const uint64_t ie = io + fvc8::kTableHeaderBytes + ii * fvc8::kIndexEntryBytes;
-				if (ie + fvc8::kIndexEntryBytes > d.size()) return false;
-				if (fvc8::getU32(d.data() + ie) != idx) continue;
-				shardCount = fvc8::getU32(d.data() + ie + 4);
-				shardTableOff = fvc8::getU64(d.data() + ie + 8);
-				return true;
+				if (ie + fvc8::kIndexEntryBytes > d.size()) return 0;
+				if (fvc8::getU32(d.data() + ie) == idx) return ie;
 			}
 		}
 	}
-	return false;
+	return 0;
+}
+static bool findIndexRaw(const std::vector<uint8_t>& d, uint32_t lane, uint32_t type, uint32_t idx,
+		uint32_t& shardCount, uint64_t& shardTableOff) {
+	const uint64_t ie = findIndexEntryRaw(d, lane, type, idx);
+	if (ie == 0) return false;
+	shardCount = fvc8::getU32(d.data() + ie + 4);
+	shardTableOff = fvc8::getU64(d.data() + ie + 8);
+	return true;
 }
 static bool shardAtRaw(const std::vector<uint8_t>& d, uint32_t lane, uint32_t type, uint32_t idx,
 		uint32_t nth, uint64_t& off, uint64_t& bytes) {
@@ -383,34 +387,26 @@ static void testMixedDecodeRejectsInterior() {
 	std::vector<fvc8::SpamTrack> tracks;
 	CHECK(fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
 	// Mutate the only index table entry from index 3 to index 4 on lane 1/type 2.
-	uint32_t sc = 0;
-	uint64_t table = 0;
-	CHECK(findIndexRaw(d, 1, 2, 3, sc, table));
-	const uint64_t lr = fvc8::getU64(d.data() + fvc8::kHeaderLaneRootOffset);
-	(void)lr;
-	// Find raw index entry offset by walking (single-entry tables in this file).
-	uint64_t idxEntry = 0;
-	{
-		const uint64_t lroot = fvc8::getU64(d.data() + fvc8::kHeaderLaneRootOffset);
-		const uint64_t lc = fvc8::getU64(d.data() + lroot);
-		for (uint64_t li = 0; li < lc && !idxEntry; ++li) {
-			const uint64_t le = lroot + fvc8::kTableHeaderBytes + li * fvc8::kLaneEntryBytes;
-			if (fvc8::getU32(d.data() + le) != 1u) continue;
-			const uint64_t to = fvc8::getU64(d.data() + le + 8);
-			const uint64_t tc = fvc8::getU64(d.data() + to);
-			for (uint64_t ti = 0; ti < tc && !idxEntry; ++ti) {
-				const uint64_t te = to + fvc8::kTableHeaderBytes + ti * fvc8::kTypeEntryBytes;
-				if (fvc8::getU32(d.data() + te) != 2u) continue;
-				const uint64_t io = fvc8::getU64(d.data() + te + 8);
-				idxEntry = io + fvc8::kTableHeaderBytes;
-			}
-		}
-	}
+	const uint64_t idxEntry = findIndexEntryRaw(d, 1, 2, 3);
 	CHECK(idxEntry != 0 && fvc8::getU32(d.data() + idxEntry) == 3u);
 	const uint32_t newIdx = 4u;
 	std::memcpy(d.data() + idxEntry, &newIdx, 4);
 	CHECK(!fvc8::decodeFile(d.data(), d.size(), out));
 	CHECK(!fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
+
+	// Same mutation with a second, sorted index entry still present.
+	std::vector<fvc8::Note> twoIdx = {
+		mk(2.0 + 10.0 * tr.step, 0.0, 3, 2, 1),
+		mk(2.0 + 4.0 * tr.step, 0.5, 5, 2, 1)
+	};
+	std::vector<uint8_t> d2;
+	CHECK(fvc8::encodeFileWithTracks(twoIdx, std::vector<fvc8::SpamTrack>{ tr }, d2));
+	CHECK(fvc8::decodeFile(d2.data(), d2.size(), out));
+	const uint64_t e2 = findIndexEntryRaw(d2, 1, 2, 3);
+	CHECK(e2 != 0 && fvc8::getU32(d2.data() + e2) == 3u);
+	std::memcpy(d2.data() + e2, &newIdx, 4);
+	CHECK(!fvc8::decodeFile(d2.data(), d2.size(), out));
+	CHECK(!fvc8::decodeFileCompact(d2.data(), d2.size(), compact, tracks));
 }
 
 static void testCorruptionRejected() {
@@ -562,6 +558,147 @@ static void testCorruptionRejected() {
 	}
 }
 
+static void testHierarchyTableCorruption() {
+	const std::vector<fvc8::Note> notes = layoutNotes();
+	std::vector<uint8_t> good;
+	CHECK(fvc8::encodeFile(notes, good));
+	auto rejects = [](const std::vector<uint8_t>& b) -> bool {
+		std::vector<fvc8::Note> out, compact;
+		std::vector<fvc8::SpamTrack> tr;
+		uint32_t sc = 0; fvc8::U128 total;
+		if (fvc8::parseFile(b.data(), b.size(), sc, total)) return false;
+		if (fvc8::decodeFile(b.data(), b.size(), out)) return false;
+		if (fvc8::decodeFileCompact(b.data(), b.size(), compact, tr)) return false;
+		return true;
+	};
+	const uint64_t lr = fvc8::getU64(good.data() + fvc8::kHeaderLaneRootOffset);
+	const uint64_t lane0 = lr + fvc8::kTableHeaderBytes;
+	const uint64_t lane1 = lane0 + fvc8::kLaneEntryBytes;
+	const uint64_t typeTable0 = fvc8::getU64(good.data() + lane0 + 8);
+	const uint64_t typeTable1 = fvc8::getU64(good.data() + lane1 + 8);
+	const uint64_t type0 = typeTable0 + fvc8::kTableHeaderBytes;
+	const uint64_t type1 = type0 + fvc8::kTypeEntryBytes;
+	const uint64_t indexTable0 = fvc8::getU64(good.data() + type0 + 8);
+	const uint64_t idx0 = indexTable0 + fvc8::kTableHeaderBytes;
+	const uint64_t idx1 = idx0 + fvc8::kIndexEntryBytes;
+	const uint64_t idx2 = idx1 + fvc8::kIndexEntryBytes;
+	const uint64_t shardTableIdx1 = fvc8::getU64(good.data() + idx1 + 8);
+
+	// Lane table: zero count, huge count, nonzero reserved, bad lane, order.
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = 0;
+		std::memcpy(b.data() + lr, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = 1000000;
+		std::memcpy(b.data() + lr, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 1;
+		std::memcpy(b.data() + lane0 + 4, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 256;
+		std::memcpy(b.data() + lane0, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 0; // duplicate/unsorted lane
+		std::memcpy(b.data() + lane1, &v, 4); CHECK(rejects(b));
+	}
+	// Type table: zero count, reserved, bad type, order.
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = 0;
+		std::memcpy(b.data() + typeTable0, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 1;
+		std::memcpy(b.data() + type0 + 4, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = fvc8::kMaxType + 1u;
+		std::memcpy(b.data() + type0, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 0; // duplicate/unsorted type
+		std::memcpy(b.data() + type1, &v, 4); CHECK(rejects(b));
+	}
+	// Index table: duplicate/unsorted index, zero shard count, bad table offsets.
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 0;
+		std::memcpy(b.data() + idx1, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 0xFFFFFFFFu;
+		std::memcpy(b.data() + idx2, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint32_t v = 0;
+		std::memcpy(b.data() + idx1 + 4, &v, 4); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = (uint64_t)b.size() + 16;
+		std::memcpy(b.data() + idx1 + 8, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = 0; // overlaps header
+		std::memcpy(b.data() + idx1 + 8, &v, 8); CHECK(rejects(b));
+	}
+	// Shard table: out-of-bounds shard offset, too-small bytes, duplicate shard.
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = (uint64_t)b.size() + 8;
+		std::memcpy(b.data() + shardTableIdx1, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good; const uint64_t v = 12;
+		std::memcpy(b.data() + shardTableIdx1 + 8, &v, 8); CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		std::memcpy(b.data() + shardTableIdx1 + fvc8::kShardEntryBytes,
+			b.data() + shardTableIdx1, fvc8::kShardEntryBytes);
+		CHECK(rejects(b));
+	}
+	// Alias a lane's type-table pointer onto the other lane's type table.
+	{
+		std::vector<uint8_t> b = good;
+		std::memcpy(b.data() + lane1 + 8, &typeTable0, 8);
+		CHECK(rejects(b));
+	}
+	// Alias the type-table pointer onto its own index table.
+	{
+		std::vector<uint8_t> b = good;
+		std::memcpy(b.data() + lane1 + 8, &typeTable1, 8);
+		const uint64_t badOff = shardTableIdx1;
+		std::memcpy(b.data() + typeTable1, &badOff, 8);
+		CHECK(rejects(b));
+	}
+
+	// Mutating an overlapping-spam descriptor to share the same column is rejected.
+	fvc8::SpamTrack tr;
+	tr.basePos = 2.0; tr.step = 0.0001; tr.dur = 0.25; tr.count = 100; tr.idx = 4; tr.setKind(2, 1);
+	fvc8::SpamTrack other = tr;
+	other.idx = 5; other.basePos = 2.0 + 10.0 * tr.step; other.count = 20;
+	std::vector<uint8_t> sf;
+	CHECK(fvc8::encodeFileWithTracks({}, std::vector<fvc8::SpamTrack>{ tr, other }, sf));
+	const uint64_t spamOff = fvc8::getU64(sf.data() + fvc8::kHeaderSpamOffset);
+	CHECK(spamOff != 0 && fvc8::getU64(sf.data() + fvc8::kHeaderSpamCountOffset) == 2ull);
+	{
+		std::vector<uint8_t> b = sf;
+		const uint64_t at = (size_t)spamOff + fvc8::kSpamTrackStructBytes + 32;
+		const uint64_t word = fvc8::getU64(b.data() + at);
+		const uint64_t sameIdxWord = ((uint64_t)4u << 32) | (word & 0xFFFFFFFFull);
+		std::memcpy(b.data() + at, &sameIdxWord, 8);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = sf;
+		const size_t at = (size_t)spamOff + fvc8::kSpamTrackStructBytes;
+		const double badBase = 1.0; // out-of-order second track base position
+		std::memcpy(b.data() + at, &badBase, 8);
+		CHECK(rejects(b));
+	}
+}
+
 static void testFuzzRoundTrip() {
 	uint64_t rng = 0x123456789ABCDEF0ull;
 	auto next = [&]() -> uint64_t {
@@ -603,6 +740,7 @@ int main() {
 	testSpamAutoDetectAndExplicit();
 	testMixedDecodeRejectsInterior();
 	testCorruptionRejected();
+	testHierarchyTableCorruption();
 	testFuzzRoundTrip();
 	std::printf("test_chart_format: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
