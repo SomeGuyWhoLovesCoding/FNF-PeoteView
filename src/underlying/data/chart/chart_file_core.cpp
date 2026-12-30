@@ -1047,8 +1047,14 @@ public:
 				const int64_t sLo = lo > uLo ? lo : uLo;
 				const int64_t sHi = hi < uHi ? hi : uHi;
 				if (sLo > sHi) continue;
-				for (const auto& t : u.spamTracks) {
-					const uint32_t v = t.idx;
+				const uint64_t k = (uint64_t)spamTrackCount(u);
+				const uint64_t loL = (uint64_t)(sLo - uLo);
+				const uint64_t hiL = (uint64_t)(sHi - uLo);
+				const uint64_t rem = loL % k;
+				for (uint64_t track = 0; track < k; ++track) {
+					const uint64_t first = loL + ((track >= rem) ? (track - rem) : (k - rem + track));
+					if (first > hiL) continue;
+					const uint32_t v = u.spamTracks[(size_t)track].idx;
 					if (v < minIdx) minIdx = v;
 					if (v > maxIdx) maxIdx = v;
 				}
@@ -2162,6 +2168,15 @@ public:
 		return false;
 	}
 
+	static bool edMarkerAligned(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
+		return a.count == b.count
+			&& fvc8::dblBits(a.basePos) == fvc8::dblBits(b.basePos)
+			&& fvc8::dblBits(a.step) == fvc8::dblBits(b.step);
+	}
+	static bool edMarkerSameColumn(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
+		return a.lane() == b.lane() && a.idx == b.idx;
+	}
+
 	// Spam track spans may not overlap unless they are aligned chord markers:
 	// identical timing on different columns/strumlines. Regular notes may not
 	// sit strictly inside a marker span.
@@ -2172,11 +2187,7 @@ public:
 			if (m.id == ignoreId) continue;
 			const double ml = fvc8::spamTrackLastPos(m.track);
 			if (t.basePos <= ml && last >= m.track.basePos) {
-				const bool aligned = t.count == m.track.count
-					&& fvc8::dblBits(t.basePos) == fvc8::dblBits(m.track.basePos)
-					&& fvc8::dblBits(t.step) == fvc8::dblBits(m.track.step);
-				const bool sameColumn = t.lane() == m.track.lane() && t.idx == m.track.idx;
-				if (!aligned || sameColumn) return true;
+				if (!edMarkerAligned(t, m.track) || edMarkerSameColumn(t, m.track)) return true;
 			}
 		}
 		const int64_t lo = store.lowerBoundPos(t.basePos);
@@ -2213,19 +2224,81 @@ public:
 			int32_t index, int32_t type, int32_t lane) {
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		if (!editorMode) return false;
-		EditorMarker* m = edMarkerById(id);
-		if (!m) return false;
+		const int at = edSpamIndexRaw(id);
+		if (at < 0) return false;
 		fvc8::SpamTrack t;
 		if (!edMarkerTrackFromArgs(t, basePos, step, dur, countD, index, type, lane)) return false;
+		const fvc8::SpamTrack old = editorMarkers[(size_t)at].track;
+		// Keep aligned chord partners in sync so drag/resize/density edits
+		// update the whole chord as one undoable edit.
+		std::vector<int64_t> groupIds;
+		std::vector<fvc8::SpamTrack> beforeTracks;
+		for (const EditorMarker& em : editorMarkers) {
+			if (!edMarkerAligned(old, em.track)) continue;
+			groupIds.push_back(em.id);
+			beforeTracks.push_back(em.track);
+		}
+		if (groupIds.size() > 1u) {
+			std::vector<fvc8::SpamTrack> afterTracks;
+			afterTracks.reserve(groupIds.size());
+			for (size_t i = 0; i < groupIds.size(); ++i) {
+				if (groupIds[i] == id) {
+					afterTracks.push_back(t);
+				} else {
+					fvc8::SpamTrack p = beforeTracks[i];
+					p.basePos = t.basePos;
+					p.step = t.step;
+					p.count = t.count;
+					afterTracks.push_back(p);
+				}
+			}
+			for (const fvc8::SpamTrack& nt : afterTracks)
+				if (!fvc8::spamTrackValid(nt, true)) return false;
+			for (size_t i = 0; i < afterTracks.size(); ++i)
+				for (size_t j = i + 1; j < afterTracks.size(); ++j)
+					if (!edMarkerAligned(afterTracks[i], afterTracks[j])
+						|| edMarkerSameColumn(afterTracks[i], afterTracks[j])) return false;
+			std::vector<EditorMarker> removed;
+			std::vector<EditorMarker> kept;
+			kept.reserve(editorMarkers.size());
+			for (const EditorMarker& em : editorMarkers) {
+				bool inGroup = false;
+				for (int64_t gid : groupIds) if (gid == em.id) { inGroup = true; break; }
+				if (inGroup) removed.push_back(em); else kept.push_back(em);
+			}
+			editorMarkers.swap(kept);
+			bool ok = true;
+			for (const fvc8::SpamTrack& nt : afterTracks) {
+				if (edMarkerConflicts(nt, -1)) { ok = false; break; }
+			}
+			if (!ok) {
+				for (const EditorMarker& rm : removed) editorMarkers.push_back(rm);
+				edMarkerSort(editorMarkers);
+				return false;
+			}
+			for (size_t gi = 0; gi < groupIds.size(); ++gi) {
+				for (EditorMarker& rm : removed)
+					if (rm.id == groupIds[gi]) { rm.track = afterTracks[gi]; break; }
+			}
+			for (const EditorMarker& rm : removed) editorMarkers.push_back(rm);
+			edMarkerSort(editorMarkers);
+			dirty = true;
+			EdCmd cmd;
+			cmd.markerOp = 4;
+			cmd.markerIds = groupIds;
+			cmd.markerBefores = beforeTracks;
+			cmd.markerAfters = afterTracks;
+			edPushCmd(std::move(cmd));
+			return true;
+		}
 		if (edMarkerConflicts(t, id)) return false;
-		const fvc8::SpamTrack before = m->track;
-		m->track = t;
+		editorMarkers[(size_t)at].track = t;
 		edMarkerSort(editorMarkers);
 		dirty = true;
 		EdCmd cmd;
 		cmd.markerOp = 2;
 		cmd.markerId = id;
-		cmd.markerBefore = before;
+		cmd.markerBefore = old;
 		cmd.markerAfter = t;
 		edPushCmd(std::move(cmd));
 		return true;

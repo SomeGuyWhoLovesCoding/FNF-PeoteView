@@ -1203,6 +1203,49 @@ int main() {
 		CHECK(core_editorSpamUpdate(midB, 2.0, chStep, 0.0, chCount, 0, 1, 1));
 		CHECK(core_editorSpamUpdate(midB, 2.0, chStep, 0.0, chCount, 1, 2, 3) == false);
 		CHECK(core_editorSpamCount() == 2);
+		// Chord timing edits propagate to every aligned partner and undo as one.
+		auto markerStep = [&](int64_t mid) -> double {
+			for (int32_t i = 0; i < core_editorSpamCount(); ++i)
+				if (core_editorSpamIdAt(i) == mid) return core_editorSpamStepAt(i);
+			return 0.0;
+		};
+		auto markerCount = [&](int64_t mid) -> double {
+			for (int32_t i = 0; i < core_editorSpamCount(); ++i)
+				if (core_editorSpamIdAt(i) == mid) return core_editorSpamCountAt(i);
+			return 0.0;
+		};
+		auto markerBase = [&](int64_t mid) -> double {
+			for (int32_t i = 0; i < core_editorSpamCount(); ++i)
+				if (core_editorSpamIdAt(i) == mid) return core_editorSpamBasePosAt(i);
+			return 0.0;
+		};
+		const double upStep = chStep * 0.5;
+		const double upCount = chCount * 2.0;
+		CHECK(core_editorSpamUpdate(midA, 2.0, upStep, 0.0, upCount, 1, 2, 3));
+		CHECK(fvc8::dblBits(markerStep(midA)) == fvc8::dblBits(upStep));
+		CHECK(fvc8::dblBits(markerStep(midB)) == fvc8::dblBits(upStep));
+		CHECK(markerCount(midA) == upCount && markerCount(midB) == upCount);
+		// Changing the held track to the partner's own column is rejected.
+		CHECK(!core_editorSpamUpdate(midA, 2.0, upStep, 0.0, upCount, 0, 1, 1));
+		CHECK(fvc8::dblBits(markerStep(midA)) == fvc8::dblBits(upStep));
+		CHECK(fvc8::dblBits(markerStep(midB)) == fvc8::dblBits(upStep));
+		CHECK(core_editorUndo());
+		CHECK(fvc8::dblBits(markerStep(midA)) == fvc8::dblBits(chStep));
+		CHECK(fvc8::dblBits(markerStep(midB)) == fvc8::dblBits(chStep));
+		CHECK(markerCount(midA) == chCount && markerCount(midB) == chCount);
+		CHECK(core_editorRedo());
+		CHECK(fvc8::dblBits(markerStep(midA)) == fvc8::dblBits(upStep));
+		CHECK(markerCount(midB) == upCount);
+		CHECK(core_editorUndo());
+		CHECK(fvc8::dblBits(markerStep(midA)) == fvc8::dblBits(chStep));
+		CHECK(markerCount(midB) == chCount);
+		// Moving the chord base position propagates to both tracks too.
+		CHECK(core_editorSpamUpdate(midB, 2.01, chStep, 0.0, chCount, 0, 1, 1));
+		CHECK(fvc8::dblBits(markerBase(midA)) == fvc8::dblBits(2.01));
+		CHECK(fvc8::dblBits(markerBase(midB)) == fvc8::dblBits(2.01));
+		CHECK(core_editorUndo());
+		CHECK(fvc8::dblBits(markerBase(midA)) == fvc8::dblBits(2.0));
+		CHECK(fvc8::dblBits(markerBase(midB)) == fvc8::dblBits(2.0));
 		CHECK(core_saveChart());
 		{
 			std::vector<uint8_t> savedBytes;
@@ -1240,6 +1283,25 @@ int main() {
 				CHECK(!(decTracks[0].lane() == decTracks[1].lane() && decTracks[0].idx == decTracks[1].idx));
 			}
 		}
+		// Full in-memory decode keeps chord notes time-ordered.
+		{
+			fvc8::SpamTrack chA;
+			chA.basePos = 2.0; chA.step = 0.00001; chA.dur = 0.0; chA.count = 8; chA.idx = 1; chA.setKind(2, 3);
+			fvc8::SpamTrack chB;
+			chB.basePos = 2.0; chB.step = 0.00001; chB.dur = 0.0; chB.count = 8; chB.idx = 0; chB.setKind(1, 1);
+			std::vector<fvc8::Note> noRegular;
+			std::vector<uint8_t> sf;
+			CHECK(fvc8::encodeFileWithTracks(noRegular, std::vector<fvc8::SpamTrack>{ chA, chB }, sf));
+			std::vector<fvc8::Note> full;
+			CHECK(fvc8::decodeFile(sf.data(), sf.size(), full));
+			CHECK(full.size() == 16u);
+			bool chordOrdered = true, chordAlternates = true;
+			for (size_t i = 0; i < full.size(); ++i) {
+				if (i > 0 && full[i].pos < full[i - 1].pos) chordOrdered = false;
+				if (full[i].idx != ((i % 2u == 0u) ? 1u : 0u)) chordAlternates = false;
+			}
+			CHECK(chordOrdered && chordAlternates);
+		}
 		// Gameplay streaming interleaves both tracks and judges them independently.
 		core_setEditorMode(false);
 		core_destroyChart();
@@ -1259,6 +1321,12 @@ int main() {
 			}
 		}
 		const int64_t chFirstId = 1; // one regular note sits before the marker
+		if (chStore) {
+			uint32_t mn = 0, mx = 0;
+			CHECK(chStore->indexBoundsRange(chFirstId, chFirstId, mn, mx) == 1 && mn == 1u && mx == 1u);
+			CHECK(chStore->indexBoundsRange(chFirstId + 1, chFirstId + 1, mn, mx) == 1 && mn == 0u && mx == 0u);
+			CHECK(chStore->indexBoundsRange(chFirstId, chFirstId + 1, mn, mx) == 2 && mn == 0u && mx == 1u);
+		}
 		CHECK(fvc8::dblBits(core_getNote_pos(chFirstId)) == fvc8::dblBits(2.0));
 		CHECK(fvc8::dblBits(core_getNote_pos(chFirstId + 1)) == fvc8::dblBits(2.0));
 		CHECK(core_getNote_kind(chFirstId) != core_getNote_kind(chFirstId + 1));

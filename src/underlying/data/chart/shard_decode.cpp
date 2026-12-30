@@ -447,14 +447,37 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 				out.clear();
 				return false;
 			}
-			for (const SpamTrack& t : tracks) {
-				for (uint64_t j = 0; j < t.count; ++j) {
+			if (tracks.size() <= 1u) {
+				for (const SpamTrack& t : tracks) {
+					for (uint64_t j = 0; j < t.count; ++j) {
+						Note n;
+						n.pos = spamTrackPos(t.basePos, t.step, j);
+						n.dur = t.dur;
+						n.idx = t.idx;
+						n.kindLo = t.kindLo;
+						out.push_back(n);
+					}
+				}
+			} else {
+				// Full decode keeps notes time-ordered for chord tracks too.
+				std::vector<uint64_t> cur(tracks.size(), 0ull);
+				for (;;) {
+					size_t best = tracks.size();
+					double bestPos = 0.0;
+					for (size_t ti = 0; ti < tracks.size(); ++ti) {
+						if (cur[ti] >= tracks[ti].count) continue;
+						const double p = spamTrackPos(tracks[ti].basePos, tracks[ti].step, cur[ti]);
+						if (best == tracks.size() || p < bestPos) { best = ti; bestPos = p; }
+					}
+					if (best == tracks.size()) break;
+					const SpamTrack& t = tracks[best];
 					Note n;
-					n.pos = spamTrackPos(t.basePos, t.step, j);
+					n.pos = bestPos;
 					n.dur = t.dur;
 					n.idx = t.idx;
 					n.kindLo = t.kindLo;
 					out.push_back(n);
+					++cur[best];
 				}
 			}
 		} else {

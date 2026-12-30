@@ -1309,15 +1309,44 @@ class StrumlineNoteInteraction {
 		var step = 1.0 / density;
 		var durMs = em.snapMs * 4.0;
 		var count = markerCountForDuration(durMs, density);
-		var id = File.editorSpamAdd(baseTimeMs / 1000.0, step, 0.0, count, index, type, lane);
+		var placeBaseSec = baseTimeMs / 1000.0;
+		var placeStep = step;
+		var placeDensity = density;
+		var placeCount = count;
+		var placeDur = 0.0;
+		var id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
 		if (id < 0) {
 			durMs = em.snapMs;
-			count = markerCountForDuration(durMs, density);
-			id = File.editorSpamAdd(baseTimeMs / 1000.0, step, 0.0, count, index, type, lane);
+			placeCount = markerCountForDuration(durMs, density);
+			id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
 		}
 		if (id < 0) {
-			count = MARKER_MIN_NOTES;
-			id = File.editorSpamAdd(baseTimeMs / 1000.0, step, 0.0, count, index, type, lane);
+			placeCount = MARKER_MIN_NOTES;
+			id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
+		}
+		if (id < 0) {
+			// Clicking inside an existing marker span on another column should
+			// create an aligned chord partner, not an unaligned overlap.
+			var tol = em.snapMs * 0.5;
+			var total = File.editorSpamCount();
+			for (i in 0...total) {
+				var eb = File.editorSpamBasePosAt(i) * 1000.0;
+				var es = File.editorSpamStepAt(i);
+				var ec = File.editorSpamCountAt(i);
+				if (baseTimeMs < eb - tol || baseTimeMs > eb + markerSpans(es, ec) + tol)
+					continue;
+				var ed = File.editorSpamDurAt(i);
+				var cand = File.editorSpamAdd(eb / 1000.0, es, ed, ec, index, type, lane);
+				if (cand < 0)
+					continue;
+				id = cand;
+				placeBaseSec = eb / 1000.0;
+				placeStep = es;
+				placeDensity = es > 0 ? 1.0 / es : density;
+				placeCount = ec;
+				placeDur = ed;
+				break;
+			}
 		}
 		if (id < 0) {
 			markerBlocked = true;
@@ -1326,8 +1355,8 @@ class StrumlineNoteInteraction {
 		}
 		markerBlocked = false;
 		var strumlineIdx = NoteSystem.clampLane(lane, parent.noteSystem.strumlines.length);
-		beginHoldMarker(id, baseTimeMs / 1000.0, index, lane, type, step, density, count,
-			markerSpans(step, count), strumlineIdx);
+		beginHoldMarker(id, placeBaseSec, index, lane, type, placeStep, placeDensity, placeCount,
+			markerSpans(placeStep, placeCount), strumlineIdx, placeDur);
 		Main.current.playScrollSound();
 		em.onChartEdited();
 		em.updateReadout();

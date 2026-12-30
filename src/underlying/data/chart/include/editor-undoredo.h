@@ -6,11 +6,14 @@
 		std::vector<EdRange> addedRanges;
 		int32_t snapshotId = -1;
 		std::vector<int64_t> ids;
-		// Spam marker command: 1 add, 2 update, 3 remove (kind stays 0).
+		// Spam marker command: 1 add, 2 update, 3 remove, 4 chord group update.
 		int markerOp = 0;
 		int64_t markerId = -1;
 		fvc8::SpamTrack markerBefore;
 		fvc8::SpamTrack markerAfter;
+		std::vector<int64_t> markerIds;
+		std::vector<fvc8::SpamTrack> markerBefores;
+		std::vector<fvc8::SpamTrack> markerAfters;
 	};
 
 	int edSpamIndexRaw(int64_t id) const {
@@ -37,6 +40,25 @@
 		if (at < 0) return false;
 		if (edMarkerConflicts(t, id)) return false;
 		editorMarkers[(size_t)at].track = t;
+		edMarkerSort(editorMarkers);
+		dirty = true;
+		return true;
+	}
+
+	bool edSpamAssignGroupRaw(const std::vector<int64_t>& ids,
+			const std::vector<fvc8::SpamTrack>& tracks) {
+		if (ids.empty() || ids.size() != tracks.size()) return false;
+		std::vector<int> ats;
+		ats.reserve(ids.size());
+		for (size_t i = 0; i < ids.size(); ++i) {
+			for (size_t j = 0; j < i; ++j)
+				if (ids[j] == ids[i]) return false;
+			const int at = edSpamIndexRaw(ids[i]);
+			if (at < 0) return false;
+			ats.push_back(at);
+		}
+		for (size_t i = 0; i < ids.size(); ++i)
+			editorMarkers[(size_t)ats[i]].track = tracks[i];
 		edMarkerSort(editorMarkers);
 		dirty = true;
 		return true;
@@ -92,6 +114,7 @@
 				if (cmd.markerOp == 1) ok = edSpamEraseRaw(cmd.markerId);
 				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerBefore);
 				else if (cmd.markerOp == 3) ok = edSpamInsertRaw(cmd.markerId, cmd.markerBefore);
+				else if (cmd.markerOp == 4) ok = edSpamAssignGroupRaw(cmd.markerIds, cmd.markerBefores);
 			}
 			if (!ok) {
 				edUndoStack.push_back(std::move(cmd));
@@ -214,6 +237,7 @@
 				if (cmd.markerOp == 1) ok = edSpamInsertRaw(cmd.markerId, cmd.markerAfter);
 				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerAfter);
 				else if (cmd.markerOp == 3) ok = edSpamEraseRaw(cmd.markerId);
+				else if (cmd.markerOp == 4) ok = edSpamAssignGroupRaw(cmd.markerIds, cmd.markerAfters);
 			}
 			if (!ok) {
 				edRedoStack.push_back(std::move(cmd));
