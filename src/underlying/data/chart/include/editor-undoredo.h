@@ -6,7 +6,49 @@
 		std::vector<EdRange> addedRanges;
 		int32_t snapshotId = -1;
 		std::vector<int64_t> ids;
+		// Spam marker command: 1 add, 2 update, 3 remove (kind stays 0).
+		int markerOp = 0;
+		int64_t markerId = -1;
+		fvc8::SpamTrack markerBefore;
+		fvc8::SpamTrack markerAfter;
 	};
+
+	int edSpamIndexRaw(int64_t id) const {
+		for (size_t i = 0; i < editorMarkers.size(); ++i)
+			if (editorMarkers[i].id == id) return (int)i;
+		return -1;
+	}
+
+	bool edSpamInsertRaw(int64_t id, const fvc8::SpamTrack& t) {
+		if (!editorMode || id <= 0 || edSpamIndexRaw(id) >= 0) return false;
+		if (edMarkerConflicts(t, -1)) return false;
+		EditorMarker m;
+		m.id = id;
+		m.track = t;
+		editorMarkers.push_back(m);
+		edMarkerSort(editorMarkers);
+		if (id >= nextEditorMarkerId) nextEditorMarkerId = id + 1;
+		dirty = true;
+		return true;
+	}
+
+	bool edSpamAssignRaw(int64_t id, const fvc8::SpamTrack& t) {
+		const int at = edSpamIndexRaw(id);
+		if (at < 0) return false;
+		if (edMarkerConflicts(t, id)) return false;
+		editorMarkers[(size_t)at].track = t;
+		edMarkerSort(editorMarkers);
+		dirty = true;
+		return true;
+	}
+
+	bool edSpamEraseRaw(int64_t id) {
+		const int at = edSpamIndexRaw(id);
+		if (at < 0) return false;
+		editorMarkers.erase(editorMarkers.begin() + at);
+		dirty = true;
+		return true;
+	}
 
 	std::vector<EdCmd> edUndoStack;
 	std::vector<EdCmd> edRedoStack;
@@ -43,6 +85,21 @@
 		if (edUndoStack.empty()) return false;
 		EdCmd cmd = std::move(edUndoStack.back());
 		edUndoStack.pop_back();
+		if (cmd.markerOp != 0) {
+			bool ok = false;
+			{
+				std::unique_lock<std::shared_mutex> lk(dataMutex);
+				if (cmd.markerOp == 1) ok = edSpamEraseRaw(cmd.markerId);
+				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerBefore);
+				else if (cmd.markerOp == 3) ok = edSpamInsertRaw(cmd.markerId, cmd.markerBefore);
+			}
+			if (!ok) {
+				edUndoStack.push_back(std::move(cmd));
+				return false;
+			}
+			edRedoStack.push_back(std::move(cmd));
+			return true;
+		}
 		switch (cmd.kind) {
 			case 0: {
 				if (cmd.addedRanges.empty() || edBulkRemoveRanges(cmd.addedRanges, false) <= 0) {
@@ -150,6 +207,21 @@
 		if (edRedoStack.empty()) return false;
 		EdCmd cmd = std::move(edRedoStack.back());
 		edRedoStack.pop_back();
+		if (cmd.markerOp != 0) {
+			bool ok = false;
+			{
+				std::unique_lock<std::shared_mutex> lk(dataMutex);
+				if (cmd.markerOp == 1) ok = edSpamInsertRaw(cmd.markerId, cmd.markerAfter);
+				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerAfter);
+				else if (cmd.markerOp == 3) ok = edSpamEraseRaw(cmd.markerId);
+			}
+			if (!ok) {
+				edRedoStack.push_back(std::move(cmd));
+				return false;
+			}
+			edUndoStack.push_back(std::move(cmd));
+			return true;
+		}
 		switch (cmd.kind) {
 			case 0: {
 				const int64_t id0 = !cmd.ids.empty()

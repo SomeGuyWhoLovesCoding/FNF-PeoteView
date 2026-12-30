@@ -130,6 +130,20 @@ bool editorCanUndo(void);
 bool editorCanRedo(void);
 int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs);
 int64_t editorRetypeHeld(int64_t id, int32_t penType);
+int64_t editorSpamAdd(double basePos, double step, double dur, double count,
+    int32_t index, int32_t type, int32_t lane);
+bool editorSpamUpdate(int64_t id, double basePos, double step, double dur, double count,
+    int32_t index, int32_t type, int32_t lane);
+bool editorSpamRemove(int64_t id);
+int32_t editorSpamCount(void);
+int64_t editorSpamIdAt(int32_t at);
+double editorSpamBasePosAt(int32_t at);
+double editorSpamStepAt(int32_t at);
+double editorSpamDurAt(int32_t at);
+double editorSpamCountAt(int32_t at);
+int32_t editorSpamIndexAt(int32_t at);
+int32_t editorSpamTypeAt(int32_t at);
+int32_t editorSpamLaneAt(int32_t at);
 int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane);
 bool noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB);
 #endif

@@ -22,7 +22,23 @@ private:
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		return store.adoptChart(std::move(notes), tracks);
+		if (!editorMode) {
+			return store.adoptChart(std::move(notes), tracks);
+		}
+		// The editor keeps spam markers as compact editor objects so its note
+		// list, selection, and note stream never expand a marker.
+		std::vector<fvc8::SpamTrack> none;
+		if (!store.adoptChart(std::move(notes), none)) return false;
+		editorMarkers.clear();
+		nextEditorMarkerId = 1;
+		for (const fvc8::SpamTrack& t : tracks) {
+			EditorMarker m;
+			m.id = nextEditorMarkerId++;
+			m.track = t;
+			editorMarkers.push_back(m);
+		}
+		edMarkerSort(editorMarkers);
+		return true;
 	}
 
 public:

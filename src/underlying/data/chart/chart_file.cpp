@@ -358,6 +358,25 @@ int64_t editorRetypeHeld(int64_t id, int32_t penType) {
     return core_editorRetypeHeld(id, penType);
 }
 
+int64_t editorSpamAdd(double basePos, double step, double dur, double count,
+        int32_t index, int32_t type, int32_t lane) {
+    return core_editorSpamAdd(basePos, step, dur, count, index, type, lane);
+}
+bool editorSpamUpdate(int64_t id, double basePos, double step, double dur, double count,
+        int32_t index, int32_t type, int32_t lane) {
+    return core_editorSpamUpdate(id, basePos, step, dur, count, index, type, lane);
+}
+bool editorSpamRemove(int64_t id) { return core_editorSpamRemove(id); }
+int32_t editorSpamCount(void) { return core_editorSpamCount(); }
+int64_t editorSpamIdAt(int32_t at) { return core_editorSpamIdAt(at); }
+double editorSpamBasePosAt(int32_t at) { return core_editorSpamBasePosAt(at); }
+double editorSpamStepAt(int32_t at) { return core_editorSpamStepAt(at); }
+double editorSpamDurAt(int32_t at) { return core_editorSpamDurAt(at); }
+double editorSpamCountAt(int32_t at) { return core_editorSpamCountAt(at); }
+int32_t editorSpamIndexAt(int32_t at) { return core_editorSpamIndexAt(at); }
+int32_t editorSpamTypeAt(int32_t at) { return core_editorSpamTypeAt(at); }
+int32_t editorSpamLaneAt(int32_t at) { return core_editorSpamLaneAt(at); }
+
 int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane) {
     return core_editorFindNoteByData(position, duration, index, type, lane);
 }

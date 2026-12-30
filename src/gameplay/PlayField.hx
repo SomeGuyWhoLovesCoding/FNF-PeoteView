@@ -64,6 +64,7 @@ class PlayField {
 	function new(path:String) {
 		chartPath = Paths.asset(path);
 
+		File.setEditorMode(editorModeNext);
 		Chart.load(chartPath);
 	}
 

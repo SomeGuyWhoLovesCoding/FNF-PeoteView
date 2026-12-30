@@ -78,6 +78,18 @@ extern class File {
 	@:native("editorCanRedo") static function editorCanRedo():Bool;
 	@:native("editorSetHoldDurationMs") static function editorSetHoldDurationMs(id:Int64, durMs:Float, stepMs:Float):Int64;
 	@:native("editorRetypeHeld") static function editorRetypeHeld(id:Int64, penType:Int):Int64;
+	@:native("editorSpamAdd") static function editorSpamAdd(basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Int64;
+	@:native("editorSpamUpdate") static function editorSpamUpdate(id:Int64, basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Bool;
+	@:native("editorSpamRemove") static function editorSpamRemove(id:Int64):Bool;
+	@:native("editorSpamCount") static function editorSpamCount():Int;
+	@:native("editorSpamIdAt") static function editorSpamIdAt(at:Int):Int64;
+	@:native("editorSpamBasePosAt") static function editorSpamBasePosAt(at:Int):Float;
+	@:native("editorSpamStepAt") static function editorSpamStepAt(at:Int):Float;
+	@:native("editorSpamDurAt") static function editorSpamDurAt(at:Int):Float;
+	@:native("editorSpamCountAt") static function editorSpamCountAt(at:Int):Float;
+	@:native("editorSpamIndexAt") static function editorSpamIndexAt(at:Int):Int;
+	@:native("editorSpamTypeAt") static function editorSpamTypeAt(at:Int):Int;
+	@:native("editorSpamLaneAt") static function editorSpamLaneAt(at:Int):Int;
 	@:native("editorFindNoteByData") static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("noteFieldsEqual") static function noteFieldsEqual(posA:Float, durA:Float, kindA:Int64, posB:Float, durB:Float, kindB:Int64):Bool;
 	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
@@ -340,6 +352,30 @@ class File {
 	public static function editorSetHoldDurationMs(id:hl.I64, durMs:Float, stepMs:Float):hl.I64 { return -1; }
 	@:hlNative("chart_file", "editorRetypeHeld")
 	public static function editorRetypeHeld(id:hl.I64, penType:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorSpamAdd")
+	public static function editorSpamAdd(basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorSpamUpdate")
+	public static function editorSpamUpdate(id:hl.I64, basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Bool { return false; }
+	@:hlNative("chart_file", "editorSpamRemove")
+	public static function editorSpamRemove(id:hl.I64):Bool { return false; }
+	@:hlNative("chart_file", "editorSpamCount")
+	public static function editorSpamCount():Int { return 0; }
+	@:hlNative("chart_file", "editorSpamIdAt")
+	public static function editorSpamIdAt(at:Int):hl.I64 { return -1; }
+	@:hlNative("chart_file", "editorSpamBasePosAt")
+	public static function editorSpamBasePosAt(at:Int):Float { return 0.0; }
+	@:hlNative("chart_file", "editorSpamStepAt")
+	public static function editorSpamStepAt(at:Int):Float { return 0.0; }
+	@:hlNative("chart_file", "editorSpamDurAt")
+	public static function editorSpamDurAt(at:Int):Float { return 0.0; }
+	@:hlNative("chart_file", "editorSpamCountAt")
+	public static function editorSpamCountAt(at:Int):Float { return 0.0; }
+	@:hlNative("chart_file", "editorSpamIndexAt")
+	public static function editorSpamIndexAt(at:Int):Int { return -1; }
+	@:hlNative("chart_file", "editorSpamTypeAt")
+	public static function editorSpamTypeAt(at:Int):Int { return -1; }
+	@:hlNative("chart_file", "editorSpamLaneAt")
+	public static function editorSpamLaneAt(at:Int):Int { return -1; }
 	@:hlNative("chart_file", "editorFindNoteByData")
 	public static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
 	@:hlNative("chart_file", "noteFieldsEqual")

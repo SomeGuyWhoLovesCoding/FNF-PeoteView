@@ -838,6 +838,182 @@ int main() {
 			(unsigned long long)M, (unsigned long long)(M - 1));
 	}
 
+	// ---------------------------------------------------------------
+	// 11. Editor marker mode: markers stay separate from the editor note
+	//     list, update by density/duration, validate overlap, save one
+	//     marker, and stream as spam notes in gameplay mode.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> edRegular = {
+			mk(1.0, 0.0, 0, 0, 0),
+			mk(4.0, 0.0, 2, 1, 3)
+		};
+		std::vector<uint8_t> edBytes;
+		CHECK(fvc8::encodeFile(edRegular, edBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(edBytes.data()), (std::streamsize)edBytes.size());
+		}
+		core_setEditorMode(true);
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2);
+		CHECK(core_editorSpamCount() == 0);
+		const double edDurSec = 0.6;
+		const double edDensity = 1048576.0;
+		const double edStep = 1.0 / edDensity;
+		const double edCount = std::round(edDurSec * edDensity);
+		const int64_t mid = core_editorSpamAdd(2.0, edStep, 0.0, edCount, 1, 2, 3);
+		CHECK(mid > 0);
+		CHECK(core_editorSpamCount() == 1);
+		// Marker add is part of the native undo/redo stack.
+		CHECK(core_editorUndo());
+		CHECK(core_editorSpamCount() == 0);
+		CHECK(core_getLength() == 2);
+		CHECK(core_editorRedo());
+		CHECK(core_editorSpamCount() == 1);
+		CHECK(core_editorSpamIdAt(0) == mid);
+		CHECK(core_getLength() == 2);
+		CHECK(core_editorSpamIdAt(0) == mid);
+		CHECK(fvc8::dblBits(core_editorSpamBasePosAt(0)) == fvc8::dblBits(2.0));
+		CHECK(fvc8::dblBits(core_editorSpamStepAt(0)) == fvc8::dblBits(edStep));
+		CHECK(core_editorSpamDurAt(0) == 0.0);
+		CHECK(core_editorSpamCountAt(0) == edCount);
+		CHECK(core_editorSpamIndexAt(0) == 1);
+		CHECK(core_editorSpamTypeAt(0) == 2);
+		CHECK(core_editorSpamLaneAt(0) == 3);
+		// A marker may not cover regular notes or another marker.
+		CHECK(core_editorSpamAdd(0.5, edStep, 0.0, edCount, 0, 0, 0) < 0);
+		CHECK(core_editorSpamAdd(1.5, edStep, 0.0, edCount, 0, 0, 0) < 0);
+		CHECK(core_editorSpamCount() == 1);
+		// Wheel density up one level, same duration.
+		const double newDensity = 2097152.0;
+		const double newStep = 1.0 / newDensity;
+		const double newCount = std::round(edDurSec * newDensity);
+		CHECK(core_editorSpamUpdate(mid, 2.0, newStep, 0.0, newCount, 1, 2, 3));
+		CHECK(fvc8::dblBits(core_editorSpamStepAt(0)) == fvc8::dblBits(newStep));
+		CHECK(core_editorSpamCountAt(0) == newCount);
+		// Marker update is undoable/redoable.
+		CHECK(core_editorUndo());
+		CHECK(fvc8::dblBits(core_editorSpamStepAt(0)) == fvc8::dblBits(edStep));
+		CHECK(core_editorSpamCountAt(0) == edCount);
+		CHECK(core_editorRedo());
+		CHECK(fvc8::dblBits(core_editorSpamStepAt(0)) == fvc8::dblBits(newStep));
+		CHECK(core_editorSpamCountAt(0) == newCount);
+		// Dragging the duration over the note at 4.0 s is rejected; the
+		// marker keeps its previous state.
+		CHECK(!core_editorSpamUpdate(mid, 2.0, newStep, 0.0, std::round(3.0 * newDensity), 1, 2, 3));
+		CHECK(core_editorSpamCountAt(0) == newCount);
+		// A regular note strictly inside the marker span is rejected.
+		CHECK(core_addNote(2.5, 0.0, 0, 0, 0) < 0);
+		CHECK(core_getLength() == 2);
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			std::vector<fvc8::Note> decRegular;
+			std::vector<fvc8::SpamTrack> decTracks;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), decRegular, decTracks));
+			CHECK(decRegular.size() == 2u);
+			CHECK(decTracks.size() == 1u);
+			if (decTracks.size() == 1u) {
+				const fvc8::SpamTrack& t = decTracks[0];
+				CHECK(fvc8::dblBits(t.basePos) == fvc8::dblBits(2.0));
+				CHECK(fvc8::dblBits(t.step) == fvc8::dblBits(newStep));
+				CHECK(t.dur == 0.0);
+				CHECK(t.count == (uint64_t)newCount);
+				CHECK(t.idx == 1u && t.type() == 2u && t.lane() == 3u);
+			}
+		}
+		// Gameplay mode loads the same marker into the note stream.
+		core_setEditorMode(false);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(2 + (uint64_t)newCount));
+		CHECK(core_timePrepare(2.0, 2.0002, 0.00005) > 0);
+		int edEmitted = 0;
+		int64_t edSkipped = 0;
+		while (core_timeNext()) {
+			if (edEmitted == 0)
+				CHECK(fvc8::dblBits(core_timePos()) == fvc8::dblBits(2.0));
+			++edEmitted;
+			const int64_t lo = core_timeSkipLo();
+			const int64_t hi = core_timeSkipHi();
+			if (hi >= lo) edSkipped += hi - lo + 1;
+		}
+		CHECK(edEmitted == 4);
+		CHECK(edSkipped == 416);
+		// Editor reload shows the marker as an editor object again.
+		core_setEditorMode(true);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2);
+		CHECK(core_editorSpamCount() == 1);
+		const int64_t reloadedId = core_editorSpamIdAt(0);
+		CHECK(reloadedId > 0);
+		CHECK(fvc8::dblBits(core_editorSpamStepAt(0)) == fvc8::dblBits(newStep));
+		CHECK(core_editorSpamCountAt(0) == newCount);
+		CHECK(core_editorSpamIndexAt(0) == 1 && core_editorSpamTypeAt(0) == 2 && core_editorSpamLaneAt(0) == 3);
+		CHECK(core_editorSpamRemove(reloadedId));
+		CHECK(core_editorSpamCount() == 0);
+		// Marker remove is undoable/redoable.
+		CHECK(core_editorUndo());
+		CHECK(core_editorSpamCount() == 1);
+		CHECK(core_editorSpamIdAt(0) == reloadedId);
+		CHECK(core_editorRedo());
+		CHECK(core_editorSpamCount() == 0);
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			std::vector<fvc8::Note> decRegular;
+			std::vector<fvc8::SpamTrack> decTracks;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), decRegular, decTracks));
+			CHECK(decRegular.size() == 2u);
+			CHECK(decTracks.empty());
+		}
+		// Undoing a range delete must not reinsert a note inside a marker
+		// created after the delete; the save has to stay valid.
+		core_setEditorMode(true);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2);
+		core_stageRemovalRange(0, 0);
+		const int32_t guardSnap = core_captureRemovalSnapshot();
+		CHECK(guardSnap >= 0);
+		CHECK(core_removeNotesFromRangeArray() == 1);
+		CHECK(core_getLength() == 1);
+		CHECK(core_editorSpamAdd(0.7, edStep, 0.0, edCount, 0, 0, 0) > 0);
+		CHECK(core_replayRemovalSnapshot(guardSnap) == 0);
+		CHECK(core_getLength() == 1);
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			std::vector<fvc8::Note> decRegular;
+			std::vector<fvc8::SpamTrack> decTracks;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), decRegular, decTracks));
+			CHECK(decRegular.size() == 1u);
+			CHECK(decTracks.size() == 1u);
+		}
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::printf("[editor] marker mode: separate editor marker, undo/redo, wheel density update, collision guard, one-marker save, 4 emitted + 416 skipped in 0.2 ms window, remove + save, snapshot guard\n");
+	}
+
 	cleanup();
 	std::printf("simulate_spam_jack: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;

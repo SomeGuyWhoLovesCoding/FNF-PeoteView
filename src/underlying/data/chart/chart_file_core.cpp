@@ -1519,8 +1519,15 @@ private:
 
 class ChartFileReader {
 private:
+	struct EditorMarker {
+		int64_t id = 0;
+		fvc8::SpamTrack track;
+	};
 	std::string filename;
 	ShardedNoteStore store;
+	std::vector<EditorMarker> editorMarkers;
+	int64_t nextEditorMarkerId = 1;
+	bool editorMode = false;
 	bool loadedFromDisk = false;
 	bool dirty = false;
 	mutable std::shared_mutex dataMutex;
@@ -1545,7 +1552,7 @@ public:
 		}
 	}
 
-	void setEditorMode(bool enabled) { (void)enabled; }
+	void setEditorMode(bool enabled) { editorMode = enabled; }
 
 	int64_t getLength() const { return store.size(); }
 
@@ -1582,15 +1589,17 @@ public:
 	int64_t addNote(double position, double duration, uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (editorMode && edNoteInsideMarker(cn.pos)) return -1;
 		const int64_t id = store.add(cn);
 		dirty = true;
 		return id;
 	}
 
 	int64_t insertNoteAtId(int64_t id, double position, double duration,
-		uint32_t index, uint32_t type, uint32_t lane) {
+			uint32_t index, uint32_t type, uint32_t lane) {
 		const ChartNote cn = packNote(position, duration, index, type, lane);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (editorMode && edNoteInsideMarker(cn.pos)) return -1;
 		const int64_t got = store.insertAtId(id, cn);
 		dirty = true;
 		return got;
@@ -1603,6 +1612,10 @@ public:
 		const ChartNote cn = packNote(position, duration, index, type, lane);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		if (id < 0 || id >= store.size()) return -1;
+		if (editorMode && edNoteInsideMarker(cn.pos)) {
+			ChartNote oldNote;
+			if (!store.noteAt(id, oldNote) || fvc8::dblBits(oldNote.pos) != fvc8::dblBits(cn.pos)) return -1;
+		}
 		const int64_t got = store.replaceAtId(id, cn);
 		if (got >= 0) dirty = true;
 		return got;
@@ -1765,6 +1778,129 @@ public:
 #include "./include/editor-undoredo.h"
 #include "./include/editor-delete.h"
 
+	static void edMarkerSort(std::vector<EditorMarker>& v) {
+		std::stable_sort(v.begin(), v.end(), [](const EditorMarker& a, const EditorMarker& b) {
+			return a.track.basePos < b.track.basePos;
+		});
+	}
+
+	EditorMarker* edMarkerById(int64_t id) {
+		for (EditorMarker& m : editorMarkers)
+			if (m.id == id) return &m;
+		return nullptr;
+	}
+
+	bool edMarkerTrackFromArgs(fvc8::SpamTrack& t, double basePos, double step,
+			double dur, double countD, int32_t index, int32_t type, int32_t lane) {
+		if (!(countD >= 0.0) || countD > 4294967295.0 || std::floor(countD) != countD) return false;
+		if (index < 0 || type < 0 || lane < 0) return false;
+		t = fvc8::SpamTrack();
+		t.basePos = basePos;
+		t.step = step;
+		t.dur = dur;
+		t.count = (uint64_t)countD;
+		t.idx = (uint32_t)index;
+		t.setKind((uint32_t)type, (uint32_t)lane);
+		return true;
+	}
+
+	bool edNoteInsideMarker(double pos) const {
+		for (const EditorMarker& m : editorMarkers) {
+			const double last = fvc8::spamTrackLastPos(m.track);
+			if (pos > m.track.basePos && pos < last) return true;
+		}
+		return false;
+	}
+
+	// Editor markers share the file's ordering rules: spam track spans may
+	// not overlap each other and regular notes may not sit strictly inside one.
+	bool edMarkerConflicts(const fvc8::SpamTrack& t, int64_t ignoreId) {
+		if (!fvc8::spamTrackValid(t, true)) return true;
+		const double last = fvc8::spamTrackLastPos(t);
+		for (const EditorMarker& m : editorMarkers) {
+			if (m.id == ignoreId) continue;
+			const double ml = fvc8::spamTrackLastPos(m.track);
+			if (t.basePos <= ml && last >= m.track.basePos) return true;
+		}
+		const int64_t lo = store.lowerBoundPos(t.basePos);
+		const int64_t hi = store.upperBoundPos(last);
+		for (int64_t id = lo; id < hi; ++id) {
+			const double p = store.getNote_pos(id);
+			if (p > t.basePos && p < last) return true;
+		}
+		return false;
+	}
+
+	int64_t edSpamAdd(double basePos, double step, double dur, double countD,
+			int32_t index, int32_t type, int32_t lane) {
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (!editorMode) return -1;
+		fvc8::SpamTrack t;
+		if (!edMarkerTrackFromArgs(t, basePos, step, dur, countD, index, type, lane)) return -1;
+		if (edMarkerConflicts(t, -1)) return -1;
+		EditorMarker m;
+		m.id = nextEditorMarkerId++;
+		m.track = t;
+		editorMarkers.push_back(m);
+		edMarkerSort(editorMarkers);
+		dirty = true;
+		EdCmd cmd;
+		cmd.markerOp = 1;
+		cmd.markerId = m.id;
+		cmd.markerAfter = t;
+		edPushCmd(std::move(cmd));
+		return m.id;
+	}
+
+	bool edSpamUpdate(int64_t id, double basePos, double step, double dur, double countD,
+			int32_t index, int32_t type, int32_t lane) {
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (!editorMode) return false;
+		EditorMarker* m = edMarkerById(id);
+		if (!m) return false;
+		fvc8::SpamTrack t;
+		if (!edMarkerTrackFromArgs(t, basePos, step, dur, countD, index, type, lane)) return false;
+		if (edMarkerConflicts(t, id)) return false;
+		const fvc8::SpamTrack before = m->track;
+		m->track = t;
+		edMarkerSort(editorMarkers);
+		dirty = true;
+		EdCmd cmd;
+		cmd.markerOp = 2;
+		cmd.markerId = id;
+		cmd.markerBefore = before;
+		cmd.markerAfter = t;
+		edPushCmd(std::move(cmd));
+		return true;
+	}
+
+	bool edSpamRemove(int64_t id) {
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (!editorMode) return false;
+		for (size_t i = 0; i < editorMarkers.size(); ++i) {
+			if (editorMarkers[i].id != id) continue;
+			const fvc8::SpamTrack before = editorMarkers[i].track;
+			editorMarkers.erase(editorMarkers.begin() + (long)i);
+			dirty = true;
+			EdCmd cmd;
+			cmd.markerOp = 3;
+			cmd.markerId = id;
+			cmd.markerBefore = before;
+			edPushCmd(std::move(cmd));
+			return true;
+		}
+		return false;
+	}
+
+	int32_t edSpamCount() const {
+		return editorMode ? (int32_t)editorMarkers.size() : 0;
+	}
+
+	const EditorMarker* edSpamAt(int32_t at) const {
+		if (at < 0 || at >= (int32_t)editorMarkers.size()) return nullptr;
+		return &editorMarkers[(size_t)at];
+	}
+
 	int64_t findNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return findNoteAtLocked((uint32_t)index, (uint32_t)lane, position,
@@ -1834,11 +1970,13 @@ public:
 };
 
 static ChartFileReader* gReader = nullptr;
+static bool gEditorMode = false;
 
 void core_loadChart(const char* path) {
 	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
+	gReader->setEditorMode(gEditorMode);
 	gReader->open(path);
 }
 
@@ -1846,6 +1984,7 @@ void core_createChart(const char* path) {
 	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
+	gReader->setEditorMode(gEditorMode);
 	gReader->createNew(path);
 }
 
@@ -1855,7 +1994,7 @@ void core_destroyChart() {
 }
 
 bool core_saveChart() { if (!gReader) return false; return gReader->save(); }
-void core_setEditorMode(bool enabled) { if (gReader) gReader->setEditorMode(enabled); }
+void core_setEditorMode(bool enabled) { gEditorMode = enabled; }
 double core_getNote_pos(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_pos(index); }
 double core_getNote_dur(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_dur(index); }
 uint64_t core_getNote_kind(int64_t index) { if (!gReader) return 0; return gReader->getNote_kind(index); }
@@ -2234,6 +2373,52 @@ int64_t core_editorSetHoldDurationMs(int64_t id, double durMs, double stepMs) {
 int64_t core_editorRetypeHeld(int64_t id, int32_t penType) {
 	if (!gReader) return -1;
 	return gReader->edRetypeHeld(id, penType);
+}
+
+int64_t core_editorSpamAdd(double basePos, double step, double dur, double count,
+		int32_t index, int32_t type, int32_t lane) {
+	if (!gReader) return -1;
+	return gReader->edSpamAdd(basePos, step, dur, count, index, type, lane);
+}
+bool core_editorSpamUpdate(int64_t id, double basePos, double step, double dur, double count,
+		int32_t index, int32_t type, int32_t lane) {
+	return gReader && gReader->edSpamUpdate(id, basePos, step, dur, count, index, type, lane);
+}
+bool core_editorSpamRemove(int64_t id) {
+	return gReader && gReader->edSpamRemove(id);
+}
+int32_t core_editorSpamCount() { return gReader ? gReader->edSpamCount() : 0; }
+int64_t core_editorSpamIdAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? m->id : -1;
+}
+double core_editorSpamBasePosAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? m->track.basePos : 0.0;
+}
+double core_editorSpamStepAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? m->track.step : 0.0;
+}
+double core_editorSpamDurAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? m->track.dur : 0.0;
+}
+double core_editorSpamCountAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? (double)m->track.count : 0.0;
+}
+int32_t core_editorSpamIndexAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? (int32_t)m->track.idx : -1;
+}
+int32_t core_editorSpamTypeAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? (int32_t)m->track.type() : -1;
+}
+int32_t core_editorSpamLaneAt(int32_t at) {
+	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
+	return m ? (int32_t)m->track.lane() : -1;
 }
 
 bool core_noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB) {

@@ -233,6 +233,24 @@ HL_PRIM int64_t HL_NAME(editorReplaceNote)(int64_t oldId, double position, doubl
     return core_editorReplaceNote(oldId, position, duration, index, type, lane);
 }
 HL_PRIM int HL_NAME(editorNoteType)(int64_t id) { return core_editorNoteType(id); }
+HL_PRIM int64_t HL_NAME(editorSpamAdd)(double basePos, double step, double dur, double count,
+    int index, int type, int lane) {
+    return core_editorSpamAdd(basePos, step, dur, count, index, type, lane);
+}
+HL_PRIM bool HL_NAME(editorSpamUpdate)(int64_t id, double basePos, double step, double dur,
+    double count, int index, int type, int lane) {
+    return core_editorSpamUpdate(id, basePos, step, dur, count, index, type, lane);
+}
+HL_PRIM bool HL_NAME(editorSpamRemove)(int64_t id) { return core_editorSpamRemove(id); }
+HL_PRIM int HL_NAME(editorSpamCount)(_NO_ARG) { return core_editorSpamCount(); }
+HL_PRIM int64_t HL_NAME(editorSpamIdAt)(int at) { return core_editorSpamIdAt(at); }
+HL_PRIM double HL_NAME(editorSpamBasePosAt)(int at) { return core_editorSpamBasePosAt(at); }
+HL_PRIM double HL_NAME(editorSpamStepAt)(int at) { return core_editorSpamStepAt(at); }
+HL_PRIM double HL_NAME(editorSpamDurAt)(int at) { return core_editorSpamDurAt(at); }
+HL_PRIM double HL_NAME(editorSpamCountAt)(int at) { return core_editorSpamCountAt(at); }
+HL_PRIM int HL_NAME(editorSpamIndexAt)(int at) { return core_editorSpamIndexAt(at); }
+HL_PRIM int HL_NAME(editorSpamTypeAt)(int at) { return core_editorSpamTypeAt(at); }
+HL_PRIM int HL_NAME(editorSpamLaneAt)(int at) { return core_editorSpamLaneAt(at); }
 
 DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
 DEFINE_PRIM(_I64,  getLength, _NO_ARG)
@@ -284,6 +302,18 @@ DEFINE_PRIM(_F64,  editorClampHoldDurationMs, _F64 _F64)
 DEFINE_PRIM(_F64,  editorHoldDurationFromCursorMs, _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  editorReplaceNote, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  editorNoteType, _I64)
+DEFINE_PRIM(_I64,  editorSpamAdd, _F64 _F64 _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorSpamUpdate, _I64 _F64 _F64 _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_BOOL, editorSpamRemove, _I64)
+DEFINE_PRIM(_I32,  editorSpamCount, _NO_ARG)
+DEFINE_PRIM(_I64,  editorSpamIdAt, _I32)
+DEFINE_PRIM(_F64,  editorSpamBasePosAt, _I32)
+DEFINE_PRIM(_F64,  editorSpamStepAt, _I32)
+DEFINE_PRIM(_F64,  editorSpamDurAt, _I32)
+DEFINE_PRIM(_F64,  editorSpamCountAt, _I32)
+DEFINE_PRIM(_I32,  editorSpamIndexAt, _I32)
+DEFINE_PRIM(_I32,  editorSpamTypeAt, _I32)
+DEFINE_PRIM(_I32,  editorSpamLaneAt, _I32)
 HL_PRIM void HL_NAME(editorClearSelection)(_NO_ARG) { core_editorClearSelection(); }
 HL_PRIM bool HL_NAME(editorHasSelection)(_NO_ARG) { return core_editorHasSelection(); }
 HL_PRIM int64_t HL_NAME(editorSelectionSize)(_NO_ARG) { return core_editorSelectionSize(); }

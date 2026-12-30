@@ -19,15 +19,24 @@
 		out.clear();
 		std::vector<fvc8::Note> all;
 		std::vector<fvc8::SpamTrack> tracks;
-		size_t total = 0;
-		for (const auto& u : store.units) total += u.spam ? 0 : u.notes.size();
-		all.reserve(total);
-		for (const auto& u : store.units) {
-			if (u.spam) {
-				tracks.push_back(u.spamTrack);
-				continue;
+		if (editorMode) {
+			size_t total = 0;
+			for (const auto& u : store.units) total += u.notes.size();
+			all.reserve(total);
+			for (const auto& u : store.units)
+				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
+			for (const EditorMarker& m : editorMarkers) tracks.push_back(m.track);
+		} else {
+			size_t total = 0;
+			for (const auto& u : store.units) total += u.spam ? 0 : u.notes.size();
+			all.reserve(total);
+			for (const auto& u : store.units) {
+				if (u.spam) {
+					tracks.push_back(u.spamTrack);
+					continue;
+				}
+				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
 			}
-			for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
 		}
 		return fvc8::encodeFileWithTracks(all, tracks, out);
 	}

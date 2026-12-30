@@ -67,6 +67,46 @@ class PlayFieldEditorMode {
 
 	var keybindPlaceMode:Bool = false;
 
+	// Spam marker mode: markers are placed, sized, and densified on the grid.
+	var spamMarkerMode:Bool = false;
+
+	// Index into SPAM_DENSITIES (2^20 notes/s by default).
+	var spamMarkerDensityLevel:Int = 5;
+
+	static var SPAM_DENSITIES:Array<Float> = [for (i in 15...31) Math.pow(2, i)];
+
+	static function formatGroupedNumber(v:Float):String {
+		var n = Math.ffloor(v + 0.5);
+		if (!(n >= 1.0))
+			return "0";
+		var s = "";
+		while (n >= 1.0) {
+			var digit = n - Math.ffloor(n / 10.0) * 10.0;
+			s = String.fromCharCode(48 + Std.int(digit)) + s;
+			n = Math.ffloor(n / 10.0);
+		}
+		var out = "";
+		var digits = 0;
+		var i = s.length - 1;
+		while (i >= 0) {
+			out = s.charAt(i) + out;
+			digits++;
+			if (digits % 3 == 0 && i > 0)
+				out = "," + out;
+			i--;
+		}
+		return out;
+	}
+
+	function currentSpamDensity():Float {
+		var level = spamMarkerDensityLevel;
+		if (level < 0)
+			level = 0;
+		if (level >= SPAM_DENSITIES.length)
+			level = SPAM_DENSITIES.length - 1;
+		return SPAM_DENSITIES[level];
+	}
+
 	var keysActive:Bool = false;
 
 	function new(field:PlayField) {
@@ -219,7 +259,19 @@ class PlayFieldEditorMode {
 
 		if (code == KeyCode.F2) {
 			keybindPlaceMode = !keybindPlaceMode;
+			if (keybindPlaceMode)
+				spamMarkerMode = false;
 			Main.current.playScrollSound();
+			updateReadout();
+			return;
+		}
+
+		if (code == KeyCode.F3) {
+			spamMarkerMode = !spamMarkerMode;
+			if (spamMarkerMode)
+				keybindPlaceMode = false;
+			Main.current.playScrollSound();
+			updateReadout();
 			return;
 		}
 
@@ -529,12 +581,26 @@ class PlayFieldEditorMode {
 		var selStr = '';
 		if (edits != null && edits.hasSelection())
 			selStr = ' | sel: ${Int128.toStr(edits.selectionSize())}' ;
+		var markerStr = ' | marker: ${spamMarkerMode ? "ON" : "OFF"}';
+		if (strumlineInput != null && strumlineInput.markerHolding && strumlineInput.heldMarkerId >= 0) {
+			markerStr += ' | marker density: ${formatGroupedNumber(strumlineInput.heldMarkerDensity)}/s'
+				+ ' | notes: ${formatGroupedNumber(strumlineInput.heldMarkerCount)}'
+				+ ' | dur: ${formatGroupedNumber(strumlineInput.heldMarkerDurationMs)}ms';
+		} else if (strumlineInput != null && strumlineInput.hoverMarkerId >= 0) {
+			markerStr += ' | marker density: ${formatGroupedNumber(strumlineInput.hoverMarkerDensity)}/s'
+				+ ' | notes: ${formatGroupedNumber(strumlineInput.hoverMarkerCount)}'
+				+ ' | dur: ${formatGroupedNumber(strumlineInput.hoverMarkerDurationMs)}ms';
+		} else if (spamMarkerMode) {
+			markerStr += ' | marker density: ${formatGroupedNumber(currentSpamDensity())}/s';
+		}
+		if (strumlineInput != null && strumlineInput.markerBlocked)
+			markerStr += ' | marker blocked';
 		if (field.noteSystem != null && field.noteSystem.noteSpawner != null) {
 			var spawner = field.noteSystem.noteSpawner;
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr'
+			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$markerStr$laneStr$selStr'
 				+ ' | bottomTime: ${spawner.bottomTime} | topTime: ${spawner.topTime}';
 		} else {
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr | bottomTime: - | topTime: -';
+			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$markerStr$laneStr$selStr | bottomTime: - | topTime: -';
 		}
 
 		var healthBar = field.hud.healthBar;

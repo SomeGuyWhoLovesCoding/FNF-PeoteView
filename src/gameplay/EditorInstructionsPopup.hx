@@ -106,6 +106,10 @@ class EditorInstructionsPopup {
 		"",
 		"MODES",
 		"F2 - keybind placement: player keys toggle notes at the playhead",
+		"F3 - spam marker mode: click the grid to place a spam marker",
+		"  Hold it and drag, or SHIFT+UP / SHIFT+DOWN, to set duration",
+		"  Wheel while holding it - density (up = denser, down = sparser)",
+		"  Right click on a marker - remove the marker",
 		"ESC - exit popup   |   7 (debug) - toggle editor / gameplay",
 		"F1 or triple-click - open / close this help",
 		"Drag the title bar to move this window"

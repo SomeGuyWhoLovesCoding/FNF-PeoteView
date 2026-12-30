@@ -83,6 +83,14 @@
 		std::stable_sort(stagedNotes.begin(), stagedNotes.end(),
 		    [](const StagedNote& a, const StagedNote& b) { return a.position < b.position; });
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (editorMode) {
+			for (const StagedNote& sn : stagedNotes) {
+				if (edNoteInsideMarker(sn.position)) {
+					stagedNotes.clear();
+					return 0;
+				}
+			}
+		}
 		dirty = true;
 		struct Group { size_t begin, count; double position; };
 		std::vector<Group> groups;
