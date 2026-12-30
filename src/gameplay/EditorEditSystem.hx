@@ -121,18 +121,40 @@ class EditorEditSystem {
 	// Clipboard / bulk gestures (native state + clipboard)
 	// ===================================================================
 
-	/** CTRL+C: captures the selection into the native clipboard. */
-	function copy():Bool
-		return File.editorCopy();
+	/** CTRL+C: captures the selected notes and spam markers into the native clipboard. */
+	function copy():Bool {
+		File.editorCopyBegin();
+		final si = parent.strumlineInput;
+		if (si != null) {
+			for (id in si.selectedMarkerIds)
+				File.editorCopyAddMarker(id);
+		}
+		return File.editorCopyFinish();
+	}
 
-	/** CTRL+X: copy + delete the selection in one gesture (one undo step). */
+	/** CTRL+X: copy + delete the selected notes and markers. */
 	function cut():Bool {
 		if (editingActive())
 			return false;
-		if (!File.editorCut())
+		final si = parent.strumlineInput;
+		final hasMarkers = si != null && si.hasSelectedMarker();
+		final hasNotes = File.editorHasSelection();
+		if (!hasNotes && !hasMarkers)
 			return false;
-		Main.current.playScrollSound();
-		parent.onChartEdited();
+		if (!copy())
+			return false;
+		var removedNotes = false;
+		if (hasNotes)
+			removedNotes = File.editorDeleteSelection();
+		var removedMarkers = false;
+		if (hasMarkers && si != null)
+			removedMarkers = si.deleteSelectedMarkers();
+		if (!removedNotes && !removedMarkers)
+			return false;
+		if (!removedMarkers) {
+			Main.current.playScrollSound();
+			parent.onChartEdited();
+		}
 		return true;
 	}
 
@@ -165,9 +187,31 @@ class EditorEditSystem {
 			}
 		}
 		final target = MetaNote.floatToMetaNotePosition(targetMs);   // seconds
-
+		var maxMarkerBefore:Int64 = -1;
+		if (si != null) {
+			final before = File.editorSpamCount();
+			for (i in 0...before) {
+				final id = File.editorSpamIdAt(i);
+				if (id > maxMarkerBefore)
+					maxMarkerBefore = id;
+			}
+		}
 		if (!File.editorPaste(target, originIndex, originLane, mania, strumlineCount))
 			return false;
+		if (si != null) {
+			final after = File.editorSpamCount();
+			var added:Array<Int64> = [];
+			for (i in 0...after) {
+				final id = File.editorSpamIdAt(i);
+				if (id > maxMarkerBefore)
+					added.push(id);
+			}
+			if (added.length > 0) {
+				si.clearSelectedMarkers();
+				for (id in added)
+					si.selectedMarkerIds.push(id);
+			}
+		}
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;

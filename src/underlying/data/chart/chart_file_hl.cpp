@@ -425,6 +425,9 @@ HL_PRIM int64_t HL_NAME(editorReplace)(int64_t oldId, double position, double du
     return core_editorReplace(oldId, position, duration, index, type, lane);
 }
 HL_PRIM bool HL_NAME(editorCopy)(_NO_ARG) { return core_editorCopy(); }
+HL_PRIM void HL_NAME(editorCopyBegin)(_NO_ARG) { core_editorCopyBegin(); }
+HL_PRIM bool HL_NAME(editorCopyAddMarker)(int64_t id) { return core_editorCopyAddMarker(id); }
+HL_PRIM bool HL_NAME(editorCopyFinish)(_NO_ARG) { return core_editorCopyFinish(); }
 HL_PRIM bool HL_NAME(editorCut)(_NO_ARG) { return core_editorCut(); }
 HL_PRIM bool HL_NAME(editorPaste)(double anchorPos, int originIndex, int originLane, int mania, int strumlineCount) {
     return core_editorPaste(anchorPos, originIndex, originLane, mania, strumlineCount);
@@ -461,6 +464,9 @@ DEFINE_PRIM(_BOOL, editorRemove, _I64)
 DEFINE_PRIM(_I64,  editorRemoveStagedRanges, _NO_ARG)
 DEFINE_PRIM(_I64,  editorReplace, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_BOOL, editorCopy, _NO_ARG)
+DEFINE_PRIM(_VOID, editorCopyBegin, _NO_ARG)
+DEFINE_PRIM(_BOOL, editorCopyAddMarker, _I64)
+DEFINE_PRIM(_BOOL, editorCopyFinish, _NO_ARG)
 DEFINE_PRIM(_BOOL, editorCut, _NO_ARG)
 DEFINE_PRIM(_BOOL, editorPaste, _F64 _I32 _I32 _I32 _I32)
 DEFINE_PRIM(_BOOL, editorMirrorSelection, _NO_ARG)

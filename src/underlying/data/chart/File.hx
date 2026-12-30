@@ -67,6 +67,9 @@ extern class File {
 	}
 	@:native("editorReplace") static function editorReplace(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("editorCopy") static function editorCopy():Bool;
+	@:native("editorCopyBegin") static function editorCopyBegin():Void;
+	@:native("editorCopyAddMarker") static function editorCopyAddMarker(markerId:Int64):Bool;
+	@:native("editorCopyFinish") static function editorCopyFinish():Bool;
 	@:native("editorCut") static function editorCut():Bool;
 	@:native("editorPaste") static function editorPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Bool;
 	@:native("editorMirrorSelection") static function editorMirrorSelection():Bool;
@@ -352,6 +355,12 @@ class File {
 	public static function editorReplace(oldId:hl.I64, position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
 	@:hlNative("chart_file", "editorCopy")
 	public static function editorCopy():Bool { return false; }
+	@:hlNative("chart_file", "editorCopyBegin")
+	public static function editorCopyBegin():Void {}
+	@:hlNative("chart_file", "editorCopyAddMarker")
+	public static function editorCopyAddMarker(markerId:hl.I64):Bool { return false; }
+	@:hlNative("chart_file", "editorCopyFinish")
+	public static function editorCopyFinish():Bool { return false; }
 	@:hlNative("chart_file", "editorCut")
 	public static function editorCut():Bool { return false; }
 	@:hlNative("chart_file", "editorPaste")

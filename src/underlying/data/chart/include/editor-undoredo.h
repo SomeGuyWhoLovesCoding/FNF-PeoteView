@@ -115,6 +115,15 @@
 				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerBefore);
 				else if (cmd.markerOp == 3) ok = edSpamInsertRaw(cmd.markerId, cmd.markerBefore);
 				else if (cmd.markerOp == 4) ok = edSpamAssignGroupRaw(cmd.markerIds, cmd.markerBefores);
+				else if (cmd.markerOp == 5) {
+					bool allPresent = true;
+					for (int64_t id : cmd.markerIds)
+						if (edSpamIndexRaw(id) < 0) { allPresent = false; break; }
+					if (allPresent) {
+						for (int64_t id : cmd.markerIds) edSpamEraseRaw(id);
+						ok = true;
+					}
+				}
 			}
 			if (!ok) {
 				edUndoStack.push_back(std::move(cmd));
@@ -238,6 +247,21 @@
 				else if (cmd.markerOp == 2) ok = edSpamAssignRaw(cmd.markerId, cmd.markerAfter);
 				else if (cmd.markerOp == 3) ok = edSpamEraseRaw(cmd.markerId);
 				else if (cmd.markerOp == 4) ok = edSpamAssignGroupRaw(cmd.markerIds, cmd.markerAfters);
+				else if (cmd.markerOp == 5) {
+					if (cmd.markerIds.size() == cmd.markerAfters.size()) {
+						ok = true;
+						size_t inserted = 0;
+						for (; inserted < cmd.markerIds.size(); ++inserted) {
+							if (!edSpamInsertRaw(cmd.markerIds[inserted], cmd.markerAfters[inserted])) {
+								ok = false;
+								break;
+							}
+						}
+						if (!ok) {
+							for (size_t j = 0; j < inserted; ++j) edSpamEraseRaw(cmd.markerIds[j]);
+						}
+					}
+				}
 			}
 			if (!ok) {
 				edRedoStack.push_back(std::move(cmd));

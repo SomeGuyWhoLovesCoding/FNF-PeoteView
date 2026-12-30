@@ -416,6 +416,9 @@ int64_t editorReplace(int64_t oldId, double position, double duration, int32_t i
     return core_editorReplace(oldId, position, duration, index, type, lane);
 }
 bool editorCopy(void) { return core_editorCopy(); }
+void editorCopyBegin(void) { core_editorCopyBegin(); }
+bool editorCopyAddMarker(int64_t id) { return core_editorCopyAddMarker(id); }
+bool editorCopyFinish(void) { return core_editorCopyFinish(); }
 bool editorCut(void) { return core_editorCut(); }
 bool editorPaste(double anchorPos, int32_t originIndex, int32_t originLane, int32_t mania, int32_t strumlineCount) {
     return core_editorPaste(anchorPos, originIndex, originLane, mania, strumlineCount);

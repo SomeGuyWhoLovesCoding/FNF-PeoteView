@@ -1725,31 +1725,6 @@ public:
 				spamAssignTrack(hu, trackIdx, (int64_t)(noteIdx + 1), (int64_t)(lb - 1), state);
 				total += (int64_t)(lb - noteIdx - 1);
 			}
-			// After the last track of the last chord note, the stream can still
-			// skip notes in the next unit. Attach those followers to that head.
-			if (trackIdx == (uint32_t)(k - 1) && noteIdx + 1 == t.count) {
-				size_t nUi = hUi;
-				uint64_t nLocal = hLocal + 1;
-				while (nUi < units.size() && nLocal >= units[nUi].noteCount) { ++nUi; nLocal = 0; }
-				if (nUi < units.size()) {
-					const double np = unitPosAtLocal(units[nUi], nLocal);
-					if (np > p && (np - p) < skipGapSec) {
-						size_t lUi = 0;
-						uint64_t lLocal = 0;
-						const int64_t lo = headId + 1;
-						int64_t hi;
-						if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
-							hi = units[lUi].baseId + (int64_t)lLocal - 1;
-						else
-							hi = totalNotes - 1;
-						if (hi >= totalNotes) hi = totalNotes - 1;
-						if (hi >= lo) {
-							setJudgeStateRange(lo, hi, state);
-							total += hi - lo + 1;
-						}
-					}
-				}
-			}
 			return total;
 		}
 		const double p = unitPosAtLocal(hu, hLocal);
@@ -1757,16 +1732,27 @@ public:
 		uint64_t nLocal = hLocal + 1;
 		while (nUi < units.size() && nLocal >= units[nUi].noteCount) { ++nUi; nLocal = 0; }
 		if (nUi >= units.size()) return 0;
+		if (hu.spam) {
+			if (nUi != hUi) return 0;
+		} else if (units[nUi].spam) {
+			return 0;
+		}
 		const double np = unitPosAtLocal(units[nUi], nLocal);
 		if (!(np > p) || !((np - p) < skipGapSec)) return 0;
+		size_t endUi = nUi;
+		if (hu.spam) {
+			endUi = hUi + 1;
+		} else {
+			while (endUi < units.size() && !units[endUi].spam) ++endUi;
+		}
 		size_t lUi = 0;
 		uint64_t lLocal = 0;
 		const int64_t lo = headId + 1;
 		int64_t hi;
-		if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
+		if (seekSkipLandingRange(nUi, nLocal, endUi, p, skipGapSec, lUi, lLocal))
 			hi = units[lUi].baseId + (int64_t)lLocal - 1;
 		else
-			hi = totalNotes - 1;
+			hi = units[endUi - 1].baseId + (int64_t)units[endUi - 1].noteCount - 1;
 		if (hi >= totalNotes) hi = totalNotes - 1;
 		if (hi < lo) return 0;
 		setJudgeStateRange(lo, hi, state);
@@ -2036,21 +2022,24 @@ public:
 		return lo;
 	}
 
-	bool seekSkipLanding(size_t startUi, uint64_t startLocal, double last, double skipGap,
-			size_t& outUi, uint64_t& outLocal) const {
+	bool seekSkipLandingRange(size_t startUi, uint64_t startLocal, size_t endUi,
+			double last, double skipGap, size_t& outUi, uint64_t& outLocal) const {
+		if (endUi > units.size()) endUi = units.size();
 		size_t ui = startUi;
 		uint64_t local = startLocal;
 		for (;;) {
-			while (ui < units.size() && local >= units[ui].noteCount) {
+			while (ui < endUi && local >= units[ui].noteCount) {
 				++ui;
 				local = 0;
 			}
-			if (ui >= units.size()) return false;
+			if (ui >= endUi) return false;
 			const Unit& u = units[ui];
 			if (u.spam && spamUnitAligned(u)) {
 				const auto& t = u.spamTracks[0];
 				const uint64_t k = (uint64_t)spamTrackCount(u);
-				const uint64_t lb = spamSkipLowerBound(t, local / k, last, skipGap);
+				const uint64_t startNote = local / k;
+				if (startNote >= t.count) { ++ui; local = 0; continue; }
+				const uint64_t lb = spamSkipLowerBound(t, startNote, last, skipGap);
 				if (lb < t.count) {
 					outUi = ui;
 					outLocal = lb * k;
@@ -2150,29 +2139,45 @@ public:
 		tc.out = n;
 		tc.outId = u.baseId + (int64_t)tc.local;
 		const int64_t emittedId = tc.outId;
-		if (passActive) emittedIds.push_back(emittedId);
+			if (passActive) emittedIds.push_back(emittedId);
 		size_t nUi = tc.ui;
 		uint64_t nLocal = tc.local + 1;
-		while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) {
+		while (nUi < units.size() && nLocal >= units[nUi].noteCount) {
 			++nUi;
 			nLocal = 0;
 		}
 		if (tc.skipGap > 0.0 && nUi < units.size()) {
+			// Skip ranges only compress notes of the same kind: a spam head
+			// may skip following notes in its own spam unit, and a regular
+			// note may skip following regular notes. A spam skip never
+			// reaches into a regular note (for example the next player hold
+			// right after the marker span) and a regular note never swallows
+			// the first spam head.
+			bool canSkip = false;
+			size_t endUi = nUi;
+			if (u.spam) {
+				canSkip = nUi == tc.ui;
+				endUi = tc.ui + 1;
+			} else if (!units[nUi].spam) {
+				canSkip = true;
+				endUi = nUi;
+				while (endUi < units.size() && !units[endUi].spam) ++endUi;
+			}
 			const double np = unitPosAtLocal(units[nUi], nLocal);
-			if (np > p && (np - p) < tc.skipGap) {
+			if (canSkip && np > p && (np - p) < tc.skipGap) {
 				const int64_t firstSkipped = emittedId + 1;
 				size_t landUi = 0;
 				uint64_t landLocal = 0;
-				const bool landed = seekSkipLanding(nUi, nLocal, p, tc.skipGap, landUi, landLocal);
+				const bool landed = seekSkipLandingRange(nUi, nLocal, endUi, p, tc.skipGap, landUi, landLocal);
 				int64_t hi;
 				if (landed) {
 					tc.ui = landUi;
 					tc.local = landLocal;
 					hi = units[landUi].baseId + (int64_t)landLocal - 1;
 				} else {
-					tc.ui = units.size();
+					tc.ui = endUi;
 					tc.local = 0;
-					hi = totalNotes - 1;
+					hi = units[endUi - 1].baseId + (int64_t)units[endUi - 1].noteCount - 1;
 				}
 				if (hi >= totalNotes) hi = totalNotes - 1;
 				if (hi >= firstSkipped) {
@@ -3559,6 +3564,9 @@ int64_t core_editorReplace(int64_t oldId, double position, double duration,
 	return gReader->edReplace(oldId, position, duration, index, type, lane);
 }
 bool core_editorCopy() { return gReader && gReader->edCopy(); }
+void core_editorCopyBegin() { if (gReader) gReader->edCopyBegin(); }
+bool core_editorCopyAddMarker(int64_t id) { return gReader && gReader->edCopyAddMarker(id); }
+bool core_editorCopyFinish() { return gReader && gReader->edCopyFinish(); }
 bool core_editorCut() { return gReader && gReader->edCut(); }
 bool core_editorPaste(double anchorPos, int32_t originIndex, int32_t originLane,
 		int32_t mania, int32_t strumlineCount) {

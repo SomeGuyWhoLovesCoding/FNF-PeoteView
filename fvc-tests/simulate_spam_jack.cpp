@@ -1456,18 +1456,180 @@ int main() {
 		CHECK(core_getJudgeState(4) == 0);
 		CHECK(core_getJudgeState(63) == 0);
 		CHECK(core_getJudgeState(64) == 0);
-		// The last marker note resolves a regular follower right after the
-		// marker when it is inside the 50 us skip gap.
+		// A regular note right after the marker is never a spam skip follower,
+		// even when it is inside the 50 us skip gap. It still emits normally.
 		core_setJudgeState(63, 1);
-		CHECK(core_resolveSkipFollowers(63, gap, 1) == 1);
-		CHECK(core_getJudgeState(64) == 1);
+		CHECK(core_resolveSkipFollowers(63, gap, 1) == 0);
+		CHECK(core_getJudgeState(64) == 0);
 		CHECK(core_getJudgeState(65) == 0);
 		core_clearJudgements();
 		CHECK(core_getJudgeState(3) == 0);
 		CHECK(core_getJudgeState(63) == 0);
 		CHECK(core_getJudgeState(64) == 0);
-		std::printf("[tail] spam marker end id=63; each head resolves only its 50 us followers; the last marker note resolves the regular follower right after the marker\n");
+		CHECK(core_timePrepare(2.0, tailLast + 0.1, gap) == 1);
+		bool sawTailFollower = false;
+		bool tailSkipClean = true;
+		while (core_timeNext()) {
+			const int64_t tid = core_timeId();
+			if (tid == 64) sawTailFollower = true;
+			if (core_timeSkipLo() >= 0 && core_timeSkipHi() >= 64) tailSkipClean = false;
+		}
+		CHECK(sawTailFollower);
+		CHECK(tailSkipClean);
+		std::printf("[tail] spam marker end id=63; each head resolves only its 50 us spam followers; the regular note right after the marker still emits\n");
 	}
+
+	// ---------------------------------------------------------------
+	// 15. Player holds beside an opponent spam marker: regular notes at
+	//     the marker base and immediately after the marker span must
+	//     stay visible instead of becoming skipped followers.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		const double mixStep = std::ldexp(1.0, -18);
+		const double mixBase = 2.0;
+		fvc8::SpamTrack mixTrack;
+		mixTrack.basePos = mixBase;
+		mixTrack.step = mixStep;
+		mixTrack.dur = 0.0;
+		mixTrack.count = 131072; // span ends one step before 2.5 s
+		mixTrack.idx = 0;
+		mixTrack.setKind(0, 0); // opponent lane
+		const double mixLast = fvc8::spamTrackLastPos(mixTrack);
+		CHECK(2.5 - mixLast < gap);
+		std::vector<fvc8::Note> mixRegular = {
+			mk(2.0, 500.0, 0, 0, 1),
+			mk(2.5, 500.0, 0, 0, 1),
+			mk(3.0, 500.0, 0, 0, 1)
+		};
+		std::vector<uint8_t> mixBytes;
+		CHECK(fvc8::encodeFileWithTracks(mixRegular, std::vector<fvc8::SpamTrack>{ mixTrack }, mixBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(mixBytes.data()), (std::streamsize)mixBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 3 + 131072);
+		core_timePrepare(1.9, 3.5, gap);
+		int mixHolds = 0;
+		bool mixSkipClean = true;
+		while (core_timeNext()) {
+			if (core_timeDur() > 0.0) ++mixHolds;
+			const int64_t slo = core_timeSkipLo();
+			const int64_t shi = core_timeSkipHi();
+			if (slo >= 0) {
+				// Hold ids are 0, 131073 and 131074? No: 0 is before the spam
+				// unit and the other two follow the 131072 spam ids.
+				for (int64_t holdId : { (int64_t)0, (int64_t)131073, (int64_t)131074 })
+					if (holdId >= slo && holdId <= shi) mixSkipClean = false;
+			}
+		}
+		CHECK(mixHolds == 3);
+		CHECK(mixSkipClean);
+		core_clearJudgements();
+		CHECK(core_resolveSkipFollowers(1 + 131072 - 1, gap, 3) == 0);
+		core_destroyChart();
+		std::printf("[mixed] opponent spam marker with player holds at base and marker end: all 3 holds emitted, skip ranges stay inside the spam unit\n");
+	}
+
+	// ---------------------------------------------------------------
+	// 16. Spam marker clipboard: copy/cut/paste selected markers,
+	//     relative group timing, conflicts, undo/redo, and mixed copy.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> cpRegular = {
+			mk(1.0, 0.0, 0, 0, 0),
+			mk(6.0, 0.0, 2, 1, 3)
+		};
+		std::vector<uint8_t> cpBytes;
+		CHECK(fvc8::encodeFile(cpRegular, cpBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(cpBytes.data()), (std::streamsize)cpBytes.size());
+		}
+		core_setEditorMode(true);
+		core_loadChart(editPath.string().c_str());
+		const double cpStep = std::ldexp(1.0, -16);
+		const int64_t cpA = core_editorSpamAdd(2.0, cpStep, 0.25, 1000.0, 1, 2, 0);
+		const int64_t cpB = core_editorSpamAdd(2.5, cpStep, 0.0, 120.0, 2, 1, 1);
+		CHECK(cpA > 0 && cpB > 0);
+		CHECK(core_editorSpamCount() == 2);
+		// Copy one marker and paste it at a new time.
+		core_editorCopyBegin();
+		CHECK(core_editorCopyAddMarker(cpA));
+		CHECK(!core_editorCopyAddMarker(999999));
+		CHECK(core_editorCopyFinish());
+		CHECK(core_clipboardHas());
+		CHECK(core_editorSpamCount() == 2);
+		CHECK(core_editorPaste(3.0, 1, 0, 4, 2));
+		CHECK(core_editorSpamCount() == 3);
+		auto findMarkerAt = [](double basePos, int32_t idx, int32_t lane) -> int32_t {
+			for (int32_t i = 0; i < core_editorSpamCount(); ++i)
+				if (fvc8::dblBits(core_editorSpamBasePosAt(i)) == fvc8::dblBits(basePos)
+						&& core_editorSpamIndexAt(i) == idx && core_editorSpamLaneAt(i) == lane) return i;
+			return -1;
+		};
+		int32_t pastedAt = findMarkerAt(3.0, 1, 0);
+		CHECK(pastedAt >= 0);
+		if (pastedAt >= 0) {
+			const int64_t pastedId = core_editorSpamIdAt(pastedAt);
+			CHECK(pastedId != cpA && pastedId != cpB);
+			CHECK(core_editorSpamCountAt(pastedAt) == 1000.0);
+			CHECK(core_editorSpamDurAt(pastedAt) == 0.25);
+			CHECK(fvc8::dblBits(core_editorSpamStepAt(pastedAt)) == fvc8::dblBits(cpStep));
+			CHECK(core_editorSpamTypeAt(pastedAt) == 2);
+			CHECK(core_editorUndo());
+			CHECK(core_editorSpamCount() == 2);
+			CHECK(core_editorRedo());
+			CHECK(core_editorSpamCount() == 3);
+			CHECK(findMarkerAt(3.0, 1, 0) >= 0);
+			CHECK(core_editorSpamIdAt(findMarkerAt(3.0, 1, 0)) == pastedId);
+		}
+		// Copy two markers: relative time offsets and columns stay intact.
+		core_editorCopyBegin();
+		CHECK(core_editorCopyAddMarker(cpA));
+		CHECK(core_editorCopyAddMarker(cpB));
+		CHECK(core_editorCopyFinish());
+		CHECK(core_editorPaste(4.5, 1, 0, 4, 2));
+		CHECK(core_editorSpamCount() == 5);
+		CHECK(findMarkerAt(4.5, 1, 0) >= 0);
+		int32_t pastedB = findMarkerAt(5.0, 2, 1);
+		CHECK(pastedB >= 0);
+		if (pastedB >= 0) {
+			CHECK(core_editorSpamCountAt(pastedB) == 120.0);
+			CHECK(core_editorSpamDurAt(pastedB) == 0.0);
+		}
+		// A paste into a regular note inside the marker span is rejected.
+		core_editorCopyBegin();
+		CHECK(core_editorCopyAddMarker(cpA));
+		CHECK(core_editorCopyFinish());
+		CHECK(!core_editorPaste(5.995, 1, 0, 4, 2));
+		CHECK(core_editorSpamCount() == 5);
+		// Copy a regular note and a marker together; both paste at the target.
+		core_editorClearSelectionStage();
+		core_editorStageSelectionRange(0, 0);
+		core_editorSelectStaged();
+		core_editorCopyBegin();
+		CHECK(core_editorCopyAddMarker(cpA));
+		CHECK(core_editorCopyFinish());
+		CHECK(core_editorPaste(7.0, 1, 0, 4, 2));
+		CHECK(core_getLength() == 3);
+		CHECK(core_editorSpamCount() == 6);
+		CHECK(findMarkerAt(7.0, 1, 0) >= 0);
+		core_clipboardClear();
+		CHECK(!core_clipboardHas());
+		CHECK(!core_editorPaste(10.0, 0, 0, 4, 2));
+		core_editorClearSelection();
+		core_editorCopyBegin();
+		CHECK(!core_editorCopyFinish());
+		CHECK(!core_clipboardHas());
+		core_destroyChart();
+		std::printf("[clipboard] spam markers copy/paste: single + group offsets, validation, undo/redo, mixed note+marker copy, clear\n");
+	}
+
 
 	// ---------------------------------------------------------------
 	// 13. 1 billion notes/s marker: sparse pool/skip memory, unique
