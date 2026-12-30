@@ -2139,7 +2139,7 @@ public:
 		tc.out = n;
 		tc.outId = u.baseId + (int64_t)tc.local;
 		const int64_t emittedId = tc.outId;
-			if (passActive) emittedIds.push_back(emittedId);
+		if (passActive) emittedIds.push_back(emittedId);
 		size_t nUi = tc.ui;
 		uint64_t nLocal = tc.local + 1;
 		while (nUi < units.size() && nLocal >= units[nUi].noteCount) {

@@ -24,7 +24,7 @@
 		stagedClipRanges.push_back(sr);
 	}
 
-	int64_t clipboardCopyImpl(bool clearMarkers) {
+	int64_t clipboardCopyImpl(bool clearMarkers, double* outBase = nullptr) {
 		clipboard.clear();
 		if (clearMarkers) {
 			markerClipboard.clear();
@@ -64,6 +64,7 @@
 			}
 		}
 		if (!haveBase) return 0;
+		if (outBase) *outBase = base;
 		for (ClipNote& cn : clipboard) cn.position -= base;
 		return (int64_t)clipboard.size();
 	}
@@ -123,24 +124,31 @@
 	}
 
 	bool edCopyFinish() {
+		double noteBase = 0.0;
 		if (!edSelection.empty()) {
 			for (const EdRange& r : edSelection) stageClipboardRange(r.lo, r.hi);
-			clipboardCopyImpl(false);
+			clipboardCopyImpl(false, &noteBase);
 		} else {
 			clipboard.clear();
 		}
 		markerClipboard.clear();
 		if (!stagedCopyTracks.empty()) {
-			double base = stagedCopyTracks[0].basePos;
+			double markerBase = stagedCopyTracks[0].basePos;
 			for (const fvc8::SpamTrack& t : stagedCopyTracks)
-				if (t.basePos < base) base = t.basePos;
+				if (t.basePos < markerBase) markerBase = t.basePos;
+			const bool haveNotes = !clipboard.empty();
+			const double sharedBase = haveNotes ? (markerBase < noteBase ? markerBase : noteBase) : markerBase;
+			if (haveNotes && sharedBase != noteBase) {
+				const double shift = noteBase - sharedBase;
+				for (ClipNote& cn : clipboard) cn.position += shift;
+			}
 			std::stable_sort(stagedCopyTracks.begin(), stagedCopyTracks.end(),
 				[](const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
 					return a.basePos < b.basePos;
 				});
 			for (const fvc8::SpamTrack& t : stagedCopyTracks) {
 				ClipMarker cm;
-				cm.position = t.basePos - base;
+				cm.position = t.basePos - sharedBase;
 				cm.step = t.step;
 				cm.duration = t.dur;
 				cm.count = t.count;
@@ -169,7 +177,7 @@
 
 	bool edPasteMarkers(double anchorPos, int32_t originIndex, int32_t originLane,
 			int32_t mania, int32_t strumlineCount) {
-		if (markerClipboard.empty()) return false;
+		if (!editorMode || markerClipboard.empty()) return false;
 		if (mania < 1) mania = 1;
 		if (strumlineCount < 1) strumlineCount = 1;
 		const ClipMarker& anchor = markerClipboard[0];

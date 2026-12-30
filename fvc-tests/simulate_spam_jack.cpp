@@ -1608,7 +1608,7 @@ int main() {
 		CHECK(core_editorCopyFinish());
 		CHECK(!core_editorPaste(5.995, 1, 0, 4, 2));
 		CHECK(core_editorSpamCount() == 5);
-		// Copy a regular note and a marker together; both paste at the target.
+		// Copy a regular note and a marker together; their relative offset stays.
 		core_editorClearSelectionStage();
 		core_editorStageSelectionRange(0, 0);
 		core_editorSelectStaged();
@@ -1618,7 +1618,10 @@ int main() {
 		CHECK(core_editorPaste(7.0, 1, 0, 4, 2));
 		CHECK(core_getLength() == 3);
 		CHECK(core_editorSpamCount() == 6);
-		CHECK(findMarkerAt(7.0, 1, 0) >= 0);
+		// The note was at 1.0 s and the marker at 2.0 s, so the pasted
+		// note lands at 7.0 s and the pasted marker at 8.0 s.
+		CHECK(findMarkerAt(8.0, 1, 0) >= 0);
+		CHECK(fvc8::dblBits(core_getNote_pos(2)) == fvc8::dblBits(7.0));
 		core_clipboardClear();
 		CHECK(!core_clipboardHas());
 		CHECK(!core_editorPaste(10.0, 0, 0, 4, 2));

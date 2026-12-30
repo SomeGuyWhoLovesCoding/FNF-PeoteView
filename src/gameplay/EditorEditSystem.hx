@@ -123,8 +123,11 @@ class EditorEditSystem {
 
 	/** CTRL+C: captures the selected notes and spam markers into the native clipboard. */
 	function copy():Bool {
-		File.editorCopyBegin();
 		final si = parent.strumlineInput;
+		final hasMarkers = si != null && si.hasSelectedMarker();
+		if (!File.editorHasSelection() && !hasMarkers)
+			return false;
+		File.editorCopyBegin();
 		if (si != null) {
 			for (id in si.selectedMarkerIds)
 				File.editorCopyAddMarker(id);
