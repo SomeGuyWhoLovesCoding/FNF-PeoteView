@@ -422,32 +422,10 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	return ok;
 }
 
-static inline bool spamTrackAligned(const SpamTrack& a, const SpamTrack& b) {
-	return a.count == b.count && dblBits(a.basePos) == dblBits(b.basePos) && dblBits(a.step) == dblBits(b.step);
-}
-static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
-	return a.lane() == b.lane() && a.idx == b.idx;
-}
-static bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count) {
-	for (size_t i = 0; i < count; ++i) {
-		if (!spamTrackValid(tracks[i], true)) return false;
-		if (i == 0) continue;
-		const SpamTrack& t = tracks[i];
-		const SpamTrack& prev = tracks[i - 1];
-		if (t.basePos < prev.basePos) return false;
-		// Overlapping markers are allowed on different columns, aligned or
-		// not. The same column still conflicts.
-		for (size_t j = i; j-- > 0;) {
-			if (!(t.basePos <= spamTrackLastPos(tracks[j]))) continue;
-			if (spamTrackSameColumn(tracks[j], t)) return false;
-		}
-	}
-	return true;
-}
 static bool buildSpamTrackGroups(const std::vector<SpamTrack>& tracks,
 		std::vector<std::vector<SpamTrack>>& groups) {
 	groups.clear();
-	if (!tracks.empty() && !spamTrackArrayOrderOk(tracks.data(), tracks.size())) return false;
+	if (!tracks.empty() && !spamTrackArrayOrderOk(tracks.data(), tracks.size(), true)) return false;
 	double groupMaxLast = 0.0;
 	for (const SpamTrack& t : tracks) {
 		const double last = spamTrackLastPos(t);
@@ -467,7 +445,7 @@ static bool encodeSpamShardAt(const SpamTrack* tracks, size_t count, std::vector
 	if (count == 0 || count > 0xFFFFFFFFull || !tracks) return false;
 	const uint64_t elemCount = spamShardElemCount((uint64_t)count);
 	if (elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
-	if (!spamTrackArrayOrderOk(tracks, count)) return false;
+	if (!spamTrackArrayOrderOk(tracks, count, true)) return false;
 	uint64_t totalNotes = 0;
 	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 	double firstPos = 0.0, lastPos = 0.0;
@@ -695,15 +673,13 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 			if (!buildSpamTrackGroups(tr, groups)) return false;
 		}
 	}
-	// Regular notes may not sit inside a spam track span. Notes at the exact
-	// first or last track position are allowed and ordered around the track.
+	// A regular note strictly inside a spam track span must be on another
+	// column. Notes at the exact first or last track position are allowed on
+	// any column and ordered around the track.
 	for (const Note& n : regular) {
 		for (const SpamTrack& t : tr) {
 			if (n.pos < t.basePos) break;
-			const double last = spamTrackLastPos(t);
-			if (n.pos <= last) {
-				if (n.pos != t.basePos && n.pos != last) return false;
-			}
+			if (spamTrackInteriorSameColumn(t, n.pos, n.idx, n.lane())) return false;
 		}
 	}
 

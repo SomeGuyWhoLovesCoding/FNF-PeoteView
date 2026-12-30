@@ -36,43 +36,35 @@ static inline SpamTrack readSpamTrack(const uint8_t* p) {
 	return t;
 }
 
+static bool hasSameColumnInterior(const std::vector<Note>& notes, const std::vector<SpamTrack>& tracks) {
+	for (const SpamTrack& t : tracks) {
+		for (const Note& n : notes) {
+			if (spamTrackInteriorSameColumn(t, n.pos, n.idx, n.lane())) return true;
+		}
+	}
+	return false;
+}
+
 static inline bool isSpamShardHeaderWords(const uint8_t* elems, uint32_t elemCount) {
 	if (elemCount < kSpamShardBaseElems) return false;
 	return getU64(elems + (size_t)kMarkerSlotElems * 8u) == kSpamTrackMarker;
 }
 
-static inline bool spamDecodeAligned(const SpamTrack& a, const SpamTrack& b) {
-	return a.count == b.count && dblBits(a.basePos) == dblBits(b.basePos) && dblBits(a.step) == dblBits(b.step);
-}
-static inline bool spamDecodeSameColumn(const SpamTrack& a, const SpamTrack& b) {
-	return a.lane() == b.lane() && a.idx == b.idx;
-}
 static bool readSpamShardTracks(const uint8_t* elems, const ShardStats& st,
 		std::vector<SpamTrack>& out) {
 	if (!st.spamShard || st.spamTrackCount == 0u) return false;
 	out.clear();
 	out.reserve(st.spamTrackCount);
-	double prevLast = 0.0;
 	uint64_t totalNotes = 0;
 	for (uint32_t i = 0; i < st.spamTrackCount; ++i) {
 		const size_t at = (size_t)kSpamShardBaseElems + (size_t)i * kSpamTrackStructElems;
 		const SpamTrack t = readSpamTrack(elems + at * 8u);
 		if (!spamTrackValid(t, false)) return false;
-		if (i > 0) {
-			const SpamTrack& prev = out.back();
-			if (t.basePos < prev.basePos) return false;
-			// Overlapping markers are allowed on different columns, aligned
-			// or not. The same column still conflicts.
-			for (size_t j = out.size(); j-- > 0;) {
-				if (!(t.basePos <= spamTrackLastPos(out[j]))) continue;
-				if (spamDecodeSameColumn(out[j], t)) return false;
-			}
-		}
-		prevLast = spamTrackLastPos(t);
 		totalNotes += t.count;
 		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
 		out.push_back(t);
 	}
+	if (!spamTrackArrayOrderOk(out.data(), out.size(), false)) return false;
 	return totalNotes == (uint64_t)st.noteCount;
 }
 
@@ -347,7 +339,7 @@ static bool decodePrepass(const uint8_t* data, size_t size, uint32_t& shardCount
 	stats.resize(shardCount);
 	U128 dirNotes;
 	uint64_t expectedOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
-	uint64_t prevLastBits = 0;
+	uint64_t prevFirstBits = 0;
 	bool havePrev = false;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		DirEntry& e = dir[s];
@@ -370,9 +362,12 @@ static bool decodePrepass(const uint8_t* data, size_t size, uint32_t& shardCount
 			if (fb != dblBits(st.firstPos) || lb != dblBits(st.lastPos)) return false;
 			if (e.firstPos > e.lastPos) return false;
 			if (secondOf(st.firstPos) != e.sec) return false;
-			if (havePrev && fb < prevLastBits) return false;
+			// Shards are ordered by start position. A regular shard may start
+			// inside an earlier marker span when its notes sit on another
+			// column, so the previous shard's end is not an ordering bound.
+			if (havePrev && fb < prevFirstBits) return false;
 			havePrev = true;
-			prevLastBits = lb;
+			prevFirstBits = fb;
 		}
 	}
 	if (expectedOffset != (uint64_t)size) return false;
@@ -425,6 +420,16 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 		tracks.clear();
 		return false;
 	}
+	if (!tracks.empty() && !spamTrackArrayOrderOk(tracks.data(), tracks.size(), false)) {
+		notes.clear();
+		tracks.clear();
+		return false;
+	}
+	if (hasSameColumnInterior(notes, tracks)) {
+		notes.clear();
+		tracks.clear();
+		return false;
+	}
 	return true;
 }
 
@@ -439,6 +444,8 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	if (totalNotes.hi != 0 || totalNotes.lo > 0xFFFFFFFFull) return false;
 	if (totalNotes.lo > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
 	out.reserve((size_t)totalNotes.lo);
+	std::vector<SpamTrack> allTracks;
+	std::vector<Note> regularForCheck;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];
 		const ShardStats& st = stats[s];
@@ -450,6 +457,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 				out.clear();
 				return false;
 			}
+			allTracks.insert(allTracks.end(), tracks.begin(), tracks.end());
 			if (tracks.size() <= 1u) {
 				for (const SpamTrack& t : tracks) {
 					for (uint64_t j = 0; j < t.count; ++j) {
@@ -490,12 +498,25 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 				out.clear();
 				return false;
 			}
+			regularForCheck.insert(regularForCheck.end(), out.begin() + (long)base, out.end());
 		}
 	}
 	if (U128((uint64_t)out.size()) != totalNotes) {
 		out.clear();
 		return false;
 	}
+	if (!allTracks.empty() && !spamTrackArrayOrderOk(allTracks.data(), allTracks.size(), false)) {
+		out.clear();
+		return false;
+	}
+	if (hasSameColumnInterior(regularForCheck, allTracks)) {
+		out.clear();
+		return false;
+	}
+	// A regular shard that starts inside an earlier marker span is stored
+	// after the marker shard, so shard order alone is not time order.
+	if (!std::is_sorted(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; }))
+		std::stable_sort(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
 	return true;
 }
 

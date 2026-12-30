@@ -85,7 +85,15 @@
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		if (editorMode) {
 			for (const StagedNote& sn : stagedNotes) {
-				if (edNoteInsideMarker(sn.position)) {
+				if (edNoteInsideMarker(sn.position, sn.index, sn.lane)) {
+					stagedNotes.clear();
+					return 0;
+				}
+			}
+		}
+		if (store.hasSpamUnits()) {
+			for (const StagedNote& sn : stagedNotes) {
+				if (store.spamColumnConflictAt(sn.position, sn.index, sn.lane)) {
 					stagedNotes.clear();
 					return 0;
 				}
@@ -110,7 +118,7 @@
 		std::vector<Plan> plan;
 		plan.reserve(groups.size());
 		std::vector<size_t> pendingInShard;
-		bool fallback = false;
+		bool fallback = store.hasSpamUnits();
 		for (size_t gi = 0; gi < groups.size() && !fallback; ++gi) {
 			const Group& g = groups[gi];
 			const size_t ui = store.routeOf(g.position);
@@ -134,15 +142,18 @@
 				    && stagedNotes[j].position == stagedNotes[i].position) ++j;
 				const size_t m = j - i;
 				int64_t firstId = -1;
+				int64_t got = 0;
 				for (size_t k = i; k < j; ++k) {
 					const StagedNote& sn = stagedNotes[k];
 					const int64_t id = store.add(packNote(sn.position, sn.duration,
 					    sn.index, sn.type, sn.lane));
-					if (k == i) firstId = id;
+					if (id < 0) continue;
+					if (firstId < 0) firstId = id;
+					++got;
 					++added;
 				}
 				if (firstId >= 0)
-					pushAddedRange(firstId, firstId + (int64_t)m - 1);
+					pushAddedRange(firstId, firstId + got - 1);
 				i = j;
 			}
 			stagedNotes.clear();
@@ -207,6 +218,29 @@
 		return n;
 	}
 
+	bool edTransformHitsMarker(const std::vector<StagedRange>& ranges, bool mirror,
+			uint32_t sum, uint32_t di, uint32_t dl, uint32_t m, uint32_t s) {
+		if (!editorMode || editorMarkers.empty()) return false;
+		const int64_t len = store.size();
+		for (const StagedRange& r : ranges) {
+			const int64_t lo = r.lo < 0 ? 0 : r.lo;
+			const int64_t hi = r.hi >= len ? len - 1 : r.hi;
+			for (int64_t id = lo; id <= hi; ++id) {
+				double pos = 0.0, dur = 0.0;
+				uint64_t kind = 0;
+				if (!store.getNoteFields(id, pos, dur, kind)) continue;
+				const uint32_t oldIdx = (uint32_t)(kind >> 32);
+				const uint32_t oldLane = (uint32_t)(kind & 0xFFu);
+				const uint32_t newIdx = mirror ? (uint32_t)(sum - oldIdx)
+					: (uint32_t)(((uint64_t)oldIdx + di) % m);
+				const uint32_t newLane = mirror ? oldLane
+					: (uint32_t)(((uint64_t)oldLane + dl) % s);
+				if (edNoteInsideMarker(pos, newIdx, newLane)) return true;
+			}
+		}
+		return false;
+	}
+
 	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
 		uint32_t lo = (uint32_t)indexLo, hi = (uint32_t)indexHi;
@@ -215,6 +249,7 @@
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (edTransformHitsMarker(ranges, true, sum, 0, 0, 1, 1)) return 0;
 		int64_t flipped = 0;
 		for (const StagedRange& sr : ranges)
 			flipped += store.mirrorIndexRange(sr.lo, sr.hi, sum);
@@ -227,13 +262,22 @@
 		if (stagedShiftRanges.empty()) return 0;
 		if (mania < 1) mania = 1;
 		if (strumlineCount < 1) strumlineCount = 1;
+		if (strumlineCount > 256) strumlineCount = 256;
+		const uint32_t m = (uint32_t)mania, s = (uint32_t)strumlineCount;
+		auto wrapMod = [](int64_t v, uint32_t mod) -> uint32_t {
+			if (mod <= 1u) return 0u;
+			const int64_t r = v % (int64_t)mod;
+			return (uint32_t)(r < 0 ? r + mod : r);
+		};
+		const uint32_t di = wrapMod(dIndex, m);
+		const uint32_t dl = wrapMod(dLane, s);
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		if (edTransformHitsMarker(ranges, false, 0, di, dl, m, s)) return 0;
 		int64_t shifted = 0;
 		for (const StagedRange& sr : ranges)
-			shifted += store.shiftRange(sr.lo, sr.hi, dIndex, dLane,
-				(uint32_t)mania, (uint32_t)strumlineCount);
+			shifted += store.shiftRange(sr.lo, sr.hi, dIndex, dLane, m, s);
 		if (shifted > 0) dirty = true;
 		return shifted;
 	}

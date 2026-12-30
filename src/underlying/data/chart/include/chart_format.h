@@ -151,6 +151,21 @@ static inline void spamTrackSetKindWord(SpamTrack& t, uint64_t word) {
 	t.idx = (uint32_t)(word >> 32);
 	t.kindLo = (uint32_t)(word & 0xFFFFFFFFull);
 }
+static inline bool spamTrackSameTiming(const SpamTrack& a, const SpamTrack& b) {
+	return a.count == b.count
+		&& std::memcmp(&a.basePos, &b.basePos, 8) == 0
+		&& std::memcmp(&a.step, &b.step, 8) == 0;
+}
+static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
+	return a.lane() == b.lane() && a.idx == b.idx;
+}
+// A regular note conflicts only when it sits strictly inside the track span
+// on the track's own column. Other columns and exact endpoints are allowed.
+static inline bool spamTrackInteriorSameColumn(const SpamTrack& t, double pos,
+		uint32_t idx, uint32_t lane) {
+	return pos > t.basePos && pos < spamTrackLastPos(t)
+		&& t.idx == idx && t.lane() == lane;
+}
 
 // Unsigned 128-bit note count, split into two 64-bit words.
 struct U128 {
@@ -257,6 +272,23 @@ static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	if (!std::isfinite(last) || dblBits(last) >= 0x7FF0000000000000ull) return false;
 	if (!(last > t.basePos)) return false;
 	if (!(t.step > last * 0x1p-49)) return false;
+	return true;
+}
+
+// Tracks are sorted by basePos. Overlapping tracks on different columns are
+// allowed; overlapping or touching tracks on the same column conflict.
+static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count,
+		bool forEncode) {
+	for (size_t i = 0; i < count; ++i) {
+		if (!spamTrackValid(tracks[i], forEncode)) return false;
+		if (i == 0) continue;
+		const SpamTrack& t = tracks[i];
+		if (t.basePos < tracks[i - 1].basePos) return false;
+		for (size_t j = i; j-- > 0;) {
+			if (!(t.basePos <= spamTrackLastPos(tracks[j]))) continue;
+			if (spamTrackSameColumn(tracks[j], t)) return false;
+		}
+	}
 	return true;
 }
 
