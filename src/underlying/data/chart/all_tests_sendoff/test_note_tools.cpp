@@ -302,7 +302,7 @@ static void testSparseShardReplace() {
 	uint32_t shardCount = 0;
 	fvc8::U128 totalNotes;
 	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
-	CHECK(shardCount == 1 && totalNotes == 4);
+	CHECK(shardCount == 4 && totalNotes == 4);
 	core_destroyChart();
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == 4);
@@ -1655,7 +1655,20 @@ static void testEditorRandomModel() {
 				decRec.push_back(rr);
 			}
 			std::stable_sort(decRec.begin(), decRec.end(), [](const Rec& a, const Rec& b) { return a.pos < b.pos; });
-			CHECK(recsEq(decRec, readAll()));
+			// The grouped lane/type/index format canonicalizes equal-timestamp
+			// notes across groups; compare the full note multiset.
+			auto saveKey = [](const Rec& a, const Rec& b) {
+				if (a.pos != b.pos) return a.pos < b.pos;
+				if (a.idx != b.idx) return a.idx < b.idx;
+				if (a.type != b.type) return a.type < b.type;
+				if (a.lane != b.lane) return a.lane < b.lane;
+				return a.dur < b.dur;
+			};
+			std::vector<Rec> decodedSorted = decRec;
+			std::vector<Rec> currentSorted = readAll();
+			std::sort(decodedSorted.begin(), decodedSorted.end(), saveKey);
+			std::sort(currentSorted.begin(), currentSorted.end(), saveKey);
+			CHECK(recsEq(decodedSorted, currentSorted));
 		}
 	}
 	CHECK(ok);

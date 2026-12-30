@@ -79,9 +79,9 @@ public:
 				bool fvcIsCurrent = false;
 				{
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
-					char magic[4] = { 0, 0, 0, 0 };
-					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4) {
-						if (std::memcmp(magic, "FVC8", 4) == 0) {
+					char magic[16] = { 0 };
+					if (fvcHead.read(magic, 16) && fvcHead.gcount() == 16) {
+						if (std::memcmp(magic, fvc8::kMagic, 16) == 0) {
 							unsigned char ver[2] = { 0, 0 };
 							if (fvcHead.read(reinterpret_cast<char*>(ver), 2) && fvcHead.gcount() == 2)
 								fvcIsCurrent = (ver[0] == (unsigned char)(fvc8::kVersion & 0xFF)
