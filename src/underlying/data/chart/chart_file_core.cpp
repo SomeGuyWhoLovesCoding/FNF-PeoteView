@@ -431,10 +431,12 @@ public:
 		return u.spamTracks.empty() ? 0ull : u.spamTracks[0].count;
 	}
 	static inline bool spamAlignedTiming(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
-		return fvc8::spamTrackSameTiming(a, b);
+		return a.count == b.count
+			&& fvc8::dblBits(a.basePos) == fvc8::dblBits(b.basePos)
+			&& fvc8::dblBits(a.step) == fvc8::dblBits(b.step);
 	}
 	static inline bool spamSameColumn(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
-		return fvc8::spamTrackSameColumn(a, b);
+		return a.lane() == b.lane() && a.idx == b.idx;
 	}
 	static inline bool spamTracksAligned(const std::vector<fvc8::SpamTrack>& tracks) {
 		if (tracks.size() <= 1u) return true;
@@ -1040,7 +1042,27 @@ public:
 		const bool aligned = spamUnitAligned(u);
 		const bool mixed = unitMixed(u);
 		std::vector<ChartNote> expanded((size_t)n);
-		for (uint64_t i = 0; i < n; ++i) expanded[(size_t)i] = unitNoteAtLocal(u, i);
+		if (mixed) {
+			for (uint64_t i = 0; i < n; ++i) {
+				bool isReg = false;
+				ChartNote cn{};
+				uint32_t track = 0;
+				uint64_t noteIdx = 0;
+				if (mixedDecodeLocal(u, i, isReg, cn, track, noteIdx)) expanded[(size_t)i] = cn;
+			}
+		} else {
+			for (uint64_t i = 0; i < n; ++i) {
+				uint32_t track = 0;
+				uint64_t noteIdx = 0;
+				if (!spamTrackAtLocal(u.spamTracks, aligned, i, track, noteIdx)) continue;
+				const auto& t = u.spamTracks[track];
+				ChartNote& cn = expanded[(size_t)i];
+				cn.pos = fvc8::spamTrackPos(t.basePos, t.step, noteIdx);
+				cn.dur = t.dur;
+				cn.idx = t.idx;
+				cn.kindLo = t.kindLo;
+			}
+		}
 		std::vector<uint64_t> regLocals;
 		if (mixed && u.regBitsInit) {
 			regLocals.reserve(u.notes.size());
@@ -1422,30 +1444,6 @@ public:
 		return lo;
 	}
 
-	bool spamUnitColumnConflict(const Unit& u, const ChartNote& cn) const {
-		for (const auto& t : u.spamTracks) {
-			if (cn.pos > t.basePos && cn.pos < fvc8::spamTrackLastPos(t)
-					&& cn.idx == t.idx && (cn.kindLo & 0xFFu) == t.lane()) return true;
-		}
-		return false;
-	}
-
-	int64_t insertIntoSpamUnit(size_t ui, const ChartNote& cn) {
-		Unit& mu = units[ui];
-		if (spamUnitColumnConflict(mu, cn)) return -1;
-		auto it = std::upper_bound(mu.notes.begin(), mu.notes.end(), cn.pos,
-			[](double v, const ChartNote& n) { return v < n.pos; });
-		const size_t slot = (size_t)(it - mu.notes.begin());
-		mu.notes.insert(it, cn);
-		if (mu.regBitsInit) {
-			mu.regJudge.insertBlock(slot, 1);
-			mu.regHit.insertBlock(slot, 1);
-		}
-		const uint64_t local = mixedLocalOfRegular(mu, slot);
-		rebuildTotals();
-		return units[ui].baseId + (int64_t)local;
-	}
-
 	int64_t add(const ChartNote& cn) {
 		const int64_t sec = secondOf(cn.pos);
 		bool hasSpam = false;
@@ -1469,7 +1467,21 @@ public:
 				if (u.spam) {
 					const double first = unitFirstPosOf(u);
 					const double last = unitLastPosOf(u);
-					if (cn.pos > first && cn.pos < last) return insertIntoSpamUnit(i, cn);
+					if (cn.pos > first && cn.pos < last) {
+						// Keep the marker compact and insert the regular note as a
+						// sparse event inside the mixed unit.
+						auto it = std::upper_bound(u.notes.begin(), u.notes.end(), cn.pos,
+							[](double v, const ChartNote& n) { return v < n.pos; });
+						const size_t slot = (size_t)(it - u.notes.begin());
+						u.notes.insert(it, cn);
+						if (u.regBitsInit) {
+							u.regJudge.insertBlock(slot, 1);
+							u.regHit.insertBlock(slot, 1);
+						}
+						const uint64_t local = mixedLocalOfRegular(u, slot);
+						rebuildTotals();
+						return units[i].baseId + (int64_t)local;
+					}
 					if (cn.pos == first) {
 						Unit nu;
 						nu.sec = sec;
@@ -1547,7 +1559,22 @@ public:
 		if (units[ui].spam) {
 			const double first = unitFirstPosOf(units[ui]);
 			const double last = unitLastPosOf(units[ui]);
-			if (cn.pos > first && cn.pos < last) return insertIntoSpamUnit(ui, cn);
+			if (cn.pos > first && cn.pos < last) {
+				// Keep the marker compact and add the regular note as a sparse
+				// event inside the mixed unit, like add() does.
+				Unit& mu = units[ui];
+				auto it = std::upper_bound(mu.notes.begin(), mu.notes.end(), cn.pos,
+					[](double v, const ChartNote& n) { return v < n.pos; });
+				const size_t slot = (size_t)(it - mu.notes.begin());
+				mu.notes.insert(it, cn);
+				if (mu.regBitsInit) {
+					mu.regJudge.insertBlock(slot, 1);
+					mu.regHit.insertBlock(slot, 1);
+				}
+				const uint64_t local = mixedLocalOfRegular(mu, slot);
+				rebuildTotals();
+				return units[ui].baseId + (int64_t)local;
+			}
 			return add(cn);
 		}
 		if (units[ui].sec != secondOf(cn.pos)) return add(cn);
@@ -1892,115 +1919,147 @@ public:
 		if (sLo < sHi) spamAssign(u, (int64_t)sLo, (int64_t)(sHi - 1ull), state);
 	}
 
-	bool unitGetState(Unit& u, uint64_t local, int& stateOut) {
-		if (!u.spam) {
-			ensureBits(u);
-			stateOut = (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
-			return true;
-		}
-		if (unitMixed(u)) {
-			bool isReg = false;
-			ChartNote tmp{};
-			uint32_t tr = 0;
-			uint64_t ni = 0;
-			if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return false;
-			if (isReg) {
-				ensureRegBits(u);
-				stateOut = (u.regJudge.get((size_t)ni) ? 1 : 0) | (u.regHit.get((size_t)ni) ? 2 : 0);
-			} else {
-				stateOut = (int)spamGetStateAt(u, tr, ni);
-			}
-			return true;
-		}
-		uint32_t track = 0;
-		uint64_t noteIdx = 0;
-		if (!spamTrackInfo(u, local, track, noteIdx)) return false;
-		stateOut = (int)spamGetStateAt(u, track, noteIdx);
-		return true;
-	}
-
-	bool unitSetState(Unit& u, uint64_t local, int state, int mask) {
-		if (!u.spam) {
-			ensureBits(u);
-			if (mask & 1) u.judge.set(local, (state & 1) != 0);
-			if (mask & 2) u.hit.set(local, (state & 2) != 0);
-			return true;
-		}
-		if (unitMixed(u)) {
-			bool isReg = false;
-			ChartNote tmp{};
-			uint32_t tr = 0;
-			uint64_t ni = 0;
-			if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return false;
-			if (isReg) {
-				ensureRegBits(u);
-				if (mask & 1) u.regJudge.set((size_t)ni, (state & 1) != 0);
-				if (mask & 2) u.regHit.set((size_t)ni, (state & 2) != 0);
-				return true;
-			}
-			int old = (int)spamGetStateAt(u, tr, ni);
-			if (mask & 1) old = (state & 1) ? (old | 1) : (old & ~1);
-			if (mask & 2) old = (state & 2) ? (old | 2) : (old & ~2);
-			spamSetStateAt(u, tr, ni, old);
-			return true;
-		}
-		uint32_t track = 0;
-		uint64_t noteIdx = 0;
-		if (!spamTrackInfo(u, local, track, noteIdx)) return false;
-		int old = (int)spamGetStateAt(u, track, noteIdx);
-		if (mask & 1) old = (state & 1) ? (old | 1) : (old & ~1);
-		if (mask & 2) old = (state & 2) ? (old | 2) : (old & ~2);
-		spamSetStateAt(u, track, noteIdx, old);
-		return true;
-	}
-
-	bool noteStateRef(int64_t id, Unit*& uOut, uint64_t& localOut) {
+	bool getJudge(int64_t id) {
 		if (id < 0 || id >= totalNotes) return false;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
-		uOut = &units[ui];
-		localOut = (uint64_t)(id - uOut->baseId);
-		return localOut < uOut->noteCount;
-	}
-
-	bool getJudge(int64_t id) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		int state = 0;
-		if (!noteStateRef(id, u, local) || !unitGetState(*u, local, state)) return false;
-		return (state & 1) != 0;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return false;
+				if (isReg) { ensureRegBits(u); return u.regJudge.get((size_t)ni); }
+				return (spamGetStateAt(u, tr, ni) & 1u) != 0;
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return false;
+			return (spamGetStateAt(u, track, noteIdx) & 1u) != 0;
+		}
+		ensureBits(u);
+		return u.judge.get(local);
 	}
 	void setJudge(int64_t id, bool value) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		if (!noteStateRef(id, u, local)) return;
-		unitSetState(*u, local, value ? 1 : 0, 1);
+		if (id < 0 || id >= totalNotes) return;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return;
+				if (isReg) { ensureRegBits(u); u.regJudge.set((size_t)ni, value); return; }
+				const int old = (int)spamGetStateAt(u, tr, ni);
+				spamSetStateAt(u, tr, ni, value ? (old | 1) : (old & ~1));
+				return;
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			const int old = (int)spamGetStateAt(u, track, noteIdx);
+			spamSetStateAt(u, track, noteIdx, value ? (old | 1) : (old & ~1));
+			return;
+		}
+		ensureBits(u);
+		u.judge.set(local, value);
 	}
 	bool getHit(int64_t id) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		int state = 0;
-		if (!noteStateRef(id, u, local) || !unitGetState(*u, local, state)) return false;
-		return (state & 2) != 0;
+		if (id < 0 || id >= totalNotes) return false;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return false;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return false;
+				if (isReg) { ensureRegBits(u); return u.regHit.get((size_t)ni); }
+				return (spamGetStateAt(u, tr, ni) & 2u) != 0;
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return false;
+			return (spamGetStateAt(u, track, noteIdx) & 2u) != 0;
+		}
+		ensureBits(u);
+		return u.hit.get(local);
 	}
 	void setHit(int64_t id, bool value) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		if (!noteStateRef(id, u, local)) return;
-		unitSetState(*u, local, value ? 2 : 0, 2);
+		if (id < 0 || id >= totalNotes) return;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return;
+				if (isReg) { ensureRegBits(u); u.regHit.set((size_t)ni, value); return; }
+				const int old = (int)spamGetStateAt(u, tr, ni);
+				spamSetStateAt(u, tr, ni, value ? (old | 2) : (old & ~2));
+				return;
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			const int old = (int)spamGetStateAt(u, track, noteIdx);
+			spamSetStateAt(u, track, noteIdx, value ? (old | 2) : (old & ~2));
+			return;
+		}
+		ensureBits(u);
+		u.hit.set(local, value);
 	}
 	int getJudgeState(int64_t id) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		int state = 0;
-		if (!noteStateRef(id, u, local) || !unitGetState(*u, local, state)) return 0;
-		return state;
+		if (id < 0 || id >= totalNotes) return 0;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return 0;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return 0;
+				if (isReg) { ensureRegBits(u); return (u.regJudge.get((size_t)ni) ? 1 : 0) | (u.regHit.get((size_t)ni) ? 2 : 0); }
+				return (int)spamGetStateAt(u, tr, ni);
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return 0;
+			return (int)spamGetStateAt(u, track, noteIdx);
+		}
+		ensureBits(u);
+		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
 	}
 	void setJudgeState(int64_t id, int state) {
-		Unit* u = nullptr;
-		uint64_t local = 0;
-		if (!noteStateRef(id, u, local)) return;
-		unitSetState(*u, local, state, 3);
+		if (id < 0 || id >= totalNotes) return;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return;
+		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			if (unitMixed(u)) {
+				bool isReg = false; ChartNote tmp{}; uint32_t tr = 0; uint64_t ni = 0;
+				if (!mixedDecodeLocal(u, local, isReg, tmp, tr, ni)) return;
+				if (isReg) {
+					ensureRegBits(u);
+					u.regJudge.set((size_t)ni, (state & 1) != 0);
+					u.regHit.set((size_t)ni, (state & 2) != 0);
+					return;
+				}
+				spamSetStateAt(u, tr, ni, state);
+				return;
+			}
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			spamSetStateAt(u, track, noteIdx, state);
+			return;
+		}
+		ensureBits(u);
+		u.judge.set(local, (state & 1) != 0);
+		u.hit.set(local, (state & 2) != 0);
 	}
 	void clearJudged() {
 		for (auto& u : units) {
@@ -3405,10 +3464,12 @@ public:
 	}
 
 	static bool edMarkerAligned(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
-		return fvc8::spamTrackSameTiming(a, b);
+		return a.count == b.count
+			&& fvc8::dblBits(a.basePos) == fvc8::dblBits(b.basePos)
+			&& fvc8::dblBits(a.step) == fvc8::dblBits(b.step);
 	}
 	static bool edMarkerSameColumn(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
-		return fvc8::spamTrackSameColumn(a, b);
+		return a.lane() == b.lane() && a.idx == b.idx;
 	}
 
 	// Spam track spans may not overlap on the same column. Overlapping

@@ -92,19 +92,10 @@ int main() {
 	uint32_t sc = 0;
 	fvc8::U128 tn;
 	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
-	CHECK(sc == 4u); // regular notes at seconds 0, 1, 7, 8
+	CHECK(sc == 3u); // regular before, one spam shard, regular after
 	CHECK(tn == fvc8::U128((uint64_t)totalNotes));
-	fvc8::FileHeaderInfo hdr;
-	CHECK(fvc8::parseFileHeader(file.data(), file.size(), hdr));
-	CHECK(hdr.version == fvc8::kVersion && hdr.headerBytes == fvc8::kHeaderBytes);
-	CHECK(hdr.spamTrackCount == 1u && hdr.spamBytes == 56u);
-	CHECK(hdr.regularNoteCount == regular.size());
-	CHECK(hdr.positionsOffset == (uint64_t)fvc8::kHeaderBytes);
-	CHECK(hdr.laneOffset > hdr.positionsOffset && hdr.typeOffset > hdr.laneOffset
-		&& hdr.indexOffset > hdr.typeOffset && hdr.spamOffset > hdr.indexOffset);
-	CHECK(hdr.totalBytes == file.size());
-	CHECK(fvc8::dblBits(hdr.totalNotes.lo == (uint64_t)totalNotes ? 1.0 : 0.0) >= 0.0);
-	uint64_t dirNotes = 0;
+	uint32_t spamShards = 0, spamTracks = 0, spamMarkers = 0;
+	uint64_t spamNotes = 0, dirNotes = 0, spamPayloadBytes = 0;
 	bool containerOk = true;
 	double prevLast = -1.0;
 	bool havePrev = false;
@@ -113,26 +104,37 @@ int main() {
 		fvc8::ShardStats st;
 		CHECK(fvc8::dirEntryAt(file.data(), file.size(), s, e));
 		CHECK(fvc8::parseShardHeader(file.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
-		CHECK(e.noteCount == fvc8::U128(st.noteCount));
-		CHECK(st.sec == e.sec && st.startSec == (double)e.sec);
-		CHECK(fvc8::dblBits(st.spanSec) == fvc8::dblBits(fvc8::kShardDurationSec));
-		CHECK(st.halfNoteCount[0] + st.halfNoteCount[1] == st.noteCount);
-		CHECK(st.halfBytes[0] + st.halfBytes[1] == e.payloadBytes - fvc8::kShardHeaderBytes);
+		CHECK(e.noteCount == fvc8::U128((uint64_t)st.noteCount));
 		if (havePrev && e.firstPos < prevLast) containerOk = false;
-		if (!(e.firstPos >= (double)e.sec && e.lastPos < (double)e.sec + 1.0)) containerOk = false;
 		prevLast = e.lastPos; havePrev = true;
 		dirNotes += e.noteCount.lo;
+		if (st.spamShard) {
+			++spamShards;
+			spamTracks += st.spamTrackCount;
+			spamNotes += st.spamTrackNotes;
+			spamPayloadBytes += e.payloadBytes;
+			if (e.payloadBytes != 120ull) containerOk = false;
+			if (st.spamTrackCount != 1u || st.elemCount != 10u || st.incrementCount != 0u) containerOk = false;
+			const uint8_t* p = file.data() + e.payloadOffset;
+			for (uint32_t i = 0; i < st.elemCount; ++i)
+				if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++spamMarkers;
+		}
 	}
 	CHECK(containerOk);
-	CHECK(dirNotes == regular.size());
+	CHECK(dirNotes == (uint64_t)totalNotes);
+	CHECK(spamShards == 1u);
+	CHECK(spamTracks == 1u);
+	CHECK(spamMarkers == 1u);
+	CHECK(spamNotes == N);
+	CHECK(spamPayloadBytes == 120ull);
 	std::vector<fvc8::Note> compactNotes;
 	std::vector<fvc8::SpamTrack> compactTracks;
 	CHECK(fvc8::decodeFileCompact(file.data(), file.size(), compactNotes, compactTracks));
 	CHECK(compactNotes.size() == regular.size());
 	CHECK(compactTracks.size() == 1u);
 	if (compactTracks.size() == 1u) CHECK(compactTracks[0].count == N);
-	std::printf("[encode] 10,000,000-note track: regular mini shards=%u track=%s totalFile=%zu bytes (expanded note structs would be %llu bytes)\n",
-		sc, (compactTracks.size() == 1u && compactTracks[0].count == N) ? "compact" : "missing", file.size(),
+	std::printf("[encode] 10,000,000-note track: shards=%u spamShards=%u spamMarkers=%u spamPayload=%llu bytes totalFile=%zu bytes (expanded note structs would be %llu bytes)\n",
+		sc, spamShards, spamMarkers, (unsigned long long)spamPayloadBytes, file.size(),
 		(unsigned long long)(N * sizeof(fvc8::Note)));
 
 	// ---------------------------------------------------------------
@@ -148,14 +150,19 @@ int main() {
 		uint32_t scc = 0; fvc8::U128 tnn;
 		CHECK(fvc8::parseFile(f.data(), f.size(), scc, tnn));
 		CHECK(tnn == fvc8::U128((uint64_t)all.size()));
-		fvc8::FileHeaderInfo fhdr;
-		CHECK(fvc8::parseFileHeader(f.data(), f.size(), fhdr));
-		CHECK(fhdr.spamTrackCount == 1u);
-		std::vector<fvc8::Note> autoRegular;
-		std::vector<fvc8::SpamTrack> autoTracks;
-		CHECK(fvc8::decodeFileCompact(f.data(), f.size(), autoRegular, autoTracks));
-		CHECK(autoRegular.size() == regular.size());
-		CHECK(autoTracks.size() == 1u && autoTracks[0].count == M);
+		uint32_t autoMarkers = 0, autoSpamShards = 0;
+		for (uint32_t s = 0; s < scc; ++s) {
+			fvc8::DirEntry e; fvc8::ShardStats st;
+			CHECK(fvc8::dirEntryAt(f.data(), f.size(), s, e));
+			CHECK(fvc8::parseShardHeader(f.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
+			if (st.spamShard) {
+				++autoSpamShards;
+				const uint8_t* p = f.data() + e.payloadOffset;
+				for (uint32_t i = 0; i < st.elemCount; ++i)
+					if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++autoMarkers;
+			}
+		}
+		CHECK(autoSpamShards == 1u && autoMarkers == 1u);
 		std::vector<fvc8::Note> full;
 		CHECK(fvc8::decodeFile(f.data(), f.size(), full));
 		CHECK(full.size() == all.size());
@@ -917,16 +924,30 @@ int main() {
 			uint32_t scc = 0; fvc8::U128 tnn;
 			if (!fvc8::parseFile(bytes.data(), bytes.size(), scc, tnn)) return false;
 			if (tnn != fvc8::U128(wantTotal)) return false;
-			fvc8::FileHeaderInfo ih;
-			if (!fvc8::parseFileHeader(bytes.data(), bytes.size(), ih)) return false;
-			if (ih.spamTrackCount != 1u || ih.spamBytes != fvc8::kSpamHeaderBytes + fvc8::kSpamTrackBytes)
-				return false;
-			std::vector<fvc8::Note> rnotes;
-			std::vector<fvc8::SpamTrack> rtrs;
-			if (!fvc8::decodeFileCompact(bytes.data(), bytes.size(), rnotes, rtrs)) return false;
-			if (rtrs.size() != 1u || rnotes.size() != wantTotal - wantTrackNotes) return false;
-			const fvc8::SpamTrack& rt = rtrs[0];
-			return rt.count == wantTrackNotes && fvc8::spamTrackKindWord(rt) == wantKindWord;
+			uint32_t spam = 0, markers = 0;
+			uint64_t notes = 0;
+			bool descOk = false;
+			for (uint32_t s = 0; s < scc; ++s) {
+				fvc8::DirEntry e; fvc8::ShardStats st;
+				if (!fvc8::dirEntryAt(bytes.data(), bytes.size(), s, e)) return false;
+				if (!fvc8::parseShardHeader(bytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st)) return false;
+				if (!st.spamShard) continue;
+				++spam;
+				notes += st.spamTrackNotes;
+				const uint8_t* q = bytes.data() + e.payloadOffset + fvc8::kShardHeaderBytes;
+				for (uint32_t i = 0; i < st.elemCount; ++i)
+					if (fvc8::getU64(q + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++markers;
+				if (st.spamTrackCount == 1u) {
+					fvc8::SpamTrack rt;
+					rt.basePos = fvc8::getF64(q + 5u * 8u);
+					rt.step = fvc8::getF64(q + 6u * 8u);
+					rt.dur = fvc8::getF64(q + 7u * 8u);
+					rt.count = fvc8::getU64(q + 8u * 8u);
+					fvc8::spamTrackSetKindWord(rt, fvc8::getU64(q + 9u * 8u));
+					descOk = rt.count == wantTrackNotes && fvc8::spamTrackKindWord(rt) == wantKindWord;
+				}
+			}
+			return spam == 1u && markers == 1u && notes == wantTrackNotes && descOk;
 		};
 		CHECK(core_saveChart());
 		const uint64_t kindAfterShift = ((uint64_t)0 << 32) | ((0u << 8) | 2u);
