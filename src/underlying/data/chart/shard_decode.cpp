@@ -109,7 +109,6 @@ static bool parseShardPayload(const uint8_t* p, uint64_t bytes, ShardStats& st,
 	return true;
 }
 
-bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
 
 struct ParsedLeaf {
 	uint32_t lane = 0;
@@ -461,10 +460,6 @@ static bool dirEntryCurrent(const uint8_t* data, size_t size, uint32_t idx, DirE
 	return true;
 }
 
-// ---------------------------------------------------------------------------
-// Legacy format (v11 and v12) compatibility wrappers.
-// ---------------------------------------------------------------------------
-
 enum class FileFormat { Invalid, Current, Legacy12, Legacy11 };
 
 static FileFormat detectFormat(const uint8_t* data, size_t size) {
@@ -620,9 +615,7 @@ static bool decodeLegacy11Full(const uint8_t* data, size_t size, std::vector<Not
 }
 
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
-	// This API receives a standalone shard payload, not a whole file, so it
-	// cannot use the file magic. Try the current shard layout first, then the
-	// legacy shard payload layouts for old-format compatibility.
+
 	double first = 0.0, last = 0.0;
 	if (parseShardPayload(data, (uint64_t)size, st, first, last)) return true;
 	if (parseLegacy12Shard(data, size, st)) return true;

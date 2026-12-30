@@ -1,4 +1,3 @@
-
 private:
 	bool loadFromFvc(const char* path) {
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
@@ -25,8 +24,7 @@ private:
 		if (!editorMode) {
 			return store.adoptChart(std::move(notes), tracks);
 		}
-		// The editor keeps spam markers as compact editor objects so its note
-		// list, selection, and note stream never expand a marker.
+
 		std::vector<fvc8::SpamTrack> none;
 		if (!store.adoptChart(std::move(notes), none)) return false;
 		editorMarkers.clear();

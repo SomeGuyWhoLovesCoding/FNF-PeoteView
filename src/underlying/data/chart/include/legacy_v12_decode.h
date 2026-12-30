@@ -10,26 +10,6 @@
 namespace fvc8 {
 namespace legacy12 {
 
-
-
-// New structure-of-arrays chart layout (version 12).
-//
-// A note is identified by lane -> type -> index. The file stores a lane
-// structure of arrays; each lane entry points (literal 64-bit file position)
-// to its type array structure; each type entry points to its index array
-// structure; each index entry points to its shard table. The leaf shards hold
-// float64 positions in milliseconds, packed into one-second shards.
-//
-// Each shard payload is:
-//   [0]  uint64 second                    (1-second shard number)
-//   [8]  uint64 noteCount
-//   [16] uint64 hasDurations              (8-byte boolean, 0 or 1)
-//   [24] float64 positions[noteCount]     (milliseconds, sorted ascending)
-//        if hasDurations:
-//          float64 durations[ones]         (one per set bit, in note order)
-//          uint8 bitArray[ceil(noteCount/8)] (directly at the end of shard;
-//                                             bit i = 1 -> duration for note i)
-// If hasDurations is 0, no bit-array and no duration values are stored.
 static constexpr char kMagic[16] = {
 	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', 'S', 'H', 'A', 'R', 'D', '1', '2'
 };
@@ -43,7 +23,6 @@ static constexpr uint32_t kShardEntryBytes = 16;
 static constexpr uint32_t kShardHeaderBytes = 24;
 static constexpr uint32_t kSpamTrackStructBytes = 40;
 
-// Header offsets (all little-endian; file positions are 64-bit).
 static constexpr uint32_t kHeaderVersionOffset = 16;
 static constexpr uint32_t kHeaderHeaderBytesOffset = 18;
 static constexpr uint32_t kHeaderFlagsOffset = 20;
@@ -57,9 +36,8 @@ static constexpr uint32_t kHeaderSpamOffset = 72;
 static constexpr uint32_t kHeaderSpamCountOffset = 80;
 static constexpr uint32_t kHeaderReservedOffset = 88;
 
-// Notes closer than this gap are skipped by the note stream.
 static constexpr double kNoteSkipGapSec = 0.00005;
-// Auto-detected spam tracks must be strictly denser than the skip gap.
+
 static constexpr double kSpamAutoDetectMaxStep = kNoteSkipGapSec;
 static constexpr double kSpamTrackMaxStep = 0.25;
 static constexpr uint32_t kSpamTrackMinNotes = 8u;
@@ -67,7 +45,7 @@ static constexpr uint32_t kSpamTrackMaxNotes32 = 0xFFFFFFFFu;
 
 static constexpr uint32_t kMaxLane = 0xFFu;
 static constexpr uint32_t kMaxType = 0xFFFFFFu;
-static constexpr uint64_t kMaxExactIndex = 9007199254740992ull; // 2^53
+static constexpr uint64_t kMaxExactIndex = 9007199254740992ull;
 
 struct Note {
 	double pos = 0.0;
@@ -94,7 +72,6 @@ struct SpamTrack {
 	void setKind(uint32_t t, uint32_t l) { kindLo = ((t & kMaxType) << 8) | (l & kMaxLane); }
 };
 
-// Unsigned 128-bit note count, split into two 64-bit words.
 struct U128 {
 	uint64_t lo = 0;
 	uint64_t hi = 0;
@@ -182,10 +159,6 @@ static inline double normPos(double pos) {
 	if (!std::isfinite(pos)) return 0.0;
 	return pos;
 }
-static inline double normDur(double dur) {
-	if (!(dur > 0.0) || !std::isfinite(dur)) return 0.0;
-	return dur;
-}
 static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 	const double offset = (double)index * step;
 	return basePos + offset;
@@ -193,30 +166,20 @@ static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 static inline double spamTrackLastPos(const SpamTrack& t) {
 	return t.count ? spamTrackPos(t.basePos, t.step, t.count - 1) : t.basePos;
 }
-static inline uint64_t spamTrackKindWord(const SpamTrack& t) {
-	return ((uint64_t)t.idx << 32) | (uint64_t)t.kindLo;
-}
 static inline void spamTrackSetKindWord(SpamTrack& t, uint64_t word) {
 	t.idx = (uint32_t)(word >> 32);
 	t.kindLo = (uint32_t)(word & 0xFFFFFFFFull);
 }
-static inline bool spamTrackSameTiming(const SpamTrack& a, const SpamTrack& b) {
-	return a.count == b.count
-		&& std::memcmp(&a.basePos, &b.basePos, 8) == 0
-		&& std::memcmp(&a.step, &b.step, 8) == 0;
-}
 static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
 	return a.lane() == b.lane() && a.idx == b.idx;
 }
-// A regular note conflicts only when it sits strictly inside the track span
-// on the track's own column. Other columns and exact endpoints are allowed.
+
 static inline bool spamTrackInteriorSameColumn(const SpamTrack& t, double pos,
 		uint32_t idx, uint32_t lane) {
 	return pos > t.basePos && pos < spamTrackLastPos(t)
 		&& t.idx == idx && t.lane() == lane;
 }
 
-// Validates a spam track descriptor without expanding its notes.
 static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	if (!(t.basePos >= 0.0) || !std::isfinite(t.basePos) || std::signbit(t.basePos)) return false;
 	if (!(t.step > 0.0) || !(t.step <= kSpamTrackMaxStep)) return false;
@@ -233,8 +196,6 @@ static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	return true;
 }
 
-// Tracks are sorted by basePos. Overlapping tracks on different columns are
-// allowed; overlapping or touching tracks on the same column conflict.
 static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count,
 		bool forEncode) {
 	for (size_t i = 0; i < count; ++i) {
@@ -249,36 +210,6 @@ static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count,
 	}
 	return true;
 }
-
-static inline uint64_t shardPayloadBytes(uint64_t noteCount, uint64_t durationCount,
-		bool hasDurations) {
-	if (!hasDurations) return (uint64_t)kShardHeaderBytes + noteCount * 8u;
-	const uint64_t bitBytes = (noteCount + 7u) / 8u;
-	return (uint64_t)kShardHeaderBytes + noteCount * 8u + durationCount * 8u + bitBytes;
-}
-
-bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
-bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes);
-bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out);
-// Reads and validates the compact spam-track descriptor section (if present).
-bool parseFileSpamTracks(const uint8_t* data, size_t size, std::vector<SpamTrack>& out);
-
-// Detects spam runs in the notes and writes one compact descriptor per run.
-bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out);
-// Writes regular notes through the lane/type/index shard hierarchy and explicit
-// spam tracks as compact descriptors only.
-bool encodeFileWithTracks(const std::vector<Note>& notes,
-		const std::vector<SpamTrack>& tracks, std::vector<uint8_t>& out);
-
-// Full note expansion of a file (spam tracks expand every note), time sorted.
-bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out);
-// Compact file decode used by the core store and streaming reader.
-bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
-		std::vector<SpamTrack>& tracks);
-
-
-
-
 
 uint32_t getU32(const uint8_t* p) {
 	uint32_t v = 0;
@@ -627,8 +558,7 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 	if (!parseFileInternal(data, size, pf)) return false;
 	if (pf.regularNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 	notes.reserve((size_t)pf.regularNotes);
-	// Reverse group order gives a deterministic compact order for equal
-	// positions; callers sort by time, and stable sorting keeps this order.
+
 	for (size_t s = pf.shards.size(); s-- > 0;) {
 		if (!decodeShardNotes(data, pf.shards[s], notes)) {
 			notes.clear();
@@ -708,8 +638,6 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	std::stable_sort(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
 	return true;
 }
-
-
 
 }
 }

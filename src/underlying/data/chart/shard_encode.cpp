@@ -6,26 +6,11 @@ namespace fvc8 {
 
 static thread_local std::vector<Note> g_workNotes;
 
-void putU32(std::vector<uint8_t>& o, uint32_t v) {
-	const size_t at = o.size();
-	o.resize(at + 4);
-	std::memcpy(o.data() + at, &v, 4);
-}
-void putU64(std::vector<uint8_t>& o, uint64_t v) {
-	const size_t at = o.size();
-	o.resize(at + 8);
-	std::memcpy(o.data() + at, &v, 8);
-}
-void putF64(std::vector<uint8_t>& o, double d) { putU64(o, dblBits(d)); }
-void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v) {
+static inline void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v) {
 	std::memcpy(o.data() + at, &v, 4);
 }
 static inline void writeU64At(std::vector<uint8_t>& o, size_t at, uint64_t v) {
 	std::memcpy(o.data() + at, &v, 8);
-}
-static inline void writeF64At(std::vector<uint8_t>& o, size_t at, double d) {
-	const uint64_t b = dblBits(d);
-	std::memcpy(o.data() + at, &b, 8);
 }
 
 static void sortByPos(std::vector<Note>& notes) {
@@ -124,17 +109,8 @@ static bool writeGlobalShard(std::vector<uint8_t>& out, const std::vector<Note>&
 	uint8_t* q = p + kShardHeaderBytes;
 	for (size_t i = begin; i < end; ++i) {
 		const uint32_t leafId = leafIdOf(leaves, regular[i]);
-		if (leafIdBytes == 1u) {
-			q[0] = (uint8_t)(leafId & 0xFFu);
-		} else if (leafIdBytes == 2u) {
-			q[0] = (uint8_t)(leafId & 0xFFu);
-			q[1] = (uint8_t)((leafId >> 8) & 0xFFu);
-		} else {
-			q[0] = (uint8_t)(leafId & 0xFFu);
-			q[1] = (uint8_t)((leafId >> 8) & 0xFFu);
-			q[2] = (uint8_t)((leafId >> 16) & 0xFFu);
-			q[3] = (uint8_t)((leafId >> 24) & 0xFFu);
-		}
+		for (uint32_t b = 0; b < leafIdBytes; ++b)
+			q[b] = (uint8_t)((leafId >> (8u * b)) & 0xFFu);
 		q += leafIdBytes;
 	}
 	for (size_t i = begin; i < end; ++i) {
@@ -172,9 +148,6 @@ static inline bool sameTrackStyle(const Note& a, const Note& b) {
 	return a.kindLo == b.kindLo && a.idx == b.idx && dblBits(a.dur) == dblBits(b.dur);
 }
 
-// Finds maximal runs of notes that form an exact spam track: same lane, type,
-// index and duration; strictly increasing positions; step below the 0.05 ms
-// skip gap; every position equals spamTrackPos(basePos, step, k) bit-for-bit.
 static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<DetectedRun>& out) {
 	out.clear();
 	const size_t n = sorted.size();
@@ -227,10 +200,7 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 	shardTableOffset = 0;
 	regularNotesOut = U128((uint64_t)sortedRegular.size());
 	if (sortedRegular.empty()) return true;
-	if (sortedRegular.size() > (size_t)UINT64_MAX) return false;
 
-	// Build the global lane -> type -> index dictionary. Leaf ids follow the
-	// traversal order of the hierarchy (lane asc, type asc, index asc).
 	work.assign(sortedRegular.begin(), sortedRegular.end());
 	std::stable_sort(work.begin(), work.end(), [](const Note& a, const Note& b) {
 		return noteKeyLess(a, b);
@@ -267,45 +237,24 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 		i = j;
 	}
 
-	// Validate all positions and split the stable time-ordered note list into
-	// one global shard per occupied second.
 	std::vector<ShardRange> shards;
-	{
-		double prevMs = -1.0;
-		bool havePrev = false;
-		for (size_t i = 0; i < sortedRegular.size();) {
-			uint64_t sec = 0;
-			const double ms = posMsOf(sortedRegular[i]);
-			if (!posMsToSecond(ms, sec)) return false;
-			size_t j = i + 1;
-			while (j < sortedRegular.size()) {
-				uint64_t nextSec = 0;
-				const double nextMs = posMsOf(sortedRegular[j]);
-				if (!posMsToSecond(nextMs, nextSec)) return false;
-				if (nextMs < prevMs) return false;
-				if (nextSec != sec) break;
-				++j;
-			}
+	double prevMs = -1.0;
+	for (size_t i = 0; i < sortedRegular.size(); ++i) {
+		const double ms = posMsOf(sortedRegular[i]);
+		uint64_t sec = 0;
+		if (!posMsToSecond(ms, sec)) return false;
+		if (prevMs >= 0.0 && ms < prevMs) return false;
+		prevMs = ms;
+		if (shards.empty() || shards.back().sec != sec) {
 			ShardRange sr;
 			sr.sec = sec;
 			sr.begin = i;
-			sr.end = j;
+			sr.end = i + 1;
 			shards.push_back(sr);
-			if (shards.size() > 0xFFFFFFFFull) return false;
-			prevMs = posMsOf(sortedRegular[j - 1]);
-			havePrev = true;
-			i = j;
+		} else {
+			shards.back().end = i + 1;
 		}
-		(void)havePrev;
-	}
-	// Validate nondecreasing positions inside each shard explicitly.
-	for (const ShardRange& sr : shards) {
-		double prev = -1.0;
-		for (size_t i = sr.begin; i < sr.end; ++i) {
-			const double ms = posMsOf(sortedRegular[i]);
-			if (prev >= 0.0 && ms < prev) return false;
-			prev = ms;
-		}
+		if (shards.size() > 0xFFFFFFFFull) return false;
 	}
 	const uint32_t leafIdBytes = leafIdBytesForCount((uint64_t)leaves.size());
 
@@ -354,7 +303,6 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 		}
 	}
 
-	// One chart-wide shard table and one shard payload per occupied second.
 	shardCount = (uint64_t)shards.size();
 	if (!appendRegion(shardCount * (uint64_t)kShardEntryBytes, shardTableOffset)) return false;
 	for (size_t si = 0; si < shards.size(); ++si) {
@@ -410,9 +358,6 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	});
 	if (!tr.empty() && !spamTrackArrayOrderOk(tr.data(), tr.size(), true)) return false;
 
-	// Compress exact spam runs still present in regular notes (for example after
-	// an editor materialized a track). Runs that collide with an explicit track
-	// stay literal.
 	{
 		std::vector<DetectedRun> detected;
 		detectSpamTracks(regular, detected);
@@ -431,8 +376,7 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 			size_t cursor = 0;
 			for (const DetectedRun& run : keep) {
 				for (size_t i = cursor; i < run.begin; ++i) newRegular.push_back(regular[i]);
-				SpamTrack t = run.track;
-				tr.push_back(t);
+				tr.push_back(run.track);
 				cursor = run.end;
 			}
 			for (size_t i = cursor; i < regular.size(); ++i) newRegular.push_back(regular[i]);
@@ -444,9 +388,6 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 		}
 	}
 
-	// A regular note strictly inside a spam track span must be on another
-	// column. Notes at the exact first or last track position are allowed on
-	// any column.
 	for (const Note& n : regular) {
 		for (const SpamTrack& t : tr) {
 			if (n.pos < t.basePos) break;
@@ -484,7 +425,6 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 		}
 	}
 	const U128 totalNotes = regularCount + spamNotes;
-	if ((uint64_t)out.size() > (uint64_t)UINT64_MAX) { out.clear(); return false; }
 	fillHeader(out, (uint64_t)out.size(), totalNotes, (uint64_t)regular.size(),
 		shardCount, laneRoot, spamOff, (uint64_t)tr.size(), shardTableOffset);
 	return true;
