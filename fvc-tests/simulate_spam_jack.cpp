@@ -546,6 +546,13 @@ int main() {
 		CHECK(firstSkipHi == trackFirstId + 3);
 		CHECK(emittedInFirstSecond == 16384);
 		core_clearJudgements();
+		auto spamUnit = [&]() -> const ShardedNoteStore::Unit* {
+			auto* st = core_testStore();
+			if (!st) return nullptr;
+			for (const auto& u : st->units)
+				if (u.spam) return &u;
+			return nullptr;
+		};
 		const int64_t sampleHeads[] = {
 			trackFirstId,
 			trackFirstId + 4,
@@ -553,21 +560,64 @@ int main() {
 			trackFirstId + (int64_t)N - 4
 		};
 		for (int64_t head : sampleHeads) {
-			CHECK(core_resolveSkipFollowers(head, gap, 3) == 3);
-			CHECK(core_getJudgeState(head) == 0);
-			CHECK(core_getJudgeState(head + 1) == 3);
-			CHECK(core_getJudgeState(head + 2) == 3);
-			CHECK(core_getJudgeState(head + 3) == 3);
-			CHECK(core_getJudgeState(head + 4) == 0);
+			core_clearJudgements();
+			core_setJudgeState(head, 3);
+			// The spam judgement is one state for the whole marker, stored in
+			// the separate spam variant with no per-note judge/hit bits.
+			CHECK(core_getJudgeState(trackFirstId) == 3);
+			CHECK(core_getJudgeState(head) == 3);
+			CHECK(core_getJudgeState(trackEndId - 1) == 3);
+			CHECK(core_getJudgeState(trackEndId) == 0);
+			const auto* su = spamUnit();
+			CHECK(su != nullptr);
+			if (su) {
+				CHECK(su->spamJudge.state == 3);
+				CHECK(!su->bitsInit);
+				CHECK(su->judge.w.empty());
+				CHECK(su->hit.w.empty());
+			}
+			const int64_t remaining = (int64_t)(N - (uint64_t)(head - trackFirstId) - 1ull);
+			CHECK(core_resolveSkipFollowers(head, gap, 3) == remaining);
 		}
 		CHECK(core_resolveSkipFollowers(0, gap, 1) == 0); // regular notes are 0.5 s apart
 		core_clearJudgements();
-		// A follower head still resolves the next three followers by formula.
-		CHECK(core_resolveSkipFollowers(trackFirstId + 1, gap, 2) == 3);
-		CHECK(core_getJudgeState(trackFirstId + 2) == 2);
-		CHECK(core_getJudgeState(trackFirstId + 4) == 2);
+		CHECK(core_getJudgeState(trackFirstId) == 0);
+		CHECK(core_getJudgeState(trackEndId - 1) == 0);
+		{
+			const auto* su = spamUnit();
+			CHECK(su != nullptr);
+			if (su) {
+				CHECK(su->spamJudge.state == 0);
+				CHECK(!su->bitsInit);
+				CHECK(su->judge.w.empty() && su->hit.w.empty());
+			}
+		}
+		// Only spam markers have a marker tail id; regular notes return -1.
+		CHECK(core_spamMarkerEndId(0) == -1);
+		CHECK(core_spamMarkerEndId(trackFirstId) == trackEndId - 1);
+		CHECK(core_spamMarkerEndId(trackEndId - 1) == trackEndId - 1);
+		CHECK(core_spamMarkerEndId(trackEndId) == -1);
+		CHECK(core_spamMarkerEndId(-1) == -1);
+		// Regular notes keep independent per-note judgements.
+		core_setJudgeState(0, 1);
+		CHECK(core_getJudgeState(0) == 1);
+		CHECK(core_getJudgeState(1) == 0);
+		CHECK(core_getJudgeState(trackFirstId) == 0);
+		core_setJudgeState(0, 3);
+		CHECK(core_getJudgeState(0) == 3);
+		CHECK(core_getJudgeState(1) == 0);
 		core_clearJudgements();
-		std::printf("[skip] first window emitted=%lld headId=%lld skipRange=[%lld..%lld] (3 notes); resolveSkipFollowers returned 3 for emitted heads and followers\n",
+		CHECK(core_getJudgeState(0) == 0);
+		// A full-cover range sets the marker judgement; a partial skip range does not.
+		if (auto* st = core_testStore()) {
+			st->setJudgeStateRange(trackFirstId, trackEndId - 1, 2);
+			CHECK(core_getJudgeState(trackFirstId + 777) == 2);
+			st->setJudgeStateRange(trackFirstId, trackFirstId + 1, 0);
+			CHECK(core_getJudgeState(trackFirstId + 777) == 2);
+			core_clearJudgements();
+			CHECK(core_getJudgeState(trackFirstId + 777) == 0);
+		}
+		std::printf("[skip] first window emitted=%lld headId=%lld skipRange=[%lld..%lld] (3 notes); spam marker uses one separate judgement state with no per-note bits, resolveSkipFollowers returns remaining marker notes for combo\n",
 			(long long)emittedInFirstSecond, (long long)firstHead, (long long)firstSkipLo, (long long)firstSkipHi);
 	}
 
@@ -585,22 +635,34 @@ int main() {
 		while (core_timeNext()) ++emitted;
 		CHECK(emitted == 4);
 		core_clearJudgements();
-		// Repopulate the pass bitset and judge the emitted local 4.
+		// Repopulate the pass bitset; the whole marker is still unjudged.
 		CHECK(core_timePrepare(from, to, gap) == 1);
 		while (core_timeNext()) {}
-		core_setJudgeState(trackFirstId + 4, 1);
-		const int64_t local6 = trackFirstId + 6;
-		const double centerMs = posAtLogicalId(local6) * 1000.0;
-		const int64_t hit = core_findPlayerHitNote((int32_t)trackLane, (int32_t)trackIdx,
-			centerMs, 0.04, centerMs - 1.0, centerMs + 1.0, 4);
+		const int64_t local7 = trackFirstId + 7;
+		const double centerMs = posAtLogicalId(local7) * 1000.0;
+		int64_t hit = core_findPlayerHitNote((int32_t)trackLane, (int32_t)trackIdx,
+			centerMs, 0.02, centerMs - 1.0, centerMs + 1.0, 4);
 		CHECK(hit == trackFirstId + 8);
 		if (hit != trackFirstId + 8) {
 			std::printf("FAIL hit test: got id=%lld expected=%lld\n", (long long)hit, (long long)(trackFirstId + 8));
 			++gFailures;
 		}
+		// Judging any marker note resolves the whole marker once, so the
+		// same search no longer finds a hittable note inside it.
+		core_setJudgeState(trackFirstId + 8, 1);
+		CHECK(core_getJudgeState(trackFirstId) == 1);
+		CHECK(core_getJudgeState(trackEndId - 1) == 1);
+		hit = core_findPlayerHitNote((int32_t)trackLane, (int32_t)trackIdx,
+			centerMs, 0.02, centerMs - 1.0, centerMs + 1.0, 4);
+		CHECK(hit == -1);
 		core_clearJudgements();
-		std::printf("[hit] findPlayerHitNote skipped followers 5..7 and judged 4, returned next emitted id=%lld (expected %lld)\n",
-			(long long)hit, (long long)(trackFirstId + 8));
+		CHECK(core_timePrepare(from, to, gap) == 1);
+		while (core_timeNext()) {}
+		CHECK(core_findPlayerHitNote((int32_t)trackLane, (int32_t)trackIdx,
+			centerMs, 0.02, centerMs - 1.0, centerMs + 1.0, 4) == trackFirstId + 8);
+		core_clearJudgements();
+		std::printf("[hit] findPlayerHitNote skipped followers 5..7 and returned emitted id=%lld; judging one marker note resolved the whole marker and returned -1\n",
+			(long long)(trackFirstId + 8));
 	}
 
 	// ---------------------------------------------------------------
@@ -738,8 +800,18 @@ int main() {
 			uint32_t mn = 0, mx = 0;
 			CHECK(store->indexBoundsRange(0, (int64_t)M + 1, mn, mx) == (int64_t)(M + 2));
 			CHECK(mn == 0u && mx == 5u);
+			// The separate spam judgement carries into per-note bits when an
+			// explicit edit materializes the marker.
+			core_setJudgeState(1, 3);
+			CHECK(core_getJudgeState(1 + (int64_t)M - 1) == 3);
+			CHECK(store->units[1].spam && store->units[1].spamJudge.state == 3);
 			CHECK(store->mirrorIndexRange(1, (int64_t)M, 12) == (int64_t)M);
 			CHECK(!store->units[1].spam && store->units[1].notes.size() == (size_t)M);
+			bool carried = true;
+			for (int64_t i = 1; i <= (int64_t)M; ++i)
+				if (core_getJudgeState(i) != 3) { carried = false; break; }
+			CHECK(carried);
+			core_clearJudgements();
 			CHECK(store->indexBoundsRange(1, (int64_t)M, mn, mx) == (int64_t)M);
 			CHECK(mn == 7u && mx == 7u);
 			double p = 0.0, d = 0.0; uint64_t k = 0;
@@ -1012,6 +1084,43 @@ int main() {
 		core_setEditorMode(false);
 		core_destroyChart();
 		std::printf("[editor] marker mode: separate editor marker, undo/redo, wheel density update, collision guard, one-marker save, 4 emitted + 416 skipped in 0.2 ms window, remove + save, snapshot guard\n");
+	}
+
+	// ---------------------------------------------------------------
+	// 12. Spam marker tail metadata and skip followers after the marker.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		fvc8::SpamTrack tailTrack;
+		tailTrack.basePos = 2.0; tailTrack.step = step; tailTrack.dur = 0.0;
+		tailTrack.count = 64; tailTrack.idx = 4; tailTrack.setKind(0, 1);
+		const double tailLast = fvc8::spamTrackLastPos(tailTrack);
+		std::vector<fvc8::Note> tailRegular = {
+			mk(tailLast + 0.00002, 0.0, 0, 0, 0),
+			mk(tailLast + 0.5, 0.0, 0, 0, 0)
+		};
+		std::vector<uint8_t> tailBytes;
+		CHECK(fvc8::encodeFileWithTracks(tailRegular, std::vector<fvc8::SpamTrack>{ tailTrack }, tailBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(tailBytes.data()), (std::streamsize)tailBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 66);
+		CHECK(core_spamMarkerEndId(0) == 63);
+		CHECK(core_spamMarkerEndId(63) == 63);
+		CHECK(core_spamMarkerEndId(64) == -1);
+		CHECK(core_spamMarkerEndId(65) == -1);
+		core_setJudgeState(0, 1);
+		CHECK(core_resolveSkipFollowers(0, gap, 1) == 64);
+		CHECK(core_getJudgeState(63) == 1);
+		CHECK(core_getJudgeState(64) == 1);
+		CHECK(core_getJudgeState(65) == 0);
+		core_clearJudgements();
+		CHECK(core_getJudgeState(63) == 0);
+		CHECK(core_getJudgeState(64) == 0);
+		std::printf("[tail] spam marker end id=63; regular follower within 50 us gap resolved after the marker\n");
 	}
 
 	cleanup();

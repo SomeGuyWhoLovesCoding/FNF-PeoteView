@@ -194,6 +194,9 @@ HL_PRIM int64_t HL_NAME(findPlayerHitNote)(int lane, int index, double posMs, do
 HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
+HL_PRIM int64_t HL_NAME(spamMarkerEndId)(int64_t id) {
+    return core_spamMarkerEndId(id);
+}
 
 DEFINE_PRIM(_VOID, loadChart, _STRING)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
@@ -287,6 +290,7 @@ DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
+DEFINE_PRIM(_I64,  spamMarkerEndId, _I64)
 DEFINE_PRIM(_I64,  resolveSkipFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  kindIndex, _I64)

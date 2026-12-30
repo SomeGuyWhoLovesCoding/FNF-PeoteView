@@ -144,14 +144,12 @@ class NoteSystem {
 			return;
 		}
 
+		_spamMarkerCacheEndId = -1;
+		_spamMarkerCacheLastMs = -1;
 		virtualNoteBuffer.clear();
 
-		var dbgT0 = haxe.Timer.stamp();
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
-		var dbgDt = (haxe.Timer.stamp() - dbgT0) * 1000;
-		if (dbgDt > 50 && Sys.getEnv("FOPV_TEST_DEBUG") == "1")
-			Sys.println('[spam-dbg] NoteSystem.update pos=$pos spawnerMs=$dbgDt');
 
 		_lastDataPos = pos;
 		_renderDirty = false;
@@ -206,25 +204,18 @@ class NoteSystem {
 		notePool.beginFrame();
 		refreshRendering(t);
 
-		var dbgR0 = haxe.Timer.stamp();
 		try {
 			renderVirtualNotes(pos);
 			renderVirtualSustains(pos);
 		} catch (e) {
 			trace('NoteSystem render error: $e');
 		}
-		var dbgR1 = haxe.Timer.stamp();
 		notePool.endFrame();
 
 		try
 			notesBuf.update()
 		catch (e) {
 			trace('notesBuf.update failed: $e');
-		}
-		if (Sys.getEnv("FOPV_TEST_DEBUG") == "1") {
-			var total = (haxe.Timer.stamp() - dbgR0) * 1000;
-			if (total > 50)
-				Sys.println('[spam-dbg] render pos=$pos virtMs=${(dbgR1 - dbgR0) * 1000} totalMs=$total notes=${notePool.noteSlot}');
 		}
 		try
 			sustainsBuf.update()
@@ -540,32 +531,49 @@ class NoteSystem {
 				}
 
 				if (judgeDiff < -_cachedHitbox && !isMissed) {
-					noteSpr.initialAlpha = Note.defaultMissAlpha;
-					File.setJudgeState(_id, 3);
-					resolveSkipFollowers(_id, 3);
-					isMissed = true;
-
-					var type = note.type;
-
-					if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
-						parent.onNoteMiss.dispatch(note);
-					if (parent.field != null)
-						parent.field.missNote(note);
-					parent.missNote(note, _id);
-
-					if (sustainExists && !isResolved) {
-						sustainSpr.alpha = Sustain.defaultMissAlpha;
-						receptor.sustainResolved = true;
-						isResolved = true;
-						parent.onSustainRelease.dispatch(note);
+					var markerLastMs = _spamMarkerCacheLastMs;
+					if (_id > _spamMarkerCacheEndId) {
+						var endId = File.spamMarkerEndId(_id);
+						if (endId >= 0) {
+							_spamMarkerCacheEndId = endId;
+							markerLastMs = MetaNote.metaNotePositionToSongTime(File.getNote_pos(endId));
+							_spamMarkerCacheLastMs = markerLastMs;
+						} else {
+							_spamMarkerCacheEndId = _id;
+							_spamMarkerCacheLastMs = -1;
+							markerLastMs = -1;
+						}
 					}
+					// A spam marker is judged as one note, so it is missed only
+					// after its last note leaves the miss window.
+					if (markerLastMs < 0 || (markerLastMs - pos) * _cachedScrollSpeed < -_cachedHitbox) {
+						noteSpr.initialAlpha = Note.defaultMissAlpha;
+						File.setJudgeState(_id, 3);
+						resolveSkipFollowers(_id, 3);
+						isMissed = true;
 
-					receptor.noteToHit = null;
-					receptor.noteToHit_index = 0;
+						var type = note.type;
 
-					var hud = parent.hud;
-					if (SaveData.state.preferences.ratingPopup && hud != null) {
-						hud.hideRatingPopup();
+						if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
+							parent.onNoteMiss.dispatch(note);
+						if (parent.field != null)
+							parent.field.missNote(note);
+						parent.missNote(note, _id);
+
+						if (sustainExists && !isResolved) {
+							sustainSpr.alpha = Sustain.defaultMissAlpha;
+							receptor.sustainResolved = true;
+							isResolved = true;
+							parent.onSustainRelease.dispatch(note);
+						}
+
+						receptor.noteToHit = null;
+						receptor.noteToHit_index = 0;
+
+						var hud = parent.hud;
+						if (SaveData.state.preferences.ratingPopup && hud != null) {
+							hud.hideRatingPopup();
+						}
 					}
 				}
 			}
@@ -683,6 +691,8 @@ class NoteSystem {
 
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
+	var _spamMarkerCacheEndId:Int64 = -1;
+	var _spamMarkerCacheLastMs:Float = -1;
 
 	var _lastDataPos:Float = 0;
 	var _lastRenderPos:Float = 0;

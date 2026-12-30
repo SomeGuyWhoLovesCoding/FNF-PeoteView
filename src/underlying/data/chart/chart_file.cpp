@@ -307,6 +307,10 @@ int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
 
+int64_t noteSystemSpamMarkerEndId(int64_t id) {
+    return core_spamMarkerEndId(id);
+}
+
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);

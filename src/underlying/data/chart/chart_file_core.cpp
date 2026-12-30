@@ -26,6 +26,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #endif
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 
 #include "./include/chart_format.h"
 
@@ -49,6 +52,16 @@
 #else
 #define FVC_EDIT_SSE2 0
 #endif
+
+static inline int fvc_ctz64(uint64_t x) {
+#if defined(_MSC_VER) && !defined(__clang__)
+	unsigned long bit = 0;
+	_BitScanForward64(&bit, x);
+	return (int)bit;
+#else
+	return __builtin_ctzll(x);
+#endif
+}
 
 template <class MainFn, class WorkerFn>
 static void chart_dual_run(MainFn&& mainFn, WorkerFn&& workerFn) {
@@ -310,6 +323,20 @@ public:
 
 class ShardedNoteStore {
 public:
+	// A spam marker has one judgement for the whole marker. This is a
+	// separate variant from the per-note judge/hit bitsets that regular
+	// notes use, so spam markers never allocate per-note judgement bits.
+	struct SpamJudgement {
+		// Same 2-bit encoding as getJudgeState: bit 0 = judged, bit 1 = missed.
+		uint8_t state = 0;
+		bool bit(uint8_t mask) const { return (state & mask) != 0; }
+		void setBit(uint8_t mask, bool value) {
+			if (value) state |= mask;
+			else state &= (uint8_t)~mask;
+		}
+		int getState() const { return (int)(state & 3u); }
+		void setState(int value) { state = (uint8_t)(value & 3); }
+	};
 	struct Unit {
 		int64_t sec = 0;
 		uint64_t noteCount = 0;
@@ -321,6 +348,7 @@ public:
 		// synthesized while streaming and are never materialized in RAM.
 		bool spam = false;
 		fvc8::SpamTrack spamTrack;
+		SpamJudgement spamJudge;
 		bool bitsInit = false;
 		FlagBits judge;
 		FlagBits hit;
@@ -424,10 +452,19 @@ public:
 			cn.idx = u.spamTrack.idx;
 			cn.kindLo = u.spamTrack.kindLo;
 		}
+		const uint8_t carriedState = (uint8_t)u.spamJudge.getState();
+		u.spamJudge.setState(0);
 		u.spam = false;
 		u.noteCount = n;
 		u.firstPos = u.notes.front().pos;
 		u.lastPos = u.notes.back().pos;
+		if (carriedState != 0) {
+			ensureBits(u);
+			for (uint64_t i = 0; i < n; ++i) {
+				u.judge.set(i, (carriedState & 1u) != 0);
+				u.hit.set(i, (carriedState & 2u) != 0);
+			}
+		}
 	}
 
 	size_t findUnitBySec(int64_t sec) const {
@@ -465,6 +502,8 @@ public:
 	}
 
 	bool ensureBits(Unit& u) {
+		if (u.spam)
+			return true;
 		if (!u.bitsInit) {
 			const uint64_t count = unitLocalCount(u);
 			u.judge.reset(count);
@@ -1001,6 +1040,7 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
+		if (u.spam) return u.spamJudge.bit(1u);
 		ensureBits(u);
 		return u.judge.get((uint64_t)(id - u.baseId));
 	}
@@ -1009,6 +1049,10 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		if (u.spam) {
+			u.spamJudge.setBit(1u, value);
+			return;
+		}
 		ensureBits(u);
 		u.judge.set((uint64_t)(id - u.baseId), value);
 	}
@@ -1017,6 +1061,7 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
+		if (u.spam) return u.spamJudge.bit(2u);
 		ensureBits(u);
 		return u.hit.get((uint64_t)(id - u.baseId));
 	}
@@ -1025,6 +1070,10 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		if (u.spam) {
+			u.spamJudge.setBit(2u, value);
+			return;
+		}
 		ensureBits(u);
 		u.hit.set((uint64_t)(id - u.baseId), value);
 	}
@@ -1033,6 +1082,7 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return 0;
 		Unit& u = units[ui];
+		if (u.spam) return u.spamJudge.getState();
 		ensureBits(u);
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
@@ -1042,13 +1092,20 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		if (u.spam) {
+			u.spamJudge.setState(state);
+			return;
+		}
 		ensureBits(u);
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		u.judge.set(local, (state & 1) != 0);
 		u.hit.set(local, (state & 2) != 0);
 	}
 	void clearJudged() {
-		for (auto& u : units) if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
+		for (auto& u : units) {
+			if (u.spam) u.spamJudge.setState(0);
+			else if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
+		}
 		skippedBits.clear();
 		skipPassFirstId = 0;
 		skipPassEndId = 0;
@@ -1070,16 +1127,31 @@ public:
 			const int64_t a = id > uStart ? id : uStart;
 			const int64_t b = hi < uEnd ? hi : uEnd;
 			if (a <= b) {
-				ensureBits(u);
-				for (int64_t k = a; k <= b; ++k) {
-					const uint64_t local = (uint64_t)(k - uStart);
-					u.judge.set(local, judged);
-					u.hit.set(local, hit);
+				if (u.spam) {
+					// The spam judgement belongs to the whole marker. A
+					// partial skip range must not resolve the rest of it.
+					if (a == uStart && b == uEnd)
+						u.spamJudge.setState(state);
+				} else {
+					ensureBits(u);
+					for (int64_t k = a; k <= b; ++k) {
+						const uint64_t local = (uint64_t)(k - uStart);
+						u.judge.set(local, judged);
+						u.hit.set(local, hit);
+					}
 				}
 			}
 			id = b + 1;
 			++ui;
 		}
+	}
+	int64_t spamMarkerEndId(int64_t id) const {
+		if (id < 0 || id >= totalNotes) return -1;
+		const size_t ui = unitById(id);
+		if (ui >= units.size()) return -1;
+		const Unit& u = units[ui];
+		if (!u.spam || u.spamTrack.count == 0) return -1;
+		return u.baseId + (int64_t)u.spamTrack.count - 1;
 	}
 	bool isSkippedFollower(int64_t id) const {
 		if (id < skipPassFirstId || id >= skipPassEndId || skippedBits.empty()) return false;
@@ -1119,6 +1191,37 @@ public:
 		const Unit& hu = units[hUi];
 		const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
 		if (hLocal >= unitLocalCount(hu)) return 0;
+		if (hu.spam) {
+			// One judgement resolves the whole spam marker. Count every
+			// remaining note of the marker as a skipped follower for combo.
+			const uint64_t markerCount = unitLocalCount(hu);
+			int64_t followers = (int64_t)(markerCount - hLocal - 1);
+			// A regular note right after the marker within the skip gap is
+			// a skipped follower of the marker end, so resolve it too.
+			const double tailP = unitPosAtLocal(hu, markerCount - 1);
+			size_t nUi = hUi + 1;
+			uint64_t nLocal = 0;
+			while (nUi < units.size() && unitLocalCount(units[nUi]) == 0) ++nUi;
+			if (nUi < units.size() && !units[nUi].spam) {
+				const double np = unitPosAtLocal(units[nUi], nLocal);
+				if (np > tailP && (np - tailP) < skipGapSec) {
+					size_t lUi = 0;
+					uint64_t lLocal = 0;
+					const int64_t lo = hu.baseId + (int64_t)markerCount;
+					int64_t hi;
+					if (seekSkipLanding(nUi, nLocal, tailP, skipGapSec, lUi, lLocal))
+						hi = units[lUi].baseId + (int64_t)lLocal - 1;
+					else
+						hi = totalNotes - 1;
+					if (hi >= totalNotes) hi = totalNotes - 1;
+					if (hi >= lo) {
+						setJudgeStateRange(lo, hi, state);
+						followers += hi - lo + 1;
+					}
+				}
+			}
+			return followers;
+		}
 		const double p = unitPosAtLocal(hu, hLocal);
 		size_t nUi = hUi;
 		uint64_t nLocal = hLocal + 1;
@@ -1374,46 +1477,61 @@ public:
 			double winLoMs, double winHiMs, int32_t strumlineCount) {
 		const int64_t winLo = lowerBoundPos(winLoMs / 1000.0);
 		const int64_t winHi = upperBoundPos(winHiMs / 1000.0);
-		int64_t p = lowerBoundPos(posMs / 1000.0);
-		if (p < winLo) p = winLo;
-		if (p > winHi) p = winHi;
-		int64_t bi = p;
-		if (bi >= winHi) bi = winHi - 1;
 		const double late = posMs - hitboxMs;
 		const double early = posMs + hitboxMs;
+		int64_t lo = lowerBoundPos(late / 1000.0);
+		int64_t hi = upperBoundPos(early / 1000.0);
+		if (lo < winLo) lo = winLo;
+		if (hi > winHi) hi = winHi;
+		if (lo >= hi) return -1;
 		const uint32_t wantIndex = (uint32_t)index;
-		int64_t bestId = -1;
-		bool found = false;
-		auto consider = [&](int64_t i, const ChartNote& n, double nPosMs) {
-			if (nPosMs < late || nPosMs > early) return;
+		const int64_t passLo = skipPassFirstId;
+		const int64_t passHi = skipPassEndId;
+		const bool haveBits = passHi > passLo && !skippedBits.empty();
+		auto considerId = [&](int64_t i) -> bool {
+			ChartNote n;
+			if (!noteAt(i, n)) return false;
 			const int32_t noteLane = (int32_t)chart_laneOf(n);
 			int32_t clamped;
 			if (noteLane < 0) clamped = 0;
 			else if (strumlineCount <= 1) clamped = 0;
 			else if (noteLane >= strumlineCount) clamped = strumlineCount - 1;
 			else clamped = noteLane;
-			if (n.idx == wantIndex && clamped == lane && (getJudgeState(i) & 1) == 0
-					&& !isSkippedFollower(i)) {
-				if (!found || i < bestId) {
-					found = true;
-					bestId = i;
-				}
-			}
+			if (n.idx != wantIndex || clamped != lane) return false;
+			return (getJudgeState(i) & 1) == 0;
 		};
-		ChartNote n;
-		for (int64_t i = bi; i >= winLo; --i) {
-			if (!noteAt(i, n)) break;
-			const double nPosMs = n.pos * 1000.0;
-			if (nPosMs < late) break;
-			consider(i, n, nPosMs);
+		int64_t cur = lo;
+		while (cur < hi) {
+			if (haveBits && cur >= passLo && cur < passHi) {
+				// Skip over skipped followers with word-at-a-time bit scans.
+				// Spam tracks emit one head per dozens of raw notes; walking
+				// raw ids here would make every key press scan hundreds of
+				// thousands of skipped notes.
+				const uint64_t off = (uint64_t)(cur - passLo);
+				const size_t w = (size_t)(off >> 6);
+				const int64_t wordStart = passLo + (int64_t)(w << 6);
+				int64_t limit = passHi < hi ? passHi : hi;
+				uint64_t emitted = ~skippedBits[w] & (~0ull << (int)(off & 63u));
+				const int64_t wordEnd = wordStart + 64;
+				if (wordEnd > limit) {
+					const uint64_t valid = (uint64_t)(limit - wordStart);
+					emitted &= valid >= 64ull ? ~0ull : ((1ull << valid) - 1ull);
+				}
+				while (emitted != 0ull) {
+					const int bit = fvc_ctz64(emitted);
+					const int64_t id = wordStart + (int64_t)bit;
+					if (considerId(id)) return id;
+					emitted &= emitted - 1ull;
+				}
+				cur = wordEnd < limit ? wordEnd : limit;
+			} else {
+				int64_t nextBound = hi;
+				if (haveBits && cur < passLo && passLo < nextBound) nextBound = passLo;
+				for (; cur < nextBound; ++cur)
+					if (considerId(cur)) return cur;
+			}
 		}
-		for (int64_t i = p + 1; i < winHi; ++i) {
-			if (!noteAt(i, n)) break;
-			const double nPosMs = n.pos * 1000.0;
-			if (nPosMs > early) break;
-			consider(i, n, nPosMs);
-		}
-		return found ? bestId : -1;
+		return -1;
 	}
 
 };
@@ -1703,6 +1821,11 @@ public:
 	int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		return store.resolveSkipFollowers(headIndex, skipGapSec, state);
+	}
+	int64_t spamMarkerEndId(int64_t index) {
+		if (index < 0 || index >= store.size()) return -1;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.spamMarkerEndId(index);
 	}
 
 
@@ -2148,6 +2271,10 @@ int64_t core_findPlayerHitNote(int32_t lane, int32_t index, double posMs, double
 int64_t core_resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
 	if (!gReader) return 0;
 	return gReader->resolveSkipFollowers(headIndex, skipGapSec, state);
+}
+int64_t core_spamMarkerEndId(int64_t globalIndex) {
+	if (!gReader) return -1;
+	return gReader->spamMarkerEndId(globalIndex);
 }
 
 void core_setHitFlag(int64_t globalIndex, bool value) {

@@ -124,6 +124,7 @@ extern class File {
 
 	@:native("noteSystemHoldThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
 	@:native("noteSystemFindPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
+	@:native("noteSystemSpamMarkerEndId") static function spamMarkerEndId(id:Int64):Int64;
 
 	@:native("clearJudgements") static function clearJudgements():Void;
 
@@ -507,6 +508,11 @@ class File {
 
 	@:hlNative("chart_file", "findPlayerHitNote")
 	public static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):hl.I64 {
+		return -1;
+	}
+
+	@:hlNative("chart_file", "spamMarkerEndId")
+	public static function spamMarkerEndId(id:hl.I64):hl.I64 {
 		return -1;
 	}
 
