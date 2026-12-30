@@ -197,6 +197,12 @@ HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapS
 HL_PRIM int64_t HL_NAME(spamMarkerEndId)(int64_t id) {
     return core_spamMarkerEndId(id);
 }
+HL_PRIM int64_t HL_NAME(noteGuidHi)(int64_t id) {
+    return (int64_t)core_noteGuidHi(id);
+}
+HL_PRIM int64_t HL_NAME(noteGuidLo)(int64_t id) {
+    return (int64_t)core_noteGuidLo(id);
+}
 
 DEFINE_PRIM(_VOID, loadChart, _STRING)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
@@ -291,6 +297,8 @@ DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
 DEFINE_PRIM(_I64,  spamMarkerEndId, _I64)
+DEFINE_PRIM(_I64,  noteGuidHi, _I64)
+DEFINE_PRIM(_I64,  noteGuidLo, _I64)
 DEFINE_PRIM(_I64,  resolveSkipFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  kindIndex, _I64)

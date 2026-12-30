@@ -81,6 +81,8 @@ int64_t timeSkipHi(void);
 
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
 int64_t noteSystemSpamMarkerEndId(int64_t id);
+uint64_t noteGuidHi(int64_t id);
+uint64_t noteGuidLo(int64_t id);
 
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor);

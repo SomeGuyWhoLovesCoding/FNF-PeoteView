@@ -311,6 +311,14 @@ int64_t noteSystemSpamMarkerEndId(int64_t id) {
     return core_spamMarkerEndId(id);
 }
 
+uint64_t noteGuidHi(int64_t id) {
+    return core_noteGuidHi(id);
+}
+
+uint64_t noteGuidLo(int64_t id) {
+    return core_noteGuidLo(id);
+}
+
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);

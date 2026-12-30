@@ -323,19 +323,17 @@ public:
 
 class ShardedNoteStore {
 public:
-	// A spam marker has one judgement for the whole marker. This is a
-	// separate variant from the per-note judge/hit bitsets that regular
-	// notes use, so spam markers never allocate per-note judgement bits.
-	struct SpamJudgement {
-		// Same 2-bit encoding as getJudgeState: bit 0 = judged, bit 1 = missed.
+	// A spam marker judges every note independently, keyed by its unique
+	// 128-bit GUID (derived injectively from the note's global id; see
+	// noteGuidHi/Lo). Only judged runs are stored, as a sorted list of
+	// disjoint state blocks over local note indices. Sequential judgement
+	// (gameplay streams in ascending id order) appends/extents at the tail
+	// in O(1), so a whole missed marker stays one small block regardless of
+	// how many notes it contains.
+	struct SpamBlock {
+		uint64_t lo = 0;
+		uint64_t hi = 0;
 		uint8_t state = 0;
-		bool bit(uint8_t mask) const { return (state & mask) != 0; }
-		void setBit(uint8_t mask, bool value) {
-			if (value) state |= mask;
-			else state &= (uint8_t)~mask;
-		}
-		int getState() const { return (int)(state & 3u); }
-		void setState(int value) { state = (uint8_t)(value & 3); }
 	};
 	struct Unit {
 		int64_t sec = 0;
@@ -348,7 +346,7 @@ public:
 		// synthesized while streaming and are never materialized in RAM.
 		bool spam = false;
 		fvc8::SpamTrack spamTrack;
-		SpamJudgement spamJudge;
+		std::vector<SpamBlock> spamBlocks;
 		bool bitsInit = false;
 		FlagBits judge;
 		FlagBits hit;
@@ -369,10 +367,13 @@ public:
 		int64_t skipHi = -1;
 	};
 	TimeCursor tc;
-	// One bit per note in the current timePrepare window marks skipped
-	// followers. This replaces per-emitted-note skip range records: a
-	// whole-span 10M skip pass uses ~1.25 MB instead of 60+ MB.
-	std::vector<uint64_t> skippedBits;
+	// Ids actually emitted by the current skip pass, in ascending order.
+	// findPlayerHitNote walks this compact list instead of scanning raw ids
+	// (a 1B notes/s marker has ~1B raw ids per second but only ~20k emitted
+	// heads per second). The vector is reused across prepares so steady
+	// gameplay allocates nothing for skip bookkeeping.
+	std::vector<int64_t> emittedIds;
+	bool passActive = false;
 	int64_t skipPassFirstId = 0;
 	int64_t skipPassEndId = 0;
 
@@ -406,6 +407,84 @@ public:
 		if (u.spam) return fvc8::spamTrackLastPos(u.spamTrack);
 		return u.notes.empty() ? u.lastPos : u.notes.back().pos;
 	}
+	// Unique 128-bit GUID for a note id. Both halves are bijective mixes of
+	// the global id (odd multipliers), so distinct ids can never collide.
+	static inline uint64_t guidHiOf(int64_t id) {
+		uint64_t z = (uint64_t)id ^ 0x9F1C3A7D5E2B48F1ull;
+		z += 0x9E3779B97F4A7C15ull;
+		z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+		z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+		return z ^ (z >> 31);
+	}
+	static inline uint64_t guidLoOf(int64_t id) {
+		return (uint64_t)id * 0x9E3779B97F4A7C15ull + 0xA5A5A5A55A5A5A5Aull;
+	}
+	static uint8_t spamGetState(const Unit& u, uint64_t local) {
+		const auto& b = u.spamBlocks;
+		size_t lo = 0, hi = b.size();
+		while (lo < hi) {
+			const size_t mid = lo + (hi - lo) / 2;
+			if (b[mid].lo <= local) lo = mid + 1; else hi = mid;
+		}
+		if (lo == 0) return 0;
+		const SpamBlock& blk = b[lo - 1];
+		return local <= blk.hi ? blk.state : 0;
+	}
+	static void spamAssign(Unit& u, int64_t localLo, int64_t localHi, int state) {
+		if (!u.spam || u.spamTrack.count == 0) return;
+		const uint64_t count = u.spamTrack.count;
+		if (localLo < 0) localLo = 0;
+		if (localHi < 0 || (uint64_t)localHi >= count) localHi = (int64_t)count - 1;
+		if (localLo > localHi) return;
+		const uint64_t lo = (uint64_t)localLo, hi = (uint64_t)localHi;
+		const uint8_t st = (uint8_t)(state & 3);
+		auto& b = u.spamBlocks;
+		// Fast path: gameplay assigns in ascending id order, so ranges are
+		// appended/extended at the tail without touching earlier blocks.
+		if (b.empty() || lo > b.back().hi) {
+			if (st == 0) return;
+			if (!b.empty() && b.back().state == st && b.back().hi + 1 == lo) {
+				b.back().hi = hi;
+				return;
+			}
+			SpamBlock blk;
+			blk.lo = lo; blk.hi = hi; blk.state = st;
+			b.push_back(blk);
+			return;
+		}
+		// General path: split/replace the overlapped region and coalesce.
+		std::vector<SpamBlock> out;
+		out.reserve(b.size() + 3);
+		size_t first = 0;
+		while (first < b.size() && b[first].hi < lo) ++first;
+		for (size_t i = 0; i < first; ++i) out.push_back(b[i]);
+		if (first < b.size() && b[first].lo < lo) {
+			SpamBlock left = b[first];
+			left.hi = lo - 1;
+			out.push_back(left);
+		}
+		if (st != 0) {
+			SpamBlock mid;
+			mid.lo = lo; mid.hi = hi; mid.state = st;
+			out.push_back(mid);
+		}
+		size_t i = first;
+		for (; i < b.size() && b[i].lo <= hi; ++i) {
+			if (b[i].hi > hi) {
+				SpamBlock right = b[i];
+				right.lo = hi + 1;
+				out.push_back(right);
+			}
+		}
+		for (; i < b.size(); ++i) out.push_back(b[i]);
+		b.clear();
+		for (const SpamBlock& blk : out) {
+			if (blk.lo > blk.hi || blk.state == 0) continue;
+			if (!b.empty() && b.back().state == blk.state && b.back().hi + 1 >= blk.lo) {
+				if (blk.hi > b.back().hi) b.back().hi = blk.hi;
+			} else b.push_back(blk);
+		}
+	}
 	static inline uint64_t spamLowerBoundLocal(const fvc8::SpamTrack& t, double target, bool strictGreater) {
 		uint64_t lo = 0, hi = t.count;
 		while (lo < hi) {
@@ -418,7 +497,8 @@ public:
 	}
 
 	void rebuildTotals() {
-		skippedBits.clear();
+		emittedIds.clear();
+		passActive = false;
 		skipPassFirstId = 0;
 		skipPassEndId = 0;
 		int64_t base = 0;
@@ -444,6 +524,8 @@ public:
 	void materializeSpam(Unit& u) {
 		if (!u.spam) return;
 		const uint64_t n = u.spamTrack.count;
+		std::vector<SpamBlock> blocks = std::move(u.spamBlocks);
+		u.spamBlocks.clear();
 		u.notes.resize((size_t)n);
 		for (uint64_t i = 0; i < n; ++i) {
 			ChartNote& cn = u.notes[(size_t)i];
@@ -452,17 +534,20 @@ public:
 			cn.idx = u.spamTrack.idx;
 			cn.kindLo = u.spamTrack.kindLo;
 		}
-		const uint8_t carriedState = (uint8_t)u.spamJudge.getState();
-		u.spamJudge.setState(0);
 		u.spam = false;
 		u.noteCount = n;
 		u.firstPos = u.notes.front().pos;
 		u.lastPos = u.notes.back().pos;
-		if (carriedState != 0) {
+		if (!blocks.empty()) {
 			ensureBits(u);
-			for (uint64_t i = 0; i < n; ++i) {
-				u.judge.set(i, (carriedState & 1u) != 0);
-				u.hit.set(i, (carriedState & 2u) != 0);
+			for (const SpamBlock& blk : blocks) {
+				const uint64_t lo = blk.lo > n ? n : blk.lo;
+				const uint64_t hi = blk.hi >= n ? (n == 0 ? 0 : n - 1) : blk.hi;
+				if (lo > hi) continue;
+				for (uint64_t i = lo; i <= hi; ++i) {
+					u.judge.set(i, (blk.state & 1u) != 0);
+					u.hit.set(i, (blk.state & 2u) != 0);
+				}
 			}
 		}
 	}
@@ -527,7 +612,8 @@ public:
 		totalNotes = 0;
 		lastUnit = 0;
 		tc = TimeCursor();
-		skippedBits.clear();
+		emittedIds.clear();
+		passActive = false;
 		skipPassFirstId = 0;
 		skipPassEndId = 0;
 	}
@@ -688,7 +774,13 @@ public:
 	int64_t shardBaseId(size_t ui) const { return ui < units.size() ? units[ui].baseId : totalNotes; }
 
 #ifdef CHART_FILE_TEST
-	size_t debugSkipBitBytes() const { return skippedBits.size() * sizeof(uint64_t); }
+	size_t debugSkipBitBytes() const { return emittedIds.capacity() * sizeof(int64_t); }
+	size_t debugSpamJudgementBytes() const {
+		size_t n = 0;
+		for (const Unit& u : units)
+			if (u.spam) n += u.spamBlocks.capacity() * sizeof(SpamBlock);
+		return n;
+	}
 #endif
 
 	size_t createUnit(int64_t sec) {
@@ -1040,7 +1132,7 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
-		if (u.spam) return u.spamJudge.bit(1u);
+		if (u.spam) return (spamGetState(u, (uint64_t)(id - u.baseId)) & 1u) != 0;
 		ensureBits(u);
 		return u.judge.get((uint64_t)(id - u.baseId));
 	}
@@ -1049,19 +1141,22 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			u.spamJudge.setBit(1u, value);
+			const int old = spamGetState(u, local);
+			const int ns = value ? (old | 1) : (old & ~1);
+			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
 			return;
 		}
 		ensureBits(u);
-		u.judge.set((uint64_t)(id - u.baseId), value);
+		u.judge.set(local, value);
 	}
 	bool getHit(int64_t id) {
 		if (id < 0 || id >= totalNotes) return false;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
-		if (u.spam) return u.spamJudge.bit(2u);
+		if (u.spam) return (spamGetState(u, (uint64_t)(id - u.baseId)) & 2u) != 0;
 		ensureBits(u);
 		return u.hit.get((uint64_t)(id - u.baseId));
 	}
@@ -1070,19 +1165,22 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			u.spamJudge.setBit(2u, value);
+			const int old = spamGetState(u, local);
+			const int ns = value ? (old | 2) : (old & ~2);
+			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
 			return;
 		}
 		ensureBits(u);
-		u.hit.set((uint64_t)(id - u.baseId), value);
+		u.hit.set(local, value);
 	}
 	int getJudgeState(int64_t id) {
 		if (id < 0 || id >= totalNotes) return 0;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return 0;
 		Unit& u = units[ui];
-		if (u.spam) return u.spamJudge.getState();
+		if (u.spam) return (int)spamGetState(u, (uint64_t)(id - u.baseId));
 		ensureBits(u);
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
@@ -1092,23 +1190,22 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
+		const uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			u.spamJudge.setState(state);
+			const int old = spamGetState(u, local);
+			const int ns = state & 3;
+			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
 			return;
 		}
 		ensureBits(u);
-		const uint64_t local = (uint64_t)(id - u.baseId);
 		u.judge.set(local, (state & 1) != 0);
 		u.hit.set(local, (state & 2) != 0);
 	}
 	void clearJudged() {
 		for (auto& u : units) {
-			if (u.spam) u.spamJudge.setState(0);
+			if (u.spam) u.spamBlocks.clear();
 			else if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
 		}
-		skippedBits.clear();
-		skipPassFirstId = 0;
-		skipPassEndId = 0;
 	}
 	void setJudgeStateRange(int64_t lo, int64_t hi, int state) {
 		if (totalNotes <= 0) return;
@@ -1128,10 +1225,7 @@ public:
 			const int64_t b = hi < uEnd ? hi : uEnd;
 			if (a <= b) {
 				if (u.spam) {
-					// The spam judgement belongs to the whole marker. A
-					// partial skip range must not resolve the rest of it.
-					if (a == uStart && b == uEnd)
-						u.spamJudge.setState(state);
+					spamAssign(u, a - uStart, b - uStart, state);
 				} else {
 					ensureBits(u);
 					for (int64_t k = a; k <= b; ++k) {
@@ -1153,34 +1247,10 @@ public:
 		if (!u.spam || u.spamTrack.count == 0) return -1;
 		return u.baseId + (int64_t)u.spamTrack.count - 1;
 	}
-	bool isSkippedFollower(int64_t id) const {
-		if (id < skipPassFirstId || id >= skipPassEndId || skippedBits.empty()) return false;
-		const uint64_t off = (uint64_t)(id - skipPassFirstId);
-		const size_t w = (size_t)(off >> 6);
-		if (w >= skippedBits.size()) return false;
-		return ((skippedBits[w] >> (off & 63)) & 1ull) != 0ull;
-	}
-
-	void markSkippedRange(int64_t lo, int64_t hi) {
-		if (hi < lo || skipPassEndId <= skipPassFirstId || skippedBits.empty()) return;
-		if (lo < skipPassFirstId) lo = skipPassFirstId;
-		if (hi >= skipPassEndId) hi = skipPassEndId - 1;
-		if (hi < lo) return;
-		const uint64_t a = (uint64_t)(lo - skipPassFirstId);
-		const uint64_t b = (uint64_t)(hi - skipPassFirstId);
-		const size_t wa = (size_t)(a >> 6);
-		const size_t wb = (size_t)(b >> 6);
-		if (wa >= skippedBits.size()) return;
-		const size_t wbC = wb < skippedBits.size() ? wb : skippedBits.size() - 1;
-		const uint64_t loMask = ~0ull << (a & 63u);
-		const uint64_t hiMask = (b & 63u) == 63u ? ~0ull : ((1ull << ((b & 63u) + 1u)) - 1ull);
-		if (wa == wbC) {
-			skippedBits[wa] |= loMask & hiMask;
-			return;
-		}
-		skippedBits[wa] |= loMask;
-		for (size_t w = wa + 1; w < wbC; ++w) skippedBits[w] = ~0ull;
-		skippedBits[wbC] |= hiMask;
+	void noteGuid(int64_t id, uint64_t& hi, uint64_t& lo) const {
+		if (id < 0 || id >= totalNotes) { hi = 0; lo = 0; return; }
+		hi = guidHiOf(id);
+		lo = guidLoOf(id);
 	}
 
 	int64_t resolveSkipFollowers(int64_t headId, double skipGapSec, int state) {
@@ -1191,37 +1261,6 @@ public:
 		const Unit& hu = units[hUi];
 		const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
 		if (hLocal >= unitLocalCount(hu)) return 0;
-		if (hu.spam) {
-			// One judgement resolves the whole spam marker. Count every
-			// remaining note of the marker as a skipped follower for combo.
-			const uint64_t markerCount = unitLocalCount(hu);
-			int64_t followers = (int64_t)(markerCount - hLocal - 1);
-			// A regular note right after the marker within the skip gap is
-			// a skipped follower of the marker end, so resolve it too.
-			const double tailP = unitPosAtLocal(hu, markerCount - 1);
-			size_t nUi = hUi + 1;
-			uint64_t nLocal = 0;
-			while (nUi < units.size() && unitLocalCount(units[nUi]) == 0) ++nUi;
-			if (nUi < units.size() && !units[nUi].spam) {
-				const double np = unitPosAtLocal(units[nUi], nLocal);
-				if (np > tailP && (np - tailP) < skipGapSec) {
-					size_t lUi = 0;
-					uint64_t lLocal = 0;
-					const int64_t lo = hu.baseId + (int64_t)markerCount;
-					int64_t hi;
-					if (seekSkipLanding(nUi, nLocal, tailP, skipGapSec, lUi, lLocal))
-						hi = units[lUi].baseId + (int64_t)lLocal - 1;
-					else
-						hi = totalNotes - 1;
-					if (hi >= totalNotes) hi = totalNotes - 1;
-					if (hi >= lo) {
-						setJudgeStateRange(lo, hi, state);
-						followers += hi - lo + 1;
-					}
-				}
-			}
-			return followers;
-		}
 		const double p = unitPosAtLocal(hu, hLocal);
 		size_t nUi = hUi;
 		uint64_t nLocal = hLocal + 1;
@@ -1331,8 +1370,9 @@ public:
 	}
 
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
-		// Each pass keeps only a compact skipped-follower bitset, never notes.
-		skippedBits.clear();
+		// Each pass keeps only the compact list of emitted ids, never notes.
+		emittedIds.clear();
+		passActive = false;
 		skipPassFirstId = 0;
 		skipPassEndId = 0;
 		tc = TimeCursor();
@@ -1349,12 +1389,7 @@ public:
 		skipPassFirstId = units[ui].baseId + (int64_t)local;
 		const int64_t endId = lowerBoundPos(toSec);
 		skipPassEndId = endId > skipPassFirstId ? endId : skipPassFirstId;
-		if (tc.skipGap > 0.0 && skipPassEndId > skipPassFirstId) {
-			const uint64_t passNotes = (uint64_t)(skipPassEndId - skipPassFirstId);
-			const uint64_t words = (passNotes + 63ull) >> 6;
-			if (words <= (uint64_t)SIZE_MAX / sizeof(uint64_t))
-				skippedBits.assign((size_t)words, 0ull);
-		}
+		passActive = tc.skipGap > 0.0 && skipPassEndId > skipPassFirstId;
 		return 1;
 	}
 
@@ -1380,6 +1415,7 @@ public:
 		tc.out = n;
 		tc.outId = u.baseId + (int64_t)tc.local;
 		const int64_t emittedId = tc.outId;
+		if (passActive) emittedIds.push_back(emittedId);
 		size_t nUi = tc.ui;
 		uint64_t nLocal = tc.local + 1;
 		while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) {
@@ -1407,7 +1443,6 @@ public:
 				if (hi >= firstSkipped) {
 					tc.skipLo = firstSkipped;
 					tc.skipHi = hi;
-					if (tc.skipGap > 0.0) markSkippedRange(firstSkipped, hi);
 				}
 			} else {
 				tc.ui = nUi;
@@ -1450,15 +1485,48 @@ public:
 		const double maxScanGapMs = baseThreshold + sustainDuration + resetBuffer + 1.0;
 		bool foundSameLane = false;
 		double sameLaneTimeGap = 0.0;
-		ChartNote sn;
-		for (int64_t scanId = nextId; scanId < len; ++scanId) {
-			if (!noteAt(scanId, sn)) break;
-			const double gapMs = sn.pos * 1000.0 - curMs;
-			if (gapMs >= maxScanGapMs) break;
-			if (sn.idx == cur.idx) {
-				foundSameLane = true;
-				sameLaneTimeGap = gapMs;
-				break;
+		// Unit-aware scan: a spam marker can have billions of notes inside
+		// the scan window, but all of them share one idx, so inspect the
+		// marker descriptor instead of walking raw note ids. Regular units
+		// still scan their few notes one by one.
+		{
+			int64_t from = nextId;
+			size_t scanUi = unitById(from);
+			while (from < len && scanUi < units.size()) {
+				const Unit& su = units[scanUi];
+				const int64_t suCount = (int64_t)unitLocalCount(su);
+				const int64_t suStart = su.baseId;
+				const int64_t suEnd = suStart + suCount;
+				if (from < suStart) from = suStart;
+				if (from >= suEnd) { ++scanUi; continue; }
+				const uint64_t local0 = (uint64_t)(from - suStart);
+				const double firstP = unitPosAtLocal(su, local0);
+				if (firstP * 1000.0 - curMs >= maxScanGapMs) break;
+				if (su.spam) {
+					if (su.spamTrack.idx == cur.idx) {
+						foundSameLane = true;
+						sameLaneTimeGap = firstP * 1000.0 - curMs;
+						break;
+					}
+					from = suEnd;
+					++scanUi;
+					continue;
+				}
+				bool stop = false;
+				for (uint64_t k = local0; k < (uint64_t)su.notes.size(); ++k) {
+					const ChartNote& sn = su.notes[(size_t)k];
+					const double gapMs = sn.pos * 1000.0 - curMs;
+					if (gapMs >= maxScanGapMs) { stop = true; break; }
+					if (sn.idx == cur.idx) {
+						foundSameLane = true;
+						sameLaneTimeGap = gapMs;
+						stop = true;
+						break;
+					}
+				}
+				if (stop) break;
+				from = suEnd;
+				++scanUi;
 			}
 		}
 		if (foundSameLane) {
@@ -1485,9 +1553,6 @@ public:
 		if (hi > winHi) hi = winHi;
 		if (lo >= hi) return -1;
 		const uint32_t wantIndex = (uint32_t)index;
-		const int64_t passLo = skipPassFirstId;
-		const int64_t passHi = skipPassEndId;
-		const bool haveBits = passHi > passLo && !skippedBits.empty();
 		auto considerId = [&](int64_t i) -> bool {
 			ChartNote n;
 			if (!noteAt(i, n)) return false;
@@ -1500,36 +1565,42 @@ public:
 			if (n.idx != wantIndex || clamped != lane) return false;
 			return (getJudgeState(i) & 1) == 0;
 		};
-		int64_t cur = lo;
-		while (cur < hi) {
-			if (haveBits && cur >= passLo && cur < passHi) {
-				// Skip over skipped followers with word-at-a-time bit scans.
-				// Spam tracks emit one head per dozens of raw notes; walking
-				// raw ids here would make every key press scan hundreds of
-				// thousands of skipped notes.
-				const uint64_t off = (uint64_t)(cur - passLo);
-				const size_t w = (size_t)(off >> 6);
-				const int64_t wordStart = passLo + (int64_t)(w << 6);
-				int64_t limit = passHi < hi ? passHi : hi;
-				uint64_t emitted = ~skippedBits[w] & (~0ull << (int)(off & 63u));
-				const int64_t wordEnd = wordStart + 64;
-				if (wordEnd > limit) {
-					const uint64_t valid = (uint64_t)(limit - wordStart);
-					emitted &= valid >= 64ull ? ~0ull : ((1ull << valid) - 1ull);
-				}
-				while (emitted != 0ull) {
-					const int bit = fvc_ctz64(emitted);
-					const int64_t id = wordStart + (int64_t)bit;
-					if (considerId(id)) return id;
-					emitted &= emitted - 1ull;
-				}
-				cur = wordEnd < limit ? wordEnd : limit;
-			} else {
-				int64_t nextBound = hi;
-				if (haveBits && cur < passLo && passLo < nextBound) nextBound = passLo;
-				for (; cur < nextBound; ++cur)
-					if (considerId(cur)) return cur;
+		auto scanRaw = [&](int64_t a, int64_t b) -> int64_t {
+			for (int64_t cur = a; cur < b; ++cur)
+				if (considerId(cur)) return cur;
+			return -1;
+		};
+		if (!passActive || emittedIds.empty() || hi <= skipPassFirstId || lo >= skipPassEndId) {
+			if (passActive && emittedIds.empty() && lo < skipPassEndId && hi > skipPassFirstId) {
+				// No streamed notes recorded yet for this pass; fall back to
+				// emitted-id math is not needed because gameplay always runs
+				// timeNext to completion before a press is resolved.
+				return -1;
 			}
+			return scanRaw(lo, hi);
+		}
+		// Regular notes before the skip pass range are never skipped.
+		if (lo < skipPassFirstId) {
+			const int64_t end = hi < skipPassFirstId ? hi : skipPassFirstId;
+			const int64_t hit = scanRaw(lo, end);
+			if (hit >= 0) return hit;
+		}
+		// Inside the pass range only emitted heads are candidates. Skipped
+		// followers are absent from emittedIds, so a key press costs
+		// O(log emitted + candidates) instead of walking billions of ids.
+		const int64_t passA = lo > skipPassFirstId ? lo : skipPassFirstId;
+		const int64_t passB = hi < skipPassEndId ? hi : skipPassEndId;
+		if (passA < passB) {
+			auto it = std::lower_bound(emittedIds.begin(), emittedIds.end(), passA);
+			for (; it != emittedIds.end() && *it < passB; ++it) {
+				if (considerId(*it)) return *it;
+			}
+		}
+		// Regular notes after the skip pass range are never skipped.
+		if (hi > skipPassEndId) {
+			const int64_t start = lo > skipPassEndId ? lo : skipPassEndId;
+			const int64_t hit = scanRaw(start, hi);
+			if (hit >= 0) return hit;
 		}
 		return -1;
 	}
@@ -1826,6 +1897,20 @@ public:
 		if (index < 0 || index >= store.size()) return -1;
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.spamMarkerEndId(index);
+	}
+	uint64_t noteGuidHi(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		uint64_t hi = 0, lo = 0;
+		store.noteGuid(index, hi, lo);
+		return hi;
+	}
+	uint64_t noteGuidLo(int64_t index) {
+		if (index < 0 || index >= store.size()) return 0;
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		uint64_t hi = 0, lo = 0;
+		store.noteGuid(index, hi, lo);
+		return lo;
 	}
 
 
@@ -2275,6 +2360,14 @@ int64_t core_resolveSkipFollowers(int64_t headIndex, double skipGapSec, int stat
 int64_t core_spamMarkerEndId(int64_t globalIndex) {
 	if (!gReader) return -1;
 	return gReader->spamMarkerEndId(globalIndex);
+}
+uint64_t core_noteGuidHi(int64_t globalIndex) {
+	if (!gReader) return 0;
+	return gReader->noteGuidHi(globalIndex);
+}
+uint64_t core_noteGuidLo(int64_t globalIndex) {
+	if (!gReader) return 0;
+	return gReader->noteGuidLo(globalIndex);
 }
 
 void core_setHitFlag(int64_t globalIndex, bool value) {
