@@ -63,8 +63,7 @@ struct RawShardHeader {
 	double startSec = 0.0;
 	double spanSec = 0.0;
 	uint64_t noteCount = 0;
-	uint64_t halfCount[2] = { 0, 0 };
-	uint64_t halfBytes[2] = { 0, 0 };
+	uint64_t dataBytes = 0;
 };
 
 static bool readRawShardHeader(const uint8_t* payload, size_t payloadBytes, RawShardHeader& h) {
@@ -72,28 +71,23 @@ static bool readRawShardHeader(const uint8_t* payload, size_t payloadBytes, RawS
 	h.startSec = getF64(payload + kShardOffStartSec);
 	h.spanSec = getF64(payload + kShardOffSpanSec);
 	h.noteCount = getU64(payload + kShardOffNoteCount);
-	h.halfCount[0] = getU64(payload + kShardOffHalfCount0);
-	h.halfCount[1] = getU64(payload + kShardOffHalfCount1);
-	h.halfBytes[0] = getU64(payload + kShardOffHalfBytes0);
-	h.halfBytes[1] = getU64(payload + kShardOffHalfBytes1);
-	const uint64_t reserved = getU64(payload + kShardOffReserved);
-	if (reserved != 0) return false;
+	h.dataBytes = getU64(payload + kShardOffDataBytes);
+	const uint64_t r0 = getU64(payload + kShardOffReserved0);
+	const uint64_t r1 = getU64(payload + kShardOffReserved1);
+	const uint64_t r2 = getU64(payload + kShardOffReserved2);
+	const uint64_t r3 = getU64(payload + kShardOffReserved3);
+	if (r0 != 0 || r1 != 0 || r2 != 0 || r3 != 0) return false;
 	if (!(h.startSec >= 0.0) || !std::isfinite(h.startSec) || std::signbit(h.startSec)) return false;
 	if (h.startSec > kMaxShardStartSec) return false;
 	if (h.startSec != std::floor(h.startSec)) return false;
 	if (dblBits(h.spanSec) != dblBits(kShardDurationSec)) return false;
 	if (h.noteCount == 0) return false;
-	if (h.halfCount[0] > h.noteCount) return false;
-	if (h.halfCount[1] != h.noteCount - h.halfCount[0]) return false;
-	const uint64_t bodyBytes = (uint64_t)payloadBytes - (uint64_t)kShardHeaderBytes;
-	if (h.halfBytes[0] > bodyBytes) return false;
-	if (h.halfBytes[1] > bodyBytes - h.halfBytes[0]) return false;
-	if (h.halfBytes[0] + h.halfBytes[1] != bodyBytes) return false;
+	if (h.dataBytes != (uint64_t)payloadBytes - (uint64_t)kShardHeaderBytes) return false;
 	return true;
 }
 
 template <typename Fn>
-static bool parsePositionHalf(const uint8_t* p, uint64_t bytes, int64_t sec, uint32_t half,
+static bool parsePositionStream(const uint8_t* p, uint64_t bytes, int64_t sec,
 		uint64_t expectedCount, double& prevPos, bool& havePrev,
 		double& firstPos, bool& haveFirst, double& lastPos, uint64_t& holdCount, Fn&& onNote) {
 	uint64_t cursor = 0;
@@ -107,7 +101,7 @@ static bool parsePositionHalf(const uint8_t* p, uint64_t bytes, int64_t sec, uin
 		if (posBits >= 0x7FF0000000000000ull) return false;
 		const double pos = bitsDbl(posBits);
 		if (!std::isfinite(pos) || !(pos >= 0.0) || std::signbit(pos)) return false;
-		if (secondOf(pos) != sec || containerOfPos(pos) != half) return false;
+		if (secondOf(pos) != sec) return false;
 		double dur = 0.0;
 		if (hold) {
 			if (bytes - cursor < 8ull) return false;
@@ -141,21 +135,13 @@ static bool parsePositionShard(const uint8_t* payload, size_t payloadBytes, Shar
 	st.startSec = h.startSec;
 	st.spanSec = h.spanSec;
 	st.noteCount = h.noteCount;
-	st.halfNoteCount[0] = h.halfCount[0];
-	st.halfNoteCount[1] = h.halfCount[1];
-	st.halfBytes[0] = h.halfBytes[0];
-	st.halfBytes[1] = h.halfBytes[1];
+	st.dataBytes = h.dataBytes;
 	uint64_t holdCount = 0;
 	double prevPos = 0.0, firstPos = 0.0, lastPos = 0.0;
 	bool havePrev = false, haveFirst = false;
-	uint64_t off = kShardHeaderBytes;
-	for (uint32_t half = 0; half < 2u; ++half) {
-		if (!parsePositionHalf(payload + off, h.halfBytes[half], st.sec, half, h.halfCount[half],
-				prevPos, havePrev, firstPos, haveFirst, lastPos, holdCount,
-				[](uint64_t, double, double) {})) return false;
-		off += h.halfBytes[half];
-	}
-	if (off != (uint64_t)payloadBytes) return false;
+	if (!parsePositionStream(payload + kShardHeaderBytes, h.dataBytes, st.sec, h.noteCount,
+			prevPos, havePrev, firstPos, haveFirst, lastPos, holdCount,
+			[](uint64_t, double, double) {})) return false;
 	if (!haveFirst) return false;
 	st.holdCount = holdCount;
 	st.firstPos = firstPos;
@@ -270,19 +256,36 @@ static bool parseAll(const uint8_t* data, size_t size, ParsedMeta* meta, bool co
 		const uint64_t dirBytes = metas[p].shardCount * (uint64_t)kShardDirEntryBytes;
 		expectedOffset[p] = metas[p].offset + (uint64_t)kContainerHeaderBytes + dirBytes;
 	}
+	// Validate the spam-track section before scanning regular notes so the
+	// same-column strict-interior rule can be checked during the scan.
+	if (hdr.spamTrackCount > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(SpamTrack)))
+		return false;
+	const uint8_t* spam = data + (size_t)hdr.spamOffset;
+	if (getU64(spam) != hdr.spamTrackCount) return false;
+	if (getU64(spam + 8) != 0) return false;
+	std::vector<SpamTrack> localTracks;
+	localTracks.reserve((size_t)hdr.spamTrackCount);
+	U128 trackNotes;
+	for (uint64_t i = 0; i < hdr.spamTrackCount; ++i) {
+		const uint8_t* rec = spam + kSpamHeaderBytes + (size_t)i * (size_t)kSpamTrackBytes;
+		SpamTrack t;
+		t.basePos = getF64(rec + 0);
+		t.step = getF64(rec + 8);
+		t.dur = getF64(rec + 16);
+		t.count = getU64(rec + 24);
+		spamTrackSetKindWord(t, getU64(rec + 32));
+		if (!spamTrackValid(t, false)) return false;
+		trackNotes += U128(t.count);
+		localTracks.push_back(t);
+	}
+	if (!spamTrackArrayOrderOk(localTracks.data(), localTracks.size(), false)) return false;
+
 	uint64_t regularTotalLo = 0;
 	uint64_t regularTotalHi = 0;
 	uint64_t maxLane = 0, maxType = 0, maxIndex = 0;
 	int64_t prevSec = -1;
 	for (uint64_t si = 0; si < posMeta.shardCount; ++si) {
 		RawDirEntry entries[4];
-		const uint64_t dirBase[4] = {
-			posMeta.offset + (uint64_t)kContainerHeaderBytes + (uint64_t)kShardDirEntryBytes * posMeta.shardCount,
-			laneMeta.offset + (uint64_t)kContainerHeaderBytes + (uint64_t)kShardDirEntryBytes * laneMeta.shardCount,
-			typeMeta.offset + (uint64_t)kContainerHeaderBytes + (uint64_t)kShardDirEntryBytes * typeMeta.shardCount,
-			indexMeta.offset + (uint64_t)kContainerHeaderBytes + (uint64_t)kShardDirEntryBytes * indexMeta.shardCount
-		};
-		(void)dirBase;
 		for (int p = 0; p < 4; ++p) {
 			const uint64_t db = metas[p].offset + (uint64_t)kContainerHeaderBytes
 				+ metas[p].shardCount * (uint64_t)kShardDirEntryBytes;
@@ -298,7 +301,6 @@ static bool parseAll(const uint8_t* data, size_t size, ParsedMeta* meta, bool co
 		}
 		RawShardHeader sh[4];
 		for (int p = 0; p < 4; ++p) {
-			if (entries[p].payloadBytes > (uint64_t)(std::numeric_limits<size_t>::max)()) return false;
 			const uint8_t* payload = data + (size_t)entries[p].payloadOffset;
 			if (!readRawShardHeader(payload, (size_t)entries[p].payloadBytes, sh[p])) return false;
 			if (sh[p].noteCount != entries[p].valueCount) return false;
@@ -310,69 +312,50 @@ static bool parseAll(const uint8_t* data, size_t size, ParsedMeta* meta, bool co
 				|| dblBits(sh[0].spanSec) != dblBits(sh[2].spanSec)
 				|| dblBits(sh[0].spanSec) != dblBits(sh[3].spanSec)) return false;
 		if ((int64_t)sh[0].startSec != entries[0].sec) return false;
-		for (uint32_t half = 0; half < 2u; ++half) {
-			if (sh[1].halfCount[half] != sh[0].halfCount[half]
-					|| sh[2].halfCount[half] != sh[0].halfCount[half]
-					|| sh[3].halfCount[half] != sh[0].halfCount[half]) return false;
-			if (sh[1].halfBytes[half] != sh[1].halfCount[half]) return false;
-			if (sh[2].halfBytes[half] % 4ull != 0 || sh[2].halfBytes[half] / 4ull != sh[2].halfCount[half])
-				return false;
-			if (sh[3].halfBytes[half] % 4ull != 0 || sh[3].halfBytes[half] / 4ull != sh[3].halfCount[half])
-				return false;
-		}
+		if (sh[1].dataBytes != sh[1].noteCount) return false;
+		if (sh[2].dataBytes % 4ull != 0 || sh[2].dataBytes / 4ull != sh[2].noteCount) return false;
+		if (sh[3].dataBytes % 4ull != 0 || sh[3].dataBytes / 4ull != sh[3].noteCount) return false;
 
-		const uint8_t* posPayload = data + (size_t)entries[0].payloadOffset;
-		const uint8_t* lanePayload = data + (size_t)entries[1].payloadOffset;
-		const uint8_t* typePayload = data + (size_t)entries[2].payloadOffset;
-		const uint8_t* indexPayload = data + (size_t)entries[3].payloadOffset;
-		const uint8_t* laneBody = lanePayload + kShardHeaderBytes;
-		const uint8_t* typeBody = typePayload + kShardHeaderBytes;
-		const uint8_t* indexBody = indexPayload + kShardHeaderBytes;
+		const uint8_t* posBody = data + (size_t)entries[0].payloadOffset + kShardHeaderBytes;
+		const uint8_t* laneBody = data + (size_t)entries[1].payloadOffset + kShardHeaderBytes;
+		const uint8_t* typeBody = data + (size_t)entries[2].payloadOffset + kShardHeaderBytes;
+		const uint8_t* indexBody = data + (size_t)entries[3].payloadOffset + kShardHeaderBytes;
 		uint64_t holdCount = 0;
 		double prevPos = 0.0, firstPos = 0.0, lastPos = 0.0;
 		bool havePrev = false, haveFirst = false;
 		bool valuesOk = true;
-		uint64_t posOff = kShardHeaderBytes;
-		uint64_t laneOff = 0, typeOff = 0, indexOff = 0;
-		for (uint32_t half = 0; half < 2u; ++half) {
-			const uint8_t* posHalf = posPayload + posOff;
-			const uint8_t* laneHalf = laneBody + laneOff;
-			const uint8_t* typeHalf = typeBody + typeOff;
-			const uint8_t* indexHalf = indexBody + indexOff;
-			const bool ok = parsePositionHalf(posHalf, sh[0].halfBytes[half], entries[0].sec, half,
-					sh[0].halfCount[half], prevPos, havePrev, firstPos, haveFirst, lastPos, holdCount,
-					[&](uint64_t k, double pos, double dur) {
-						if (!valuesOk) return;
-						const uint8_t lane = laneHalf[k];
-						const uint32_t type = getU32(typeHalf + k * 4u);
-						const uint32_t idx = getU32(indexHalf + k * 4u);
-						if ((uint64_t)lane >= hdr.laneRange || (uint64_t)type >= hdr.typeRange
-								|| (uint64_t)idx >= hdr.indexRange) {
+		const bool ok = parsePositionStream(posBody, sh[0].dataBytes, entries[0].sec,
+				sh[0].noteCount, prevPos, havePrev, firstPos, haveFirst, lastPos, holdCount,
+				[&](uint64_t k, double pos, double dur) {
+					if (!valuesOk) return;
+					const uint8_t lane = laneBody[k];
+					const uint32_t type = getU32(typeBody + k * 4u);
+					const uint32_t idx = getU32(indexBody + k * 4u);
+					if ((uint64_t)lane >= hdr.laneRange || (uint64_t)type >= hdr.typeRange
+							|| (uint64_t)idx >= hdr.indexRange) {
+						valuesOk = false;
+						return;
+					}
+					for (const SpamTrack& t : localTracks) {
+						if (!(pos > t.basePos)) break;
+						if (pos < spamTrackLastPos(t) && idx == t.idx && lane == t.lane()) {
 							valuesOk = false;
 							return;
 						}
-						if ((uint64_t)lane > maxLane) maxLane = lane;
-						if ((uint64_t)type > maxType) maxType = type;
-						if ((uint64_t)idx > maxIndex) maxIndex = idx;
-						if (collect && notesOut) {
-							Note n;
-							n.pos = pos;
-							n.dur = dur;
-							n.idx = idx;
-							n.kindLo = (type << 8) | (uint32_t)lane;
-							notesOut->push_back(n);
-						}
-					});
-			if (!ok || !valuesOk) return false;
-			posOff += sh[0].halfBytes[half];
-			laneOff += sh[1].halfBytes[half];
-			typeOff += sh[2].halfBytes[half];
-			indexOff += sh[3].halfBytes[half];
-		}
-		if (laneOff != (uint64_t)entries[1].payloadBytes - kShardHeaderBytes
-				|| typeOff != (uint64_t)entries[2].payloadBytes - kShardHeaderBytes
-				|| indexOff != (uint64_t)entries[3].payloadBytes - kShardHeaderBytes) return false;
-		if (posOff != (uint64_t)entries[0].payloadBytes) return false;
+					}
+					if ((uint64_t)lane > maxLane) maxLane = lane;
+					if ((uint64_t)type > maxType) maxType = type;
+					if ((uint64_t)idx > maxIndex) maxIndex = idx;
+					if (collect && notesOut) {
+						Note n;
+						n.pos = pos;
+						n.dur = dur;
+						n.idx = idx;
+						n.kindLo = (type << 8) | (uint32_t)lane;
+						notesOut->push_back(n);
+					}
+				});
+		if (!ok || !valuesOk) return false;
 		const uint64_t cnt = sh[0].noteCount;
 		const uint64_t lo = regularTotalLo + cnt;
 		regularTotalHi += (lo < regularTotalLo ? 1ull : 0ull);
@@ -401,28 +384,6 @@ static bool parseAll(const uint8_t* data, size_t size, ParsedMeta* meta, bool co
 		if ((uint64_t)maxIndex + 1ull != hdr.indexRange) return false;
 	}
 
-	// Spam-track section.
-	if (hdr.spamTrackCount > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(SpamTrack)))
-		return false;
-	const uint8_t* spam = data + (size_t)hdr.spamOffset;
-	if (getU64(spam) != hdr.spamTrackCount) return false;
-	if (getU64(spam + 8) != 0) return false;
-	std::vector<SpamTrack> localTracks;
-	localTracks.reserve((size_t)hdr.spamTrackCount);
-	U128 trackNotes;
-	for (uint64_t i = 0; i < hdr.spamTrackCount; ++i) {
-		const uint8_t* rec = spam + kSpamHeaderBytes + (size_t)i * (size_t)kSpamTrackBytes;
-		SpamTrack t;
-		t.basePos = getF64(rec + 0);
-		t.step = getF64(rec + 8);
-		t.dur = getF64(rec + 16);
-		t.count = getU64(rec + 24);
-		spamTrackSetKindWord(t, getU64(rec + 32));
-		if (!spamTrackValid(t, false)) return false;
-		trackNotes += U128(t.count);
-		localTracks.push_back(t);
-	}
-	if (!spamTrackArrayOrderOk(localTracks.data(), localTracks.size(), false)) return false;
 	const U128 expectedTotal = U128(hdr.regularNoteCount) + trackNotes;
 	if (expectedTotal != hdr.totalNotes) return false;
 	if (tracksOut) *tracksOut = std::move(localTracks);

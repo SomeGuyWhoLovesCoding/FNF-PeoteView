@@ -13,7 +13,7 @@ namespace fvc8 {
 // FVC8 v12 binary layout (little-endian):
 //
 //   File header (144 bytes)
-//     [0]   16-byte magic "FVC8-SOA-500MS12"
+//     [0]   16-byte magic "FVC8-SOA-1S-SH12"
 //     [16]  uint16 version (12), uint16 header bytes (144), uint32 flags (0)
 //     [24]  uint64 laneRange,  uint64 laneOffset   (absolute file position)
 //     [40]  uint64 typeRange,  uint64 typeOffset   (absolute file position)
@@ -30,27 +30,26 @@ namespace fvc8 {
 //       uint64 shardCount, uint64 containerBytes, uint64 reserved0, uint64 reserved1
 //     Then one 32-byte directory entry per 1-second mini shard:
 //       int64 sec, uint64 payloadOffset, uint64 payloadBytes, uint64 valueCount
-//     Then the shard payloads in directory order. Each payload has a 64-byte
-//     shard header and then two 500 ms containers (half 0 and half 1):
+//     Then the mini shard payloads in directory order. Each mini shard is
+//     one container for that array and has a 64-byte shard header:
 //       double startSec (absolute), double spanSec (1.0),
-//       uint64 noteCount, uint64 halfNoteCount[2], uint64 halfBytes[2],
-//       uint64 reserved (0)
+//       uint64 noteCount, uint64 dataBytes, uint64 reserved[4] (0)
+//     The data after the header holds the notes of that 1-second shard.
 //     The positions plane is a stream of ordered float64 values:
 //       sign bit 0: tap note position
 //       sign bit 1: hold note position; the next float64 is the duration,
 //                   then the next note position follows (sign bit 0 or 1)
 //     The lane plane stores one uint8 per note; type and index planes store
-//     one uint32 per note. Each plane has the same shard/half note counts.
+//     one uint32 per note. Each plane has the same shard note counts.
 //
 //   Spam-track section (at spamOffset):
 //     uint64 trackCount, uint64 reserved (0), then 40-byte track records:
 //     basePos bits, step bits, dur bits, uint64 count, uint64 kindWord
 //     (kindWord = (idx << 32) | kindLo).
 //
-// A mini shard covers [sec, sec + 1). Its two 500 ms containers cover
-// [sec, sec + 0.5) and [sec + 0.5, sec + 1).
+// A mini shard covers [sec, sec + 1) and holds one container per array.
 static constexpr char kMagic[16] = {
-	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', '5', '0', '0', 'M', 'S', '1', '2'
+	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', '1', 'S', '-', 'S', 'H', '1', '2'
 };
 static constexpr size_t kMagicBytes = 16;
 static constexpr uint16_t kVersion = 12;
@@ -61,11 +60,8 @@ static constexpr uint32_t kShardHeaderBytes = 64;
 static constexpr uint32_t kSpamHeaderBytes = 16;
 static constexpr uint32_t kSpamTrackBytes = 40;
 
-// A mini shard has an absolute length of one second. Inside it, each SoA
-// array is split into two 500 ms containers (shards).
+// A mini shard is one container per array with an absolute length of 1 second.
 static constexpr double kShardDurationSec = 1.0;
-static constexpr double kContainerDurationSec = 0.5;
-static constexpr uint32_t kContainersPerShard = 2;
 
 // File header field offsets.
 static constexpr uint32_t kOffMagic = 0;
@@ -104,11 +100,11 @@ static constexpr uint32_t kShardDirOffValueCount = 24;
 static constexpr uint32_t kShardOffStartSec = 0;
 static constexpr uint32_t kShardOffSpanSec = 8;
 static constexpr uint32_t kShardOffNoteCount = 16;
-static constexpr uint32_t kShardOffHalfCount0 = 24;
-static constexpr uint32_t kShardOffHalfCount1 = 32;
-static constexpr uint32_t kShardOffHalfBytes0 = 40;
-static constexpr uint32_t kShardOffHalfBytes1 = 48;
-static constexpr uint32_t kShardOffReserved = 56;
+static constexpr uint32_t kShardOffDataBytes = 24;
+static constexpr uint32_t kShardOffReserved0 = 32;
+static constexpr uint32_t kShardOffReserved1 = 40;
+static constexpr uint32_t kShardOffReserved2 = 48;
+static constexpr uint32_t kShardOffReserved3 = 56;
 
 // Notes closer than this gap are skipped by the note stream.
 static constexpr double kNoteSkipGapSec = 0.00005;
@@ -165,9 +161,8 @@ struct ShardStats {
 	double startSec = 0.0;
 	double spanSec = 0.0;
 	uint64_t noteCount = 0;
+	uint64_t dataBytes = 0;
 	uint64_t holdCount = 0;
-	uint64_t halfNoteCount[2] = { 0, 0 };
-	uint64_t halfBytes[2] = { 0, 0 };
 	double firstPos = 0.0;
 	double lastPos = 0.0;
 };
@@ -281,19 +276,6 @@ static inline int64_t secondOf(double pos) {
 	return (int64_t)p;
 }
 
-// 500 ms container index inside the mini shard: 0 for [sec, sec+0.5),
-// 1 for [sec+0.5, sec+1).
-static inline uint32_t containerOfPos(double pos) {
-	const double p = normPos(pos);
-	if (!(p < kMaxShardStartSec)) return 0u;
-	const double twice = std::floor(p * 2.0);
-	const double secD = std::floor(p);
-	if (!(twice < 18000000000000000.0)) return 0u;
-	const int64_t t = (int64_t)twice;
-	const int64_t s = (int64_t)secD;
-	return (t - 2 * s) >= 1 ? 1u : 0u;
-}
-
 static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 	const double offset = (double)index * step;
 	return basePos + offset;
@@ -355,7 +337,7 @@ static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count, 
 }
 
 bool parseFileHeader(const uint8_t* data, size_t size, FileHeaderInfo& out);
-// Parses and validates one positions-plane shard payload.
+// Parses and validates one positions-plane mini shard payload.
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
 // Validates the whole file; shardCount is the number of 1-second mini shards.
 bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes);

@@ -103,7 +103,7 @@ int main() {
 	CHECK(hdr.laneOffset > hdr.positionsOffset && hdr.typeOffset > hdr.laneOffset
 		&& hdr.indexOffset > hdr.typeOffset && hdr.spamOffset > hdr.indexOffset);
 	CHECK(hdr.totalBytes == file.size());
-	CHECK(fvc8::dblBits(hdr.totalNotes.lo == (uint64_t)totalNotes ? 1.0 : 0.0) >= 0.0);
+	CHECK(hdr.totalNotes == fvc8::U128((uint64_t)totalNotes));
 	uint64_t dirNotes = 0;
 	bool containerOk = true;
 	double prevLast = -1.0;
@@ -116,8 +116,8 @@ int main() {
 		CHECK(e.noteCount == fvc8::U128(st.noteCount));
 		CHECK(st.sec == e.sec && st.startSec == (double)e.sec);
 		CHECK(fvc8::dblBits(st.spanSec) == fvc8::dblBits(fvc8::kShardDurationSec));
-		CHECK(st.halfNoteCount[0] + st.halfNoteCount[1] == st.noteCount);
-		CHECK(st.halfBytes[0] + st.halfBytes[1] == e.payloadBytes - fvc8::kShardHeaderBytes);
+		CHECK(st.dataBytes == e.payloadBytes - fvc8::kShardHeaderBytes);
+		CHECK(st.noteCount == e.noteCount.lo);
 		if (havePrev && e.firstPos < prevLast) containerOk = false;
 		if (!(e.firstPos >= (double)e.sec && e.lastPos < (double)e.sec + 1.0)) containerOk = false;
 		prevLast = e.lastPos; havePrev = true;
@@ -755,26 +755,18 @@ int main() {
 			uint32_t scc = 0; fvc8::U128 tnn;
 			if (!fvc8::parseFile(bytes.data(), bytes.size(), scc, tnn)) return false;
 			if (tnn != fvc8::U128(wantTotal)) return false;
-			uint32_t spam = 0, tracks = 0, markers = 0;
-			uint64_t notes = 0, payload = 0;
-			for (uint32_t s = 0; s < scc; ++s) {
-				fvc8::DirEntry e; fvc8::ShardStats st;
-				if (!fvc8::dirEntryAt(bytes.data(), bytes.size(), s, e)) return false;
-				if (!fvc8::parseShardHeader(bytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st)) return false;
-				if (!st.spamShard) continue;
-				++spam;
-				tracks += st.spamTrackCount;
-				notes += st.spamTrackNotes;
-				payload += e.payloadBytes;
-				const uint8_t* p = bytes.data() + e.payloadOffset;
-				for (uint32_t i = 0; i < st.elemCount; ++i)
-					if (fvc8::getU64(p + fvc8::kShardHeaderBytes + (size_t)i * 8u) == fvc8::kSpamTrackMarker) ++markers;
-			}
-			return spam == 1u && tracks == 1u && markers == 1u && notes == N && payload == 120ull;
+			fvc8::FileHeaderInfo ih;
+			if (!fvc8::parseFileHeader(bytes.data(), bytes.size(), ih)) return false;
+			if (ih.spamTrackCount != 1u || ih.spamBytes != fvc8::kSpamHeaderBytes + fvc8::kSpamTrackBytes)
+				return false;
+			std::vector<fvc8::Note> rnotes;
+			std::vector<fvc8::SpamTrack> rtrs;
+			if (!fvc8::decodeFileCompact(bytes.data(), bytes.size(), rnotes, rtrs)) return false;
+			return rtrs.size() == 1u && rtrs[0].count == N && rnotes.size() == wantTotal - N;
 		};
 		CHECK(inspect(saved, (uint64_t)totalNotes));
 		CHECK(saved.size() < 2048u);
-		std::printf("[save] saved file=%zu bytes, spamShards=1 spamMarkers=1 spamTrackNotes=%llu payload=120 bytes\n",
+		std::printf("[save] saved file=%zu bytes, one compact spam track with %llu notes\n",
 			saved.size(), (unsigned long long)N);
 
 		core_destroyChart();
@@ -1255,21 +1247,12 @@ int main() {
 			uint32_t fsc = 0;
 			fvc8::U128 ftn;
 			CHECK(fvc8::parseFile(savedBytes.data(), savedBytes.size(), fsc, ftn));
-			CHECK(fsc == 3u);
 			CHECK(ftn == fvc8::U128((uint64_t)(2 + 2 * chCount)));
-			uint32_t chSpamShards = 0, chTracks = 0;
-			for (uint32_t s = 0; s < fsc; ++s) {
-				fvc8::DirEntry e;
-				fvc8::ShardStats st;
-				CHECK(fvc8::dirEntryAt(savedBytes.data(), savedBytes.size(), s, e));
-				CHECK(fvc8::parseShardHeader(savedBytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
-				if (st.spamShard) {
-					++chSpamShards;
-					chTracks = st.spamTrackCount;
-					CHECK(st.noteCount == (uint32_t)(2 * chCount));
-				}
-			}
-			CHECK(chSpamShards == 1u && chTracks == 2u);
+			fvc8::FileHeaderInfo chHdr;
+			CHECK(fvc8::parseFileHeader(savedBytes.data(), savedBytes.size(), chHdr));
+			CHECK(chHdr.spamTrackCount == 2u);
+			CHECK(chHdr.spamBytes == fvc8::kSpamHeaderBytes + 2u * fvc8::kSpamTrackBytes);
+			CHECK(chHdr.regularNoteCount == 2u);
 			std::vector<fvc8::Note> decRegular;
 			std::vector<fvc8::SpamTrack> decTracks;
 			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), decRegular, decTracks));
@@ -2357,6 +2340,29 @@ int main() {
 		core_loadChart(editPath.string().c_str());
 		CHECK(core_getLength() == (int64_t)mxReg.size());
 		CHECK(core_editorSpamCount() == 1);
+		// Shift/mirror may not move a selected note onto the marker column
+		// strictly inside its span.
+		{
+			const int64_t n23 = core_lowerBoundPos(2.3);
+			double np = 0.0, nd = 0.0; uint64_t nk = 0;
+			CHECK(n23 >= 0 && n23 < core_getLength());
+			CHECK(core_getNoteFields(n23, np, nd, nk));
+			CHECK(fvc8::dblBits(np) == fvc8::dblBits(2.3));
+			CHECK((uint32_t)(nk >> 32) == 1u && (nk & 0xFFu) == 1u);
+			core_editorClearSelection();
+			core_editorToggleSelected(n23);
+			CHECK(core_editorIsSelected(n23));
+			CHECK(!core_editorShiftSelection(3, 3, 5, 4)); // would become idx 4, lane 0
+			CHECK(core_getNoteFields(n23, np, nd, nk));
+			CHECK((uint32_t)(nk >> 32) == 1u && (nk & 0xFFu) == 1u);
+			CHECK(core_editorShiftSelection(1, 0, 5, 4)); // safe column
+			CHECK(core_getNoteFields(n23, np, nd, nk));
+			CHECK((uint32_t)(nk >> 32) == 2u && (nk & 0xFFu) == 1u);
+			CHECK(core_editorUndo());
+			CHECK(core_getNoteFields(n23, np, nd, nk));
+			CHECK((uint32_t)(nk >> 32) == 1u && (nk & 0xFFu) == 1u);
+			core_editorClearSelection();
+		}
 		CHECK(core_editorAdd(2.3, 0.0, 4, 0, 0) < 0);
 		CHECK(core_editorAdd(4.1, 0.2, 0, 1, 1) >= 0);
 		CHECK(core_editorAdd(4.5, 0.2, 1, 1, 1) >= 0);

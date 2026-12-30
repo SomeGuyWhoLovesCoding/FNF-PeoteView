@@ -96,10 +96,24 @@ static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<Detect
 struct ShardSpan {
 	int64_t sec = 0;
 	size_t begin = 0;
-	size_t split = 0;
 	size_t end = 0;
-	uint64_t halfCount[2] = { 0, 0 };
 };
+
+static void buildShardSpans(const std::vector<Note>& notes, std::vector<ShardSpan>& spans) {
+	spans.clear();
+	size_t i = 0;
+	while (i < notes.size()) {
+		const int64_t sec = secondOf(notes[i].pos);
+		size_t j = i + 1;
+		while (j < notes.size() && secondOf(notes[j].pos) == sec) ++j;
+		ShardSpan sp;
+		sp.sec = sec;
+		sp.begin = i;
+		sp.end = j;
+		spans.push_back(sp);
+		i = j;
+	}
+}
 
 struct ContainerOffsets {
 	uint64_t positionsOffset = 0;
@@ -119,38 +133,8 @@ enum Plane {
 	kIndexPlane = 3
 };
 
-static bool buildShardSpans(const std::vector<Note>& notes, std::vector<ShardSpan>& spans) {
-	spans.clear();
-	size_t i = 0;
-	while (i < notes.size()) {
-		const int64_t sec = secondOf(notes[i].pos);
-		size_t j = i + 1;
-		while (j < notes.size() && secondOf(notes[j].pos) == sec) ++j;
-		size_t split = j;
-		for (size_t k = i; k < j; ++k) {
-			if (containerOfPos(notes[k].pos) == 1u) {
-				split = k;
-				break;
-			}
-		}
-		for (size_t k = split; k < j; ++k) {
-			if (containerOfPos(notes[k].pos) != 1u) return false;
-		}
-		ShardSpan sp;
-		sp.sec = sec;
-		sp.begin = i;
-		sp.split = split;
-		sp.end = j;
-		sp.halfCount[0] = (uint64_t)(split - i);
-		sp.halfCount[1] = (uint64_t)(j - split);
-		spans.push_back(sp);
-		i = j;
-	}
-	return true;
-}
-
 // Appends one SoA plane container: container header, shard directory, then
-// each 1-second mini shard payload (64-byte header plus two 500 ms halves).
+// each 1-second mini shard payload (64-byte header plus that shard's data).
 static bool writeContainer(std::vector<uint8_t>& out, Plane plane,
 		const std::vector<Note>& notes, const std::vector<ShardSpan>& spans,
 		uint64_t& containerBytes) {
@@ -166,35 +150,30 @@ static bool writeContainer(std::vector<uint8_t>& out, Plane plane,
 		if (out.size() > maxSize - kShardHeaderBytes) return false;
 		const uint64_t payloadOffset = (uint64_t)out.size();
 		out.resize(out.size() + kShardHeaderBytes, 0u);
-		uint64_t halfBytes[2] = { 0, 0 };
-		for (uint32_t h = 0; h < 2u; ++h) {
-			const size_t begin = (h == 0u) ? sp.begin : sp.split;
-			const size_t end = (h == 0u) ? sp.split : sp.end;
-			const size_t dataStart = out.size();
-			for (size_t i = begin; i < end; ++i) {
-				const Note& n = notes[i];
-				if (plane == kPositionPlane) {
-					const bool hold = n.dur > 0.0;
-					const uint64_t posBits = dblBits(n.pos) | (hold ? kSignBit : 0ull);
+		const size_t dataStart = out.size();
+		for (size_t i = sp.begin; i < sp.end; ++i) {
+			const Note& n = notes[i];
+			if (plane == kPositionPlane) {
+				const bool hold = n.dur > 0.0;
+				const uint64_t posBits = dblBits(n.pos) | (hold ? kSignBit : 0ull);
+				if (out.size() > maxSize - 8u) return false;
+				putU64(out, posBits);
+				if (hold) {
 					if (out.size() > maxSize - 8u) return false;
-					putU64(out, posBits);
-					if (hold) {
-						if (out.size() > maxSize - 8u) return false;
-						putU64(out, dblBits(n.dur));
-					}
-				} else if (plane == kLanePlane) {
-					if (out.size() >= maxSize) return false;
-					out.push_back((uint8_t)(n.kindLo & 0xFFu));
-				} else if (plane == kTypePlane) {
-					if (out.size() > maxSize - 4u) return false;
-					putU32(out, (uint32_t)(n.kindLo >> 8));
-				} else {
-					if (out.size() > maxSize - 4u) return false;
-					putU32(out, n.idx);
+					putU64(out, dblBits(n.dur));
 				}
+			} else if (plane == kLanePlane) {
+				if (out.size() >= maxSize) return false;
+				out.push_back((uint8_t)(n.kindLo & 0xFFu));
+			} else if (plane == kTypePlane) {
+				if (out.size() > maxSize - 4u) return false;
+				putU32(out, (uint32_t)(n.kindLo >> 8));
+			} else {
+				if (out.size() > maxSize - 4u) return false;
+				putU32(out, n.idx);
 			}
-			halfBytes[h] = (uint64_t)(out.size() - dataStart);
 		}
+		const uint64_t dataBytes = (uint64_t)(out.size() - dataStart);
 		const uint64_t payloadBytes = (uint64_t)out.size() - payloadOffset;
 		const uint64_t noteCount = (uint64_t)(sp.end - sp.begin);
 
@@ -205,11 +184,11 @@ static bool writeContainer(std::vector<uint8_t>& out, Plane plane,
 		std::memcpy(hdr + kShardOffStartSec, &startSec, 8);
 		std::memcpy(hdr + kShardOffSpanSec, &spanSec, 8);
 		std::memcpy(hdr + kShardOffNoteCount, &noteCount, 8);
-		std::memcpy(hdr + kShardOffHalfCount0, &sp.halfCount[0], 8);
-		std::memcpy(hdr + kShardOffHalfCount1, &sp.halfCount[1], 8);
-		std::memcpy(hdr + kShardOffHalfBytes0, &halfBytes[0], 8);
-		std::memcpy(hdr + kShardOffHalfBytes1, &halfBytes[1], 8);
-		std::memcpy(hdr + kShardOffReserved, &zero, 8);
+		std::memcpy(hdr + kShardOffDataBytes, &dataBytes, 8);
+		std::memcpy(hdr + kShardOffReserved0, &zero, 8);
+		std::memcpy(hdr + kShardOffReserved1, &zero, 8);
+		std::memcpy(hdr + kShardOffReserved2, &zero, 8);
+		std::memcpy(hdr + kShardOffReserved3, &zero, 8);
 
 		uint8_t* de = out.data() + start + kContainerHeaderBytes + si * kShardDirEntryBytes;
 		std::memcpy(de + kShardDirOffSec, &sp.sec, 8);
@@ -332,7 +311,7 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	}
 
 	std::vector<ShardSpan> spans;
-	if (!buildShardSpans(regular, spans)) return false;
+	buildShardSpans(regular, spans);
 
 	const size_t maxSize = (std::numeric_limits<size_t>::max)();
 	if (spans.size() > (maxSize - kHeaderBytes) / kShardHeaderBytes) return false;
