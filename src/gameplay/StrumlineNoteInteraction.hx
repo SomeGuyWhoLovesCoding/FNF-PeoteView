@@ -59,6 +59,7 @@ class StrumlineNoteInteraction {
 	var heldMarkerStep:Float = 0;
 	var heldMarkerDensity:Float = 0;
 	var heldMarkerDensityLevel:Int = 0;
+	var heldMarkerPreviewLevel:Int = -1;
 	var heldMarkerCount:Float = 0;
 	var heldMarkerIndex:Int = 0;
 	var heldMarkerLane:Int = 0;
@@ -1207,6 +1208,7 @@ class StrumlineNoteInteraction {
 			step:Float, density:Float, count:Float, durationMs:Float, strumlineIdx:Int, noteDur:Float = 0.0) {
 		markerHolding = true;
 		markerBlocked = false;
+		heldMarkerPreviewLevel = -1;
 		heldMarkerId = id;
 		heldMarkerBasePos = basePos;
 		heldMarkerIndex = index;
@@ -1247,6 +1249,7 @@ class StrumlineNoteInteraction {
 			return;
 		}
 		markerBlocked = false;
+		heldMarkerPreviewLevel = -1;
 		heldMarkerCount = count;
 		heldMarkerDurationMs = markerSpans(heldMarkerStep, count);
 		em.onChartEdited();
@@ -1271,27 +1274,28 @@ class StrumlineNoteInteraction {
 		if (em == null)
 			return;
 		var levels = PlayFieldEditorMode.SPAM_DENSITIES;
-		var level = heldMarkerDensityLevel + notches;
+		var baseLevel = markerBlocked && heldMarkerPreviewLevel >= 0 ? heldMarkerPreviewLevel : heldMarkerDensityLevel;
+		var level = baseLevel + notches;
 		if (level < 0)
 			level = 0;
 		if (level >= levels.length)
 			level = levels.length - 1;
-		if (level == heldMarkerDensityLevel)
+		if (level == baseLevel)
 			return;
 		var density = levels[level];
 		var step = 1.0 / density;
 		var count = markerCountForDuration(heldMarkerDurationMs, density);
 		if (!File.editorSpamUpdate(heldMarkerId, heldMarkerBasePos, step, heldMarkerNoteDur, count,
 				heldMarkerIndex, heldMarkerType, heldMarkerLane)) {
-			// Keep the chosen level so the wheel can pass through levels the
-			// core rejects (for example steps too short for the base time).
-			heldMarkerDensityLevel = level;
-			em.spamMarkerDensityLevel = level;
+			// Preview the rejected level so the wheel can pass through it,
+			// without changing the marker or the placement density.
+			heldMarkerPreviewLevel = level;
 			markerBlocked = true;
 			em.updateReadout();
 			return;
 		}
 		markerBlocked = false;
+		heldMarkerPreviewLevel = -1;
 		heldMarkerDensityLevel = level;
 		heldMarkerDensity = density;
 		heldMarkerStep = step;
@@ -1566,6 +1570,7 @@ class StrumlineNoteInteraction {
 			if (markerHolding) {
 				markerHolding = false;
 				markerBlocked = false;
+				heldMarkerPreviewLevel = -1;
 				heldMarkerId = -1;
 				holdDragArmed = false;
 				downOnGrid = false;
@@ -1930,9 +1935,9 @@ class StrumlineNoteInteraction {
 		var anchorIndex = -1;
 		var anchorLane = -1;
 		if (markerHolding && heldMarkerId >= 0) {
-			if (markerBlocked) {
+			if (markerBlocked && heldMarkerPreviewLevel >= 0) {
 				var levels = PlayFieldEditorMode.SPAM_DENSITIES;
-				var lv = heldMarkerDensityLevel;
+				var lv = heldMarkerPreviewLevel;
 				if (lv < 0)
 					lv = 0;
 				if (lv >= levels.length)

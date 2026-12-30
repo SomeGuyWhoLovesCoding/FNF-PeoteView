@@ -23,9 +23,10 @@ static constexpr uint32_t kFixedMarkerElems = 2u * kMarkerSlotElems;
 // own shard and may span any number of seconds.
 static constexpr double kShardDurationSec = 1.0;
 
-// Notes closer than this gap are skipped by the note stream. The encoder
-// auto-detects a spam track only when its step is strictly below this gap.
+// Notes closer than this gap are skipped by the note stream.
 static constexpr double kNoteSkipGapSec = 0.00005;
+// Auto-detected spam tracks must be strictly denser than the skip gap.
+static constexpr double kSpamAutoDetectMaxStep = kNoteSkipGapSec;
 
 static constexpr uint64_t kSignBit = 0x8000000000000000ull;
 static constexpr uint64_t kNotePosMarker = 0x7FF0000000000001ull;
@@ -59,7 +60,8 @@ static constexpr uint64_t kMaxExactIndex = 9007199254740992ull; // 2^53
 // bit-for-bit, so every position is preserved exactly.
 static constexpr uint32_t kSpamTrackStructElems = 5u;
 static constexpr uint32_t kSpamTrackMinNotes = 8u;
-// Sparse editor markers are allowed down to 2^2 notes/s (step 0.25 s).
+// Explicit editor markers are allowed down to 2^2 notes/s (step 0.25 s).
+// Version 11 stays compatible; only the accepted step range is wider.
 static constexpr double kSpamTrackMaxStep = 0.25;
 // A spam shard carries the position marker slot, the spam track marker slot,
 // the track array length word and the track structs. It has no duration part.

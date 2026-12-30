@@ -81,6 +81,8 @@ class PlayFieldEditorMode {
 		var n = Math.ffloor(v + 0.5);
 		if (!(n >= 1.0))
 			return "0";
+		if (!(n < Math.POSITIVE_INFINITY))
+			return "infinity";
 		var digits = "";
 		if (n < 9007199254740992.0) { // exact integer below 2^53
 			while (n >= 1.0) {
