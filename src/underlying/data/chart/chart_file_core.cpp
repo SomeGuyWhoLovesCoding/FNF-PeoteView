@@ -464,12 +464,33 @@ public:
 		return total;
 	}
 	static inline uint64_t spamLowerBoundLocal(const fvc8::SpamTrack& t, double target, bool strictGreater) {
-		uint64_t lo = 0, hi = t.count;
+		const uint64_t count = t.count;
+		if (count == 0ull) return 0ull;
+		auto atOrPast = [&](uint64_t idx) {
+			const double p = fvc8::spamTrackPos(t.basePos, t.step, idx);
+			return strictGreater ? (p > target) : (p >= target);
+		};
+		uint64_t lo = 0, hi = count;
+		// Fast path: estimate the index from the linear position formula,
+		// then bracket a tiny window around it with exact comparisons. The
+		// estimate is normally within one index. Non-aligned overlapping
+		// markers query this for every track on every note, so avoiding the
+		// full binary search here matters. Fall back when not bracketed.
+		if (t.step > 0.0) {
+			const double q = (target - t.basePos) / t.step;
+			if (q > 4.0 && count > 8ull && q < (double)(count - 4ull)) {
+				const uint64_t est = (uint64_t)q;
+				const uint64_t a = est - 4ull;
+				const uint64_t b = est + 4ull < count ? est + 4ull : count;
+				if (!atOrPast(a) && atOrPast(b)) {
+					lo = a;
+					hi = b;
+				}
+			}
+		}
 		while (lo < hi) {
 			const uint64_t mid = lo + (hi - lo) / 2;
-			const double p = fvc8::spamTrackPos(t.basePos, t.step, mid);
-			const bool atOrPast = strictGreater ? (p > target) : (p >= target);
-			if (atOrPast) hi = mid; else lo = mid + 1;
+			if (atOrPast(mid)) hi = mid; else lo = mid + 1;
 		}
 		return lo;
 	}
@@ -486,6 +507,92 @@ public:
 		}
 		return local;
 	}
+	// Fast inverse lookup for non-aligned units whose tracks share one step
+	// (the usual case for overlapping markers). With a common step, each
+	// track's notes fall on a fixed phase inside each step-sized tick, so the
+	// merged order is periodic. Find the tick by binary search on integer
+	// tick counts, pick the note inside the tick by exact position, then
+	// verify against the exact local index. Returns false when the result
+	// does not verify (rare floating-point edge cases) so the caller can use
+	// the exact search.
+	static bool spamTrackAtLocalSameStep(const std::vector<fvc8::SpamTrack>& tracks,
+			uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
+		const size_t k = tracks.size();
+		if (k == 0 || k > 8) return false;
+		const double s = tracks[0].step;
+		if (!(s > 0.0)) return false;
+		for (size_t i = 1; i < k; ++i)
+			if (tracks[i].step != s) return false;
+		const double ref = tracks[0].basePos;
+		int64_t start[8];
+		uint64_t count[8];
+		int64_t mMin = 0, mMax = 0;
+		for (size_t i = 0; i < k; ++i) {
+			if (tracks[i].count == 0ull) return false;
+			const double q = (tracks[i].basePos - ref) / s;
+			if (!(q > -1e15 && q < 1e15)) return false;
+			const double fq = std::floor(q);
+			if (!(fq > -1e15 && fq < 1e15)) return false;
+			start[i] = (int64_t)fq;
+			count[i] = tracks[i].count;
+			const int64_t end = start[i] + (int64_t)count[i] - 1;
+			if (i == 0 || start[i] < mMin) mMin = start[i];
+			if (i == 0 || end > mMax) mMax = end;
+		}
+		auto countUpToTick = [&](int64_t tick) -> uint64_t {
+			uint64_t total = 0;
+			for (size_t i = 0; i < k; ++i) {
+				const int64_t n = tick - start[i];
+				if (n < 0) continue;
+				const uint64_t c = (uint64_t)n + 1ull;
+				total += c < count[i] ? c : count[i];
+			}
+			return total;
+		};
+		int64_t lo = mMin, hi = mMax;
+		while (lo < hi) {
+			const int64_t mid = lo + (hi - lo) / 2;
+			if (countUpToTick(mid) > local) hi = mid; else lo = mid + 1;
+		}
+		const int64_t tick = lo;
+		uint64_t before = 0;
+		for (size_t i = 0; i < k; ++i) {
+			const int64_t n = tick - start[i];
+			if (n <= 0) continue;
+			const uint64_t un = (uint64_t)n;
+			before += un < count[i] ? un : count[i];
+		}
+		if (before > local) return false;
+		const uint64_t rank = local - before;
+		struct Cand { double pos; uint32_t track; uint64_t noteIdx; };
+		Cand cand[8];
+		size_t active = 0;
+		for (size_t i = 0; i < k; ++i) {
+			const int64_t n = tick - start[i];
+			if (n < 0 || (uint64_t)n >= count[i]) continue;
+			cand[active].pos = fvc8::spamTrackPos(tracks[i].basePos, s, (uint64_t)n);
+			cand[active].track = (uint32_t)i;
+			cand[active].noteIdx = (uint64_t)n;
+			++active;
+		}
+		if (rank >= active) return false;
+		for (size_t i = 1; i < active; ++i) {
+			const Cand c = cand[i];
+			size_t j = i;
+			while (j > 0 && (cand[j - 1].pos > c.pos
+					|| (cand[j - 1].pos == c.pos && cand[j - 1].track > c.track))) {
+				cand[j] = cand[j - 1];
+				--j;
+			}
+			cand[j] = c;
+		}
+		const uint32_t t = cand[rank].track;
+		const uint64_t n = cand[rank].noteIdx;
+		if (spamLocalOfTrack(tracks, t, n) != local) return false;
+		trackOut = t;
+		noteIdxOut = n;
+		return true;
+	}
 	static bool spamTrackAtLocal(const std::vector<fvc8::SpamTrack>& tracks,
 			bool aligned, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (tracks.empty()) return false;
@@ -495,6 +602,7 @@ public:
 			noteIdxOut = local / k;
 			return noteIdxOut < tracks[(size_t)trackOut].count;
 		}
+		if (spamTrackAtLocalSameStep(tracks, local, trackOut, noteIdxOut)) return true;
 		for (uint32_t t = 0; t < (uint32_t)tracks.size(); ++t) {
 			const uint64_t count = tracks[t].count;
 			uint64_t lo = 0, hi = count;
@@ -616,6 +724,10 @@ public:
 		if (track >= u.spamBlocks.size()) return 0;
 		return spamBlocksGet(u.spamBlocks[track], noteIdx);
 	}
+	static uint8_t spamGetStateAt(const Unit& u, uint32_t track, uint64_t noteIdx) {
+		if (track >= u.spamBlocks.size()) return 0;
+		return spamBlocksGet(u.spamBlocks[track], noteIdx);
+	}
 	static void spamAssignTrack(Unit& u, uint32_t track, int64_t localLo, int64_t localHi, int state) {
 		if (!u.spam || track >= u.spamTracks.size() || track >= u.spamBlocks.size()) return;
 		const uint64_t count = u.spamTracks[track].count;
@@ -671,6 +783,16 @@ public:
 				if (blk.hi > b.back().hi) b.back().hi = blk.hi;
 			} else b.push_back(blk);
 		}
+	}
+	// Updates one (track, note index) without mapping a global id through
+	// the whole unit again. Non-aligned overlapping units do expensive
+	// per-track searches in spamAssign, so gameplay calls use this.
+	static void spamSetStateAt(Unit& u, uint32_t track, uint64_t noteIdx, int state) {
+		if (!u.spam || track >= u.spamTracks.size() || track >= u.spamBlocks.size()) return;
+		if (noteIdx >= u.spamTracks[track].count) return;
+		const int old = (int)spamGetStateAt(u, track, noteIdx);
+		const int ns = state & 3;
+		if (ns != old) spamAssignTrack(u, track, (int64_t)noteIdx, (int64_t)noteIdx, ns);
 	}
 	static void spamAssign(Unit& u, int64_t localLo, int64_t localHi, int state) {
 		if (!u.spam || u.spamTracks.empty()) return;
@@ -1402,11 +1524,13 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
-		uint64_t local = (uint64_t)(id - u.baseId);
+		const uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			const int old = spamGetState(u, local);
-			const int ns = value ? (old | 1) : (old & ~1);
-			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			const int old = (int)spamGetStateAt(u, track, noteIdx);
+			spamSetStateAt(u, track, noteIdx, value ? (old | 1) : (old & ~1));
 			return;
 		}
 		ensureBits(u);
@@ -1417,20 +1541,28 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
-		if (u.spam) return (spamGetState(u, (uint64_t)(id - u.baseId)) & 2u) != 0;
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return false;
+			return (spamGetStateAt(u, track, noteIdx) & 2u) != 0;
+		}
 		ensureBits(u);
-		return u.hit.get((uint64_t)(id - u.baseId));
+		return u.hit.get(local);
 	}
 	void setHit(int64_t id, bool value) {
 		if (id < 0 || id >= totalNotes) return;
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return;
 		Unit& u = units[ui];
-		uint64_t local = (uint64_t)(id - u.baseId);
+		const uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			const int old = spamGetState(u, local);
-			const int ns = value ? (old | 2) : (old & ~2);
-			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			const int old = (int)spamGetStateAt(u, track, noteIdx);
+			spamSetStateAt(u, track, noteIdx, value ? (old | 2) : (old & ~2));
 			return;
 		}
 		ensureBits(u);
@@ -1441,9 +1573,14 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return 0;
 		Unit& u = units[ui];
-		if (u.spam) return (int)spamGetState(u, (uint64_t)(id - u.baseId));
-		ensureBits(u);
 		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return 0;
+			return (int)spamGetStateAt(u, track, noteIdx);
+		}
+		ensureBits(u);
 		return (u.judge.get(local) ? 1 : 0) | (u.hit.get(local) ? 2 : 0);
 	}
 	void setJudgeState(int64_t id, int state) {
@@ -1453,9 +1590,10 @@ public:
 		Unit& u = units[ui];
 		const uint64_t local = (uint64_t)(id - u.baseId);
 		if (u.spam) {
-			const int old = spamGetState(u, local);
-			const int ns = state & 3;
-			if (ns != old) spamAssign(u, (int64_t)local, (int64_t)local, ns);
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return;
+			spamSetStateAt(u, track, noteIdx, state);
 			return;
 		}
 		ensureBits(u);

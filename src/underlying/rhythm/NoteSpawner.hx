@@ -28,8 +28,10 @@ class NoteSpawner {
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
+	// Active holds only (head passed, tail not despawned yet). The list is
+	// short, so a linear scan of holdKeys is cheaper than a hash map and
+	// allocates nothing per lookup.
 	var holdKeys:Array<Int64> = [];
-	var holdIndex:Map<Int64, Int> = new Map<Int64, Int>();
 	var holdHeads:Array<Float> = [];
 	var holdEnds:Array<Float> = [];
 
@@ -83,13 +85,10 @@ class NoteSpawner {
 				++i;
 			} else {
 				var last = holdKeys.length - 1;
-				holdIndex.remove(holdKeys[i]);
 				if (i != last) {
-					var movedKey = holdKeys[last];
-					holdKeys[i] = movedKey;
+					holdKeys[i] = holdKeys[last];
 					holdHeads[i] = holdHeads[last];
 					holdEnds[i] = holdEnds[last];
-					holdIndex.set(movedKey, i);
 				}
 				holdKeys.pop();
 				holdHeads.pop();
@@ -99,24 +98,24 @@ class NoteSpawner {
 		return floorMs;
 	}
 
-	inline function trackHold(id:Int64, headMs:Float, durMs:Float) {
-		var key = id;
+	function trackHold(id:Int64, headMs:Float, durMs:Float) {
 		var endMs = headMs + durMs;
-		var i = holdIndex.get(key);
-		if (i != null) {
-			holdHeads[i] = headMs;
-			holdEnds[i] = endMs;
-			return;
+		var i = 0;
+		while (i < holdKeys.length) {
+			if (holdKeys[i] == id) {
+				holdHeads[i] = headMs;
+				holdEnds[i] = endMs;
+				return;
+			}
+			++i;
 		}
-		holdIndex.set(key, holdKeys.length);
-		holdKeys.push(key);
+		holdKeys.push(id);
 		holdHeads.push(headMs);
 		holdEnds.push(endMs);
 	}
 
 	function clearHolds() {
 		holdKeys.resize(0);
-		holdIndex.clear();
 		holdHeads.resize(0);
 		holdEnds.resize(0);
 	}
