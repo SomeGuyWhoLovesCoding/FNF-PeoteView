@@ -695,15 +695,15 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 			if (!buildSpamTrackGroups(tr, groups)) return false;
 		}
 	}
-	// Regular notes may not sit inside a spam track span. Notes at the exact
-	// first or last track position are allowed and ordered around the track.
+	// A regular note strictly inside a spam track span must be on another
+	// column. Notes at the exact first or last track position are allowed on
+	// any column and ordered around the track.
 	for (const Note& n : regular) {
 		for (const SpamTrack& t : tr) {
 			if (n.pos < t.basePos) break;
 			const double last = spamTrackLastPos(t);
-			if (n.pos <= last) {
-				if (n.pos != t.basePos && n.pos != last) return false;
-			}
+			if (n.pos > t.basePos && n.pos < last
+					&& n.idx == t.idx && n.lane() == t.lane()) return false;
 		}
 	}
 

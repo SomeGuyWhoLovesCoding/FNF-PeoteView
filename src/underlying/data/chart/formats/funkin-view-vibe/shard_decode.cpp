@@ -347,7 +347,7 @@ static bool decodePrepass(const uint8_t* data, size_t size, uint32_t& shardCount
 	stats.resize(shardCount);
 	U128 dirNotes;
 	uint64_t expectedOffset = (uint64_t)kHeaderBytes + (uint64_t)shardCount * kDirEntryBytes;
-	uint64_t prevLastBits = 0;
+	uint64_t prevFirstBits = 0;
 	bool havePrev = false;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		DirEntry& e = dir[s];
@@ -370,9 +370,12 @@ static bool decodePrepass(const uint8_t* data, size_t size, uint32_t& shardCount
 			if (fb != dblBits(st.firstPos) || lb != dblBits(st.lastPos)) return false;
 			if (e.firstPos > e.lastPos) return false;
 			if (secondOf(st.firstPos) != e.sec) return false;
-			if (havePrev && fb < prevLastBits) return false;
+			// Shards are ordered by start position. A regular shard may start
+			// inside an earlier marker span when its notes sit on another
+			// column, so the previous shard's end is not an ordering bound.
+			if (havePrev && fb < prevFirstBits) return false;
 			havePrev = true;
-			prevLastBits = lb;
+			prevFirstBits = fb;
 		}
 	}
 	if (expectedOffset != (uint64_t)size) return false;
@@ -496,6 +499,10 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		out.clear();
 		return false;
 	}
+	// A regular shard that starts inside an earlier marker span is stored
+	// after the marker shard, so shard order alone is not time order.
+	if (!std::is_sorted(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; }))
+		std::stable_sort(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
 	return true;
 }
 

@@ -1005,7 +1005,7 @@ int main() {
 		core_destroyChart();
 		std::vector<fvc8::Note> edRegular = {
 			mk(1.0, 0.0, 0, 0, 0),
-			mk(4.0, 0.0, 2, 1, 3)
+			mk(4.0, 0.0, 1, 1, 3)
 		};
 		std::vector<uint8_t> edBytes;
 		CHECK(fvc8::encodeFile(edRegular, edBytes));
@@ -1062,8 +1062,12 @@ int main() {
 		// marker keeps its previous state.
 		CHECK(!core_editorSpamUpdate(mid, 2.0, newStep, 0.0, std::round(3.0 * newDensity), 1, 2, 3));
 		CHECK(core_editorSpamCountAt(0) == newCount);
-		// A regular note strictly inside the marker span is rejected.
-		CHECK(core_addNote(2.5, 0.0, 0, 0, 0) < 0);
+		// A regular note strictly inside the marker span on the same column is
+		// rejected; a note on another column is allowed.
+		CHECK(core_addNote(2.5, 0.0, 1, 1, 3) < 0);
+		CHECK(core_addNote(2.5, 0.0, 0, 0, 0) >= 0);
+		CHECK(core_getLength() == 3);
+		core_removeNote(1);
 		CHECK(core_getLength() == 2);
 		CHECK(core_saveChart());
 		{
@@ -1602,12 +1606,15 @@ int main() {
 			CHECK(core_editorSpamCountAt(pastedB) == 120.0);
 			CHECK(core_editorSpamDurAt(pastedB) == 0.0);
 		}
-		// A paste into a regular note inside the marker span is rejected.
+		// A paste over a different-column regular note inside the marker span
+		// is accepted; a same-column note is rejected.
 		core_editorCopyBegin();
 		CHECK(core_editorCopyAddMarker(cpA));
 		CHECK(core_editorCopyFinish());
-		CHECK(!core_editorPaste(5.995, 1, 0, 4, 2));
-		CHECK(core_editorSpamCount() == 5);
+		CHECK(core_editorPaste(5.995, 1, 0, 4, 2));
+		CHECK(core_editorSpamCount() == 6);
+		CHECK(findMarkerAt(5.995, 1, 0) >= 0);
+		CHECK(core_editorAdd(6.0, 0.0, 1, 2, 0) < 0);
 		// Copy a regular note and a marker together; their relative offset stays.
 		core_editorClearSelectionStage();
 		core_editorStageSelectionRange(0, 0);
@@ -1617,7 +1624,7 @@ int main() {
 		CHECK(core_editorCopyFinish());
 		CHECK(core_editorPaste(7.0, 1, 0, 4, 2));
 		CHECK(core_getLength() == 3);
-		CHECK(core_editorSpamCount() == 6);
+		CHECK(core_editorSpamCount() == 7);
 		// The note was at 1.0 s and the marker at 2.0 s, so the pasted
 		// note lands at 7.0 s and the pasted marker at 8.0 s.
 		CHECK(findMarkerAt(8.0, 1, 0) >= 0);
@@ -2193,6 +2200,207 @@ int main() {
 		std::printf("[chord-alpha] aligned 2-track chord: skip range head=%lld groups=%d lane0=%lld lane1=%lld (each lane gets its 3 skipped notes)\n",
 			(long long)splitHeadId, splitGroups, (long long)splitLane0, (long long)splitLane1);
 		core_clearJudgements();
+		core_destroyChart();
+	}
+
+	// ---------------------------------------------------------------
+	// 17. Opponent-lane spam marker overlapping player notes on other
+	//     columns: encode/decode, time stream, judge stream, skip ranges,
+	//     bounds, save/load, and editor marker paste over player holds.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		const double mxStep = std::ldexp(1.0, -16);
+		fvc8::SpamTrack mxTrack;
+		mxTrack.basePos = 2.0;
+		mxTrack.step = mxStep;
+		mxTrack.dur = 0.0;
+		mxTrack.count = 65536; // span 2.0 .. 2.9999847
+		mxTrack.idx = 0;
+		mxTrack.setKind(0, 0); // opponent lane column 0
+		const double mxLast = fvc8::spamTrackLastPos(mxTrack);
+		std::vector<fvc8::Note> mxReg = {
+			mk(1.5, 0.0, 0, 1, 1),
+			mk(2.0, 0.25, 0, 1, 1),
+			mk(2.1, 0.30, 0, 1, 1),
+			mk(2.3, 0.30, 1, 1, 1),
+			mk(2.6, 0.30, 0, 1, 1),
+			mk(2.9, 0.30, 0, 1, 1),
+			mk(3.0, 0.25, 0, 1, 1)
+		};
+		std::vector<uint8_t> mxBytes;
+		CHECK(fvc8::encodeFileWithTracks(mxReg, std::vector<fvc8::SpamTrack>{ mxTrack }, mxBytes));
+		{
+			std::vector<fvc8::Note> decNotes;
+			std::vector<fvc8::SpamTrack> decTracks;
+			CHECK(fvc8::decodeFileCompact(mxBytes.data(), mxBytes.size(), decNotes, decTracks));
+			CHECK(decNotes.size() == mxReg.size());
+			CHECK(decTracks.size() == 1u);
+			if (decTracks.size() == 1u) CHECK(decTracks[0].count == mxTrack.count);
+			std::vector<fvc8::Note> full;
+			CHECK(fvc8::decodeFile(mxBytes.data(), mxBytes.size(), full));
+			CHECK(full.size() == mxTrack.count + mxReg.size());
+			bool sorted = true;
+			for (size_t i = 1; i < full.size(); ++i)
+				if (full[i].pos < full[i - 1].pos) { sorted = false; break; }
+			CHECK(sorted);
+		}
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(mxBytes.data()), (std::streamsize)mxBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		const int64_t mxTotal = (int64_t)(mxTrack.count + mxReg.size());
+		CHECK(core_getLength() == mxTotal);
+		std::vector<uint8_t> holdId(3, 0);
+		std::vector<int64_t> holdIds;
+		for (int64_t id = 0; id < mxTotal; ++id) {
+			double p = 0.0, d = 0.0; uint64_t k = 0;
+			CHECK(core_getNoteFields(id, p, d, k));
+			if ((k & 0xFFu) == 1u) { holdIds.push_back(id); holdId[0] = 1; }
+		}
+		CHECK(holdIds.size() == mxReg.size());
+		auto containsHoldId = [&](int64_t lo, int64_t hi) -> bool {
+			for (int64_t id : holdIds) if (id >= lo && id <= hi) return true;
+			return false;
+		};
+		CHECK(core_timePrepare(1.0, 3.5, gap) == 1);
+		double prevPos = -1.0;
+		bool monoTime = true;
+		bool allHoldsEmitted = true;
+		bool skipClean = true;
+		bool skipGroupsMatch = true;
+		for (const fvc8::Note& rn : mxReg) {
+			(void)rn;
+		}
+		std::vector<uint8_t> holdSeen(mxReg.size(), 0);
+		while (core_timeNext()) {
+			const double tp = core_timePos();
+			if (tp < prevPos) monoTime = false;
+			prevPos = tp;
+			const uint64_t tk = core_timeKind();
+			if ((tk & 0xFFu) == 1u) {
+				for (size_t r = 0; r < mxReg.size(); ++r) {
+					if (fvc8::dblBits(tp) == fvc8::dblBits(mxReg[r].pos)
+							&& tk == (uint64_t)(((uint64_t)mxReg[r].idx << 32) | mxReg[r].kindLo)) {
+						holdSeen[r] = 1;
+					}
+				}
+			}
+			const int64_t slo = core_timeSkipLo();
+			const int64_t shi = core_timeSkipHi();
+			if (slo >= 0 && shi >= slo) {
+				if (containsHoldId(slo, shi)) skipClean = false;
+				int64_t sum = 0;
+				for (int g = 0; g < core_timeSkipGroupCount(); ++g)
+					sum += core_timeSkipGroupNotes(g);
+				if (sum != shi - slo + 1) skipGroupsMatch = false;
+			}
+		}
+		for (uint8_t seen : holdSeen) if (!seen) allHoldsEmitted = false;
+		CHECK(monoTime);
+		CHECK(allHoldsEmitted);
+		CHECK(skipClean);
+		CHECK(skipGroupsMatch);
+		// Bounds land on the correct time-ordered ids inside the mixed span.
+		const int64_t lb23 = core_lowerBoundPos(2.3);
+		CHECK(lb23 >= 0 && lb23 < mxTotal);
+		CHECK(fvc8::dblBits(core_getNote_pos(lb23)) == fvc8::dblBits(2.3));
+		CHECK(core_kindLane(core_getNote_kind(lb23)) == 1);
+		const int64_t ub23 = core_upperBoundPos(2.3);
+		CHECK(ub23 > lb23 && ub23 < mxTotal);
+		CHECK(core_getNote_pos(ub23) > 2.3);
+		const int64_t lb30 = core_lowerBoundPos(3.0);
+		CHECK(lb30 >= 0 && lb30 < mxTotal);
+		CHECK(fvc8::dblBits(core_getNote_pos(lb30)) == fvc8::dblBits(3.0));
+		CHECK(core_kindLane(core_getNote_kind(lb30)) == 1);
+		// Judge stream emits every regular hold between the spam heads in order.
+		CHECK(core_judgePrepare(1.0, gap) == 1);
+		double prevJudgePos = -1.0;
+		bool monoJudge = true;
+		int judgeHolds = 0;
+		int64_t lastHoldJudgeId = -1;
+		for (int i = 0; i < (int)(mxTrack.count + mxReg.size()) && core_judgeNext(); ++i) {
+			const double jp = core_judgePos();
+			if (jp < prevJudgePos) monoJudge = false;
+			prevJudgePos = jp;
+			const uint64_t jk = core_judgeKind();
+			if (core_kindLane(jk) == 1) { ++judgeHolds; lastHoldJudgeId = core_judgeId(); }
+		}
+		CHECK(monoJudge);
+		CHECK(judgeHolds == (int)mxReg.size());
+		CHECK(lastHoldJudgeId >= 0);
+		const int64_t hit23 = core_judgeFindPlayerHit(1, 1, 2300.0, 50.0, 4);
+		CHECK(hit23 == lb23);
+		// Save keeps one compact marker + all regular notes; reload order matches.
+		std::vector<std::pair<double, uint64_t>> beforeEvents;
+		core_timePrepare(1.0, 3.5, gap);
+		while (core_timeNext()) beforeEvents.push_back({ core_timePos(), core_timeKind() });
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			std::vector<fvc8::Note> dn;
+			std::vector<fvc8::SpamTrack> dt;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), dn, dt));
+			CHECK(dn.size() == mxReg.size());
+			CHECK(dt.size() == 1u);
+		}
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == mxTotal);
+		std::vector<std::pair<double, uint64_t>> afterEvents;
+		core_timePrepare(1.0, 3.5, gap);
+		while (core_timeNext()) afterEvents.push_back({ core_timePos(), core_timeKind() });
+		CHECK(beforeEvents.size() == afterEvents.size());
+		bool sameOrder = beforeEvents.size() == afterEvents.size();
+		for (size_t i = 0; sameOrder && i < beforeEvents.size(); ++i) {
+			if (fvc8::dblBits(beforeEvents[i].first) != fvc8::dblBits(afterEvents[i].first)
+					|| beforeEvents[i].second != afterEvents[i].second) sameOrder = false;
+		}
+		CHECK(sameOrder);
+		// Editor: marker stays separate; other-column note add/paste allowed,
+		// same-column interior note rejected.
+		core_setEditorMode(true);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)mxReg.size());
+		CHECK(core_editorSpamCount() == 1);
+		CHECK(core_editorAdd(2.3, 0.0, 0, 0, 0) < 0);
+		CHECK(core_editorAdd(4.1, 0.2, 0, 1, 1) >= 0);
+		CHECK(core_editorAdd(4.5, 0.2, 1, 1, 1) >= 0);
+		CHECK(core_editorAdd(4.9, 0.2, 0, 1, 1) >= 0);
+		const int64_t mxMarkerId = core_editorSpamIdAt(0);
+		core_editorCopyBegin();
+		CHECK(core_editorCopyAddMarker(mxMarkerId));
+		CHECK(core_editorCopyFinish());
+		CHECK(core_editorPaste(4.0, 0, 0, 4, 2));
+		CHECK(core_editorSpamCount() == 2);
+		CHECK(core_saveChart());
+		core_setEditorMode(false);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(mxReg.size() + 3 + mxTrack.count * 2));
+		CHECK(core_timePrepare(4.0, 5.0, gap) == 1);
+		int pastedHolds = 0;
+		bool pastedTimeOk = true;
+		double prevPasted = -1.0;
+		while (core_timeNext()) {
+			const double tp = core_timePos();
+			if (tp < prevPasted) pastedTimeOk = false;
+			prevPasted = tp;
+			if (core_kindLane(core_timeKind()) == 1 && tp >= 4.099 && tp <= 4.101) ++pastedHolds;
+			if (core_kindLane(core_timeKind()) == 1 && tp >= 4.499 && tp <= 4.501) ++pastedHolds;
+			if (core_kindLane(core_timeKind()) == 1 && tp >= 4.899 && tp <= 4.901) ++pastedHolds;
+		}
+		CHECK(pastedTimeOk);
+		CHECK(pastedHolds == 3);
+		std::printf("[mixed] opponent marker overlapping player holds on other columns: encode/decode, 7 holds emitted, skip ranges stay spam-only, judge holds=%d, bounds/order/save/load, editor add+paste\n", judgeHolds);
 		core_destroyChart();
 	}
 
