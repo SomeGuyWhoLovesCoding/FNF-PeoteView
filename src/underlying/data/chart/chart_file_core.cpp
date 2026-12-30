@@ -1276,10 +1276,7 @@ public:
 					const ChartNote& rn = notes[ni];
 					for (const auto& t : u.spamTracks) {
 						if (rn.pos > t.basePos && rn.pos < fvc8::spamTrackLastPos(t)
-								&& rn.idx == t.idx && (rn.kindLo & 0xFFu) == t.lane()) {
-							clear();
-							return false;
-						}
+								&& rn.idx == t.idx && (rn.kindLo & 0xFFu) == t.lane()) return false;
 					}
 					u.notes.push_back(rn);
 					++ni;

@@ -215,7 +215,7 @@ static void testChartLoopAndNoteTools() {
 	CHECK(core_saveChart());
 	const std::vector<uint8_t> saved = readFileBytes(path);
 	CHECK(saved.size() >= fvc8::kHeaderBytes);
-	CHECK(std::memcmp(saved.data(), fvc8::kMagic, fvc8::kMagicBytes) == 0);
+	CHECK(std::memcmp(saved.data(), "FVC8", 4) == 0);
 	{
 		const uint8_t zstdMagic[4] = { 0x28, 0xB5, 0x2F, 0xFD };
 		CHECK(std::search(saved.begin(), saved.end(), zstdMagic, zstdMagic + 4) == saved.end());
@@ -288,7 +288,7 @@ static void testSparseShardReplace() {
 
 	CHECK(core_saveChart());
 	const std::vector<uint8_t> saved = readFileBytes(path);
-	CHECK(saved.size() >= fvc8::kHeaderBytes && std::memcmp(saved.data(), fvc8::kMagic, fvc8::kMagicBytes) == 0);
+	CHECK(saved.size() >= fvc8::kHeaderBytes && std::memcmp(saved.data(), "FVC8", 4) == 0);
 	std::vector<fvc8::Note> decoded;
 	CHECK(fvc8::decodeFile(saved.data(), saved.size(), decoded));
 	std::stable_sort(decoded.begin(), decoded.end(), [](const fvc8::Note& a, const fvc8::Note& b) { return a.pos < b.pos; });

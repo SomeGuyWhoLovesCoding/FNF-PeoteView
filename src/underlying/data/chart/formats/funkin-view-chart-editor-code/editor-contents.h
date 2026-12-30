@@ -334,47 +334,8 @@
 		return newId;
 	}
 
-	// True when mirroring or shifting the selected notes would move one onto
-	// a marker's own column strictly inside its span.
-	bool edRangesHitMarker(const std::vector<EdRange>& ranges, bool mirror,
-			uint32_t indexLo, uint32_t indexHi, int32_t dIndex, int32_t dLane,
-			int32_t mania, int32_t strumlineCount) {
-		if (!editorMode || editorMarkers.empty() || ranges.empty()) return false;
-		const uint32_t m = mania < 1 ? 1u : (uint32_t)mania;
-		const uint32_t s = strumlineCount < 1 ? 1u
-				: (strumlineCount > 256 ? 256u : (uint32_t)strumlineCount);
-		auto wrap = [](int64_t v, uint32_t mod) -> uint32_t {
-			if (mod <= 1u) return 0u;
-			const int64_t r = v % (int64_t)mod;
-			return (uint32_t)(r < 0 ? r + mod : r);
-		};
-		const uint32_t di = wrap((int64_t)dIndex, m);
-		const uint32_t dl = wrap((int64_t)dLane, s);
-		const uint32_t sum = indexLo + indexHi;
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		const int64_t len = (int64_t)store.size();
-		for (const EdRange& r : ranges) {
-			const int64_t lo = r.lo < 0 ? 0 : r.lo;
-			const int64_t hi = r.hi >= len ? len - 1 : r.hi;
-			for (int64_t id = lo; id <= hi; ++id) {
-				double pos = 0.0, dur = 0.0;
-				uint64_t k = 0;
-				if (!store.getNoteFields(id, pos, dur, k)) continue;
-				const uint32_t oldIdx = (uint32_t)(k >> 32);
-				const uint32_t oldLane = (uint32_t)(k & 0xFFu);
-				const uint32_t newIdx = mirror ? (uint32_t)(sum - oldIdx)
-					: (uint32_t)(((uint64_t)oldIdx + di) % m);
-				const uint32_t newLane = mirror ? oldLane
-					: (uint32_t)(((uint64_t)oldLane + dl) % s);
-				if (edNoteInsideMarker(pos, newIdx, newLane)) return true;
-			}
-		}
-		return false;
-	}
-
 	int64_t edMirrorCommit(const std::vector<EdRange>& ranges, uint32_t indexLo, uint32_t indexHi) {
 		if (ranges.empty()) return 0;
-		if (edRangesHitMarker(ranges, true, indexLo, indexHi, 0, 0, 1, 1)) return 0;
 		clearStaged();
 		for (const EdRange& r : ranges) stageMirrorRange(r.lo, r.hi);
 		return mirrorNotes((int32_t)indexLo, (int32_t)indexHi);
@@ -383,7 +344,6 @@
 	int64_t edShiftCommit(const std::vector<EdRange>& ranges, int32_t dIndex, int32_t dLane,
 			int32_t mania, int32_t strumlineCount) {
 		if (ranges.empty()) return 0;
-		if (edRangesHitMarker(ranges, false, 0, 0, dIndex, dLane, mania, strumlineCount)) return 0;
 		clearStaged();
 		for (const EdRange& r : ranges) stageShiftRange(r.lo, r.hi);
 		return shiftNotes(dIndex, dLane, mania, strumlineCount);
