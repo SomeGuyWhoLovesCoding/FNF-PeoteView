@@ -299,6 +299,26 @@ int64_t timeSkipLo(void) {
     return core_timeSkipLo();
 }
 
+int timeSkipGroupCount(void) {
+    return core_timeSkipGroupCount();
+}
+
+int timeSkipGroupLane(int at) {
+    return core_timeSkipGroupLane(at);
+}
+
+int timeSkipGroupIndex(int at) {
+    return core_timeSkipGroupIndex(at);
+}
+
+int timeSkipGroupType(int at) {
+    return core_timeSkipGroupType(at);
+}
+
+int64_t timeSkipGroupNotes(int at) {
+    return core_timeSkipGroupNotes(at);
+}
+
 int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }

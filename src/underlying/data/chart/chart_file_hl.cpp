@@ -180,6 +180,21 @@ HL_PRIM int64_t HL_NAME(timeId)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(timeSkipLo)(_NO_ARG) {
     return core_timeSkipLo();
 }
+HL_PRIM int HL_NAME(timeSkipGroupCount)(_NO_ARG) {
+    return core_timeSkipGroupCount();
+}
+HL_PRIM int HL_NAME(timeSkipGroupLane)(int at) {
+    return core_timeSkipGroupLane(at);
+}
+HL_PRIM int HL_NAME(timeSkipGroupIndex)(int at) {
+    return core_timeSkipGroupIndex(at);
+}
+HL_PRIM int HL_NAME(timeSkipGroupType)(int at) {
+    return core_timeSkipGroupType(at);
+}
+HL_PRIM int64_t HL_NAME(timeSkipGroupNotes)(int at) {
+    return core_timeSkipGroupNotes(at);
+}
 HL_PRIM int64_t HL_NAME(timeSkipHi)(_NO_ARG) {
     return core_timeSkipHi();
 }
@@ -336,6 +351,11 @@ DEFINE_PRIM(_F64,  timeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  timeId, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
+DEFINE_PRIM(_I32,  timeSkipGroupCount, _NO_ARG)
+DEFINE_PRIM(_I32,  timeSkipGroupLane, _I32)
+DEFINE_PRIM(_I32,  timeSkipGroupIndex, _I32)
+DEFINE_PRIM(_I32,  timeSkipGroupType, _I32)
+DEFINE_PRIM(_I64,  timeSkipGroupNotes, _I32)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
 DEFINE_PRIM(_I64,  timeGuidHi, _NO_ARG)
 DEFINE_PRIM(_I64,  timeGuidLo, _NO_ARG)

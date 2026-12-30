@@ -538,11 +538,21 @@ int main() {
 		int64_t firstHead = -1;
 		int64_t firstSkipLo = -1, firstSkipHi = -1;
 		int64_t emittedInFirstSecond = 0;
+		int firstSkipGroups = -1;
+		int firstGroupLane = -1, firstGroupIndex = -1, firstGroupType = -1;
+		int64_t firstGroupNotes = -1;
 		while (core_timeNext()) {
 			if (firstHead < 0) {
 				firstHead = core_timeId();
 				firstSkipLo = core_timeSkipLo();
 				firstSkipHi = core_timeSkipHi();
+				firstSkipGroups = core_timeSkipGroupCount();
+				if (firstSkipGroups > 0) {
+					firstGroupLane = core_timeSkipGroupLane(0);
+					firstGroupIndex = core_timeSkipGroupIndex(0);
+					firstGroupType = core_timeSkipGroupType(0);
+					firstGroupNotes = core_timeSkipGroupNotes(0);
+				}
 			}
 			++emittedInFirstSecond;
 		}
@@ -550,6 +560,11 @@ int main() {
 		CHECK(firstSkipLo == trackFirstId + 1);
 		CHECK(firstSkipHi == trackFirstId + 3);
 		CHECK(emittedInFirstSecond == 16384);
+		CHECK(firstSkipGroups == 1);
+		CHECK(firstGroupLane == (int)trackLane);
+		CHECK(firstGroupIndex == (int)trackIdx);
+		CHECK(firstGroupType == (int)trackType);
+		CHECK(firstGroupNotes == 3);
 		core_clearJudgements();
 		auto spamUnit = [&]() -> const ShardedNoteStore::Unit* {
 			auto* st = core_testStore();
@@ -1807,6 +1822,56 @@ int main() {
 		core_destroyChart();
 		std::printf("[overlap] non-aligned markers on distinct columns: clicked base preserved, one 3-track unit, %zu canonical heads covering %lld raw notes, canonical mid-start stream match\n",
 			oHeads.size(), (long long)oCovered);
+	}
+
+	// ---------------------------------------------------------------
+	// 14. Skipped-note alpha counts split across aligned chord lanes.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		const double cStep = std::ldexp(1.0, -16);
+		const double cBase = 2.0;
+		fvc8::SpamTrack c0, c1;
+		c0.basePos = cBase; c0.step = cStep; c0.dur = 0.0; c0.count = 64; c0.idx = 0; c0.setKind(0, 0);
+		c1.basePos = cBase; c1.step = cStep; c1.dur = 0.0; c1.count = 64; c1.idx = 3; c1.setKind(2, 1);
+		std::vector<fvc8::Note> cReg = { mk(0.5, 0.0, 0, 0, 0), mk(5.0, 0.0, 0, 0, 0) };
+		std::vector<uint8_t> cBytes;
+		CHECK(fvc8::encodeFileWithTracks(cReg, std::vector<fvc8::SpamTrack>{ c0, c1 }, cBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(cBytes.data()), (std::streamsize)cBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2 + 64 + 64);
+		CHECK(core_timePrepare(cBase, cBase + 64.0 * cStep + 0.001, gap) == 1);
+		int64_t splitHeadId = -1, splitLane0 = -1, splitLane1 = -1;
+		int splitGroups = -1;
+		bool splitOk = true;
+		while (core_timeNext()) {
+			if (core_timeSkipLo() >= 0 && splitHeadId < 0) {
+				splitHeadId = core_timeId();
+				splitGroups = core_timeSkipGroupCount();
+				for (int g = 0; g < splitGroups; ++g) {
+					const int lane = core_timeSkipGroupLane(g);
+					const int idx = core_timeSkipGroupIndex(g);
+					const int type = core_timeSkipGroupType(g);
+					const int64_t notes = core_timeSkipGroupNotes(g);
+					if (lane == 0 && idx == 0 && type == 0 && splitLane0 < 0) splitLane0 = notes;
+					else if (lane == 1 && idx == 3 && type == 2 && splitLane1 < 0) splitLane1 = notes;
+					else splitOk = false;
+				}
+			}
+		}
+		CHECK(splitHeadId == 2);
+		CHECK(splitGroups == 2);
+		CHECK(splitLane0 == 3);
+		CHECK(splitLane1 == 3);
+		CHECK(splitOk);
+		std::printf("[chord-alpha] aligned 2-track chord: skip range head=%lld groups=%d lane0=%lld lane1=%lld (each lane gets its 3 skipped notes)\n",
+			(long long)splitHeadId, splitGroups, (long long)splitLane0, (long long)splitLane1);
+		core_clearJudgements();
+		core_destroyChart();
 	}
 
 	cleanup();

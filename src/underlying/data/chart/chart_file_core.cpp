@@ -369,6 +369,14 @@ public:
 		int64_t skipLo = -1;
 		int64_t skipHi = -1;
 	};
+	struct SkipGroup {
+		uint32_t lane = 0;
+		uint32_t idx = 0;
+		uint32_t type = 0;
+		uint64_t count = 0;
+	};
+	// (lane, index, type) breakdown of the current render skip range.
+	std::vector<SkipGroup> skipGroups;
 	TimeCursor tc;
 	// Deterministic judgement cursor. It walks canonical judgement groups:
 	// one head per spam track group of G notes anchored at note index 0,
@@ -837,6 +845,7 @@ public:
 	void clear() {
 		units.clear();
 		totalNotes = 0;
+		skipGroups.clear();
 		lastUnit = 0;
 		tc = TimeCursor();
 		jc = JudgeCursor();
@@ -1904,6 +1913,7 @@ public:
 		skipPassFirstId = 0;
 		skipPassEndId = 0;
 		tc = TimeCursor();
+		skipGroups.clear();
 		if (units.empty() || !(toSec > fromSec)) return 0;
 		size_t ui = 0;
 		uint64_t local = 0;
@@ -1923,6 +1933,7 @@ public:
 
 	bool timeNext() {
 		tc.skipLo = -1;
+		skipGroups.clear();
 		tc.skipHi = -1;
 		if (!tc.active) return false;
 		while (tc.ui < units.size() && tc.local >= unitLocalCount(units[tc.ui])) {
@@ -1971,6 +1982,7 @@ public:
 				if (hi >= firstSkipped) {
 					tc.skipLo = firstSkipped;
 					tc.skipHi = hi;
+					collectSkipGroups(firstSkipped, hi);
 				}
 			} else {
 				tc.ui = nUi;
@@ -1981,6 +1993,94 @@ public:
 			tc.local = nLocal;
 		}
 		return true;
+	}
+
+	void addSkipGroup(uint32_t lane, uint32_t idx, uint32_t type, uint64_t count) {
+		if (count == 0ull) return;
+		for (auto& g : skipGroups) {
+			if (g.lane == lane && g.idx == idx && g.type == type) {
+				g.count += count;
+				return;
+			}
+		}
+		SkipGroup g;
+		g.lane = lane; g.idx = idx; g.type = type; g.count = count;
+		skipGroups.push_back(g);
+	}
+	// Break a raw skipped-id range down by (lane, index, type) so the render
+	// loop can add skipped-note alpha to the right lane's note.
+	void collectSkipGroups(int64_t lo, int64_t hi) {
+		skipGroups.clear();
+		if (lo < 0) lo = 0;
+		if (hi >= totalNotes) hi = totalNotes - 1;
+		if (lo > hi) return;
+		size_t ui = unitById(lo);
+		int64_t id = lo;
+		while (id <= hi && ui < units.size()) {
+			const Unit& u = units[ui];
+			const int64_t uStart = u.baseId;
+			const uint64_t uCount = unitLocalCount(u);
+			if (uCount == 0ull) { ++ui; continue; }
+			const int64_t uEnd = uStart + (int64_t)uCount - 1;
+			if (uEnd < id) { ++ui; continue; }
+			const int64_t a = id > uStart ? id : uStart;
+			const int64_t b = hi < uEnd ? hi : uEnd;
+			const uint64_t la = (uint64_t)(a - uStart);
+			const uint64_t lb = (uint64_t)(b - uStart);
+			if (u.spam) {
+				const bool aligned = spamUnitAligned(u);
+				const uint64_t k = (uint64_t)u.spamTracks.size();
+				for (uint32_t t = 0; t < (uint32_t)u.spamTracks.size(); ++t) {
+					const auto& tr = u.spamTracks[t];
+					uint64_t cn = 0;
+					if (aligned && k > 0ull) {
+						uint64_t nLo = 0;
+						if (la > (uint64_t)t) nLo = (la - (uint64_t)t + k - 1ull) / k;
+						uint64_t nHi = 0;
+						if (lb >= (uint64_t)t) nHi = (lb - (uint64_t)t) / k + 1ull;
+						if (nHi > tr.count) nHi = tr.count;
+						if (nLo < nHi) cn = nHi - nLo;
+					} else {
+						uint64_t loN = 0, hiN = tr.count;
+						while (loN < hiN) {
+							const uint64_t mid = loN + (hiN - loN) / 2ull;
+							if (spamLocalOfTrack(u.spamTracks, t, mid) < la) loN = mid + 1ull; else hiN = mid;
+						}
+						const uint64_t first = loN;
+						loN = first; hiN = tr.count;
+						while (loN < hiN) {
+							const uint64_t mid = loN + (hiN - loN) / 2ull;
+							if (spamLocalOfTrack(u.spamTracks, t, mid) <= lb) loN = mid + 1ull; else hiN = mid;
+						}
+						if (loN > first) cn = loN - first;
+					}
+					if (cn == 0ull) continue;
+					addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
+						(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), cn);
+				}
+			} else {
+				for (int64_t lid = a; lid <= b; ++lid) {
+					const ChartNote& n = u.notes[(size_t)(lid - uStart)];
+					addSkipGroup((uint32_t)(n.kindLo & 0xFFu), n.idx,
+						(uint32_t)((n.kindLo >> 8) & 0xFFFFFFu), 1ull);
+				}
+			}
+			id = b + 1;
+			++ui;
+		}
+	}
+	int timeSkipGroupCount() const { return (int)skipGroups.size(); }
+	uint32_t timeSkipGroupLane(int at) const {
+		return (at >= 0 && at < (int)skipGroups.size()) ? skipGroups[(size_t)at].lane : 0u;
+	}
+	uint32_t timeSkipGroupIndex(int at) const {
+		return (at >= 0 && at < (int)skipGroups.size()) ? skipGroups[(size_t)at].idx : 0u;
+	}
+	uint32_t timeSkipGroupType(int at) const {
+		return (at >= 0 && at < (int)skipGroups.size()) ? skipGroups[(size_t)at].type : 0u;
+	}
+	uint64_t timeSkipGroupNotes(int at) const {
+		return (at >= 0 && at < (int)skipGroups.size()) ? skipGroups[(size_t)at].count : 0ull;
 	}
 
 	double timePos() const { return tc.out.pos; }
@@ -2412,6 +2512,26 @@ public:
 	int64_t timeSkipHi() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timeSkipHi();
+	}
+	int timeSkipGroupCount() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.timeSkipGroupCount();
+	}
+	int timeSkipGroupLane(int at) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return (int)store.timeSkipGroupLane(at);
+	}
+	int timeSkipGroupIndex(int at) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return (int)store.timeSkipGroupIndex(at);
+	}
+	int timeSkipGroupType(int at) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return (int)store.timeSkipGroupType(at);
+	}
+	int64_t timeSkipGroupNotes(int at) {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return (int64_t)store.timeSkipGroupNotes(at);
 	}
 	uint64_t timeGuidHi() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
@@ -2986,6 +3106,11 @@ int64_t core_timeKind() { return gReader ? (int64_t)gReader->timeKind() : 0; }
 int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
 int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
 int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
+int core_timeSkipGroupCount() { return gReader ? gReader->timeSkipGroupCount() : 0; }
+int core_timeSkipGroupLane(int at) { return gReader ? gReader->timeSkipGroupLane(at) : 0; }
+int core_timeSkipGroupIndex(int at) { return gReader ? gReader->timeSkipGroupIndex(at) : 0; }
+int core_timeSkipGroupType(int at) { return gReader ? gReader->timeSkipGroupType(at) : 0; }
+int64_t core_timeSkipGroupNotes(int at) { return gReader ? gReader->timeSkipGroupNotes(at) : 0; }
 uint64_t core_timeGuidHi() { return gReader ? gReader->timeGuidHi() : 0; }
 uint64_t core_timeGuidLo() { return gReader ? gReader->timeGuidLo() : 0; }
 double core_holdThreshold(int64_t id, double baseThreshold, double sustainDuration,

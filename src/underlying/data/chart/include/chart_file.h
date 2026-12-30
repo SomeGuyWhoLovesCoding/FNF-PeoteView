@@ -78,6 +78,11 @@ int64_t timeKind(void);
 int64_t timeId(void);
 int64_t timeSkipLo(void);
 int64_t timeSkipHi(void);
+int timeSkipGroupCount(void);
+int timeSkipGroupLane(int at);
+int timeSkipGroupIndex(int at);
+int timeSkipGroupType(int at);
+int64_t timeSkipGroupNotes(int at);
 uint64_t timeGuidHi(void);
 uint64_t timeGuidLo(void);
 

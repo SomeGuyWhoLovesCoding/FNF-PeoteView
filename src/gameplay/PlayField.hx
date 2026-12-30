@@ -199,16 +199,18 @@ class PlayField {
 	}
 
 	function set_botplay(value:Bool) {
+		// Set the mode first so the re-prepare in updateJudgement uses it.
+		botplay = value;
 		if (noteSystem != null) {
 			var nowMs = currentJudgeTimeMs();
 			noteSystem.updateJudgement(nowMs);
-			noteSystem.resetJudgement();
+			noteSystem.resetJudgement(true);
 			var t = startedCountdown ? noteTime : songPosition;
 			var pos = t;
 			noteSystem.resetPlayerStrumlines();
 			noteSystem.update(pos);
 		}
-		return botplay = value;
+		return value;
 	}
 
 	@:isVar var mania(get, set):Int = 0;

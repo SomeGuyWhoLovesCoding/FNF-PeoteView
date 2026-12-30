@@ -121,6 +121,11 @@ extern class File {
 	@:native("timeId") static function timeId():Int64;
 	@:native("timeSkipLo") static function timeSkipLo():Int64;
 	@:native("timeSkipHi") static function timeSkipHi():Int64;
+	@:native("timeSkipGroupCount") static function timeSkipGroupCount():Int;
+	@:native("timeSkipGroupLane") static function timeSkipGroupLane(at:Int):Int;
+	@:native("timeSkipGroupIndex") static function timeSkipGroupIndex(at:Int):Int;
+	@:native("timeSkipGroupType") static function timeSkipGroupType(at:Int):Int;
+	@:native("timeSkipGroupNotes") static function timeSkipGroupNotes(at:Int):Int64;
 	@:native("timeGuidHi") static function timeGuidHi():Int64;
 	@:native("timeGuidLo") static function timeGuidLo():Int64;
 	@:native("judgePrepare") static function judgePrepare(fromSec:Float, skipGapSec:Float):Int;
@@ -513,6 +518,31 @@ class File {
 	@:hlNative("chart_file", "timeSkipLo")
 	public static function timeSkipLo():hl.I64 {
 		return -1;
+	}
+
+	@:hlNative("chart_file", "timeSkipGroupCount")
+	public static function timeSkipGroupCount():Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeSkipGroupLane")
+	public static function timeSkipGroupLane(at:Int):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeSkipGroupIndex")
+	public static function timeSkipGroupIndex(at:Int):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeSkipGroupType")
+	public static function timeSkipGroupType(at:Int):Int {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeSkipGroupNotes")
+	public static function timeSkipGroupNotes(at:Int):hl.I64 {
+		return 0;
 	}
 
 	@:hlNative("chart_file", "timeSkipHi")

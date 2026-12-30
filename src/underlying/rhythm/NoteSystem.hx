@@ -10,16 +10,6 @@ private typedef JudgeEvent = {
 	var seq:Int;
 	var lane:Int;
 	var index:Int;
-	var duration:Float;
-};
-
-private typedef JudgeSustainEvent = {
-	var id:Int64;
-	var timeMs:Float;
-	var seq:Int;
-	var lane:Int;
-	var index:Int;
-	var duration:Float;
 };
 
 @:publicFields
@@ -178,7 +168,7 @@ class NoteSystem {
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
 		_stableLastPos = pos;
-		resetJudgement();
+		resetJudgement(true);
 		resetStrumlines();
 
 		if (noteSpawner != null) {
@@ -408,12 +398,6 @@ class NoteSystem {
 			NOTE_HOLD_THRESHOLD_MIN, NOTE_HOLD_RESET_BUFFER, NOTE_HOLD_TIME_FAR_FACTOR);
 	}
 
-	inline function resolveSkipFollowers(index:Int64, state:Int):Int64 {
-		if (noteSpawner == null)
-			return 0;
-		return File.resolveSkipFollowersInt64(index, NoteSpawner.SKIP_GAP_SECONDS, state);
-	}
-
 	inline function resolveJudgeFollowers(index:Int64, state:Int):Int64 {
 		return File.judgeResolveFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state);
 	}
@@ -422,7 +406,7 @@ class NoteSystem {
 		var lane = strumlines.indexOf(strumline);
 		if (lane < 0)
 			return -1;
-		return File.judgeFindPlayerHit(lane, index, atMs, _cachedHitbox, strumlines.length);
+		return File.judgeFindPlayerHit(lane, index, atMs, JUDGE_WINDOW_MS, strumlines.length);
 	}
 
 	static inline var JUDGE_WINDOW_MS:Float = 160.0;
@@ -431,27 +415,41 @@ class NoteSystem {
 	var _judgeHasPeek:Bool = false;
 	var _judgePeekId:Int64 = -1;
 	var _judgePeekPosMs:Float = 0;
-	var _judgePeekDur:Float = 0;
 	var _judgePeekLane:Int = 0;
 	var _judgePeekIndex:Int = 0;
 	var _judgeAutoQueue:Array<JudgeEvent> = [];
 	var _judgeMissQueue:Array<JudgeEvent> = [];
 	var _judgeAutoHead:Int = 0;
 	var _judgeMissHead:Int = 0;
-	var _judgeSustainQueue:Array<JudgeSustainEvent> = [];
+	var _judgeSustainQueue:Array<JudgeEvent> = [];
 	var _judgeSustainHead:Int = 0;
 	var _judgeSeq:Int = 0;
 
-	function resetJudgement() {
+	function resetJudgement(keepSustains:Bool = false) {
 		_judgePrepared = false;
 		_judgeHasPeek = false;
 		_judgeAutoQueue = [];
 		_judgeMissQueue = [];
 		_judgeAutoHead = 0;
 		_judgeMissHead = 0;
-		_judgeSustainQueue = [];
+		if (!keepSustains) {
+			_judgeSustainQueue = [];
+			_judgeSustainHead = 0;
+			_judgeSeq = 0;
+			return;
+		}
+		// Re-preparing the judge cursor must not cancel pending completions
+		// of holds that are already hit.
+		var kept:Array<JudgeEvent> = [];
+		var i = _judgeSustainHead;
+		while (i < _judgeSustainQueue.length) {
+			var ev = _judgeSustainQueue[i];
+			if (File.getJudgeState(ev.id) == 1)
+				kept.push(ev);
+			++i;
+		}
+		_judgeSustainQueue = kept;
 		_judgeSustainHead = 0;
-		_judgeSeq = 0;
 	}
 
 	function receptorAt(lane:Int, index:Int):Receptor {
@@ -468,13 +466,12 @@ class NoteSystem {
 		if (!(dur > SHORT_SUSTAIN_MAX_MS))
 			return;
 		var noteMs = MetaNote.metaNotePositionToSongTime(note.position);
-		var ev:JudgeSustainEvent = {
+		var ev:JudgeEvent = {
 			id: id,
 			timeMs: noteMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END),
 			seq: _judgeSeq++,
 			lane: lane,
-			index: index,
-			duration: dur
+			index: index
 		};
 		// Keep the sustain queue sorted by (time, seq); active sustains are few.
 		var at = _judgeSustainQueue.length;
@@ -494,7 +491,6 @@ class NoteSystem {
 			return false;
 		_judgePeekId = File.judgeId();
 		_judgePeekPosMs = File.judgePos() * 1000.0;
-		_judgePeekDur = File.judgeDur();
 		var kind = File.judgeKind();
 		_judgePeekLane = clampLane(File.kindLane(kind), strumlines.length);
 		_judgePeekIndex = File.kindIndex(kind);
@@ -506,7 +502,7 @@ class NoteSystem {
 		if (parent.playfieldEditorMode)
 			return;
 		if (!_judgePrepared) {
-			resetJudgement();
+			resetJudgement(true);
 			_judgePrepared = true;
 			File.judgePrepare(atMs / 1000.0 - 0.25, NoteSpawner.SKIP_GAP_SECONDS);
 		}
@@ -515,7 +511,6 @@ class NoteSystem {
 		while (peekJudgeHead() && _judgePeekPosMs <= atMs) {
 			var id = _judgePeekId;
 			var posMs = _judgePeekPosMs;
-			var dur = _judgePeekDur;
 			var lane = _judgePeekLane;
 			var idx = _judgePeekIndex;
 			_judgeHasPeek = false;
@@ -527,8 +522,7 @@ class NoteSystem {
 				timeMs: auto ? posMs : posMs + JUDGE_WINDOW_MS,
 				seq: _judgeSeq++,
 				lane: lane,
-				index: idx,
-				duration: dur
+				index: idx
 			};
 			if (auto)
 				_judgeAutoQueue.push(ev);
@@ -541,8 +535,10 @@ class NoteSystem {
 		while (true) {
 			var haveAuto = _judgeAutoHead < _judgeAutoQueue.length
 				&& _judgeAutoQueue[_judgeAutoHead].timeMs <= atMs;
+			// A miss deadline is strict: a press exactly at pos + 160 ms
+			// still hits, matching the inclusive hit window.
 			var haveMiss = _judgeMissHead < _judgeMissQueue.length
-				&& _judgeMissQueue[_judgeMissHead].timeMs <= atMs;
+				&& _judgeMissQueue[_judgeMissHead].timeMs < atMs;
 			var haveSus = _judgeSustainHead < _judgeSustainQueue.length
 				&& _judgeSustainQueue[_judgeSustainHead].timeMs <= atMs;
 			if (!haveAuto && !haveMiss && !haveSus)
@@ -668,7 +664,7 @@ class NoteSystem {
 			hud.hideRatingPopup();
 	}
 
-	function processJudgeSustain(ev:JudgeSustainEvent) {
+	function processJudgeSustain(ev:JudgeEvent) {
 		if (File.getJudgeState(ev.id) != 1)
 			return;
 		var lane = clampLane(ev.lane, strumlines.length);
