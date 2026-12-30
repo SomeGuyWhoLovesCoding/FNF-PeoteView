@@ -29,7 +29,7 @@ class NoteSpawner {
 	var despawnDist:Float = 300;
 
 	var holdKeys:Array<Int64> = [];
-	var holdIndex:Map<Int64, Int> = new Map();
+	var holdIndex:Map<Int64, Int> = new Map<Int64, Int>();
 	var holdHeads:Array<Float> = [];
 	var holdEnds:Array<Float> = [];
 

@@ -532,15 +532,17 @@ class NoteSystem {
 
 		// Merge auto hits, real-player miss deadlines, and sustain completions
 		// by event time so combo/score order is independent of frame timing.
+		// Every event kind uses the same strict deadline (< atMs). Events at
+		// exactly atMs wait for the next update, so equal-time events always
+		// resolve together in (time, kind, seq) order. A press exactly at
+		// pos + 160 ms still hits because its miss deadline is not due yet.
 		while (true) {
 			var haveAuto = _judgeAutoHead < _judgeAutoQueue.length
-				&& _judgeAutoQueue[_judgeAutoHead].timeMs <= atMs;
-			// A miss deadline is strict: a press exactly at pos + 160 ms
-			// still hits, matching the inclusive hit window.
+				&& _judgeAutoQueue[_judgeAutoHead].timeMs < atMs;
 			var haveMiss = _judgeMissHead < _judgeMissQueue.length
 				&& _judgeMissQueue[_judgeMissHead].timeMs < atMs;
 			var haveSus = _judgeSustainHead < _judgeSustainQueue.length
-				&& _judgeSustainQueue[_judgeSustainHead].timeMs <= atMs;
+				&& _judgeSustainQueue[_judgeSustainHead].timeMs < atMs;
 			if (!haveAuto && !haveMiss && !haveSus)
 				break;
 			var bestKind = -1;
