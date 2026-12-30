@@ -66,7 +66,7 @@ class StrumlineNoteInteraction {
 	var heldMarkerType:Int = 0;
 	var heldMarkerNoteDur:Float = 0;
 
-	var selectedMarkerId:Int64 = -1;
+	var selectedMarkerIds:Array<Int64> = [];
 	var hoverMarkerId:Int64 = -1;
 	var hoverMarkerBasePos:Float = 0;
 	var hoverMarkerDurationMs:Float = 0;
@@ -485,10 +485,10 @@ class StrumlineNoteInteraction {
 		}
 
 		if (ids.length > 0) {
-			selectedMarkerId = -1;
+			clearSelectedMarkers();
 		} else {
 			if (!marqueeAdditive)
-				selectedMarkerId = -1;
+				clearSelectedMarkers();
 			var markerCount = File.editorSpamCount();
 			for (mi in 0...markerCount) {
 				var basePos = File.editorSpamBasePosAt(mi);
@@ -508,13 +508,10 @@ class StrumlineNoteInteraction {
 				var mMinY = Math.min(head.cy, tailY);
 				var mMaxY = Math.max(head.cy, tailY);
 				if (mMaxX >= minX && mMinX <= maxX && mMaxY >= minY && mMinY <= maxY) {
-					if (marqueeAdditive) {
-						if (selectedMarkerId == id) selectedMarkerId = -1;
-						else selectedMarkerId = id;
-					} else {
-						selectedMarkerId = id;
-					}
-					break;
+					if (marqueeAdditive)
+						toggleMarker(id);
+					else if (!isMarkerSelected(id))
+						selectedMarkerIds.push(id);
 				}
 			}
 		}
@@ -1104,37 +1101,98 @@ class StrumlineNoteInteraction {
 		return false;
 	}
 
+	function hasSelectedMarker():Bool {
+		return selectedMarkerIds.length > 0;
+	}
+
+	function isMarkerSelected(id:Int64):Bool {
+		if (id < 0)
+			return false;
+		for (i in 0...selectedMarkerIds.length) {
+			if (selectedMarkerIds[i] == id)
+				return true;
+		}
+		return false;
+	}
+
+	function clearSelectedMarkers():Void {
+		if (selectedMarkerIds.length > 0)
+			selectedMarkerIds.resize(0);
+	}
+
+	function selectMarker(id:Int64):Void {
+		clearSelectedMarkers();
+		if (id >= 0)
+			selectedMarkerIds.push(id);
+	}
+
+	function toggleMarker(id:Int64):Void {
+		if (id < 0)
+			return;
+		for (i in 0...selectedMarkerIds.length) {
+			if (selectedMarkerIds[i] == id) {
+				selectedMarkerIds.splice(i, 1);
+				return;
+			}
+		}
+		selectedMarkerIds.push(id);
+	}
+
+	function deselectMarker(id:Int64):Void {
+		for (i in 0...selectedMarkerIds.length) {
+			if (selectedMarkerIds[i] == id) {
+				selectedMarkerIds.splice(i, 1);
+				return;
+			}
+		}
+	}
+
 	function validateSelectedMarker() {
-		if (selectedMarkerId < 0)
+		if (selectedMarkerIds.length == 0)
 			return;
 		if (parent.editorMode == null) {
-			selectedMarkerId = -1;
+			clearSelectedMarkers();
 			return;
 		}
 		var count = File.editorSpamCount();
-		for (i in 0...count) {
-			if (File.editorSpamIdAt(i) == selectedMarkerId)
-				return;
+		var kept:Array<Int64> = [];
+		for (id in selectedMarkerIds) {
+			for (i in 0...count) {
+				if (File.editorSpamIdAt(i) == id) {
+					kept.push(id);
+					break;
+				}
+			}
 		}
-		selectedMarkerId = -1;
+		selectedMarkerIds = kept;
 	}
 
-	function deleteSelectedMarker():Bool {
-		if (selectedMarkerId < 0)
+	function deleteSelectedMarkers():Bool {
+		if (selectedMarkerIds.length == 0)
 			return false;
 		var em = parent.editorMode;
 		if (em == null) {
-			selectedMarkerId = -1;
+			clearSelectedMarkers();
 			return false;
 		}
-		var id = selectedMarkerId;
-		selectedMarkerId = -1;
-		if (markerHolding && heldMarkerId == id) {
-			markerHolding = false;
-			heldMarkerId = -1;
-			holdDragArmed = false;
+		var ids = selectedMarkerIds.copy();
+		clearSelectedMarkers();
+		if (markerHolding && heldMarkerId >= 0) {
+			for (id in ids) {
+				if (id == heldMarkerId) {
+					markerHolding = false;
+					heldMarkerId = -1;
+					holdDragArmed = false;
+					break;
+				}
+			}
 		}
-		if (!File.editorSpamRemove(id)) {
+		var removedAny = false;
+		for (id in ids) {
+			if (File.editorSpamRemove(id))
+				removedAny = true;
+		}
+		if (!removedAny) {
 			em.updateReadout();
 			return false;
 		}
@@ -1290,15 +1348,14 @@ class StrumlineNoteInteraction {
 		downTimeMs = hoverTimeMs;
 		if (downOnGrid && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
 			if (shiftPressed) {
-				if (selectedMarkerId == hoverMarkerId) selectedMarkerId = -1;
-				else selectedMarkerId = hoverMarkerId;
+				toggleMarker(hoverMarkerId);
 				if (em != null && em.edits != null) em.edits.clearSelection();
 				holdEditing = false;
 				downNoteId = -1;
 				updateSquareVisual();
 				return;
 			}
-			selectedMarkerId = hoverMarkerId;
+			selectMarker(hoverMarkerId);
 			if (em != null && em.edits != null) em.edits.clearSelection();
 			beginHoldMarker(hoverMarkerId, hoverMarkerBasePos, hoverMarkerIndex, hoverMarkerLane,
 				hoverMarkerType, hoverMarkerStep, hoverMarkerDensity, hoverMarkerCount,
@@ -1309,7 +1366,7 @@ class StrumlineNoteInteraction {
 		if (downOnGrid && em != null) {
 			var placed = placeMarker(downTimeMs, downLane, downStrumline, em.notetype);
 			if (placed >= 0) {
-				selectedMarkerId = placed;
+				selectMarker(placed);
 				if (em.edits != null) em.edits.clearSelection();
 			}
 			updateSquareVisual();
@@ -1393,7 +1450,7 @@ class StrumlineNoteInteraction {
 			marqueeY1 = local.y;
 			if (!marqueeAdditive) {
 				em.edits.clearSelection();
-				selectedMarkerId = -1;
+				clearSelectedMarkers();
 			}
 			haltPlaybackForScroll();
 			return;
@@ -1415,19 +1472,17 @@ class StrumlineNoteInteraction {
 			downStrumline = hoverStrumline;
 			downTimeMs = hoverTimeMs;
 			if (downOnGrid && em != null && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
-				if (shiftPressed) {
-					if (selectedMarkerId == hoverMarkerId) selectedMarkerId = -1;
-					else selectedMarkerId = hoverMarkerId;
-				} else {
-					selectedMarkerId = hoverMarkerId;
-				}
+				if (shiftPressed)
+					toggleMarker(hoverMarkerId);
+				else
+					selectMarker(hoverMarkerId);
 				if (em.edits != null) em.edits.clearSelection();
 				holdEditing = false;
 				downNoteId = -1;
 				updateSquareVisual();
 				return;
 			}
-			selectedMarkerId = -1;
+			clearSelectedMarkers();
 			if (shiftPressed && downOnGrid && em != null && em.edits != null) {
 				var id = findNoteNear(downLane, downStrumline, downTimeMs);
 				if (id >= 0) {
@@ -1491,7 +1546,7 @@ class StrumlineNoteInteraction {
 				if (parent.editorMode != null && parent.editorMode.edits != null) {
 					if (!moved) {
 						parent.editorMode.edits.clearSelection();
-						selectedMarkerId = -1;
+						clearSelectedMarkers();
 					}
 					parent.editorMode.updateReadout();
 				}
@@ -1563,7 +1618,7 @@ class StrumlineNoteInteraction {
 				if (detectHitbox(local.x, local.y) && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
 					var removedId = hoverMarkerId;
 					if (File.editorSpamRemove(removedId)) {
-						if (selectedMarkerId == removedId) selectedMarkerId = -1;
+						deselectMarker(removedId);
 						Main.current.playScrollSound();
 						parent.editorMode.onChartEdited();
 					}
@@ -1808,7 +1863,7 @@ class StrumlineNoteInteraction {
 				var endY = end != null ? end.cy : head.cy;
 				if (Math.max(head.cy, endY) < -120 || Math.min(head.cy, endY) > Main.INITIAL_HEIGHT + 120)
 					continue;
-				var selected = selectedMarkerId == id || (markerHolding && heldMarkerId == id);
+				var selected = isMarkerSelected(id) || (markerHolding && heldMarkerId == id);
 				var hovered = hoverMarkerId == id;
 				var si = NoteSystem.clampLane(lane, noteSystem.strumlines.length);
 				var noteScale = si >= 0 && si < noteSystem.strumlines.length ? noteSystem.strumlines[si].scale : 1.0;

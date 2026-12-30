@@ -34,7 +34,7 @@ class HUD {
 
 	/** Last rendered score line; rebuilt only when score/misses/accuracy change. */
 	var lastScoreText:String = null;
-	var lastScore:Int64 = 0;
+	var lastScore:Int128 = 0;
 	var lastMisses:Int64 = 0;
 	var lastAccEarned:Int128 = 0;
 	var lastAccTotal:Int128 = 0;
@@ -337,7 +337,7 @@ class HUD {
 			lastMisses = parent.misses;
 			lastAccEarned = parent.accuracy.earned;
 			lastAccTotal = parent.accuracy.total;
-			lastScoreText = 'Score: ${parent.score} | Misses: ${parent.misses} | Accuracy: ${parent.accuracy.toString()}';
+			lastScoreText = 'Score: ${Int128.toStr(parent.score)} | Misses: ${parent.misses} | Accuracy: ${parent.accuracy.toString()}';
 		}
 		// The editor replaces this line with its own readout right after
 		// hud.update, so writing the score string here would relayout and

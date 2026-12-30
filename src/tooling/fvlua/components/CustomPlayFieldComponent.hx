@@ -67,11 +67,17 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 		vm.addCallback("getProperty", (name:String) -> {
 			if (name == "combo")
 				return Tools.int128ToFloat(playField.combo);
+			if (name == "score")
+				return Tools.int128ToFloat(playField.score);
 			return Reflect.getProperty(playField, name);
 		});
 		vm.addCallback("setProperty", (name:String, value:Dynamic) -> {
 			if (name == "combo") {
 				playField.combo = Int128.fromFloat(cast value);
+				return null;
+			}
+			if (name == "score") {
+				playField.score = Int128.fromFloat(cast value);
 				return null;
 			}
 			return Reflect.setProperty(playField, name, value);
@@ -178,7 +184,7 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 		});
 
 		vm.addCallback('addScore', function(value:Int) {
-			playField.score += value;
+			playField.score = Int128.add(playField.score, Int128.ofInt(value));
 		});
 		vm.addCallback('addMisses', function(value:Int) {
 			playField.misses += value;
@@ -291,7 +297,7 @@ class CustomPlayFieldComponent extends LuaComponentObject {
 		vm.set('curBeat', Main.conductor.curBeat);
 		vm.set('curStep', Main.conductor.curStep);
 
-		vm.set('score', Tools.int64ToFloat(playField.score));
+		vm.set('score', Tools.int128ToFloat(playField.score));
 		vm.set('misses', Tools.int64ToFloat(playField.misses));
 		vm.set('combo', Tools.int128ToFloat(playField.combo));
 		vm.set('deaths', playField.deathCounter);

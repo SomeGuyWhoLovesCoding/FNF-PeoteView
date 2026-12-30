@@ -107,9 +107,9 @@ extern class File {
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
 	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
 	@:native("setJudgeState") static function setJudgeState(globalIndex:Int64, state:Int):Void;
-	@:native("noteSystemResolveSkipFollowers") static function _resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
+	@:native("noteSystemResolveSkipFollowers") static function resolveSkipFollowersInt64(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
 	@:runtime inline static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int128 {
-		return Int128.ofInt64(_resolveSkipFollowers(globalIndex, skipGapSeconds, state));
+		return Int128.ofInt64(resolveSkipFollowersInt64(globalIndex, skipGapSeconds, state));
 	}
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
@@ -460,6 +460,9 @@ class File {
 	@:hlNative("chart_file", "resolveSkipFollowers")
 	static function _resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):hl.I64 {
 		return 0;
+	}
+	public static function resolveSkipFollowersInt64(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64 {
+		return cast _resolveSkipFollowers(cast globalIndex, skipGapSeconds, state);
 	}
 	public static function resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):Int128 {
 		return Int128.ofInt64(cast _resolveSkipFollowers(globalIndex, skipGapSeconds, state));

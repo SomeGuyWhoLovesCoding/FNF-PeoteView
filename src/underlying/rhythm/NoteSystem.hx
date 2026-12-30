@@ -385,10 +385,10 @@ class NoteSystem {
 			NOTE_HOLD_THRESHOLD_MIN, NOTE_HOLD_RESET_BUFFER, NOTE_HOLD_TIME_FAR_FACTOR);
 	}
 
-	inline function resolveSkipFollowers(index:Int64, state:Int):Int {
+	inline function resolveSkipFollowers(index:Int64, state:Int):Int64 {
 		if (noteSpawner == null)
 			return 0;
-		return Int128.toInt(File.resolveSkipFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state));
+		return File.resolveSkipFollowersInt64(index, NoteSpawner.SKIP_GAP_SECONDS, state);
 	}
 
 	function findPlayerHitNote(strumline:Strumline, index:Int):Int64 {
@@ -572,14 +572,14 @@ class NoteSystem {
 					if (visualRep != null)
 						visualRep.initialAlpha = Note.defaultMissAlpha;
 					File.setJudgeState(_id, 3);
-					var skipFollowers = resolveSkipFollowers(_id, 3);
+					var skipFollowers:Int64 = resolveSkipFollowers(_id, 3);
 					isMissed = true;
 
 					if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
 						parent.onNoteMiss.dispatch(note);
 					if (parent.field != null)
 						parent.field.missNote(note);
-					parent.missNote(note, _id, skipFollowers + 1);
+					parent.missNote(note, _id, Int64.add(skipFollowers, Int64.ofInt(1)));
 
 					if (sustainExists && !isResolved) {
 						sustainSpr.alpha = Sustain.defaultMissAlpha;
@@ -604,7 +604,7 @@ class NoteSystem {
 			if (!judged && judgeDiff < 0) {
 				File.setJudgeState(_id, 1);
 				isHit = true;
-				var skipFollowers = resolveSkipFollowers(_id, 1);
+				var skipFollowers:Int64 = resolveSkipFollowers(_id, 1);
 
 				if (!rec.confirmed())
 					rec.confirm();

@@ -121,7 +121,7 @@ class PlayField {
 		}
 	}
 
-	var score:Int64 = 0;
+	var score:Int128 = 0;
 	var misses:Int64 = 0;
 	var combo:Int128 = 0;
 	var accuracy(default, null):Accuracy = new Accuracy();
@@ -665,8 +665,8 @@ class PlayField {
 		}
 	}
 
-	function hitNote(note:MetaNote, timing:Float, _i:Int64, skipFollowers:Int = 0) {
-		var judgedCount = skipFollowers > 0 ? skipFollowers + 1 : 1;
+	function hitNote(note:MetaNote, timing:Float, _i:Int64, skipFollowers:Int64 = 0) {
+		var judgedCount:Int64 = skipFollowers > 0 ? Int64.add(skipFollowers, Int64.ofInt(1)) : Int64.ofInt(1);
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
 		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
@@ -691,7 +691,7 @@ class PlayField {
 			return;
 		}
 
-		combo += judgedCount;
+		combo = Int128.add(combo, Int128.ofInt64(judgedCount));
 
 		health += healthGain[lane];
 		if (health > 1) {
@@ -727,9 +727,9 @@ class PlayField {
 		if (hud != null && preferences.ratingPopup)
 			hud.respondWithRatingID(judgementID);
 		playJudgementHitsound(judgementID);
-		accuracy.addScored(Int128.mul(ratingAccDeltas[rating], Int128.ofInt(judgedCount)),
-			Int128.mul(Int128.ofInt(10000), Int128.ofInt(judgedCount)));
-		score += ratingScores[rating] * judgedCount;
+		accuracy.addScored(Int128.mul(ratingAccDeltas[rating], Int128.ofInt64(judgedCount)),
+			Int128.mul(Int128.ofInt(10000), Int128.ofInt64(judgedCount)));
+		score += Int128.mul(Int128.ofInt(ratingScores[rating]), Int128.ofInt64(judgedCount));
 		postHitNote(notePos, note, timing);
 	}
 
@@ -744,9 +744,9 @@ class PlayField {
 		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 	}
 
-	function missNote(note:MetaNote, _i:Int64, judgedCount:Int = 1) {
-		if (judgedCount < 1)
-			judgedCount = 1;
+	function missNote(note:MetaNote, _i:Int64, judgedCount:Int64 = 1) {
+		if (judgedCount < Int64.ofInt(1))
+			judgedCount = Int64.ofInt(1);
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
 		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
@@ -768,9 +768,9 @@ class PlayField {
 		health -= healthLoss[lane];
 
 		combo = 0;
-		score -= 50 * judgedCount;
+		score -= Int128.mul(Int128.ofInt(50), Int128.ofInt64(judgedCount));
 		misses += judgedCount;
-		accuracy.addMissed(Int128.mul(Int128.ofInt(10000), Int128.ofInt(judgedCount)));
+		accuracy.addMissed(Int128.mul(Int128.ofInt(10000), Int128.ofInt64(judgedCount)));
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);
