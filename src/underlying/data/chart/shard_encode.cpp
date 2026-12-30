@@ -55,33 +55,62 @@ static inline bool posMsToSecond(double ms, uint64_t& sec) {
 	return true;
 }
 
-struct GroupRef {
+struct LeafKey {
 	uint32_t lane = 0;
 	uint32_t type = 0;
 	uint32_t idx = 0;
-	size_t begin = 0;
-	size_t end = 0;
 };
-struct TypeRef {
+static inline bool leafKeyLess(const LeafKey& a, const LeafKey& b) {
+	if (a.lane != b.lane) return a.lane < b.lane;
+	if (a.type != b.type) return a.type < b.type;
+	return a.idx < b.idx;
+}
+static inline bool noteKeyLess(const Note& a, const Note& b) {
+	const uint32_t al = a.lane(), bl = b.lane();
+	if (al != bl) return al < bl;
+	const uint32_t at = a.type(), bt = b.type();
+	if (at != bt) return at < bt;
+	return a.idx < b.idx;
+}
+static inline LeafKey leafKeyOf(const Note& n) {
+	LeafKey k;
+	k.lane = n.lane();
+	k.type = n.type();
+	k.idx = n.idx;
+	return k;
+}
+static uint32_t leafIdOf(const std::vector<LeafKey>& leaves, const Note& n) {
+	const LeafKey key = leafKeyOf(n);
+	size_t lo = 0, hi = leaves.size();
+	while (lo < hi) {
+		const size_t mid = lo + (hi - lo) / 2;
+		if (leafKeyLess(leaves[mid], key)) lo = mid + 1;
+		else hi = mid;
+	}
+	return (uint32_t)lo;
+}
+
+struct TypeRange {
 	uint32_t type = 0;
-	size_t groupBegin = 0;
-	size_t groupEnd = 0;
+	size_t leafBegin = 0;
+	size_t leafEnd = 0;
 };
-struct LaneRef {
+struct LaneRange {
 	uint32_t lane = 0;
 	size_t typeBegin = 0;
 	size_t typeEnd = 0;
 };
 
-static bool writeIndexShard(std::vector<uint8_t>& out, const std::vector<Note>& regular,
-		size_t begin, size_t end, uint64_t sec) {
+static bool writeGlobalShard(std::vector<uint8_t>& out, const std::vector<Note>& regular,
+		size_t begin, size_t end, uint64_t sec, const std::vector<LeafKey>& leaves,
+		uint32_t leafIdBytes) {
 	const uint64_t n = (uint64_t)(end - begin);
 	if (n == 0 || n > 0xFFFFFFFFull) return false;
 	uint64_t durCount = 0;
 	for (size_t i = begin; i < end; ++i)
 		if (dblBits(regular[i].dur) != 0ull) ++durCount;
 	const bool hasDur = durCount > 0;
-	const uint64_t total = shardPayloadBytes(n, durCount, hasDur);
+	const uint64_t total = shardPayloadBytes(n, durCount, hasDur, leafIdBytes);
 	if (total > (uint64_t)SIZE_MAX || total > (uint64_t)SIZE_MAX - (uint64_t)out.size()) return false;
 	const size_t off = out.size();
 	out.resize(off + (size_t)total);
@@ -90,7 +119,24 @@ static bool writeIndexShard(std::vector<uint8_t>& out, const std::vector<Note>& 
 	std::memcpy(p + 8, &n, 8);
 	const uint64_t hasBool = hasDur ? 1ull : 0ull;
 	std::memcpy(p + 16, &hasBool, 8);
+	const uint64_t leafBytesWord = (uint64_t)leafIdBytes;
+	std::memcpy(p + 24, &leafBytesWord, 8);
 	uint8_t* q = p + kShardHeaderBytes;
+	for (size_t i = begin; i < end; ++i) {
+		const uint32_t leafId = leafIdOf(leaves, regular[i]);
+		if (leafIdBytes == 1u) {
+			q[0] = (uint8_t)(leafId & 0xFFu);
+		} else if (leafIdBytes == 2u) {
+			q[0] = (uint8_t)(leafId & 0xFFu);
+			q[1] = (uint8_t)((leafId >> 8) & 0xFFu);
+		} else {
+			q[0] = (uint8_t)(leafId & 0xFFu);
+			q[1] = (uint8_t)((leafId >> 8) & 0xFFu);
+			q[2] = (uint8_t)((leafId >> 16) & 0xFFu);
+			q[3] = (uint8_t)((leafId >> 24) & 0xFFu);
+		}
+		q += leafIdBytes;
+	}
 	for (size_t i = begin; i < end; ++i) {
 		const uint64_t b = dblBits(posMsOf(regular[i]));
 		std::memcpy(q, &b, 8);
@@ -167,95 +213,106 @@ static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<Detect
 	}
 }
 
+struct ShardRange {
+	uint64_t sec = 0;
+	size_t begin = 0;
+	size_t end = 0;
+};
+
 static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<Note>& work,
 		std::vector<uint8_t>& out, uint64_t& laneRootOffset, uint64_t& shardCount,
-		U128& regularNotesOut) {
+		uint64_t& shardTableOffset, U128& regularNotesOut) {
 	laneRootOffset = 0;
 	shardCount = 0;
+	shardTableOffset = 0;
 	regularNotesOut = U128((uint64_t)sortedRegular.size());
 	if (sortedRegular.empty()) return true;
 	if (sortedRegular.size() > (size_t)UINT64_MAX) return false;
 
+	// Build the global lane -> type -> index dictionary. Leaf ids follow the
+	// traversal order of the hierarchy (lane asc, type asc, index asc).
 	work.assign(sortedRegular.begin(), sortedRegular.end());
 	std::stable_sort(work.begin(), work.end(), [](const Note& a, const Note& b) {
-		const uint32_t al = a.lane(), bl = b.lane();
-		if (al != bl) return al < bl;
-		const uint32_t at = a.type(), bt = b.type();
-		if (at != bt) return at < bt;
-		if (a.idx != b.idx) return a.idx < b.idx;
-		return posMsOf(a) < posMsOf(b);
+		return noteKeyLess(a, b);
 	});
-
-	std::vector<GroupRef> groups;
-	groups.reserve(work.size());
-	for (size_t i = 0; i < work.size();) {
-		size_t j = i + 1;
-		const uint32_t lane = work[i].lane();
-		const uint32_t type = work[i].type();
-		const uint32_t idx = work[i].idx;
-		while (j < work.size() && work[j].lane() == lane && work[j].type() == type && work[j].idx == idx)
-			++j;
-		GroupRef g;
-		g.lane = lane; g.type = type; g.idx = idx; g.begin = i; g.end = j;
-		groups.push_back(g);
-		i = j;
+	std::vector<LeafKey> leaves;
+	leaves.reserve(work.size());
+	for (const Note& n : work) {
+		const LeafKey k = leafKeyOf(n);
+		if (leaves.empty() || leafKeyLess(leaves.back(), k)) leaves.push_back(k);
 	}
-	std::vector<TypeRef> types;
-	for (size_t i = 0; i < groups.size();) {
+	if (leaves.size() > 0xFFFFFFFFull) return false;
+	std::vector<TypeRange> types;
+	for (size_t i = 0; i < leaves.size();) {
 		size_t j = i + 1;
-		while (j < groups.size() && groups[j].lane == groups[i].lane && groups[j].type == groups[i].type)
+		while (j < leaves.size() && leaves[j].lane == leaves[i].lane && leaves[j].type == leaves[i].type)
 			++j;
-		TypeRef tr;
-		tr.type = groups[i].type;
-		tr.groupBegin = i; tr.groupEnd = j;
+		TypeRange tr;
+		tr.type = leaves[i].type;
+		tr.leafBegin = i;
+		tr.leafEnd = j;
 		types.push_back(tr);
 		i = j;
 	}
-	std::vector<LaneRef> lanes;
+	std::vector<LaneRange> lanes;
 	for (size_t i = 0; i < types.size();) {
 		size_t j = i + 1;
-		while (j < types.size() && groups[types[j].groupBegin].lane == groups[types[i].groupBegin].lane)
+		while (j < types.size() && leaves[types[j].leafBegin].lane == leaves[types[i].leafBegin].lane)
 			++j;
-		LaneRef lr;
-		lr.lane = groups[types[i].groupBegin].lane;
-		lr.typeBegin = i; lr.typeEnd = j;
+		LaneRange lr;
+		lr.lane = leaves[types[i].leafBegin].lane;
+		lr.typeBegin = i;
+		lr.typeEnd = j;
 		lanes.push_back(lr);
 		i = j;
 	}
-	// Validate all positions before reserving any output space.
-	for (const GroupRef& g : groups) {
+
+	// Validate all positions and split the stable time-ordered note list into
+	// one global shard per occupied second.
+	std::vector<ShardRange> shards;
+	{
 		double prevMs = -1.0;
 		bool havePrev = false;
-		for (size_t i = g.begin; i < g.end; ++i) {
+		for (size_t i = 0; i < sortedRegular.size();) {
 			uint64_t sec = 0;
-			const double ms = posMsOf(work[i]);
+			const double ms = posMsOf(sortedRegular[i]);
 			if (!posMsToSecond(ms, sec)) return false;
-			if (havePrev && ms < prevMs) return false;
-			prevMs = ms; havePrev = true;
+			size_t j = i + 1;
+			while (j < sortedRegular.size()) {
+				uint64_t nextSec = 0;
+				const double nextMs = posMsOf(sortedRegular[j]);
+				if (!posMsToSecond(nextMs, nextSec)) return false;
+				if (nextMs < prevMs) return false;
+				if (nextSec != sec) break;
+				++j;
+			}
+			ShardRange sr;
+			sr.sec = sec;
+			sr.begin = i;
+			sr.end = j;
+			shards.push_back(sr);
+			if (shards.size() > 0xFFFFFFFFull) return false;
+			prevMs = posMsOf(sortedRegular[j - 1]);
+			havePrev = true;
+			i = j;
+		}
+		(void)havePrev;
+	}
+	// Validate nondecreasing positions inside each shard explicitly.
+	for (const ShardRange& sr : shards) {
+		double prev = -1.0;
+		for (size_t i = sr.begin; i < sr.end; ++i) {
+			const double ms = posMsOf(sortedRegular[i]);
+			if (prev >= 0.0 && ms < prev) return false;
+			prev = ms;
 		}
 	}
+	const uint32_t leafIdBytes = leafIdBytesForCount((uint64_t)leaves.size());
 
 	auto appendRegion = [&out](uint64_t bytes, uint64_t& off) -> bool {
 		if (bytes > (uint64_t)SIZE_MAX || bytes > (uint64_t)SIZE_MAX - (uint64_t)out.size()) return false;
 		off = (uint64_t)out.size();
 		out.resize(out.size() + (size_t)bytes, 0u);
-		return true;
-	};
-	auto forEachShard = [&work](const GroupRef& g, auto&& fn) -> bool {
-		size_t s = g.begin;
-		while (s < g.end) {
-			uint64_t sec = 0;
-			if (!posMsToSecond(posMsOf(work[s]), sec)) return false;
-			size_t e = s + 1;
-			while (e < g.end) {
-				uint64_t nextSec = 0;
-				if (!posMsToSecond(posMsOf(work[e]), nextSec)) return false;
-				if (nextSec != sec) break;
-				++e;
-			}
-			if (!fn(sec, s, e)) return false;
-			s = e;
-		}
 		return true;
 	};
 
@@ -265,7 +322,7 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 	laneRootOffset = laneTableOff;
 	writeU64At(out, (size_t)laneTableOff, (uint64_t)lanes.size());
 	for (size_t li = 0; li < lanes.size(); ++li) {
-		const LaneRef& lr = lanes[li];
+		const LaneRange& lr = lanes[li];
 		uint64_t typeTableOff = 0;
 		const uint64_t typeCount = (uint64_t)(lr.typeEnd - lr.typeBegin);
 		if (!appendRegion((uint64_t)kTableHeaderBytes + typeCount * kTypeEntryBytes, typeTableOff))
@@ -276,9 +333,9 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 		writeU64At(out, laneAt + 8, typeTableOff);
 		writeU64At(out, (size_t)typeTableOff, typeCount);
 		for (size_t ti = lr.typeBegin; ti < lr.typeEnd; ++ti) {
-			const TypeRef& tr = types[ti];
+			const TypeRange& tr = types[ti];
 			uint64_t indexTableOff = 0;
-			const uint64_t indexCount = (uint64_t)(tr.groupEnd - tr.groupBegin);
+			const uint64_t indexCount = (uint64_t)(tr.leafEnd - tr.leafBegin);
 			if (!appendRegion((uint64_t)kTableHeaderBytes + indexCount * kIndexEntryBytes, indexTableOff))
 				return false;
 			const size_t typeAt = (size_t)typeTableOff + kTableHeaderBytes + (ti - lr.typeBegin) * kTypeEntryBytes;
@@ -286,44 +343,36 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 			writeU32At(out, typeAt + 4, 0u);
 			writeU64At(out, typeAt + 8, indexTableOff);
 			writeU64At(out, (size_t)indexTableOff, indexCount);
-			for (size_t gi = tr.groupBegin; gi < tr.groupEnd; ++gi) {
-				const GroupRef& gr = groups[gi];
-				uint64_t shardCountLocal = 0;
-				if (!forEachShard(gr, [&shardCountLocal](uint64_t, size_t, size_t) -> bool {
-					if (shardCountLocal == 0xFFFFFFFFull) return false;
-					++shardCountLocal;
-					return true;
-				})) return false;
-				uint64_t shardTableOff = 0;
-				if (!appendRegion(shardCountLocal * kShardEntryBytes, shardTableOff)) return false;
-				const size_t indexAt = (size_t)indexTableOff + kTableHeaderBytes + (gi - tr.groupBegin) * kIndexEntryBytes;
-				writeU32At(out, indexAt, gr.idx);
-				writeU32At(out, indexAt + 4, (uint32_t)shardCountLocal);
-				writeU64At(out, indexAt + 8, shardTableOff);
-				uint64_t local = 0;
-				if (!forEachShard(gr, [&](uint64_t sec, size_t begin, size_t end) -> bool {
-					const uint64_t shardOff = (uint64_t)out.size();
-					if (!writeIndexShard(out, work, begin, end, sec)) return false;
-					const uint64_t shardBytes = (uint64_t)out.size() - shardOff;
-					const size_t entryAt = (size_t)shardTableOff + (size_t)local * kShardEntryBytes;
-					writeU64At(out, entryAt, shardOff);
-					writeU64At(out, entryAt + 8, shardBytes);
-					++local;
-					if (shardCount == UINT64_MAX) return false;
-					++shardCount;
-					return true;
-				})) return false;
-				if (local != shardCountLocal) return false;
+			for (size_t gi = tr.leafBegin; gi < tr.leafEnd; ++gi) {
+				const LeafKey& lk = leaves[gi];
+				const size_t indexAt = (size_t)indexTableOff + kTableHeaderBytes
+					+ (gi - tr.leafBegin) * kIndexEntryBytes;
+				writeU32At(out, indexAt, lk.idx);
+				writeU32At(out, indexAt + 4, (uint32_t)gi);
+				writeU64At(out, indexAt + 8, 0ull);
 			}
 		}
 	}
-	if (shardCount > 0xFFFFFFFFull) return false;
+
+	// One chart-wide shard table and one shard payload per occupied second.
+	shardCount = (uint64_t)shards.size();
+	if (!appendRegion(shardCount * (uint64_t)kShardEntryBytes, shardTableOffset)) return false;
+	for (size_t si = 0; si < shards.size(); ++si) {
+		const ShardRange& sr = shards[si];
+		const uint64_t shardOff = (uint64_t)out.size();
+		if (!writeGlobalShard(out, sortedRegular, sr.begin, sr.end, sr.sec, leaves, leafIdBytes))
+			return false;
+		const uint64_t shardBytes = (uint64_t)out.size() - shardOff;
+		const size_t entryAt = (size_t)shardTableOffset + si * kShardEntryBytes;
+		writeU64At(out, entryAt, shardOff);
+		writeU64At(out, entryAt + 8, shardBytes);
+	}
 	return true;
 }
 
 static void fillHeader(std::vector<uint8_t>& out, uint64_t totalBytes, U128 totalNotes,
 		uint64_t regularNotes, uint64_t shardCount, uint64_t laneRoot,
-		uint64_t spamOffset, uint64_t spamCount) {
+		uint64_t spamOffset, uint64_t spamCount, uint64_t shardTableOffset) {
 	std::memcpy(out.data(), kMagic, 16);
 	const uint16_t ver = kVersion;
 	const uint16_t hb = (uint16_t)kHeaderBytes;
@@ -339,7 +388,7 @@ static void fillHeader(std::vector<uint8_t>& out, uint64_t totalBytes, U128 tota
 	writeU64At(out, kHeaderLaneRootOffset, laneRoot);
 	writeU64At(out, kHeaderSpamOffset, spamOffset);
 	writeU64At(out, kHeaderSpamCountOffset, spamCount);
-	writeU64At(out, kHeaderReservedOffset, 0ull);
+	writeU64At(out, kHeaderShardTableOffset, shardTableOffset);
 }
 
 bool encodeFileWithTracks(const std::vector<Note>& notes,
@@ -406,9 +455,9 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	}
 
 	out.assign((size_t)kHeaderBytes, 0u);
-	uint64_t laneRoot = 0, shardCount = 0;
+	uint64_t laneRoot = 0, shardCount = 0, shardTableOffset = 0;
 	U128 regularCount;
-	if (!encodeHierarchy(regular, g_workNotes, out, laneRoot, shardCount, regularCount)) {
+	if (!encodeHierarchy(regular, g_workNotes, out, laneRoot, shardCount, shardTableOffset, regularCount)) {
 		out.clear();
 		return false;
 	}
@@ -437,7 +486,7 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	const U128 totalNotes = regularCount + spamNotes;
 	if ((uint64_t)out.size() > (uint64_t)UINT64_MAX) { out.clear(); return false; }
 	fillHeader(out, (uint64_t)out.size(), totalNotes, (uint64_t)regular.size(),
-		shardCount, laneRoot, spamOff, (uint64_t)tr.size());
+		shardCount, laneRoot, spamOff, (uint64_t)tr.size(), shardTableOffset);
 	return true;
 }
 

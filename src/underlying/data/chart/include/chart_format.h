@@ -9,35 +9,48 @@
 
 namespace fvc8 {
 
-// New structure-of-arrays chart layout (version 12).
+// Structure-of-arrays chart layout (version 13).
 //
-// A note is identified by lane -> type -> index. The file stores a lane
-// structure of arrays; each lane entry points (literal 64-bit file position)
-// to its type array structure; each type entry points to its index array
-// structure; each index entry points to its shard table. The leaf shards hold
-// float64 positions in milliseconds, packed into one-second shards.
+// The chart has ONE shard per occupied second of chart time. The lane -> type
+// -> index hierarchy is kept as a global dictionary: a lane entry points
+// (literal 64-bit file position) to its type array, each type entry points to
+// its index array, and each index entry stores a leaf id. A chart-wide shard
+// table holds one entry per occupied second, sorted by second. Inside each
+// shard, every note stores its leaf id (which resolves lane/type/index through
+// the hierarchy), then float64 positions in milliseconds, then optional
+// duration values, with the duration bit-array directly at the end of shard.
+//
+// File layout:
+//   [0] header (96 bytes)
+//   lane table -> type tables -> index tables (global hierarchy dictionary)
+//   shard table: shardCount entries of {u64 shardOffset, u64 shardBytes}
+//   shard payloads (one per occupied second, sorted by second)
+//   optional compact spam track descriptors (40 bytes each)
 //
 // Each shard payload is:
-//   [0]  uint64 second                    (1-second shard number)
+//   [0]  uint64 second                    (one-second section number)
 //   [8]  uint64 noteCount
 //   [16] uint64 hasDurations              (8-byte boolean, 0 or 1)
-//   [24] float64 positions[noteCount]     (milliseconds, sorted ascending)
+//   [24] uint64 leafIdBytes               (1, 2 or 4)
+//   [32] leafIds[noteCount]               (little-endian leaf id per note)
+//        float64 positions[noteCount]     (milliseconds, sorted stable by time;
+//                                          equal timestamps keep input order)
 //        if hasDurations:
 //          float64 durations[ones]         (one per set bit, in note order)
 //          uint8 bitArray[ceil(noteCount/8)] (directly at the end of shard;
 //                                             bit i = 1 -> duration for note i)
 // If hasDurations is 0, no bit-array and no duration values are stored.
 static constexpr char kMagic[16] = {
-	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', 'S', 'H', 'A', 'R', 'D', '1', '2'
+	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', 'S', 'H', 'A', 'R', 'D', '1', '3'
 };
-static constexpr uint16_t kVersion = 12;
+static constexpr uint16_t kVersion = 13;
 static constexpr uint32_t kHeaderBytes = 96;
 static constexpr uint32_t kTableHeaderBytes = 8;
 static constexpr uint32_t kLaneEntryBytes = 16;
 static constexpr uint32_t kTypeEntryBytes = 16;
 static constexpr uint32_t kIndexEntryBytes = 16;
 static constexpr uint32_t kShardEntryBytes = 16;
-static constexpr uint32_t kShardHeaderBytes = 24;
+static constexpr uint32_t kShardHeaderBytes = 32;
 static constexpr uint32_t kSpamTrackStructBytes = 40;
 
 // Header offsets (all little-endian; file positions are 64-bit).
@@ -52,7 +65,7 @@ static constexpr uint32_t kHeaderShardCountOffset = 56;
 static constexpr uint32_t kHeaderLaneRootOffset = 64;
 static constexpr uint32_t kHeaderSpamOffset = 72;
 static constexpr uint32_t kHeaderSpamCountOffset = 80;
-static constexpr uint32_t kHeaderReservedOffset = 88;
+static constexpr uint32_t kHeaderShardTableOffset = 88;
 
 // Notes closer than this gap are skipped by the note stream.
 static constexpr double kNoteSkipGapSec = 0.00005;
@@ -142,6 +155,7 @@ struct ShardStats {
 	bool hasDurations = false;
 	double firstPosMs = 0.0;
 	double lastPosMs = 0.0;
+	uint32_t leafIdBytes = 1;
 };
 
 struct DirEntry {
@@ -247,11 +261,21 @@ static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count,
 	return true;
 }
 
+static inline uint32_t leafIdBytesForCount(uint64_t leafCount) {
+	if (leafCount <= 256ull) return 1u;
+	if (leafCount <= 65536ull) return 2u;
+	return 4u;
+}
+
 static inline uint64_t shardPayloadBytes(uint64_t noteCount, uint64_t durationCount,
-		bool hasDurations) {
-	if (!hasDurations) return (uint64_t)kShardHeaderBytes + noteCount * 8u;
-	const uint64_t bitBytes = (noteCount + 7u) / 8u;
-	return (uint64_t)kShardHeaderBytes + noteCount * 8u + durationCount * 8u + bitBytes;
+		bool hasDurations, uint32_t leafIdBytes) {
+	uint64_t total = (uint64_t)kShardHeaderBytes
+		+ noteCount * (uint64_t)leafIdBytes + noteCount * 8u;
+	if (hasDurations) {
+		const uint64_t bitBytes = (noteCount + 7u) / 8u;
+		total += durationCount * 8u + bitBytes;
+	}
+	return total;
 }
 
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
@@ -262,8 +286,9 @@ bool parseFileSpamTracks(const uint8_t* data, size_t size, std::vector<SpamTrack
 
 // Detects spam runs in the notes and writes one compact descriptor per run.
 bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out);
-// Writes regular notes through the lane/type/index shard hierarchy and explicit
-// spam tracks as compact descriptors only.
+// Writes regular notes through the global one-second shard table (with leaf
+// references into the lane/type/index hierarchy) and explicit spam tracks as
+// compact descriptors only.
 bool encodeFileWithTracks(const std::vector<Note>& notes,
 		const std::vector<SpamTrack>& tracks, std::vector<uint8_t>& out);
 

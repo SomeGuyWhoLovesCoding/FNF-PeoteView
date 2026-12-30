@@ -1,4 +1,6 @@
 #include "include/chart_format.h"
+#include "include/legacy_v12_decode.h"
+#include "include/legacy_v11_decode.h"
 
 #include <cstddef>
 
@@ -20,6 +22,17 @@ double getF64(const uint8_t* p) {
 	return d;
 }
 
+static inline uint16_t readU16(const uint8_t* p) {
+	uint16_t v = 0;
+	std::memcpy(&v, p, 2);
+	return v;
+}
+static inline uint32_t readLeafId(const uint8_t* p, uint32_t bytes) {
+	if (bytes == 1u) return (uint32_t)p[0];
+	if (bytes == 2u) return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
 static bool parseShardPayload(const uint8_t* p, uint64_t bytes, ShardStats& st,
 		double& firstMs, double& lastMs) {
 	st = ShardStats();
@@ -31,9 +44,15 @@ static bool parseShardPayload(const uint8_t* p, uint64_t bytes, ShardStats& st,
 	const uint64_t hasRaw = getU64(p + 16);
 	if (hasRaw > 1ull) return false;
 	const bool hasDur = hasRaw == 1ull;
+	const uint64_t leafRaw = getU64(p + 24);
+	if (leafRaw != 1ull && leafRaw != 2ull && leafRaw != 4ull) return false;
+	const uint32_t leafBytes = (uint32_t)leafRaw;
+	const uint64_t leafRegion = noteCount * (uint64_t)leafBytes;
+	if (leafRegion > (uint64_t)SIZE_MAX || leafRegion > bytes - (uint64_t)kShardHeaderBytes) return false;
+	const uint64_t posStart = (uint64_t)kShardHeaderBytes + leafRegion;
 	const uint64_t posBytes = noteCount * 8ull;
-	if (bytes < (uint64_t)kShardHeaderBytes + posBytes) return false;
-	const uint64_t dataEnd = (uint64_t)kShardHeaderBytes + posBytes;
+	if (posBytes > bytes - posStart) return false;
+	const uint64_t dataEnd = posStart + posBytes;
 	uint64_t durCount = 0;
 	const uint8_t* bits = nullptr;
 	if (!hasDur) {
@@ -60,7 +79,7 @@ static bool parseShardPayload(const uint8_t* p, uint64_t bytes, ShardStats& st,
 			if (db == 0ull || db >= 0x7FF0000000000000ull) return false;
 		}
 	}
-	const uint8_t* posPtr = p + kShardHeaderBytes;
+	const uint8_t* posPtr = p + posStart;
 	double prev = 0.0;
 	bool havePrev = false;
 	double first = 0.0, last = 0.0;
@@ -84,22 +103,23 @@ static bool parseShardPayload(const uint8_t* p, uint64_t bytes, ShardStats& st,
 	st.hasDurations = hasDur;
 	st.firstPosMs = first;
 	st.lastPosMs = last;
+	st.leafIdBytes = leafBytes;
 	firstMs = first;
 	lastMs = last;
 	return true;
 }
 
-bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
-	double first = 0.0, last = 0.0;
-	return parseShardPayload(data, (uint64_t)size, st, first, last);
-}
+bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
+
+struct ParsedLeaf {
+	uint32_t lane = 0;
+	uint32_t type = 0;
+	uint32_t index = 0;
+};
 
 struct ParsedShard {
 	uint64_t offset = 0;
 	uint64_t bytes = 0;
-	uint32_t lane = 0;
-	uint32_t type = 0;
-	uint32_t index = 0;
 	ShardStats st;
 	double firstPosMs = 0.0;
 	double lastPosMs = 0.0;
@@ -111,6 +131,7 @@ struct ParsedFile {
 	uint64_t laneRootOffset = 0;
 	uint64_t spamOffset = 0;
 	uint64_t spamCount = 0;
+	std::vector<ParsedLeaf> leaves;
 	std::vector<ParsedShard> shards;
 	std::vector<SpamTrack> spam;
 };
@@ -119,10 +140,8 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	pf = ParsedFile();
 	if (!data || size < kHeaderBytes) return false;
 	if (std::memcmp(data, kMagic, 16) != 0) return false;
-	uint16_t ver = 0, hb = 0;
-	std::memcpy(&ver, data + kHeaderVersionOffset, 2);
-	std::memcpy(&hb, data + kHeaderHeaderBytesOffset, 2);
-	if (ver != kVersion || hb != (uint16_t)kHeaderBytes) return false;
+	if (readU16(data + kHeaderVersionOffset) != kVersion) return false;
+	if (readU16(data + kHeaderHeaderBytesOffset) != (uint16_t)kHeaderBytes) return false;
 	if (getU32(data + kHeaderFlagsOffset) != 0u) return false;
 	const uint64_t totalBytes = getU64(data + kHeaderTotalBytesOffset);
 	if (totalBytes != (uint64_t)size) return false;
@@ -133,10 +152,10 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	const uint64_t laneRoot = getU64(data + kHeaderLaneRootOffset);
 	const uint64_t spamOff = getU64(data + kHeaderSpamOffset);
 	const uint64_t spamCount = getU64(data + kHeaderSpamCountOffset);
-	if (getU64(data + kHeaderReservedOffset) != 0ull) return false;
+	const uint64_t shardTableOff = getU64(data + kHeaderShardTableOffset);
 
 	std::vector<std::pair<uint64_t, uint64_t>> ranges;
-	ranges.reserve(32);
+	ranges.reserve(64);
 	ranges.push_back({ 0ull, (uint64_t)kHeaderBytes });
 	auto addRange = [&](uint64_t off, uint64_t len) -> bool {
 		if (off < (uint64_t)kHeaderBytes || off > (uint64_t)size) return false;
@@ -157,15 +176,16 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	};
 
 	uint64_t regularTotal = 0;
-	uint64_t regularShardCount = 0;
 	if (regularNotes == 0) {
-		if (laneRoot != 0 || headerShardCount != 0) return false;
+		if (laneRoot != 0 || headerShardCount != 0 || shardTableOff != 0) return false;
 	} else {
-		if (laneRoot == 0) return false;
+		if (laneRoot == 0 || shardTableOff == 0 || headerShardCount == 0) return false;
+		if (headerShardCount > 0xFFFFFFFFull) return false;
 		uint64_t laneCount = 0, laneBytes = 0;
 		if (!readTableCount(laneRoot, laneCount, laneBytes, kLaneEntryBytes)) return false;
 		if (laneCount > (uint64_t)kMaxLane + 1ull) return false;
 		uint32_t prevLane = 0;
+		uint64_t expectedLeafId = 0;
 		for (uint64_t li = 0; li < laneCount; ++li) {
 			const size_t p = (size_t)laneRoot + kTableHeaderBytes + (size_t)li * kLaneEntryBytes;
 			const uint32_t laneVal = getU32(data + p);
@@ -192,39 +212,52 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 				for (uint64_t ii = 0; ii < indexCount; ++ii) {
 					const size_t ip = (size_t)indexOff + kTableHeaderBytes + (size_t)ii * kIndexEntryBytes;
 					const uint32_t idxVal = getU32(data + ip);
-					const uint32_t shardCount = getU32(data + ip + 4);
-					const uint64_t shardTableOff = getU64(data + ip + 8);
+					const uint32_t leafId = getU32(data + ip + 4);
+					const uint64_t reserved = getU64(data + ip + 8);
+					if (reserved != 0ull) return false;
 					if (idxVal == 0xFFFFFFFFu) return false;
 					if (ii > 0 && idxVal <= prevIdx) return false;
 					prevIdx = idxVal;
-					if (shardCount == 0) return false;
-					const uint64_t stBytes = (uint64_t)shardCount * (uint64_t)kShardEntryBytes;
-					if (!addRange(shardTableOff, stBytes)) return false;
-					for (uint32_t si = 0; si < shardCount; ++si) {
-						const size_t sp = (size_t)shardTableOff + (size_t)si * kShardEntryBytes;
-						const uint64_t shOff = getU64(data + sp);
-						const uint64_t shBytes = getU64(data + sp + 8);
-						if (shBytes < (uint64_t)kShardHeaderBytes) return false;
-						if (!addRange(shOff, shBytes)) return false;
-						ParsedShard ps;
-						ps.offset = shOff;
-						ps.bytes = shBytes;
-						ps.lane = laneVal;
-						ps.type = typeVal;
-						ps.index = idxVal;
-						if (!parseShardPayload(data + shOff, shBytes, ps.st, ps.firstPosMs, ps.lastPosMs))
-							return false;
-						if (ps.st.noteCount > regularNotes - regularTotal) return false;
-						regularTotal += ps.st.noteCount;
-						if (regularShardCount == 0xFFFFFFFFull) return false;
-						++regularShardCount;
-						pf.shards.push_back(ps);
-					}
+					if ((uint64_t)leafId != expectedLeafId) return false;
+					if (expectedLeafId > 0xFFFFFFFFull) return false;
+					ParsedLeaf leaf;
+					leaf.lane = laneVal;
+					leaf.type = typeVal;
+					leaf.index = idxVal;
+					pf.leaves.push_back(leaf);
+					++expectedLeafId;
 				}
 			}
 		}
+		if (pf.leaves.empty()) return false;
+		const uint32_t leafWidth = leafIdBytesForCount((uint64_t)pf.leaves.size());
+		const uint64_t tableBytes = headerShardCount * (uint64_t)kShardEntryBytes;
+		if (tableBytes / (uint64_t)kShardEntryBytes != headerShardCount) return false;
+		if (!addRange(shardTableOff, tableBytes)) return false;
+		for (uint64_t si = 0; si < headerShardCount; ++si) {
+			const size_t sp = (size_t)shardTableOff + (size_t)si * kShardEntryBytes;
+			const uint64_t shOff = getU64(data + sp);
+			const uint64_t shBytes = getU64(data + sp + 8);
+			if (shBytes < (uint64_t)kShardHeaderBytes) return false;
+			if (!addRange(shOff, shBytes)) return false;
+			ParsedShard ps;
+			ps.offset = shOff;
+			ps.bytes = shBytes;
+			if (!parseShardPayload(data + shOff, shBytes, ps.st, ps.firstPosMs, ps.lastPosMs))
+				return false;
+			if (ps.st.leafIdBytes != leafWidth) return false;
+			const uint8_t* leafPtr = data + shOff + kShardHeaderBytes;
+			for (uint64_t i = 0; i < ps.st.noteCount; ++i) {
+				const uint32_t leafId = readLeafId(leafPtr + i * leafWidth, leafWidth);
+				if ((uint64_t)leafId >= (uint64_t)pf.leaves.size()) return false;
+			}
+			if (!pf.shards.empty() && ps.st.sec <= pf.shards.back().st.sec) return false;
+			if (ps.st.noteCount > regularNotes - regularTotal) return false;
+			regularTotal += ps.st.noteCount;
+			pf.shards.push_back(ps);
+		}
 		if (regularTotal != regularNotes) return false;
-		if (regularShardCount != headerShardCount) return false;
+		if (pf.shards.size() != headerShardCount) return false;
 	}
 
 	U128 spamNotes;
@@ -271,39 +304,6 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	return true;
 }
 
-bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes) {
-	ParsedFile pf;
-	if (!parseFileInternal(data, size, pf)) return false;
-	if (pf.shards.size() > 0xFFFFFFFFull) return false;
-	shardCount = (uint32_t)pf.shards.size();
-	totalNotes = pf.totalNotes;
-	return true;
-}
-
-bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
-	ParsedFile pf;
-	if (!parseFileInternal(data, size, pf)) return false;
-	if ((size_t)idx >= pf.shards.size()) return false;
-	const ParsedShard& ps = pf.shards[(size_t)idx];
-	out.sec = ps.st.sec;
-	out.noteCount = U128(ps.st.noteCount);
-	out.payloadOffset = ps.offset;
-	out.payloadBytes = ps.bytes;
-	out.firstPosMs = ps.firstPosMs;
-	out.lastPosMs = ps.lastPosMs;
-	out.lane = ps.lane;
-	out.type = ps.type;
-	out.index = ps.index;
-	return true;
-}
-
-bool parseFileSpamTracks(const uint8_t* data, size_t size, std::vector<SpamTrack>& out) {
-	ParsedFile pf;
-	if (!parseFileInternal(data, size, pf)) return false;
-	out = std::move(pf.spam);
-	return true;
-}
-
 static bool hasSameColumnInterior(const std::vector<Note>& notes, const std::vector<SpamTrack>& tracks) {
 	for (const SpamTrack& t : tracks) {
 		for (const Note& n : notes) {
@@ -313,22 +313,27 @@ static bool hasSameColumnInterior(const std::vector<Note>& notes, const std::vec
 	return false;
 }
 
-static bool decodeShardNotes(const uint8_t* data, const ParsedShard& ps, std::vector<Note>& out) {
+static bool decodeShardNotes(const uint8_t* data, const ParsedFile& pf, const ParsedShard& ps,
+		std::vector<Note>& out) {
 	const uint8_t* const p = data + ps.offset;
 	const uint64_t bytes = ps.bytes;
-	const uint64_t n = getU64(p + 8);
+	const uint64_t n = ps.st.noteCount;
 	if (n == 0 || n > 0xFFFFFFFFull) return false;
-	const bool hasDur = getU64(p + 16) == 1ull;
+	const uint32_t leafBytes = ps.st.leafIdBytes;
+	const bool hasDur = ps.st.hasDurations;
 	const uint64_t bitBytes = (n + 7ull) / 8ull;
-	const uint8_t* const bits = hasDur ? p + bytes - bitBytes : nullptr;
-	const uint8_t* const posPtr = p + kShardHeaderBytes;
+	const uint8_t* const leafPtr = p + kShardHeaderBytes;
+	const uint8_t* const posPtr = leafPtr + (size_t)n * leafBytes;
 	const uint8_t* const durPtr = posPtr + (size_t)n * 8u;
+	const uint8_t* const bits = hasDur ? p + bytes - bitBytes : nullptr;
 	const size_t base = out.size();
 	if (n > (uint64_t)(SIZE_MAX - base) / sizeof(Note)) return false;
 	out.resize(base + (size_t)n);
 	uint64_t durAt = 0;
-	uint32_t kindLo = ((ps.type & kMaxType) << 8) | (ps.lane & kMaxLane);
 	for (uint64_t i = 0; i < n; ++i) {
+		const uint32_t leafId = readLeafId(leafPtr + i * leafBytes, leafBytes);
+		if ((uint64_t)leafId >= (uint64_t)pf.leaves.size()) return false;
+		const ParsedLeaf& leaf = pf.leaves[leafId];
 		Note& note = out[base + (size_t)i];
 		note.pos = getF64(posPtr + i * 8ull) / 1000.0;
 		if (hasDur && ((bits[i >> 3] >> (i & 7u)) & 1u)) {
@@ -337,13 +342,13 @@ static bool decodeShardNotes(const uint8_t* data, const ParsedShard& ps, std::ve
 		} else {
 			note.dur = 0.0;
 		}
-		note.idx = ps.index;
-		note.kindLo = kindLo;
+		note.idx = leaf.index;
+		note.kindLo = ((leaf.type & kMaxType) << 8) | (leaf.lane & kMaxLane);
 	}
 	return durAt == ps.st.durationCount;
 }
 
-bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+static bool decodeCurrentCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
 		std::vector<SpamTrack>& tracks) {
 	notes.clear();
 	tracks.clear();
@@ -351,10 +356,8 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 	if (!parseFileInternal(data, size, pf)) return false;
 	if (pf.regularNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 	notes.reserve((size_t)pf.regularNotes);
-	// Reverse group order gives a deterministic compact order for equal
-	// positions; callers sort by time, and stable sorting keeps this order.
-	for (size_t s = pf.shards.size(); s-- > 0;) {
-		if (!decodeShardNotes(data, pf.shards[s], notes)) {
+	for (size_t s = 0; s < pf.shards.size(); ++s) {
+		if (!decodeShardNotes(data, pf, pf.shards[s], notes)) {
 			notes.clear();
 			return false;
 		}
@@ -363,7 +366,6 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 		notes.clear();
 		return false;
 	}
-	std::stable_sort(notes.begin(), notes.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
 	if (!pf.spam.empty() && hasSameColumnInterior(notes, pf.spam)) {
 		notes.clear();
 		return false;
@@ -372,7 +374,7 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 	return true;
 }
 
-bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+static bool decodeCurrentFull(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	out.clear();
 	ParsedFile pf;
 	if (!parseFileInternal(data, size, pf)) return false;
@@ -382,8 +384,8 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	std::vector<Note> regular;
 	if (pf.regularNotes > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 	regular.reserve((size_t)pf.regularNotes);
-	for (size_t s = pf.shards.size(); s-- > 0;) {
-		if (!decodeShardNotes(data, pf.shards[s], regular)) return false;
+	for (size_t s = 0; s < pf.shards.size(); ++s) {
+		if (!decodeShardNotes(data, pf, pf.shards[s], regular)) return false;
 	}
 	if ((uint64_t)regular.size() != pf.regularNotes) return false;
 	if (!pf.spam.empty() && hasSameColumnInterior(regular, pf.spam)) return false;
@@ -431,6 +433,263 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	out.insert(out.end(), expanded.begin(), expanded.end());
 	std::stable_sort(out.begin(), out.end(), [](const Note& a, const Note& b) { return a.pos < b.pos; });
 	return true;
+}
+
+static bool parseCurrentFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes) {
+	ParsedFile pf;
+	if (!parseFileInternal(data, size, pf)) return false;
+	if (pf.shards.size() > 0xFFFFFFFFull) return false;
+	shardCount = (uint32_t)pf.shards.size();
+	totalNotes = pf.totalNotes;
+	return true;
+}
+
+static bool dirEntryCurrent(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
+	ParsedFile pf;
+	if (!parseFileInternal(data, size, pf)) return false;
+	if ((size_t)idx >= pf.shards.size()) return false;
+	const ParsedShard& ps = pf.shards[(size_t)idx];
+	out.sec = ps.st.sec;
+	out.noteCount = U128(ps.st.noteCount);
+	out.payloadOffset = ps.offset;
+	out.payloadBytes = ps.bytes;
+	out.firstPosMs = ps.firstPosMs;
+	out.lastPosMs = ps.lastPosMs;
+	out.lane = 0;
+	out.type = 0;
+	out.index = 0;
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// Legacy format (v11 and v12) compatibility wrappers.
+// ---------------------------------------------------------------------------
+
+enum class FileFormat { Invalid, Current, Legacy12, Legacy11 };
+
+static FileFormat detectFormat(const uint8_t* data, size_t size) {
+	if (!data) return FileFormat::Invalid;
+	if (size >= 18 && std::memcmp(data, kMagic, 16) == 0) {
+		if (readU16(data + kHeaderVersionOffset) == kVersion) return FileFormat::Current;
+		return FileFormat::Invalid;
+	}
+	if (size >= 18 && std::memcmp(data, "FVC8-SOA-SHARD12", 16) == 0
+			&& readU16(data + 16) == 12) {
+		return FileFormat::Legacy12;
+	}
+	if (size >= 6 && std::memcmp(data, "FVC8", 4) == 0 && readU16(data + 4) == 11) {
+		return FileFormat::Legacy11;
+	}
+	return FileFormat::Invalid;
+}
+
+static void convertNote12(const legacy12::Note& src, Note& dst) {
+	dst.pos = src.pos;
+	dst.dur = src.dur;
+	dst.idx = src.idx;
+	dst.kindLo = src.kindLo;
+}
+static void convertNote11(const legacy11::Note& src, Note& dst) {
+	dst.pos = src.pos;
+	dst.dur = src.dur;
+	dst.idx = src.idx;
+	dst.kindLo = src.kindLo;
+}
+static void convertTrack12(const legacy12::SpamTrack& src, SpamTrack& dst) {
+	dst.basePos = src.basePos;
+	dst.step = src.step;
+	dst.dur = src.dur;
+	dst.count = src.count;
+	dst.idx = src.idx;
+	dst.kindLo = src.kindLo;
+}
+static void convertTrack11(const legacy11::SpamTrack& src, SpamTrack& dst) {
+	dst.basePos = src.basePos;
+	dst.step = src.step;
+	dst.dur = src.dur;
+	dst.count = src.count;
+	dst.idx = src.idx;
+	dst.kindLo = src.kindLo;
+}
+
+static bool parseLegacy12File(const uint8_t* data, size_t size, uint32_t& shardCount,
+		U128& totalNotes) {
+	legacy12::U128 lt;
+	if (!legacy12::parseFile(data, size, shardCount, lt)) return false;
+	totalNotes = U128(lt.lo, lt.hi);
+	return true;
+}
+static bool parseLegacy11File(const uint8_t* data, size_t size, uint32_t& shardCount,
+		U128& totalNotes) {
+	legacy11::U128 lt;
+	if (!legacy11::parseFile(data, size, shardCount, lt)) return false;
+	totalNotes = U128(lt.lo, lt.hi);
+	return true;
+}
+
+static bool parseLegacy12Shard(const uint8_t* data, size_t size, ShardStats& st) {
+	legacy12::ShardStats ls;
+	if (!legacy12::parseShardHeader(data, size, ls)) return false;
+	st.sec = ls.sec;
+	st.noteCount = ls.noteCount;
+	st.durationCount = ls.durationCount;
+	st.hasDurations = ls.hasDurations;
+	st.firstPosMs = ls.firstPosMs;
+	st.lastPosMs = ls.lastPosMs;
+	st.leafIdBytes = 1;
+	return true;
+}
+static bool parseLegacy11Shard(const uint8_t* data, size_t size, ShardStats& st) {
+	legacy11::ShardStats ls;
+	if (!legacy11::parseShardHeader(data, size, ls)) return false;
+	st = ShardStats();
+	st.sec = (int64_t)std::floor(ls.firstPos);
+	st.noteCount = ls.noteCount;
+	st.durationCount = 0;
+	st.hasDurations = false;
+	st.firstPosMs = ls.firstPos * 1000.0;
+	st.lastPosMs = ls.lastPos * 1000.0;
+	st.leafIdBytes = 1;
+	return true;
+}
+
+static bool dirEntryLegacy12(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
+	legacy12::DirEntry le;
+	if (!legacy12::dirEntryAt(data, size, idx, le)) return false;
+	out.sec = le.sec;
+	out.noteCount = U128(le.noteCount.lo, le.noteCount.hi);
+	out.payloadOffset = le.payloadOffset;
+	out.payloadBytes = le.payloadBytes;
+	out.firstPosMs = le.firstPosMs;
+	out.lastPosMs = le.lastPosMs;
+	out.lane = le.lane;
+	out.type = le.type;
+	out.index = le.index;
+	return true;
+}
+static bool dirEntryLegacy11(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
+	legacy11::DirEntry le;
+	if (!legacy11::dirEntryAt(data, size, idx, le)) return false;
+	out.sec = le.sec;
+	out.noteCount = U128(le.noteCount.lo, le.noteCount.hi);
+	out.payloadOffset = le.payloadOffset;
+	out.payloadBytes = le.payloadBytes;
+	out.firstPosMs = le.firstPos * 1000.0;
+	out.lastPosMs = le.lastPos * 1000.0;
+	out.lane = 0;
+	out.type = 0;
+	out.index = 0;
+	return true;
+}
+
+static bool decodeLegacy12Compact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+		std::vector<SpamTrack>& tracks) {
+	std::vector<legacy12::Note> ln;
+	std::vector<legacy12::SpamTrack> lt;
+	if (!legacy12::decodeFileCompact(data, size, ln, lt)) return false;
+	notes.resize(ln.size());
+	for (size_t i = 0; i < ln.size(); ++i) convertNote12(ln[i], notes[i]);
+	tracks.resize(lt.size());
+	for (size_t i = 0; i < lt.size(); ++i) convertTrack12(lt[i], tracks[i]);
+	return true;
+}
+static bool decodeLegacy11Compact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+		std::vector<SpamTrack>& tracks) {
+	std::vector<legacy11::Note> ln;
+	std::vector<legacy11::SpamTrack> lt;
+	if (!legacy11::decodeFileCompact(data, size, ln, lt)) return false;
+	notes.resize(ln.size());
+	for (size_t i = 0; i < ln.size(); ++i) convertNote11(ln[i], notes[i]);
+	tracks.resize(lt.size());
+	for (size_t i = 0; i < lt.size(); ++i) convertTrack11(lt[i], tracks[i]);
+	return true;
+}
+static bool decodeLegacy12Full(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	std::vector<legacy12::Note> ln;
+	if (!legacy12::decodeFile(data, size, ln)) return false;
+	out.resize(ln.size());
+	for (size_t i = 0; i < ln.size(); ++i) convertNote12(ln[i], out[i]);
+	return true;
+}
+static bool decodeLegacy11Full(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	std::vector<legacy11::Note> ln;
+	if (!legacy11::decodeFile(data, size, ln)) return false;
+	out.resize(ln.size());
+	for (size_t i = 0; i < ln.size(); ++i) convertNote11(ln[i], out[i]);
+	return true;
+}
+
+bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
+	// This API receives a standalone shard payload, not a whole file, so it
+	// cannot use the file magic. Try the current shard layout first, then the
+	// legacy shard payload layouts for old-format compatibility.
+	double first = 0.0, last = 0.0;
+	if (parseShardPayload(data, (uint64_t)size, st, first, last)) return true;
+	if (parseLegacy12Shard(data, size, st)) return true;
+	if (parseLegacy11Shard(data, size, st)) return true;
+	return false;
+}
+
+bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes) {
+	const FileFormat fmt = detectFormat(data, size);
+	if (fmt == FileFormat::Current) return parseCurrentFile(data, size, shardCount, totalNotes);
+	if (fmt == FileFormat::Legacy12) return parseLegacy12File(data, size, shardCount, totalNotes);
+	if (fmt == FileFormat::Legacy11) return parseLegacy11File(data, size, shardCount, totalNotes);
+	return false;
+}
+
+bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out) {
+	const FileFormat fmt = detectFormat(data, size);
+	if (fmt == FileFormat::Current) return dirEntryCurrent(data, size, idx, out);
+	if (fmt == FileFormat::Legacy12) return dirEntryLegacy12(data, size, idx, out);
+	if (fmt == FileFormat::Legacy11) return dirEntryLegacy11(data, size, idx, out);
+	return false;
+}
+
+bool parseFileSpamTracks(const uint8_t* data, size_t size, std::vector<SpamTrack>& out) {
+	out.clear();
+	const FileFormat fmt = detectFormat(data, size);
+	if (fmt == FileFormat::Current) {
+		ParsedFile pf;
+		if (!parseFileInternal(data, size, pf)) return false;
+		out = std::move(pf.spam);
+		return true;
+	}
+	if (fmt == FileFormat::Legacy12) {
+		std::vector<legacy12::SpamTrack> lt;
+		if (!legacy12::parseFileSpamTracks(data, size, lt)) return false;
+		out.resize(lt.size());
+		for (size_t i = 0; i < lt.size(); ++i) convertTrack12(lt[i], out[i]);
+		return true;
+	}
+	if (fmt == FileFormat::Legacy11) {
+		std::vector<Note> ignored;
+		std::vector<SpamTrack> tracks;
+		if (!decodeLegacy11Compact(data, size, ignored, tracks)) return false;
+		out = std::move(tracks);
+		return true;
+	}
+	return false;
+}
+
+bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
+		std::vector<SpamTrack>& tracks) {
+	const FileFormat fmt = detectFormat(data, size);
+	notes.clear();
+	tracks.clear();
+	if (fmt == FileFormat::Current) return decodeCurrentCompact(data, size, notes, tracks);
+	if (fmt == FileFormat::Legacy12) return decodeLegacy12Compact(data, size, notes, tracks);
+	if (fmt == FileFormat::Legacy11) return decodeLegacy11Compact(data, size, notes, tracks);
+	return false;
+}
+
+bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
+	const FileFormat fmt = detectFormat(data, size);
+	out.clear();
+	if (fmt == FileFormat::Current) return decodeCurrentFull(data, size, out);
+	if (fmt == FileFormat::Legacy12) return decodeLegacy12Full(data, size, out);
+	if (fmt == FileFormat::Legacy11) return decodeLegacy11Full(data, size, out);
+	return false;
 }
 
 }

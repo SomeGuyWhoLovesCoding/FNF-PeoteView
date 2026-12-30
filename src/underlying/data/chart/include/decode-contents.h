@@ -79,13 +79,19 @@ public:
 				bool fvcIsCurrent = false;
 				{
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
-					char magic[16] = { 0 };
-					if (fvcHead.read(magic, 16) && fvcHead.gcount() == 16) {
-						if (std::memcmp(magic, fvc8::kMagic, 16) == 0) {
-							unsigned char ver[2] = { 0, 0 };
-							if (fvcHead.read(reinterpret_cast<char*>(ver), 2) && fvcHead.gcount() == 2)
-								fvcIsCurrent = (ver[0] == (unsigned char)(fvc8::kVersion & 0xFF)
-									&& ver[1] == (unsigned char)((fvc8::kVersion >> 8) & 0xFF));
+					char head[18] = { 0 };
+					if (fvcHead.read(head, 18) && fvcHead.gcount() == 18) {
+						const unsigned char ver16lo = (unsigned char)head[16];
+						const unsigned char ver16hi = (unsigned char)head[17];
+						const unsigned char ver4lo = (unsigned char)head[4];
+						const unsigned char ver4hi = (unsigned char)head[5];
+						if (std::memcmp(head, fvc8::kMagic, 16) == 0) {
+							fvcIsCurrent = (ver16lo == (unsigned char)(fvc8::kVersion & 0xFF)
+								&& ver16hi == (unsigned char)((fvc8::kVersion >> 8) & 0xFF));
+						} else if (std::memcmp(head, "FVC8-SOA-SHARD12", 16) == 0) {
+							fvcIsCurrent = (ver16lo == 12 && ver16hi == 0);
+						} else if (std::memcmp(head, "FVC8", 4) == 0) {
+							fvcIsCurrent = (ver4lo == 11 && ver4hi == 0);
 						}
 					}
 					fvcHead.close();

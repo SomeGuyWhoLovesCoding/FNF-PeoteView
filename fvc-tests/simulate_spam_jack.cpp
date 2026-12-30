@@ -92,7 +92,7 @@ int main() {
 	uint32_t sc = 0;
 	fvc8::U128 tn;
 	CHECK(fvc8::parseFile(file.data(), file.size(), sc, tn));
-	CHECK(sc == (uint32_t)regular.size()); // one leaf shard per distinct group here
+	CHECK(sc == 4u); // one global shard per occupied second (seconds 0, 1, 157, 158)
 	CHECK(tn == fvc8::U128((uint64_t)totalNotes));
 	uint64_t dirNotes = 0;
 	bool containerOk = true;
@@ -103,7 +103,7 @@ int main() {
 		CHECK(fvc8::parseShardHeader(file.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
 		CHECK(e.noteCount == fvc8::U128(st.noteCount));
 		if (e.sec != st.sec || e.lane > fvc8::kMaxLane || e.type > fvc8::kMaxType) containerOk = false;
-		if (e.payloadBytes != fvc8::shardPayloadBytes(st.noteCount, st.durationCount, st.hasDurations)) containerOk = false;
+		if (e.payloadBytes != fvc8::shardPayloadBytes(st.noteCount, st.durationCount, st.hasDurations, st.leafIdBytes)) containerOk = false;
 		dirNotes += e.noteCount.lo;
 	}
 	CHECK(containerOk);

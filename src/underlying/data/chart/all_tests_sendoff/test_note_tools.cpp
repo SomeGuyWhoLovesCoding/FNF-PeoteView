@@ -1655,20 +1655,9 @@ static void testEditorRandomModel() {
 				decRec.push_back(rr);
 			}
 			std::stable_sort(decRec.begin(), decRec.end(), [](const Rec& a, const Rec& b) { return a.pos < b.pos; });
-			// The grouped lane/type/index format canonicalizes equal-timestamp
-			// notes across groups; compare the full note multiset.
-			auto saveKey = [](const Rec& a, const Rec& b) {
-				if (a.pos != b.pos) return a.pos < b.pos;
-				if (a.idx != b.idx) return a.idx < b.idx;
-				if (a.type != b.type) return a.type < b.type;
-				if (a.lane != b.lane) return a.lane < b.lane;
-				return a.dur < b.dur;
-			};
-			std::vector<Rec> decodedSorted = decRec;
-			std::vector<Rec> currentSorted = readAll();
-			std::sort(decodedSorted.begin(), decodedSorted.end(), saveKey);
-			std::sort(currentSorted.begin(), currentSorted.end(), saveKey);
-			CHECK(recsEq(decodedSorted, currentSorted));
+			// The one-second shards store notes in stable time order, so equal
+			// timestamps must keep their original order across all groups.
+			CHECK(recsEq(decRec, readAll()));
 		}
 	}
 	CHECK(ok);
