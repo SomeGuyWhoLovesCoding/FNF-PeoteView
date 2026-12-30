@@ -85,7 +85,7 @@
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		if (editorMode) {
 			for (const StagedNote& sn : stagedNotes) {
-				if (edNoteInsideMarker(sn.position, sn.index, sn.lane)) {
+				if (edNoteInsideMarker(sn.position)) {
 					stagedNotes.clear();
 					return 0;
 				}

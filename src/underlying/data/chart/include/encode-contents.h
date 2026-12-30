@@ -28,13 +28,14 @@
 			for (const EditorMarker& m : editorMarkers) tracks.push_back(m.track);
 		} else {
 			size_t total = 0;
-			for (const auto& u : store.units) total += u.notes.size();
+			for (const auto& u : store.units) total += u.spam ? 0 : u.notes.size();
 			all.reserve(total);
 			for (const auto& u : store.units) {
-				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
 				if (u.spam) {
 					for (const auto& t : u.spamTracks) tracks.push_back(t);
+					continue;
 				}
+				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
 			}
 		}
 		return fvc8::encodeFileWithTracks(all, tracks, out);

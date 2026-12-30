@@ -2697,8 +2697,7 @@ static void testSpamTrackCorruption() {
 			rejectFile(bad);
 		}
 		{
-			// Regular shard after a spam track that starts inside the track span
-			// on another column is valid.
+			// Regular shard after a spam track that starts inside the track span.
 			std::vector<uint8_t> regPayload;
 			fvc8::ShardStats regStats;
 			fvc8::Note inside = mk(20.0 + 10.0 * step, 0.0, 0, 0, 0);
@@ -2706,23 +2705,11 @@ static void testSpamTrackCorruption() {
 			std::vector<uint8_t> spamPayload;
 			fvc8::ShardStats spamStats;
 			CHECK(fvc8::encodeSpamShard(&tr, 1, spamPayload, &spamStats));
-			const std::vector<uint8_t> ok = assembleContainer(
+			const std::vector<uint8_t> bad = assembleContainer(
 				{ spamPayload, regPayload },
 				{ spamStats, regStats },
 				{ 20, 20 });
-			std::vector<fvc8::Note> rn, full;
-			std::vector<fvc8::SpamTrack> tracks;
-			CHECK(fvc8::decodeFileCompact(ok.data(), ok.size(), rn, tracks));
-			CHECK(rn.size() == 1u && tracks.size() == 1u);
-			CHECK(fvc8::decodeFile(ok.data(), ok.size(), full));
-			CHECK(full.size() == 501u);
-		}
-		{
-			// A regular note on the marker's own column inside the span is
-			// rejected by the encoder.
-			std::vector<fvc8::Note> sameCol = { mk(20.0 + 10.0 * step, 0.0, tr.idx, tr.type(), tr.lane()) };
-			std::vector<uint8_t> badEnc;
-			CHECK(!fvc8::encodeFileWithTracks(sameCol, std::vector<fvc8::SpamTrack>{ tr }, badEnc));
+			rejectFile(bad);
 		}
 	}
 }
