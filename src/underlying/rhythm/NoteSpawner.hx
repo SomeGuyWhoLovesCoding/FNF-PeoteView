@@ -154,8 +154,15 @@ class NoteSpawner {
 			return;
 
 		var skipGap = parent.parent.playfieldEditorMode ? 0.0 : SKIP_GAP_SECONDS;
+		var dbgOn = Sys.getEnv("FOPV_TEST_DEBUG") == "1";
+		var dbgT0 = haxe.Timer.stamp();
 		File.timePrepare(toSec(fromMs), toSec(toMs), skipGap);
+		var dbgT1 = haxe.Timer.stamp();
+		var dbgN = 0;
 		while (File.timeNext()) {
+			dbgN++;
+			if (dbgOn && dbgN % 2000 == 0)
+				Sys.println('[spam-dbg] emitted $dbgN loopMs=${(haxe.Timer.stamp() - dbgT1) * 1000}');
 			var p = File.timePos();
 			var d = File.timeDur();
 			var k = File.timeKind();
@@ -184,7 +191,13 @@ class NoteSpawner {
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
 			parent.drawNote(pos, cmd, diff, id);
 		}
+		if (dbgOn && dbgN > 0 && dbgFrames < 12) {
+			dbgFrames++;
+			Sys.println('[spam-dbg] frame=$dbgFrames emitted=$dbgN from=$fromMs to=$toMs prepMs=${(dbgT1 - dbgT0) * 1000} loopMs=${(haxe.Timer.stamp() - dbgT1) * 1000}');
+		}
 	}
+
+	static var dbgFrames:Int = 0;
 
 	function cullTimes(pos:Float) {
 		var newBottom = pos - despawnDist;

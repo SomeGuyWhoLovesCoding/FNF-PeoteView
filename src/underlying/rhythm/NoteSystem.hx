@@ -146,8 +146,12 @@ class NoteSystem {
 
 		virtualNoteBuffer.clear();
 
+		var dbgT0 = haxe.Timer.stamp();
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
+		var dbgDt = (haxe.Timer.stamp() - dbgT0) * 1000;
+		if (dbgDt > 50 && Sys.getEnv("FOPV_TEST_DEBUG") == "1")
+			Sys.println('[spam-dbg] NoteSystem.update pos=$pos spawnerMs=$dbgDt');
 
 		_lastDataPos = pos;
 		_renderDirty = false;
@@ -202,18 +206,25 @@ class NoteSystem {
 		notePool.beginFrame();
 		refreshRendering(t);
 
+		var dbgR0 = haxe.Timer.stamp();
 		try {
 			renderVirtualNotes(pos);
 			renderVirtualSustains(pos);
 		} catch (e) {
 			trace('NoteSystem render error: $e');
 		}
+		var dbgR1 = haxe.Timer.stamp();
 		notePool.endFrame();
 
 		try
 			notesBuf.update()
 		catch (e) {
 			trace('notesBuf.update failed: $e');
+		}
+		if (Sys.getEnv("FOPV_TEST_DEBUG") == "1") {
+			var total = (haxe.Timer.stamp() - dbgR0) * 1000;
+			if (total > 50)
+				Sys.println('[spam-dbg] render pos=$pos virtMs=${(dbgR1 - dbgR0) * 1000} totalMs=$total notes=${notePool.noteSlot}');
 		}
 		try
 			sustainsBuf.update()

@@ -41,6 +41,23 @@ class NotePool {
 		sustainStore = [];
 	}
 
+	static inline function ensureSlotCapacity<T>(arr:Array<T>, local:Int):Void {
+		if (local < arr.length)
+			return;
+		var cap = arr.length;
+		if (cap < 256)
+			cap = 256;
+		while (cap <= local) {
+			var next = cap + (cap >> 1);
+			if (next <= cap) {
+				cap = local + 1;
+				break;
+			}
+			cap = next;
+		}
+		arr.resize(cap);
+	}
+
 	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
 		var slot = Int64.toInt(index);
 		if (slot < slotBase)
@@ -57,8 +74,7 @@ class NotePool {
 				obj = new VirtualNote(0, 0, 0);
 			}
 			obj.onFreeStack = false;
-			if (local >= virtualNoteSlots.length)
-				virtualNoteSlots.resize(local + 1);
+			ensureSlotCapacity(virtualNoteSlots, local);
 			virtualNoteSlots[local] = obj;
 		}
 
@@ -95,8 +111,7 @@ class NotePool {
 			if (obj == null)
 				obj = new VirtualSustain(-9999, -9999, 0, 0);
 			obj.onFreeStack = false;
-			if (local >= virtualSustainSlots.length)
-				virtualSustainSlots.resize(local + 1);
+			ensureSlotCapacity(virtualSustainSlots, local);
 			virtualSustainSlots[local] = obj;
 		}
 
