@@ -71,27 +71,65 @@ class PlayFieldEditorMode {
 	var spamMarkerMode:Bool = false;
 
 	// Index into SPAM_DENSITIES (2^20 notes/s by default).
-	var spamMarkerDensityLevel:Int = 5;
+	static inline var SPAM_DENSITY_DEFAULT_LEVEL:Int = 18;
+	var spamMarkerDensityLevel:Int = SPAM_DENSITY_DEFAULT_LEVEL;
 
-	static var SPAM_DENSITIES:Array<Float> = [for (i in 15...31) Math.pow(2, i)];
+	// Levels run from 2^2 to 2^127 notes/s.
+	static var SPAM_DENSITIES:Array<Float> = [for (i in 2...128) Math.pow(2, i)];
 
 	static function formatGroupedNumber(v:Float):String {
 		var n = Math.ffloor(v + 0.5);
 		if (!(n >= 1.0))
 			return "0";
-		var s = "";
-		while (n >= 1.0) {
-			var digit = n - Math.ffloor(n / 10.0) * 10.0;
-			s = String.fromCharCode(48 + Std.int(digit)) + s;
-			n = Math.ffloor(n / 10.0);
+		var digits = "";
+		if (n < 9007199254740992.0) { // exact integer below 2^53
+			while (n >= 1.0) {
+				var digit = n - Math.ffloor(n / 10.0) * 10.0;
+				digits = String.fromCharCode(48 + Std.int(digit)) + digits;
+				n = Math.ffloor(n / 10.0);
+			}
+		} else {
+			// Above 2^53 doubles stop storing every decimal digit. Spam
+			// densities are powers of two, so double the decimal digits
+			// directly to print 2^127 exactly.
+			var e = Math.round(Math.log(n) / 0.6931471805599453);
+			if (e >= 0 && Math.pow(2.0, e) == n) {
+				var d:Array<Int> = [1]; // least significant digit first
+				var k = 0;
+				while (k < e) {
+					var carry = 0;
+					var j = 0;
+					while (j < d.length) {
+						var x = d[j] * 2 + carry;
+						if (x >= 10) {
+							d[j] = x - 10;
+							carry = 1;
+						} else {
+							d[j] = x;
+							carry = 0;
+						}
+						j++;
+					}
+					if (carry != 0)
+						d.push(carry);
+					k++;
+				}
+				var q = d.length - 1;
+				while (q >= 0) {
+					digits += String.fromCharCode(48 + d[q]);
+					q--;
+				}
+			} else {
+				return Std.string(n);
+			}
 		}
 		var out = "";
-		var digits = 0;
-		var i = s.length - 1;
+		var count = 0;
+		var i = digits.length - 1;
 		while (i >= 0) {
-			out = s.charAt(i) + out;
-			digits++;
-			if (digits % 3 == 0 && i > 0)
+			out = digits.charAt(i) + out;
+			count++;
+			if (count % 3 == 0 && i > 0)
 				out = "," + out;
 			i--;
 		}

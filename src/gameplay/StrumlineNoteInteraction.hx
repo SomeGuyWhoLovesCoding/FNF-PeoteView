@@ -1000,9 +1000,9 @@ class StrumlineNoteInteraction {
 	static function markerDensityLevelForStep(step:Float):Int {
 		var levels = PlayFieldEditorMode.SPAM_DENSITIES;
 		if (!(step > 0.0))
-			return 5;
+			return PlayFieldEditorMode.SPAM_DENSITY_DEFAULT_LEVEL;
 		var density = 1.0 / step;
-		var best = 0;
+		var best = levels.length - 1;
 		var bestDiff = Math.POSITIVE_INFINITY;
 		for (i in 0...levels.length) {
 			var diff = Math.abs(levels[i] - density);
@@ -1283,10 +1283,12 @@ class StrumlineNoteInteraction {
 		var count = markerCountForDuration(heldMarkerDurationMs, density);
 		if (!File.editorSpamUpdate(heldMarkerId, heldMarkerBasePos, step, heldMarkerNoteDur, count,
 				heldMarkerIndex, heldMarkerType, heldMarkerLane)) {
-			if (!markerBlocked) {
-				markerBlocked = true;
-				em.updateReadout();
-			}
+			// Keep the chosen level so the wheel can pass through levels the
+			// core rejects (for example steps too short for the base time).
+			heldMarkerDensityLevel = level;
+			em.spamMarkerDensityLevel = level;
+			markerBlocked = true;
+			em.updateReadout();
 			return;
 		}
 		markerBlocked = false;
@@ -1928,7 +1930,17 @@ class StrumlineNoteInteraction {
 		var anchorIndex = -1;
 		var anchorLane = -1;
 		if (markerHolding && heldMarkerId >= 0) {
-			density = heldMarkerDensity;
+			if (markerBlocked) {
+				var levels = PlayFieldEditorMode.SPAM_DENSITIES;
+				var lv = heldMarkerDensityLevel;
+				if (lv < 0)
+					lv = 0;
+				if (lv >= levels.length)
+					lv = levels.length - 1;
+				density = levels[lv];
+			} else {
+				density = heldMarkerDensity;
+			}
 			count = heldMarkerCount;
 			anchorPos = heldMarkerBasePos;
 			anchorIndex = heldMarkerIndex;

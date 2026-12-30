@@ -583,7 +583,7 @@ static void detectSpamTracks(const std::vector<Note>& sorted, std::vector<Detect
 		const Note& first = sorted[i];
 		const Note& second = sorted[i + 1];
 		const double step = second.pos - first.pos;
-		if (!(step > 0.0) || !(step < kSpamTrackMaxStep) || !sameTrackStyle(first, second)
+		if (!(step > 0.0) || !(step < kNoteSkipGapSec) || !sameTrackStyle(first, second)
 				|| dblBits(second.pos) != dblBits(spamTrackPos(first.pos, step, 1))) {
 			++i;
 			continue;

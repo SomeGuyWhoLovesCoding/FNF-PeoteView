@@ -349,6 +349,7 @@ public:
 		// step, count) and differ by lane/index/type. A normal marker has
 		// one track. Local ids are interleaved by note index, then track.
 		std::vector<fvc8::SpamTrack> spamTracks;
+		bool spamAligned = true;
 		std::vector<std::vector<SpamBlock>> spamBlocks;
 		bool bitsInit = false;
 		FlagBits judge;
@@ -357,7 +358,6 @@ public:
 
 	std::vector<Unit> units;
 	int64_t totalNotes = 0;
-	mutable size_t lastUnit = 0;
 
 	struct TimeCursor {
 		bool active = false;
@@ -439,7 +439,7 @@ public:
 	}
 	static inline bool spamUnitAligned(const Unit& u) {
 		if (!u.spam || u.spamTracks.size() <= 1u) return true;
-		return spamTracksAligned(u.spamTracks);
+		return u.spamAligned;
 	}
 	// Fixed 0.05 ms skip grouping: the smallest m with m * step >= gap.
 	// Groups are anchored at track note index 0, so grouping never depends
@@ -481,7 +481,7 @@ public:
 			if (q > 4.0 && count > 8ull && q < (double)(count - 4ull)) {
 				const uint64_t est = (uint64_t)q;
 				const uint64_t a = est - 4ull;
-				const uint64_t b = est + 4ull < count ? est + 4ull : count;
+				const uint64_t b = est + 4ull;
 				if (!atOrPast(a) && atOrPast(b)) {
 					lo = a;
 					hi = b;
@@ -498,6 +498,7 @@ public:
 	// For aligned chord tracks this equals noteIdx * trackCount + track.
 	static uint64_t spamLocalOfTrack(const std::vector<fvc8::SpamTrack>& tracks,
 			uint32_t track, uint64_t noteIdx) {
+		if (tracks.size() == 1u) return noteIdx;
 		uint64_t local = noteIdx;
 		const double p = fvc8::spamTrackPos(tracks[track].basePos, tracks[track].step, noteIdx);
 		for (uint32_t j = 0; j < (uint32_t)tracks.size(); ++j) {
@@ -531,9 +532,7 @@ public:
 			if (tracks[i].count == 0ull) return false;
 			const double q = (tracks[i].basePos - ref) / s;
 			if (!(q > -1e15 && q < 1e15)) return false;
-			const double fq = std::floor(q);
-			if (!(fq > -1e15 && fq < 1e15)) return false;
-			start[i] = (int64_t)fq;
+			start[i] = (int64_t)std::floor(q);
 			count[i] = tracks[i].count;
 			const int64_t end = start[i] + (int64_t)count[i] - 1;
 			if (i == 0 || start[i] < mMin) mMin = start[i];
@@ -597,6 +596,11 @@ public:
 			bool aligned, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (tracks.empty()) return false;
 		if (aligned) {
+			if (tracks.size() == 1u) {
+				trackOut = 0;
+				noteIdxOut = local;
+				return local < tracks[0].count;
+			}
 			const uint64_t k = (uint64_t)tracks.size();
 			trackOut = (uint32_t)(local % k);
 			noteIdxOut = local / k;
@@ -621,9 +625,9 @@ public:
 		}
 		return false;
 	}
-	static bool spamTrackInfo(const Unit& u, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
+	static inline bool spamTrackInfo(const Unit& u, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (!u.spam || u.spamTracks.empty()) return false;
-		if (local >= unitLocalCount(u)) return false;
+		if (local >= u.noteCount) return false;
 		return spamTrackAtLocal(u.spamTracks, spamUnitAligned(u), local, trackOut, noteIdxOut);
 	}
 	static uint64_t spamFirstLocalAtOrAfter(const Unit& u, double target, bool strictGreater) {
@@ -655,6 +659,10 @@ public:
 	}
 	static inline double unitPosAtLocal(const Unit& u, uint64_t local) {
 		if (u.spam) {
+			if (u.spamTracks.size() == 1u) {
+				const auto& t = u.spamTracks[0];
+				return local < t.count ? fvc8::spamTrackPos(t.basePos, t.step, local) : 0.0;
+			}
 			uint32_t track = 0;
 			uint64_t noteIdx = 0;
 			if (!spamTrackInfo(u, local, track, noteIdx)) return 0.0;
@@ -665,6 +673,16 @@ public:
 	}
 	static inline ChartNote unitNoteAtLocal(const Unit& u, uint64_t local) {
 		if (!u.spam) return u.notes[(size_t)local];
+		if (u.spamTracks.size() == 1u) {
+			ChartNote cn{};
+			const auto& t = u.spamTracks[0];
+			if (local >= t.count) return cn;
+			cn.pos = fvc8::spamTrackPos(t.basePos, t.step, local);
+			cn.dur = t.dur;
+			cn.idx = t.idx;
+			cn.kindLo = t.kindLo;
+			return cn;
+		}
 		uint32_t track = 0;
 		uint64_t noteIdx = 0;
 		ChartNote cn{};
@@ -716,17 +734,26 @@ public:
 		const SpamBlock& blk = b[lo - 1];
 		return idx <= blk.hi ? blk.state : 0;
 	}
-	static uint8_t spamGetState(const Unit& u, uint64_t local) {
-		if (u.spamTracks.empty()) return 0;
-		uint32_t track = 0;
-		uint64_t noteIdx = 0;
-		if (!spamTrackInfo(u, local, track, noteIdx)) return 0;
+	static inline uint8_t spamGetStateAt(const Unit& u, uint32_t track, uint64_t noteIdx) {
 		if (track >= u.spamBlocks.size()) return 0;
 		return spamBlocksGet(u.spamBlocks[track], noteIdx);
 	}
-	static uint8_t spamGetStateAt(const Unit& u, uint32_t track, uint64_t noteIdx) {
-		if (track >= u.spamBlocks.size()) return 0;
-		return spamBlocksGet(u.spamBlocks[track], noteIdx);
+	// Gameplay assigns states in ascending note order, so ranges land past
+	// the last block. Handle that append/extend case without the general
+	// split/coalesce path. Returns false when the range touches an old block.
+	static inline bool spamAssignTail(Unit& u, uint32_t track, uint64_t lo, uint64_t hi, uint8_t st) {
+		auto& b = u.spamBlocks[track];
+		if (!b.empty() && lo <= b.back().hi) return false;
+		if (st != 0) {
+			if (!b.empty() && b.back().state == st && b.back().hi + 1 == lo) {
+				b.back().hi = hi;
+			} else {
+				SpamBlock blk;
+				blk.lo = lo; blk.hi = hi; blk.state = st;
+				b.push_back(blk);
+			}
+		}
+		return true;
 	}
 	static void spamAssignTrack(Unit& u, uint32_t track, int64_t localLo, int64_t localHi, int state) {
 		if (!u.spam || track >= u.spamTracks.size() || track >= u.spamBlocks.size()) return;
@@ -737,20 +764,8 @@ public:
 		if (localLo > localHi) return;
 		const uint64_t lo = (uint64_t)localLo, hi = (uint64_t)localHi;
 		const uint8_t st = (uint8_t)(state & 3);
+		if (spamAssignTail(u, track, lo, hi, st)) return;
 		auto& b = u.spamBlocks[track];
-		// Fast path: gameplay assigns in ascending note order, so ranges are
-		// appended/extended at the tail without touching earlier blocks.
-		if (b.empty() || lo > b.back().hi) {
-			if (st == 0) return;
-			if (!b.empty() && b.back().state == st && b.back().hi + 1 == lo) {
-				b.back().hi = hi;
-				return;
-			}
-			SpamBlock blk;
-			blk.lo = lo; blk.hi = hi; blk.state = st;
-			b.push_back(blk);
-			return;
-		}
 		// General path: split/replace the overlapped region and coalesce.
 		std::vector<SpamBlock> out;
 		out.reserve(b.size() + 3);
@@ -785,14 +800,15 @@ public:
 		}
 	}
 	// Updates one (track, note index) without mapping a global id through
-	// the whole unit again. Non-aligned overlapping units do expensive
-	// per-track searches in spamAssign, so gameplay calls use this.
-	static void spamSetStateAt(Unit& u, uint32_t track, uint64_t noteIdx, int state) {
+	// the whole unit again. Gameplay writes ascending single notes, which
+	// land at the tail of the last block.
+	static inline void spamSetStateAt(Unit& u, uint32_t track, uint64_t noteIdx, int state) {
 		if (!u.spam || track >= u.spamTracks.size() || track >= u.spamBlocks.size()) return;
 		if (noteIdx >= u.spamTracks[track].count) return;
-		const int old = (int)spamGetStateAt(u, track, noteIdx);
-		const int ns = state & 3;
-		if (ns != old) spamAssignTrack(u, track, (int64_t)noteIdx, (int64_t)noteIdx, ns);
+		const uint8_t ns = (uint8_t)(state & 3);
+		if (spamAssignTail(u, track, noteIdx, noteIdx, ns)) return;
+		if (spamGetStateAt(u, track, noteIdx) == ns) return;
+		spamAssignTrack(u, track, (int64_t)noteIdx, (int64_t)noteIdx, state);
 	}
 	static void spamAssign(Unit& u, int64_t localLo, int64_t localHi, int state) {
 		if (!u.spam || u.spamTracks.empty()) return;
@@ -841,6 +857,7 @@ public:
 		int64_t base = 0;
 		for (auto& u : units) {
 			if (u.spam) {
+				u.spamAligned = spamTracksAligned(u.spamTracks);
 				u.noteCount = unitLocalCount(u);
 				if (!u.spamTracks.empty()) {
 					u.firstPos = unitFirstPosOf(u);
@@ -859,7 +876,6 @@ public:
 			base += (int64_t)u.noteCount;
 		}
 		totalNotes = base;
-		lastUnit = 0;
 	}
 
 	void materializeSpam(Unit& u) {
@@ -869,6 +885,7 @@ public:
 		std::vector<fvc8::SpamTrack> tracks = std::move(u.spamTracks);
 		std::vector<std::vector<SpamBlock>> blocks = std::move(u.spamBlocks);
 		u.spamTracks.clear();
+		u.spamAligned = true;
 		u.spamBlocks.clear();
 		u.notes.resize((size_t)n);
 		for (uint64_t i = 0; i < n; ++i) {
@@ -925,15 +942,44 @@ public:
 
 	size_t unitById(int64_t id) const {
 		if (id < 0 || id >= totalNotes) return units.size();
-		size_t lo = 0, hi = units.size();
+		const size_t n = units.size();
+		if (n == 0) return n;
+		// Per-thread cursor: gameplay looks up ids in ascending order, so the
+		// same unit (or the next one) almost always answers the query.
+		struct UnitCache { const Unit* data; size_t size; size_t ui; };
+		static thread_local UnitCache cache{nullptr, 0, 0};
+		if (cache.data != units.data() || cache.size != n) {
+			cache.data = units.data();
+			cache.size = n;
+			cache.ui = 0;
+		}
+		if (cache.ui < n) {
+			const Unit& u = units[cache.ui];
+			if (id >= u.baseId && id < u.baseId + (int64_t)u.noteCount) return cache.ui;
+			if (cache.ui + 1 < n) {
+				const Unit& nx = units[cache.ui + 1];
+				if (id >= nx.baseId && id < nx.baseId + (int64_t)nx.noteCount) {
+					++cache.ui;
+					return cache.ui;
+				}
+			}
+			if (cache.ui > 0) {
+				const Unit& prev = units[cache.ui - 1];
+				if (id >= prev.baseId && id < prev.baseId + (int64_t)prev.noteCount) {
+					--cache.ui;
+					return cache.ui;
+				}
+			}
+		}
+		size_t lo = 0, hi = n;
 		while (lo < hi) {
 			const size_t mid = lo + (hi - lo) / 2;
 			const Unit& u = units[mid];
 			if (id >= u.baseId + (int64_t)u.noteCount) lo = mid + 1;
 			else if (id < u.baseId) hi = mid;
-			else { lastUnit = mid; return mid; }
+			else { cache.ui = mid; return mid; }
 		}
-		return units.size();
+		return n;
 	}
 
 	double unitFirstPos(size_t ui) const {
@@ -968,7 +1014,6 @@ public:
 		units.clear();
 		totalNotes = 0;
 		skipGroups.clear();
-		lastUnit = 0;
 		tc = TimeCursor();
 		jc = JudgeCursor();
 		emittedIds.clear();
@@ -1032,6 +1077,7 @@ public:
 				Unit u;
 				u.spam = true;
 				u.spamTracks = groups[gi];
+				u.spamAligned = spamTracksAligned(u.spamTracks);
 				u.spamBlocks.resize(u.spamTracks.size());
 				u.sec = secondOf(u.spamTracks[0].basePos);
 				u.noteCount = unitLocalCount(u);
@@ -1063,7 +1109,7 @@ public:
 		if (ui >= units.size()) return false;
 		const Unit& u = units[ui];
 		const uint64_t local = (uint64_t)(id - u.baseId);
-		if (local >= unitLocalCount(u)) return false;
+		if (local >= (uint64_t)u.noteCount) return false;
 		const ChartNote n = unitNoteAtLocal(u, local);
 		pos = n.pos; dur = n.dur; kind = chart_kindOf(n);
 		return true;
@@ -1075,7 +1121,7 @@ public:
 		if (ui >= units.size()) return false;
 		const Unit& u = units[ui];
 		const uint64_t local = (uint64_t)(id - u.baseId);
-		if (local >= unitLocalCount(u)) return false;
+		if (local >= (uint64_t)u.noteCount) return false;
 		out = unitNoteAtLocal(u, local);
 		return true;
 	}
@@ -1338,7 +1384,7 @@ public:
 			if (u.baseId > hi) break;
 			if (u.spam) {
 				const int64_t uLo = u.baseId;
-				const int64_t uHi = u.baseId + (int64_t)unitLocalCount(u) - 1;
+				const int64_t uHi = u.baseId + u.noteCount - 1;
 				const int64_t sLo = lo > uLo ? lo : uLo;
 				const int64_t sHi = hi < uHi ? hi : uHi;
 				if (sLo > sHi) continue;
@@ -1515,9 +1561,15 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return false;
 		Unit& u = units[ui];
-		if (u.spam) return (spamGetState(u, (uint64_t)(id - u.baseId)) & 1u) != 0;
+		const uint64_t local = (uint64_t)(id - u.baseId);
+		if (u.spam) {
+			uint32_t track = 0;
+			uint64_t noteIdx = 0;
+			if (!spamTrackInfo(u, local, track, noteIdx)) return false;
+			return (spamGetStateAt(u, track, noteIdx) & 1u) != 0;
+		}
 		ensureBits(u);
-		return u.judge.get((uint64_t)(id - u.baseId));
+		return u.judge.get(local);
 	}
 	void setJudge(int64_t id, bool value) {
 		if (id < 0 || id >= totalNotes) return;
@@ -1618,7 +1670,7 @@ public:
 		while (id <= hi && ui < units.size()) {
 			Unit& u = units[ui];
 			const int64_t uStart = u.baseId;
-			const int64_t uEnd = u.baseId + (int64_t)unitLocalCount(u) - 1;
+			const int64_t uEnd = u.baseId + u.noteCount - 1;
 			if (uEnd < id) { ++ui; continue; }
 			const int64_t a = id > uStart ? id : uStart;
 			const int64_t b = hi < uEnd ? hi : uEnd;
@@ -1644,7 +1696,7 @@ public:
 		if (ui >= units.size()) return -1;
 		const Unit& u = units[ui];
 		if (!u.spam || u.spamTracks.empty()) return -1;
-		return u.baseId + (int64_t)unitLocalCount(u) - 1;
+		return u.baseId + u.noteCount - 1;
 	}
 	void noteGuid(int64_t id, uint64_t& hi, uint64_t& lo) const {
 		if (id < 0 || id >= totalNotes) { hi = 0; lo = 0; return; }
@@ -1659,7 +1711,7 @@ public:
 		if (hUi >= units.size()) return 0;
 		Unit& hu = units[hUi];
 		const uint64_t hLocal = (uint64_t)(headId - hu.baseId);
-		if (hLocal >= unitLocalCount(hu)) return 0;
+		if (hLocal >= hu.noteCount) return 0;
 		if (hu.spam && spamTrackCount(hu) > 1 && spamUnitAligned(hu)) {
 			const uint64_t k = (uint64_t)spamTrackCount(hu);
 			const uint32_t trackIdx = (uint32_t)(hLocal % k);
@@ -1678,7 +1730,7 @@ public:
 			if (trackIdx == (uint32_t)(k - 1) && noteIdx + 1 == t.count) {
 				size_t nUi = hUi;
 				uint64_t nLocal = hLocal + 1;
-				while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) { ++nUi; nLocal = 0; }
+				while (nUi < units.size() && nLocal >= units[nUi].noteCount) { ++nUi; nLocal = 0; }
 				if (nUi < units.size()) {
 					const double np = unitPosAtLocal(units[nUi], nLocal);
 					if (np > p && (np - p) < skipGapSec) {
@@ -1703,7 +1755,7 @@ public:
 		const double p = unitPosAtLocal(hu, hLocal);
 		size_t nUi = hUi;
 		uint64_t nLocal = hLocal + 1;
-		while (nUi < units.size() && nLocal >= unitLocalCount(units[nUi])) { ++nUi; nLocal = 0; }
+		while (nUi < units.size() && nLocal >= units[nUi].noteCount) { ++nUi; nLocal = 0; }
 		if (nUi >= units.size()) return 0;
 		const double np = unitPosAtLocal(units[nUi], nLocal);
 		if (!(np > p) || !((np - p) < skipGapSec)) return 0;
@@ -1801,7 +1853,10 @@ public:
 					if (g == 0ull) g = 1ull;
 					uint64_t followers = tr.count - 1ull - bestIdx;
 					if (followers > g - 1ull) followers = g - 1ull;
-					jc.outId = u.baseId + (int64_t)spamLocalOfTrack(u.spamTracks, bestTrack, bestIdx);
+					const uint64_t local = spamUnitAligned(u)
+						? bestIdx * (uint64_t)u.spamTracks.size() + (uint64_t)bestTrack
+						: spamLocalOfTrack(u.spamTracks, bestTrack, bestIdx);
+					jc.outId = u.baseId + (int64_t)local;
 					jc.outPos = bestPos;
 					jc.outDur = tr.dur;
 					ChartNote cn;
@@ -1868,7 +1923,10 @@ public:
 		const uint64_t remaining = tr.count - 1ull - noteIdx;
 		uint64_t followers = remaining < (g - 1ull) ? remaining : (g - 1ull);
 		if (followers == 0ull) return 0;
-		spamAssignTrack(u, track, (int64_t)(noteIdx + 1ull), (int64_t)(noteIdx + followers), state);
+		const uint64_t lo = noteIdx + 1ull;
+		const uint64_t hi = noteIdx + followers;
+		if (!spamAssignTail(u, track, lo, hi, (uint8_t)(state & 3)))
+			spamAssignTrack(u, track, (int64_t)lo, (int64_t)hi, state);
 		return (int64_t)followers;
 	}
 
@@ -1983,7 +2041,7 @@ public:
 		size_t ui = startUi;
 		uint64_t local = startLocal;
 		for (;;) {
-			while (ui < units.size() && local >= unitLocalCount(units[ui])) {
+			while (ui < units.size() && local >= units[ui].noteCount) {
 				++ui;
 				local = 0;
 			}
@@ -2003,7 +2061,7 @@ public:
 				continue;
 			}
 			if (u.spam) {
-				const uint64_t total = unitLocalCount(u);
+				const uint64_t total = u.noteCount;
 				if (local >= total || !((unitLastPosOf(u) - last) >= skipGap)) {
 					++ui;
 					local = 0;
@@ -2074,7 +2132,7 @@ public:
 		skipGroups.clear();
 		tc.skipHi = -1;
 		if (!tc.active) return false;
-		while (tc.ui < units.size() && tc.local >= unitLocalCount(units[tc.ui])) {
+		while (tc.ui < units.size() && tc.local >= units[tc.ui].noteCount) {
 			++tc.ui;
 			tc.local = 0;
 		}
@@ -2157,7 +2215,7 @@ public:
 		while (id <= hi && ui < units.size()) {
 			const Unit& u = units[ui];
 			const int64_t uStart = u.baseId;
-			const uint64_t uCount = unitLocalCount(u);
+			const uint64_t uCount = u.noteCount;
 			if (uCount == 0ull) { ++ui; continue; }
 			const int64_t uEnd = uStart + (int64_t)uCount - 1;
 			if (uEnd < id) { ++ui; continue; }
@@ -2264,7 +2322,7 @@ public:
 			size_t scanUi = unitById(from);
 			while (from < len && scanUi < units.size()) {
 				const Unit& su = units[scanUi];
-				const int64_t suCount = (int64_t)unitLocalCount(su);
+				const int64_t suCount = (int64_t)su.noteCount;
 				const int64_t suStart = su.baseId;
 				const int64_t suEnd = suStart + suCount;
 				if (from < suStart) from = suStart;

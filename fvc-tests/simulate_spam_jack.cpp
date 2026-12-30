@@ -1825,6 +1825,163 @@ int main() {
 	}
 
 	// ---------------------------------------------------------------
+	// 13b. Non-aligned same-step overlap with two counts above 2^31.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> bReg = { mk(0.5, 0.0, 0, 0, 0), mk(5.0, 0.0, 0, 0, 0) };
+		std::vector<uint8_t> bBytes;
+		CHECK(fvc8::encodeFile(bReg, bBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(bBytes.data()), (std::streamsize)bBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		const double bStep = 1.0e-6;
+		const double bBase = 2.0;
+		const uint64_t bACount = 2200000000ull; // > 2^31
+		const uint64_t bBCount = 2300000000ull; // > 2^31; different count => non-aligned
+		const int64_t bTotal = (int64_t)(bACount + bBCount);
+		fvc8::SpamTrack bA, bB;
+		bA.basePos = bBase; bA.step = bStep; bA.dur = 0.0; bA.count = bACount; bA.idx = 0; bA.setKind(0, 0);
+		bB.basePos = bBase; bB.step = bStep; bB.dur = 0.0; bB.count = bBCount; bB.idx = 1; bB.setKind(2, 1);
+		CHECK(fvc8::spamTrackValid(bA, false) && fvc8::spamTrackValid(bB, false));
+		ShardedNoteStore* bStore = core_testStore();
+		CHECK(bStore != nullptr);
+		if (bStore != nullptr) {
+			CHECK(bStore->adoptChart(std::vector<ChartNote>(), std::vector<fvc8::SpamTrack>{ bA, bB }));
+			CHECK(core_getLength() == bTotal);
+			CHECK(bStore->units.size() == 1u);
+			if (bStore->units.size() == 1u) {
+				const auto& u = bStore->units[0];
+				CHECK(u.spam && u.spamTracks.size() == 2u && !u.spamAligned);
+				CHECK((int64_t)u.noteCount == bTotal);
+			}
+			auto checkNote = [&](int64_t id, bool wantB, uint64_t noteIdx) {
+				double p = 0.0, d = 0.0; uint64_t k = 0;
+				CHECK(core_getNoteFields(id, p, d, k));
+				const uint32_t lane = wantB ? 1u : 0u;
+				const uint32_t type = wantB ? 2u : 0u;
+				const uint32_t idx = wantB ? 1u : 0u;
+				CHECK(k == kindOf(mk(0.0, 0.0, idx, type, lane)));
+				CHECK(fvc8::dblBits(p) == fvc8::dblBits(fvc8::spamTrackPos(bBase, bStep, noteIdx)));
+				CHECK(d == 0.0);
+			};
+			// Both tracks pass INT32_MAX; local ids cross 2^32.
+			const uint64_t bHalf = 1ull << 31;
+			checkNote((int64_t)(2ull * bHalf), false, bHalf);
+			checkNote((int64_t)(2ull * bHalf + 1ull), true, bHalf);
+			CHECK(2ull * bHalf >= 4294967296ull);
+			// Last pair at the shorter track's end, then B alone past it.
+			const int64_t bPairLast = (int64_t)(2ull * (bACount - 1ull));
+			checkNote(bPairLast, false, bACount - 1ull);
+			checkNote(bPairLast + 1, true, bACount - 1ull);
+			checkNote(bPairLast + 2, true, bACount);
+			checkNote(bTotal - 1, true, bBCount - 1ull);
+			// Judge/hit state updates use the non-aligned fast path past 2^31.
+			core_clearJudgements();
+			core_setJudgeState(bPairLast + 2, 1);
+			core_setHitFlag(bPairLast + 2, true);
+			CHECK(core_getJudgeState(bPairLast + 2) == 3);
+			CHECK(core_getHitFlag(bPairLast + 2));
+			CHECK(core_getJudgeState(bPairLast + 1) == 0);
+			CHECK(core_getJudgeState(bTotal - 1) == 0);
+			// Judge heads past 2^32 on both tracks resolve followers in-track.
+			core_clearJudgements();
+			const double bGap = 0.00005;
+			const uint64_t bG = ShardedNoteStore::spamGroupSize(bStep, bGap);
+			const uint64_t bHeadN = (bHalf / bG + 1ull) * bG;
+			CHECK(bHeadN > bHalf && bHeadN < bACount);
+			const double bHeadPos = fvc8::spamTrackPos(bBase, bStep, bHeadN);
+			CHECK(core_judgePrepare(bHeadPos, bGap) == 1);
+			const int64_t bHeadA = (int64_t)(2ull * bHeadN);
+			const int64_t bHeadB = bHeadA + 1;
+			CHECK(bHeadA > 4294967295ll && bHeadB > 4294967295ll);
+			CHECK(core_judgeNext());
+			CHECK(core_judgeId() == bHeadA);
+			CHECK(fvc8::dblBits(core_judgePos()) == fvc8::dblBits(bHeadPos));
+			CHECK(core_judgeFollowers() == bG - 1ull);
+			core_setJudgeState(bHeadA, 1);
+			CHECK(core_judgeResolveFollowers(bHeadA, bGap, 1) == (int64_t)(bG - 1ull));
+			CHECK(core_getJudgeState(bHeadA + 2) == 1); // A follower n+1
+			CHECK(core_getJudgeState(bHeadA + 3) == 0); // B follower n+1 not yet resolved
+			CHECK(core_judgeNext());
+			CHECK(core_judgeId() == bHeadB);
+			CHECK(fvc8::dblBits(core_judgePos()) == fvc8::dblBits(bHeadPos));
+			core_setJudgeState(bHeadB, 1);
+			CHECK(core_judgeResolveFollowers(bHeadB, bGap, 1) == (int64_t)(bG - 1ull));
+			CHECK(core_getJudgeState(bHeadB + 2) == 1); // B follower n+1
+			// Time window past 2^32 emits the same head.
+			CHECK(core_timePrepare(bHeadPos, bHeadPos + bG * bStep * 0.5, bGap) == 1);
+			bool bSawHeadA = false;
+			while (core_timeNext()) {
+				if (core_timeId() == bHeadA) bSawHeadA = true;
+			}
+			CHECK(bSawHeadA);
+			std::printf("[overlap>2^31] same-step non-aligned tracks counts=%llu,%llu total=%lld, heads past 2^32 ok\n",
+				(unsigned long long)bACount, (unsigned long long)bBCount, (long long)bTotal);
+		}
+		core_clearJudgements();
+		core_destroyChart();
+	}
+
+	// ---------------------------------------------------------------
+	// 13c. Lowest editor density 2^2 notes/s (step 0.25 s) round-trips.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> lReg = { mk(0.5, 0.0, 0, 0, 0), mk(5.0, 0.0, 0, 0, 0) };
+		std::vector<uint8_t> lBytes;
+		CHECK(fvc8::encodeFile(lReg, lBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(lBytes.data()), (std::streamsize)lBytes.size());
+		}
+		core_setEditorMode(true);
+		core_loadChart(editPath.string().c_str());
+		const int64_t lId = core_editorSpamAdd(1.0, 0.25, 0.0, 8.0, 0, 0, 1);
+		CHECK(lId > 0);
+		CHECK(core_saveChart());
+		core_destroyChart();
+		core_setEditorMode(false);
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 10);
+		ShardedNoteStore* lStore = core_testStore();
+		CHECK(lStore != nullptr && lStore->units.size() == 3u);
+		core_clearJudgements();
+		CHECK(core_timePrepare(1.0, 3.0, gap) == 1);
+		int lEmitted = 0;
+		double lPrev = -1.0;
+		bool lOrder = true;
+		while (core_timeNext()) {
+			const int64_t lid = core_timeId();
+			if (lid >= 2 && lid < 10) {
+				++lEmitted;
+				if (core_timePos() <= lPrev) lOrder = false;
+				lPrev = core_timePos();
+			}
+		}
+		CHECK(lEmitted == 8 && lOrder);
+		CHECK(core_judgePrepare(1.0, gap) == 1);
+		int lHeads = 0;
+		bool lJudgeOk = true;
+		while (core_judgeNext()) {
+			if (core_judgePos() > 3.0) break;
+			const int64_t lid = core_judgeId();
+			if (lid >= 2 && lid < 10) {
+				++lHeads;
+				if (core_judgeFollowers() != 0) lJudgeOk = false;
+			}
+		}
+		CHECK(lHeads == 8 && lJudgeOk);
+		core_clearJudgements();
+		core_destroyChart();
+		std::printf("[density-low] 2^2 notes/s marker (step 0.25 s, 8 notes) round-trips and streams 8 notes/heads\n");
+	}
+
+	// ---------------------------------------------------------------
 	// 14. Skipped-note alpha counts split across aligned chord lanes.
 	// ---------------------------------------------------------------
 	{
