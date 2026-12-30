@@ -2039,7 +2039,7 @@ static void testSpamTrackConstants() {
 	CHECK(fvc8::kSpamShardBaseElems == 5u);
 	CHECK(fvc8::kSpamTrackMinNotes == 8u);
 	CHECK(fvc8::kSpamTrackMaxNotes32 == 0xFFFFFFFFu);
-	CHECK(fvc8::kSpamTrackMaxStep == 0.00005);
+	CHECK(fvc8::kSpamTrackMaxStep == 0.25);
 	CHECK(fvc8::kNoteSkipGapSec == 0.00005);
 	CHECK(fvc8::kMaxExactIndex == 9007199254740992ull);
 	CHECK(fvc8::kShardDurationSec == 1.0);
@@ -2174,6 +2174,9 @@ static void testSpamTrackLayout() {
 	CHECK(!fvc8::encodeSpamShard(&badTrack, 1, badOut));
 	badTrack = t;
 	badTrack.step = fvc8::kSpamTrackMaxStep;
+	CHECK(fvc8::spamTrackValid(badTrack, true));
+	CHECK(fvc8::encodeSpamShard(&badTrack, 1, badOut));
+	badTrack.step = fvc8::kSpamTrackMaxStep + 0.01;
 	CHECK(!fvc8::spamTrackValid(badTrack, true));
 	CHECK(!fvc8::encodeSpamShard(&badTrack, 1, badOut));
 	fvc8::SpamTrack overlap[2] = { t, t };

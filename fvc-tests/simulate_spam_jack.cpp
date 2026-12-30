@@ -1957,7 +1957,7 @@ int main() {
 		bool lOrder = true;
 		while (core_timeNext()) {
 			const int64_t lid = core_timeId();
-			if (lid >= 2 && lid < 10) {
+			if (lid >= 1 && lid < 9) {
 				++lEmitted;
 				if (core_timePos() <= lPrev) lOrder = false;
 				lPrev = core_timePos();
@@ -1970,7 +1970,7 @@ int main() {
 		while (core_judgeNext()) {
 			if (core_judgePos() > 3.0) break;
 			const int64_t lid = core_judgeId();
-			if (lid >= 2 && lid < 10) {
+			if (lid >= 1 && lid < 9) {
 				++lHeads;
 				if (core_judgeFollowers() != 0) lJudgeOk = false;
 			}
