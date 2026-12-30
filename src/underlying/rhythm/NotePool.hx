@@ -23,6 +23,8 @@ class NotePool {
 	var sustainSlot:Int = 0;
 	var prevNoteCount:Int = 0;
 	var prevSustainCount:Int = 0;
+	var virtualNoteCount:Int = 0;
+	var virtualSustainCount:Int = 0;
 
 	static var GC_TRIM:Int = 2048;
 	static inline var MAX_WINDOW_RESERVE:Int = 4000000;
@@ -54,6 +56,7 @@ class NotePool {
 			}
 			obj.onFreeStack = false;
 			virtualNoteSlots.set(index, obj);
+			virtualNoteCount++;
 		}
 
 		obj.initialAlpha = Note.defaultAlpha;
@@ -79,6 +82,7 @@ class NotePool {
 				obj = new VirtualSustain(-9999, -9999, 0, 0);
 			obj.onFreeStack = false;
 			virtualSustainSlots.set(index, obj);
+			virtualSustainCount++;
 		}
 
 		obj.alpha = Sustain.defaultAlpha;
@@ -112,6 +116,7 @@ class NotePool {
 				inactiveVirtualNotes.push(obj);
 			}
 			virtualNoteSlots.remove(index);
+			virtualNoteCount--;
 		}
 	}
 
@@ -138,13 +143,14 @@ class NotePool {
 				inactiveVirtualSusses.push(obj);
 			}
 			virtualSustainSlots.remove(index);
+			virtualSustainCount--;
 		}
 	}
 
 	function recycleWindowRange(lo:Int64, hi:Int64) {
 		if (lo >= hi)
 			return;
-		if (!virtualNoteSlots.keys().hasNext() && !virtualSustainSlots.keys().hasNext())
+		if (virtualNoteCount == 0 && virtualSustainCount == 0)
 			return;
 		recycleKeyScratch.resize(0);
 		for (k in virtualNoteSlots.keys()) {
@@ -164,7 +170,7 @@ class NotePool {
 	}
 
 	inline function liveVirtualCount():Int {
-		return virtualNoteSlots.size() + virtualSustainSlots.size();
+		return virtualNoteCount + virtualSustainCount;
 	}
 
 	inline function beginFrame() {
@@ -355,6 +361,7 @@ class NotePool {
 			inactiveVirtualNotes.push(obj);
 		}
 		virtualNoteSlots.clear();
+		virtualNoteCount = 0;
 
 		inactiveVirtualSusses = new Stack<VirtualSustain>();
 		for (obj in virtualSustainSlots) {
@@ -363,6 +370,7 @@ class NotePool {
 			inactiveVirtualSusses.push(obj);
 		}
 		virtualSustainSlots.clear();
+		virtualSustainCount = 0;
 		recycleKeyScratch.resize(0);
 	}
 }

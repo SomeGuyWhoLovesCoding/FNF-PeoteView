@@ -16,8 +16,8 @@ class NoteSpawner {
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
-	var holdKeys:Array<Int> = [];
-	var holdIndex:haxe.ds.IntMap<Int> = new haxe.ds.IntMap<Int>();
+	var holdKeys:Array<Int64> = [];
+	var holdIndex:Map<Int64, Int> = new Map<Int64, Int>();
 	var holdHeads:Array<Float> = [];
 	var holdEnds:Array<Float> = [];
 
@@ -81,7 +81,7 @@ class NoteSpawner {
 	}
 
 	inline function trackHold(id:Int64, headMs:Float, durMs:Float) {
-		var key = Int64.toInt(id);
+		var key = id;
 		var endMs = headMs + durMs;
 		var i = holdIndex.get(key);
 		if (i != null) {
@@ -212,7 +212,6 @@ class NoteSpawner {
 		}
 		windowLoId = newLo;
 		windowHiId = newHi;
-		parent.notePool.compactSlots(newLo, newHi);
 	}
 
 	function syncEditorWindow(pos:Float) {
@@ -225,10 +224,12 @@ class NoteSpawner {
 			return;
 		var probeBottom = File.lowerBoundPos(toSec(newBottom));
 		var probeTop = File.upperBoundPos(toSec(newTop));
-		var db = Int64.toInt(probeBottom) - Int64.toInt(windowLoId);
-		var dt = Int64.toInt(probeTop) - Int64.toInt(windowHiId);
-		if (db < 0) db = -db;
-		if (dt < 0) dt = -dt;
+		var dbI = Int64.sub(probeBottom, windowLoId);
+		if (dbI < 0) dbI = Int64.neg(dbI);
+		var dtI = Int64.sub(probeTop, windowHiId);
+		if (dtI < 0) dtI = Int64.neg(dtI);
+		var db = dbI > Int64.ofInt(FAST_WINDOW_WALK) ? FAST_WINDOW_WALK + 1 : Int64.toInt(dbI);
+		var dt = dtI > Int64.ofInt(FAST_WINDOW_WALK) ? FAST_WINDOW_WALK + 1 : Int64.toInt(dtI);
 		if (db + dt > FAST_WINDOW_WALK) {
 			jumpWindow(newBottom, newTop, probeBottom, probeTop);
 		} else {
@@ -246,7 +247,6 @@ class NoteSpawner {
 			}
 			windowLoId = probeBottom;
 			windowHiId = probeTop;
-			parent.notePool.compactSlots(probeBottom, probeTop);
 		}
 		parent.notePool.reserveWindow(windowLoId, windowHiId);
 	}
@@ -258,18 +258,12 @@ class NoteSpawner {
 		topTime = newTop;
 		windowLoId = probeBottom;
 		windowHiId = probeTop;
-		parent.notePool.compactSlots(probeBottom, probeTop);
 		curBottomNote = null;
 		curTopNote = null;
 	}
 
 	function recycleWindowForEdit() {
 		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
-	}
-
-	inline function windowNoteCount():Int {
-		var v = Int64.toInt(Int64.sub(windowHiId, windowLoId));
-		return v > 0 ? v : 0;
 	}
 
 	function resetNotes(songPosition:Float, pushToOffset:Float = 0, resetStrumlinesAfter:Bool = true, lightReset:Bool = false) {

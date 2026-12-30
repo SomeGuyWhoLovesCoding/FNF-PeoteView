@@ -183,6 +183,12 @@ HL_PRIM int64_t HL_NAME(timeSkipLo)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(timeSkipHi)(_NO_ARG) {
     return core_timeSkipHi();
 }
+HL_PRIM int64_t HL_NAME(timeGuidHi)(_NO_ARG) {
+    return (int64_t)core_timeGuidHi();
+}
+HL_PRIM int64_t HL_NAME(timeGuidLo)(_NO_ARG) {
+    return (int64_t)core_timeGuidLo();
+}
 HL_PRIM double HL_NAME(holdThreshold)(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
@@ -294,6 +300,8 @@ DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  timeId, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
+DEFINE_PRIM(_I64,  timeGuidHi, _NO_ARG)
+DEFINE_PRIM(_I64,  timeGuidLo, _NO_ARG)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
 DEFINE_PRIM(_I64,  spamMarkerEndId, _I64)

@@ -666,6 +666,7 @@ class PlayField {
 	}
 
 	function hitNote(note:MetaNote, timing:Float, _i:Int64, skipFollowers:Int = 0) {
+		var judgedCount = skipFollowers > 0 ? skipFollowers + 1 : 1;
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
 		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
@@ -690,9 +691,7 @@ class PlayField {
 			return;
 		}
 
-		combo += 1;
-		if (skipFollowers > 0)
-			combo += skipFollowers;
+		combo += judgedCount;
 
 		health += healthGain[lane];
 		if (health > 1) {
@@ -728,8 +727,9 @@ class PlayField {
 		if (hud != null && preferences.ratingPopup)
 			hud.respondWithRatingID(judgementID);
 		playJudgementHitsound(judgementID);
-		accuracy.addScored(ratingAccDeltas[rating], Int128.ofInt(10000));
-		score += ratingScores[rating];
+		accuracy.addScored(Int128.mul(ratingAccDeltas[rating], Int128.ofInt(judgedCount)),
+			Int128.mul(Int128.ofInt(10000), Int128.ofInt(judgedCount)));
+		score += ratingScores[rating] * judgedCount;
 		postHitNote(notePos, note, timing);
 	}
 
@@ -744,7 +744,9 @@ class PlayField {
 		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 	}
 
-	function missNote(note:MetaNote, _i:Int64) {
+	function missNote(note:MetaNote, _i:Int64, judgedCount:Int = 1) {
+		if (judgedCount < 1)
+			judgedCount = 1;
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
 		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
@@ -766,9 +768,9 @@ class PlayField {
 		health -= healthLoss[lane];
 
 		combo = 0;
-		score -= 50;
-		misses += 1;
-		accuracy.addMissed(Int128.ofInt(10000));
+		score -= 50 * judgedCount;
+		misses += judgedCount;
+		accuracy.addMissed(Int128.mul(Int128.ofInt(10000), Int128.ofInt(judgedCount)));
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);

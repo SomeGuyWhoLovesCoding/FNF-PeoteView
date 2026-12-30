@@ -78,6 +78,8 @@ int64_t timeKind(void);
 int64_t timeId(void);
 int64_t timeSkipLo(void);
 int64_t timeSkipHi(void);
+uint64_t timeGuidHi(void);
+uint64_t timeGuidLo(void);
 
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
 int64_t noteSystemSpamMarkerEndId(int64_t id);

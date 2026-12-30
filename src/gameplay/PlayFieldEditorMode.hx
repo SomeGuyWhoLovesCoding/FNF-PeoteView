@@ -195,6 +195,12 @@ class PlayFieldEditorMode {
 			return;
 		}
 
+		if ((code == SaveData.state.controls.ui.back || code == KeyCode.ESCAPE) && strumlineInput != null && strumlineInput.selectedMarkerId >= 0) {
+			strumlineInput.selectedMarkerId = -1;
+			updateReadout();
+			return;
+		}
+
 		if (code == SaveData.state.controls.ui.back || code == KeyCode.ESCAPE) {
 			if (exitPopup != null) {
 				exitPopup.open();
@@ -227,6 +233,8 @@ class PlayFieldEditorMode {
 					return;
 				case KeyCode.A:
 					if (edits != null) {
+						if (strumlineInput != null)
+							strumlineInput.selectedMarkerId = -1;
 						edits.selectAll();
 						updateReadout();
 					}
@@ -342,7 +350,9 @@ class PlayFieldEditorMode {
 			case KeyCode.RIGHT_BRACKET:
 				snapMultiplier = Math.min(snapMultiplier * 2, 64);
 			case KeyCode.DELETE, KeyCode.BACKSPACE:
-				if (edits != null)
+				if (strumlineInput != null && strumlineInput.selectedMarkerId >= 0)
+					strumlineInput.deleteSelectedMarker();
+				else if (edits != null)
 					edits.deleteSelection();
 			case KeyCode.M:
 				if ((mod & KeyModifier.ALT) != 0 && edits != null) {

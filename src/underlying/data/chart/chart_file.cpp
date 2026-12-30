@@ -303,6 +303,14 @@ int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }
 
+uint64_t timeGuidHi(void) {
+    return core_timeGuidHi();
+}
+
+uint64_t timeGuidLo(void) {
+    return core_timeGuidLo();
+}
+
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }

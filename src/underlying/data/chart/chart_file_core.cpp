@@ -1461,6 +1461,10 @@ public:
 	int64_t timeId() const { return tc.outId; }
 	int64_t timeSkipLo() const { return tc.skipLo; }
 	int64_t timeSkipHi() const { return tc.skipHi; }
+	// Unique 128-bit GUID of the current emitted 0.05 ms skip-group
+	// judgement. Every emitted head gets a distinct GUID.
+	uint64_t timeGuidHi() const { return tc.outId >= 0 ? guidHiOf(tc.outId) : 0; }
+	uint64_t timeGuidLo() const { return tc.outId >= 0 ? guidLoOf(tc.outId) : 0; }
 
 	double computeHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
 			double minThreshold, double resetBuffer, double farFactor) {
@@ -1877,6 +1881,14 @@ public:
 	int64_t timeSkipHi() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timeSkipHi();
+	}
+	uint64_t timeGuidHi() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.timeGuidHi();
+	}
+	uint64_t timeGuidLo() {
+		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		return store.timeGuidLo();
 	}
 	double holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
 			double minThreshold, double resetBuffer, double farFactor) {
@@ -2342,6 +2354,8 @@ int64_t core_timeKind() { return gReader ? (int64_t)gReader->timeKind() : 0; }
 int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
 int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
 int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
+uint64_t core_timeGuidHi() { return gReader ? gReader->timeGuidHi() : 0; }
+uint64_t core_timeGuidLo() { return gReader ? gReader->timeGuidLo() : 0; }
 double core_holdThreshold(int64_t id, double baseThreshold, double sustainDuration,
 		double minThreshold, double resetBuffer, double farFactor) {
 	if (!gReader) return baseThreshold;

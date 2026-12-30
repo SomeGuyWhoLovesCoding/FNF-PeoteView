@@ -137,6 +137,7 @@ class NoteSystem {
 	function update(pos:Float) {
 		movingBackward = pos < _stableLastPos;
 		_stableLastPos = pos;
+		resetVisualCoalesce();
 
 		if (parent.playfieldEditorMode && !_renderDirty && pos == _lastDataPos) {
 			if (notePool != null)
@@ -144,8 +145,6 @@ class NoteSystem {
 			return;
 		}
 
-		_spamMarkerCacheEndId = -1;
-		_spamMarkerCacheLastMs = -1;
 		virtualNoteBuffer.clear();
 
 		if (noteSpawner != null)
@@ -416,56 +415,54 @@ class NoteSystem {
 		var strumline = strumlines[lane];
 		var receptor = strumline.receptors[index];
 		var rec = receptor.note;
-		var handle = NoteSystem.typeToHandle[cmd.type];
-
-		var noteSpr = notePool.getNote(index, cmd, _id);
-		if (noteSpr == null)
-			return noteSpr;
-		var note = noteSpr.ref;
 		var sustainExists = duration != 0;
 		var shortSustain = sustainExists && duration <= SHORT_SUSTAIN_MAX_MS;
 		var sustainSpr:VirtualSustain = null;
 
 		if (parent.playfieldEditorMode) {
+			var editorNote = notePool.getNote(index, cmd, _id);
+			if (editorNote == null)
+				return null;
+			var enote = editorNote.ref;
 			var d = Std.int(-diff);
 			if (parent.downScroll)
 				d = -d;
-			noteSpr.diff = d;
-			noteSpr.globalIndex = _id;
+			editorNote.diff = d;
+			editorNote.globalIndex = _id;
 
 			var lut = movementLUTs[lane][index];
-			noteSpr.Sx = rec.x + lut.lookupX(noteSpr.diff);
-			noteSpr.Sy = rec.y + lut.lookupY(noteSpr.diff);
-			noteSpr.scale = lut.hasExtendedLUT ? lut.lookupScale(noteSpr.diff, rec.scale) * rec.scale : rec.scale;
+			editorNote.Sx = rec.x + lut.lookupX(editorNote.diff);
+			editorNote.Sy = rec.y + lut.lookupY(editorNote.diff);
+			editorNote.scale = lut.hasExtendedLUT ? lut.lookupScale(editorNote.diff, rec.scale) * rec.scale : rec.scale;
 
 			if (sustainExists)
-				sustainSpr = notePool.getSustain(index, note, _id);
+				sustainSpr = notePool.getSustain(index, enote, _id);
 
 			if (sustainSpr != null) {
 				sustainSpr.speed = parent.scrollSpeed;
 				sustainSpr.scale = rec.scale;
 				sustainSpr.length = Std.int(duration - SUSTAIN_TAIL);
 				sustainSpr.w = Std.int(duration - SUSTAIN_TAIL);
-				sustainSpr.followNote(noteSpr.Sx + receptor.sustainPivotX, noteSpr.Sy + receptor.sustainPivotY, index);
+				sustainSpr.followNote(editorNote.Sx + receptor.sustainPivotX, editorNote.Sy + receptor.sustainPivotY, index);
 				sustainSpr.diff = Std.int(diff);
 				if (lut.hasExtendedLUT) {
 					sustainSpr.r = lut.lookupSustainRot(d);
 					var scrollMul = lut.lookupScrollMul(d);
 					if (scrollMul != 1.0) {
-						noteSpr.diff = Math.round(d * scrollMul);
+						editorNote.diff = Math.round(d * scrollMul);
 						sustainSpr.w = Math.round(sustainSpr.w * scrollMul);
 					}
 				} else {
-					noteMovement.run(this, noteSpr, sustainSpr, receptor, index, note.type, false);
+					noteMovement.run(this, editorNote, sustainSpr, receptor, index, enote.type, false);
 				}
-				sustainSpr.ref = noteSpr;
-				virtualNoteBuffer.addSustain(sustainSpr, noteSpr);
+				sustainSpr.ref = editorNote;
+				virtualNoteBuffer.addSustain(sustainSpr, editorNote);
 			} else if (!lut.hasExtendedLUT) {
-				noteMovement.run(this, noteSpr, null, receptor, index, note.type, false);
+				noteMovement.run(this, editorNote, null, receptor, index, enote.type, false);
 			}
 
-			virtualNoteBuffer.addNote(noteSpr);
-			return noteSpr;
+			virtualNoteBuffer.addNote(editorNote);
+			return editorNote;
 		}
 
 		var leftover:Int = 0;
@@ -478,109 +475,132 @@ class NoteSystem {
 		var isMissed:Bool = judged && (judgeState & 2) != 0;
 		var isResolved:Bool = receptor.sustainResolved;
 
-		var noteSprX = rec.x;
-		var noteSprY = rec.y;
-
-		var d = Std.int(-diff);
-		if (parent.downScroll)
-			d = -d;
-
-		noteSpr.diff = d;
-		var lut = movementLUTs[lane][index];
-		noteSpr.Sx = noteSprX + lut.lookupX(d);
-		noteSpr.Sy = noteSprY + lut.lookupY(d);
-
-		var lutExtended = lut.hasExtendedLUT;
-		noteSpr.scale = lutExtended ? lut.lookupScale(d, rec.scale) * rec.scale : rec.scale;
-
-		if (sustainExists)
-			sustainSpr = notePool.getSustain(index, note, _id);
-
-		if (lutExtended && sustainExists && sustainSpr != null) {
-			sustainSpr.r = lut.lookupSustainRot(d);
-			var scrollMul = lut.lookupScrollMul(d);
-			if (scrollMul != 1.0) {
-				noteSpr.diff = Math.round(d * scrollMul);
-				sustainSpr.w = Math.round(sustainSpr.w * scrollMul);
+		// Tap notes with the same lane, index, type, duration and pixel row
+		// share one note-pool slot. Judgement still runs for every emitted
+		// 0.05 ms skip group id; only the note-pool allocation is shared.
+		var noteSpr:VirtualNote = null;
+		var visualRep:VirtualNote = null;
+		var coalesced = false;
+		if (duration == 0) {
+			var row = Math.floor(diff);
+			var last = lastVisNote[lane][index];
+			if (last != null && lastVisRow[lane][index] == row && lastVisType[lane][index] == cmd.type
+					&& lastVisDur[lane][index] == duration) {
+				visualRep = last;
+				coalesced = true;
 			}
+			if (!isHit) {
+				if (coalesced) {
+					visualRep.notesInOne++;
+					visualRep.addedAlpha += 1.0;
+				} else {
+					noteSpr = notePool.getNote(index, cmd, _id);
+					if (noteSpr == null)
+						return null;
+					visualRep = noteSpr;
+					lastVisNote[lane][index] = noteSpr;
+					lastVisRow[lane][index] = row;
+					lastVisType[lane][index] = cmd.type;
+					lastVisDur[lane][index] = duration;
+				}
+			}
+		} else {
+			noteSpr = notePool.getNote(index, cmd, _id);
+			if (noteSpr == null)
+				return null;
+			visualRep = noteSpr;
 		}
 
-		noteSpr.globalIndex = _id;
+		var note:MetaNote;
+		if (noteSpr != null) {
+			note = noteSpr.ref;
+		} else {
+			scratchNote.setFields(cmd.position, cmd.duration, cmd.kind);
+			note = scratchNote;
+		}
+
+		var lutExtended = false;
+		if (noteSpr != null) {
+			var d = Std.int(-diff);
+			if (parent.downScroll)
+				d = -d;
+			noteSpr.diff = d;
+			var lut = movementLUTs[lane][index];
+			noteSpr.Sx = rec.x + lut.lookupX(d);
+			noteSpr.Sy = rec.y + lut.lookupY(d);
+			lutExtended = lut.hasExtendedLUT;
+			noteSpr.scale = lutExtended ? lut.lookupScale(d, rec.scale) * rec.scale : rec.scale;
+
+			if (sustainExists)
+				sustainSpr = notePool.getSustain(index, note, _id);
+
+			if (lutExtended && sustainExists && sustainSpr != null) {
+				sustainSpr.r = lut.lookupSustainRot(d);
+				var scrollMul = lut.lookupScrollMul(d);
+				if (scrollMul != 1.0) {
+					noteSpr.diff = Math.round(d * scrollMul);
+					sustainSpr.w = Math.round(sustainSpr.w * scrollMul);
+				}
+			}
+			noteSpr.globalIndex = _id;
+		}
 
 		var playable = strumline.playable && !(parent.botplay || RenderingMode.enabled);
 
 		if (playable) {
 			if (!isHit) {
-				if (isMissed)
-					noteSpr.initialAlpha = Note.defaultMissAlpha;
+				if (isMissed && visualRep != null)
+					visualRep.initialAlpha = Note.defaultMissAlpha;
 
 				if (!isMissed && judgeDiff < _cachedHitbox) {
+					var hitRef:MetaNote = visualRep != null ? visualRep.ref : note;
+					var hitId:Int64 = visualRep != null ? visualRep.globalIndex : _id;
 					var noteToHit = receptor.noteToHit;
-					var noteToHitExists = noteToHit != null;
-
-					if (!noteToHitExists) {
-						receptor.noteToHit = note;
-						receptor.noteToHit_index = noteSpr.globalIndex;
+					if (noteToHit == null) {
+						receptor.noteToHit = hitRef;
+						receptor.noteToHit_index = hitId;
 					} else {
 						var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed;
-						if (receptor.noteToHit_index != noteSpr.globalIndex && Math.abs(judgeDiff) < Math.abs(_pos)) {
-							receptor.noteToHit = note;
-							receptor.noteToHit_index = _id;
+						if (receptor.noteToHit_index != hitId && Math.abs(judgeDiff) < Math.abs(_pos)) {
+							receptor.noteToHit = hitRef;
+							receptor.noteToHit_index = hitId;
 						}
 					}
 				}
 
 				if (judgeDiff < -_cachedHitbox && !isMissed) {
-					var markerLastMs = _spamMarkerCacheLastMs;
-					if (_id > _spamMarkerCacheEndId) {
-						var endId = File.spamMarkerEndId(_id);
-						if (endId >= 0) {
-							_spamMarkerCacheEndId = endId;
-							markerLastMs = MetaNote.metaNotePositionToSongTime(File.getNote_pos(endId));
-							_spamMarkerCacheLastMs = markerLastMs;
-						} else {
-							_spamMarkerCacheEndId = _id;
-							_spamMarkerCacheLastMs = -1;
-							markerLastMs = -1;
-						}
+					if (visualRep != null)
+						visualRep.initialAlpha = Note.defaultMissAlpha;
+					File.setJudgeState(_id, 3);
+					var skipFollowers = resolveSkipFollowers(_id, 3);
+					isMissed = true;
+
+					if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
+						parent.onNoteMiss.dispatch(note);
+					if (parent.field != null)
+						parent.field.missNote(note);
+					parent.missNote(note, _id, skipFollowers + 1);
+
+					if (sustainExists && !isResolved) {
+						sustainSpr.alpha = Sustain.defaultMissAlpha;
+						receptor.sustainResolved = true;
+						isResolved = true;
+						parent.onSustainRelease.dispatch(note);
 					}
-					// A spam marker is judged as one note, so it is missed only
-					// after its last note leaves the miss window.
-					if (markerLastMs < 0 || (markerLastMs - pos) * _cachedScrollSpeed < -_cachedHitbox) {
-						noteSpr.initialAlpha = Note.defaultMissAlpha;
-						File.setJudgeState(_id, 3);
-						resolveSkipFollowers(_id, 3);
-						isMissed = true;
 
-						var type = note.type;
+					receptor.noteToHit = null;
+					receptor.noteToHit_index = 0;
 
-						if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
-							parent.onNoteMiss.dispatch(note);
-						if (parent.field != null)
-							parent.field.missNote(note);
-						parent.missNote(note, _id);
-
-						if (sustainExists && !isResolved) {
-							sustainSpr.alpha = Sustain.defaultMissAlpha;
-							receptor.sustainResolved = true;
-							isResolved = true;
-							parent.onSustainRelease.dispatch(note);
-						}
-
-						receptor.noteToHit = null;
-						receptor.noteToHit_index = 0;
-
-						var hud = parent.hud;
-						if (SaveData.state.preferences.ratingPopup && hud != null) {
-							hud.hideRatingPopup();
-						}
+					var hud = parent.hud;
+					if (SaveData.state.preferences.ratingPopup && hud != null) {
+						hud.hideRatingPopup();
 					}
 				}
 			}
 		}
 		else {
-			if (isMissed)
-				noteSpr.initialAlpha = Note.defaultMissAlpha;
+			if (isMissed && visualRep != null)
+				visualRep.initialAlpha = Note.defaultMissAlpha;
 			if (!judged && judgeDiff < 0) {
 				File.setJudgeState(_id, 1);
 				isHit = true;
@@ -606,7 +626,7 @@ class NoteSystem {
 
 				receptor.sustainToHold_duration = 0;
 
-				if (sustainExists) {
+				if (sustainExists && sustainSpr != null) {
 					receptor.sustainResolved = false;
 					receptor.sustainToHold_duration = Std.int(duration);
 					sustainSpr.followNote(rec.x + receptor.sustainPivotX, rec.y + receptor.sustainPivotY, index);
@@ -629,7 +649,7 @@ class NoteSystem {
 		}
 
 		var sustainLength:Int = Std.int(duration) - SUSTAIN_TAIL;
-		if (sustainExists) {
+		if (sustainExists && sustainSpr != null) {
 			sustainSpr.ref = noteSpr;
 			sustainSpr.speed = parent.scrollSpeed;
 			sustainSpr.scale = rec.scale;
@@ -678,21 +698,50 @@ class NoteSystem {
 
 		if (noteSpr != null) {
 			if (!lutExtended)
-				noteMovement.run(this, noteSpr, sustainSpr, receptor, index, note.type, isHit);
-			if (sustainExists)
+				noteMovement.run(this, noteSpr, sustainSpr, receptor, index, cmd.type, isHit);
+			if (sustainExists && sustainSpr != null)
 				virtualNoteBuffer.addSustain(sustainSpr, noteSpr);
 		}
 
-		if (!isHit)
+		if (!isHit && noteSpr != null)
 			virtualNoteBuffer.addNote(noteSpr);
 
-		return noteSpr;
+		return visualRep;
 	}
 
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
-	var _spamMarkerCacheEndId:Int64 = -1;
-	var _spamMarkerCacheLastMs:Float = -1;
+
+	// Per-frame visual overlap map: last pool representative drawn for each
+	// (strumline, receptor). Notes that land on the same pixel row with the
+	// same lane, index, type and duration reuse it instead of taking a new
+	// note-pool slot.
+	var lastVisNote:Array<Array<VirtualNote>> = [];
+	var lastVisRow:Array<Array<Float>> = [];
+	var lastVisType:Array<Array<Int>> = [];
+	var lastVisDur:Array<Array<Float>> = [];
+	var scratchNote:MetaNote = new MetaNote(0, 0, 0, 0, 0);
+
+	function resetVisualCoalesce() {
+		var laneCount = strumlines.length;
+		while (lastVisNote.length < laneCount) {
+			lastVisNote.push([]);
+			lastVisRow.push([]);
+			lastVisType.push([]);
+			lastVisDur.push([]);
+		}
+		for (lane in 0...laneCount) {
+			var cols = strumlines[lane].receptors.length;
+			while (lastVisNote[lane].length < cols) {
+				lastVisNote[lane].push(null);
+				lastVisRow[lane].push(0);
+				lastVisType[lane].push(0);
+				lastVisDur[lane].push(0);
+			}
+			for (j in 0...lastVisNote[lane].length)
+				lastVisNote[lane][j] = null;
+		}
+	}
 
 	var _lastDataPos:Float = 0;
 	var _lastRenderPos:Float = 0;

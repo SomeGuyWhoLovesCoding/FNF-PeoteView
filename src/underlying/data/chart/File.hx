@@ -121,6 +121,8 @@ extern class File {
 	@:native("timeId") static function timeId():Int64;
 	@:native("timeSkipLo") static function timeSkipLo():Int64;
 	@:native("timeSkipHi") static function timeSkipHi():Int64;
+	@:native("timeGuidHi") static function timeGuidHi():Int64;
+	@:native("timeGuidLo") static function timeGuidLo():Int64;
 
 	@:native("noteSystemHoldThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
 	@:native("noteSystemFindPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
@@ -501,6 +503,16 @@ class File {
 	@:hlNative("chart_file", "timeSkipHi")
 	public static function timeSkipHi():hl.I64 {
 		return -1;
+	}
+
+	@:hlNative("chart_file", "timeGuidHi")
+	public static function timeGuidHi():hl.I64 {
+		return 0;
+	}
+
+	@:hlNative("chart_file", "timeGuidLo")
+	public static function timeGuidLo():hl.I64 {
+		return 0;
 	}
 
 	@:hlNative("chart_file", "holdThreshold")
