@@ -20,17 +20,17 @@
 		<file name="${PROJECT_DIR}/chart_file_hl.cpp">
 			<depend name="${PROJECT_DIR}/chart_file_core.cpp" />
 			<depend name="${PROJECT_DIR}/include/chart_file.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/chart_format.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/convert-dummy.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/convert-og.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/decode-contents.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/delete-contents.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/editor-contents.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/editor-copypaste.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/editor-delete.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/editor-select-contents.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-chart-editor-code/editor-undoredo.h" />
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/encode-contents.h" />
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
+			<depend name="${PROJECT_DIR}/include/convert-dummy.h" />
+			<depend name="${PROJECT_DIR}/include/convert-og.h" />
+			<depend name="${PROJECT_DIR}/include/decode-contents.h" />
+			<depend name="${PROJECT_DIR}/include/delete-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-copypaste.h" />
+			<depend name="${PROJECT_DIR}/include/editor-delete.h" />
+			<depend name="${PROJECT_DIR}/include/editor-select-contents.h" />
+			<depend name="${PROJECT_DIR}/include/editor-undoredo.h" />
+			<depend name="${PROJECT_DIR}/include/encode-contents.h" />
 			<depend name="${PROJECT_DIR}/include/rapidjson/document.h" />
 			<depend name="${PROJECT_DIR}/include/rapidjson/istreamwrapper.h" />
 			<depend name="${PROJECT_DIR}/include/rapidjson/ostreamwrapper.h" />
@@ -38,10 +38,10 @@
 			<depend name="${PROJECT_DIR}/include/rapidjson/error/en.h" />
 		</file>
 		<file name="${PROJECT_DIR}/shard_encode.cpp">
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/chart_format.h" />
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
 		</file>
 		<file name="${PROJECT_DIR}/shard_decode.cpp">
-			<depend name="${PROJECT_DIR}/formats/funkin-view-vibe/chart_format.h" />
+			<depend name="${PROJECT_DIR}/include/chart_format.h" />
 		</file>
 		<compilerflag value="-I${HASHLINK}/include" />
 	</files>
