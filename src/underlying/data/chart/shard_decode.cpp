@@ -1,4 +1,4 @@
-#include "include/chart_format.h"
+#include "formats/funkin-view-vibe/chart_format.h"
 
 namespace fvc8 {
 
@@ -34,6 +34,18 @@ static inline SpamTrack readSpamTrack(const uint8_t* p) {
 	t.count = getU64(p + 24);
 	spamTrackSetKindWord(t, getU64(p + 32));
 	return t;
+}
+
+static bool hasSameColumnInterior(const std::vector<Note>& notes, const std::vector<SpamTrack>& tracks) {
+	for (const SpamTrack& t : tracks) {
+		if (t.count < 2ull) continue;
+		const double last = spamTrackLastPos(t);
+		for (const Note& n : notes) {
+			if (n.idx == t.idx && n.lane() == t.lane() && n.pos > t.basePos && n.pos < last)
+				return true;
+		}
+	}
+	return false;
 }
 
 static inline bool isSpamShardHeaderWords(const uint8_t* elems, uint32_t elemCount) {
@@ -428,6 +440,11 @@ bool decodeFileCompact(const uint8_t* data, size_t size, std::vector<Note>& note
 		tracks.clear();
 		return false;
 	}
+	if (hasSameColumnInterior(notes, tracks)) {
+		notes.clear();
+		tracks.clear();
+		return false;
+	}
 	return true;
 }
 
@@ -442,6 +459,8 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	if (totalNotes.hi != 0 || totalNotes.lo > 0xFFFFFFFFull) return false;
 	if (totalNotes.lo > (uint64_t)SIZE_MAX / sizeof(Note)) return false;
 	out.reserve((size_t)totalNotes.lo);
+	std::vector<SpamTrack> allTracks;
+	std::vector<Note> regularForCheck;
 	for (uint32_t s = 0; s < shardCount; ++s) {
 		const DirEntry& e = dir[s];
 		const ShardStats& st = stats[s];
@@ -453,6 +472,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 				out.clear();
 				return false;
 			}
+			allTracks.insert(allTracks.end(), tracks.begin(), tracks.end());
 			if (tracks.size() <= 1u) {
 				for (const SpamTrack& t : tracks) {
 					for (uint64_t j = 0; j < t.count; ++j) {
@@ -493,9 +513,14 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 				out.clear();
 				return false;
 			}
+			regularForCheck.insert(regularForCheck.end(), out.begin() + (long)base, out.end());
 		}
 	}
 	if (U128((uint64_t)out.size()) != totalNotes) {
+		out.clear();
+		return false;
+	}
+	if (hasSameColumnInterior(regularForCheck, allTracks)) {
 		out.clear();
 		return false;
 	}

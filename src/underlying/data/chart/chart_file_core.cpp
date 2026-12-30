@@ -30,7 +30,7 @@
 #include <intrin.h>
 #endif
 
-#include "./include/chart_format.h"
+#include "./formats/funkin-view-vibe/chart_format.h"
 
 #ifndef CHART_FILE_NO_TRANSPILER
 #include "./include/rapidjson/document.h"
@@ -1557,9 +1557,25 @@ public:
 		const size_t ui = unitById(id);
 		if (ui >= units.size()) return add(cn);
 		if (units[ui].spam) {
-			const bool inside = cn.pos >= units[ui].firstPos && cn.pos <= unitLastPosOf(units[ui]);
-			if (!inside) return add(cn);
-			materializeSpam(units[ui]);
+			const double first = unitFirstPosOf(units[ui]);
+			const double last = unitLastPosOf(units[ui]);
+			if (cn.pos > first && cn.pos < last) {
+				// Keep the marker compact and add the regular note as a sparse
+				// event inside the mixed unit, like add() does.
+				Unit& mu = units[ui];
+				auto it = std::upper_bound(mu.notes.begin(), mu.notes.end(), cn.pos,
+					[](double v, const ChartNote& n) { return v < n.pos; });
+				const size_t slot = (size_t)(it - mu.notes.begin());
+				mu.notes.insert(it, cn);
+				if (mu.regBitsInit) {
+					mu.regJudge.insertBlock(slot, 1);
+					mu.regHit.insertBlock(slot, 1);
+				}
+				const uint64_t local = mixedLocalOfRegular(mu, slot);
+				rebuildTotals();
+				return units[ui].baseId + (int64_t)local;
+			}
+			return add(cn);
 		}
 		if (units[ui].sec != secondOf(cn.pos)) return add(cn);
 		Unit& u = units[ui];
@@ -2839,11 +2855,45 @@ public:
 				if (firstP * 1000.0 - curMs >= maxScanGapMs) break;
 				if (su.spam) {
 					bool sameLane = false;
-					for (const auto& st : su.spamTracks)
-						if (st.idx == cur.idx) { sameLane = true; break; }
+					double bestGapMs = 0.0;
+					if (unitMixed(su)) {
+						const size_t rStart = regularLowerBound(su, firstP, false);
+						for (size_t ri = rStart; ri < su.notes.size(); ++ri) {
+							const ChartNote& sn = su.notes[ri];
+							if (mixedLocalOfRegular(su, ri) < local0) continue;
+							const double gapMs = sn.pos * 1000.0 - curMs;
+							if (gapMs >= maxScanGapMs) break;
+							if (sn.idx == cur.idx && (!sameLane || gapMs < bestGapMs)) {
+								sameLane = true;
+								bestGapMs = gapMs;
+							}
+						}
+						for (uint32_t ti = 0; ti < (uint32_t)su.spamTracks.size(); ++ti) {
+							const auto& st = su.spamTracks[ti];
+							if (st.idx != cur.idx || st.count == 0ull) continue;
+							uint64_t lo = 0, hi = st.count;
+							while (lo < hi) {
+								const uint64_t mid = lo + (hi - lo) / 2ull;
+								if (mixedSpamLocalOfEvent(su, ti, mid) < local0) lo = mid + 1ull;
+								else hi = mid;
+							}
+							if (lo >= st.count) continue;
+							const double sp = fvc8::spamTrackPos(st.basePos, st.step, lo);
+							const double gapMs = sp * 1000.0 - curMs;
+							if (gapMs < 0.0 || gapMs >= maxScanGapMs) continue;
+							if (!sameLane || gapMs < bestGapMs) {
+								sameLane = true;
+								bestGapMs = gapMs;
+							}
+						}
+					} else {
+						for (const auto& st : su.spamTracks)
+							if (st.idx == cur.idx) { sameLane = true; break; }
+						if (sameLane) bestGapMs = firstP * 1000.0 - curMs;
+					}
 					if (sameLane) {
 						foundSameLane = true;
-						sameLaneTimeGap = firstP * 1000.0 - curMs;
+						sameLaneTimeGap = bestGapMs;
 						break;
 					}
 					from = suEnd;
@@ -3059,9 +3109,9 @@ private:
 	bool dirty = false;
 	mutable std::shared_mutex dataMutex;
 
-#include "./include/convert-og.h"
-#include "./include/convert-dummy.h"
-#include "./include/decode-contents.h"
+#include "./formats/funkin-view-vibe/convert-og.h"
+#include "./formats/funkin-view-vibe/convert-dummy.h"
+#include "./formats/funkin-view-vibe/decode-contents.h"
 
 public:
 #ifdef CHART_FILE_TEST
@@ -3370,13 +3420,13 @@ public:
 		return rangeBlock[(size_t)at];
 	}
 
-#include "./include/encode-contents.h"
-#include "./include/editor-select-contents.h"
-#include "./include/editor-contents.h"
-#include "./include/editor-copypaste.h"
-#include "./include/delete-contents.h"
-#include "./include/editor-undoredo.h"
-#include "./include/editor-delete.h"
+#include "./formats/funkin-view-vibe/encode-contents.h"
+#include "./formats/funkin-view-chart-editor-code/editor-select-contents.h"
+#include "./formats/funkin-view-chart-editor-code/editor-contents.h"
+#include "./formats/funkin-view-chart-editor-code/editor-copypaste.h"
+#include "./formats/funkin-view-chart-editor-code/delete-contents.h"
+#include "./formats/funkin-view-chart-editor-code/editor-undoredo.h"
+#include "./formats/funkin-view-chart-editor-code/editor-delete.h"
 
 	static void edMarkerSort(std::vector<EditorMarker>& v) {
 		std::stable_sort(v.begin(), v.end(), [](const EditorMarker& a, const EditorMarker& b) {

@@ -1,4 +1,4 @@
-#include "include/chart_format.h"
+#include "formats/funkin-view-vibe/chart_format.h"
 
 namespace fvc8 {
 

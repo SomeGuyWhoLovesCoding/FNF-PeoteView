@@ -2217,8 +2217,8 @@ int main() {
 		mxTrack.step = mxStep;
 		mxTrack.dur = 0.0;
 		mxTrack.count = 65536; // span 2.0 .. 2.9999847
-		mxTrack.idx = 0;
-		mxTrack.setKind(0, 0); // opponent lane column 0
+		mxTrack.idx = 4;
+		mxTrack.setKind(0, 0); // opponent lane column 4
 		const double mxLast = fvc8::spamTrackLastPos(mxTrack);
 		std::vector<fvc8::Note> mxReg = {
 			mk(1.5, 0.0, 0, 1, 1),
@@ -2333,6 +2333,13 @@ int main() {
 		CHECK(lastHoldJudgeId >= 0);
 		const int64_t hit23 = core_judgeFindPlayerHit(1, 1, 2300.0, 50.0, 4);
 		CHECK(hit23 == lb23);
+		// A player hold inside the mixed span sees the next same-index regular
+		// hold, not only the spam track descriptor.
+		const int64_t hold21 = core_lowerBoundPos(2.1);
+		CHECK(fvc8::dblBits(core_getNote_pos(hold21)) == fvc8::dblBits(2.1));
+		CHECK(core_kindLane(core_getNote_kind(hold21)) == 1);
+		const double holdThr = core_holdThreshold(hold21, 1000.0, 0.0, 50.0, 10.0, 100.0);
+		CHECK(std::fabs(holdThr - 490.0) < 1e-6);
 		// Save keeps one compact marker + all regular notes; reload order matches.
 		std::vector<std::pair<double, uint64_t>> beforeEvents;
 		core_timePrepare(1.0, 3.5, gap);
@@ -2371,7 +2378,7 @@ int main() {
 		core_loadChart(editPath.string().c_str());
 		CHECK(core_getLength() == (int64_t)mxReg.size());
 		CHECK(core_editorSpamCount() == 1);
-		CHECK(core_editorAdd(2.3, 0.0, 0, 0, 0) < 0);
+		CHECK(core_editorAdd(2.3, 0.0, 4, 0, 0) < 0);
 		CHECK(core_editorAdd(4.1, 0.2, 0, 1, 1) >= 0);
 		CHECK(core_editorAdd(4.5, 0.2, 1, 1, 1) >= 0);
 		CHECK(core_editorAdd(4.9, 0.2, 0, 1, 1) >= 0);
@@ -2400,6 +2407,29 @@ int main() {
 		}
 		CHECK(pastedTimeOk);
 		CHECK(pastedHolds == 3);
+		// insertNoteAtId inside a marker span keeps the marker compact.
+		const int64_t insAnchor = core_lowerBoundPos(2.4);
+		CHECK(insAnchor >= 0 && insAnchor < core_getLength());
+		const int64_t insId = core_insertNoteAtId(insAnchor, 2.45, 0.1, 2, 1, 1);
+		CHECK(insId >= 0);
+		CHECK(fvc8::dblBits(core_getNote_pos(insId)) == fvc8::dblBits(2.45));
+		CHECK(core_kindLane(core_getNote_kind(insId)) == 1);
+		CHECK(core_getLength() == (int64_t)(mxReg.size() + 3 + mxTrack.count * 2 + 1));
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			std::vector<fvc8::Note> dn;
+			std::vector<fvc8::SpamTrack> dt;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), dn, dt));
+			CHECK(dt.size() == 2u);
+			CHECK(dn.size() == mxReg.size() + 4);
+			if (dt.size() == 2u) CHECK(dt[0].count == mxTrack.count && dt[1].count == mxTrack.count);
+		}
 		std::printf("[mixed] opponent marker overlapping player holds on other columns: encode/decode, 7 holds emitted, skip ranges stay spam-only, judge holds=%d, bounds/order/save/load, editor add+paste\n", judgeHolds);
 		core_destroyChart();
 	}
