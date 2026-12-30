@@ -518,14 +518,14 @@ public:
 	static bool spamTrackAtLocalSameStep(const std::vector<fvc8::SpamTrack>& tracks,
 			uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		const size_t k = tracks.size();
-		if (k == 0 || k > 8) return false;
+		if (k == 0 || k > 16) return false;
 		const double s = tracks[0].step;
 		if (!(s > 0.0)) return false;
 		for (size_t i = 1; i < k; ++i)
 			if (tracks[i].step != s) return false;
 		const double ref = tracks[0].basePos;
-		int64_t start[8];
-		uint64_t count[8];
+		int64_t start[16];
+		uint64_t count[16];
 		int64_t mMin = 0, mMax = 0;
 		for (size_t i = 0; i < k; ++i) {
 			if (tracks[i].count == 0ull) return false;
@@ -565,7 +565,7 @@ public:
 		if (before > local) return false;
 		const uint64_t rank = local - before;
 		struct Cand { double pos; uint32_t track; uint64_t noteIdx; };
-		Cand cand[8];
+		Cand cand[16];
 		size_t active = 0;
 		for (size_t i = 0; i < k; ++i) {
 			const int64_t n = tick - start[i];

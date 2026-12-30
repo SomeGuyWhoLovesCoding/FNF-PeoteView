@@ -28,12 +28,13 @@ class NoteSpawner {
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
-	// Active holds only (head passed, tail not despawned yet). The list is
-	// short, so a linear scan of holdKeys is cheaper than a hash map and
-	// allocates nothing per lookup.
-	var holdKeys:Array<Int64> = [];
+	// Active sustains: a hold is pushed once, when its head crosses the
+	// playhead, and stays until its tail despawns. A backward playhead step
+	// clears the list and rebuilds it from the emitted window, so tracking
+	// needs no id lookup.
 	var holdHeads:Array<Float> = [];
 	var holdEnds:Array<Float> = [];
+	var lastHoldPos:Float = -1e18;
 
 	var curTopNote(default, null):MetaNote;
 	var curBottomNote(default, null):MetaNote;
@@ -78,19 +79,17 @@ class NoteSpawner {
 		var bottom = pos - despawnDist;
 		var floorMs = bottom;
 		var i = 0;
-		while (i < holdKeys.length) {
+		while (i < holdHeads.length) {
 			if (holdEnds[i] >= bottom) {
 				if (holdHeads[i] < floorMs)
 					floorMs = holdHeads[i];
 				++i;
 			} else {
-				var last = holdKeys.length - 1;
+				var last = holdHeads.length - 1;
 				if (i != last) {
-					holdKeys[i] = holdKeys[last];
 					holdHeads[i] = holdHeads[last];
 					holdEnds[i] = holdEnds[last];
 				}
-				holdKeys.pop();
 				holdHeads.pop();
 				holdEnds.pop();
 			}
@@ -98,26 +97,15 @@ class NoteSpawner {
 		return floorMs;
 	}
 
-	function trackHold(id:Int64, headMs:Float, durMs:Float) {
-		var endMs = headMs + durMs;
-		var i = 0;
-		while (i < holdKeys.length) {
-			if (holdKeys[i] == id) {
-				holdHeads[i] = headMs;
-				holdEnds[i] = endMs;
-				return;
-			}
-			++i;
-		}
-		holdKeys.push(id);
+	function trackHold(headMs:Float, durMs:Float) {
 		holdHeads.push(headMs);
-		holdEnds.push(endMs);
+		holdEnds.push(headMs + durMs);
 	}
 
 	function clearHolds() {
-		holdKeys.resize(0);
 		holdHeads.resize(0);
 		holdEnds.resize(0);
+		lastHoldPos = -1e18;
 	}
 
 	function update(pos:Float) {
@@ -250,6 +238,12 @@ class NoteSpawner {
 		var toMs = topTime;
 		if (!(toMs > fromMs))
 			return;
+		if (pos < lastHoldPos) {
+			// Playhead moved backward (seek/scrub): rebuild the active hold
+			// list from every hold in the emitted window.
+			clearHolds();
+		}
+		var holdCrossLo = lastHoldPos;
 
 		pendingCount = 0;
 		var skipGap = parent.parent.playfieldEditorMode ? 0.0 : SKIP_GAP_SECONDS;
@@ -264,8 +258,8 @@ class NoteSpawner {
 			cmd.setFields(p, d, k);
 			if (d > 0) {
 				var headMs = MetaNote.metaNotePositionToSongTime(p);
-				if (headMs <= pos)
-					trackHold(id, headMs, d);
+				if (headMs <= pos && headMs > holdCrossLo)
+					trackHold(headMs, d);
 			}
 			var lane = cmd.lane;
 			if (lane < 0)
@@ -302,6 +296,7 @@ class NoteSpawner {
 				distributeSkipped(pendingCount, skipLo, skipHi);
 		}
 		flushPending(pos);
+		lastHoldPos = pos;
 	}
 
 	function cullTimes(pos:Float) {
