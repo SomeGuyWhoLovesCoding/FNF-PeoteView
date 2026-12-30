@@ -186,13 +186,14 @@ class Strumline {
 	function press(index:Int) {
 		var rec = receptors[index];
 		var note = rec.note;
+		var pf = parent.parent;
+		var nowMs = pf.currentJudgeTimeMs();
+		parent.updateJudgement(nowMs);
 
-		var noteIndex = parent.findPlayerHitNote(this, index);
-		var noteToHit = noteIndex >= 0 ? File.getNote(noteIndex) : null;
+		var noteIndex = parent.findPlayerHitNote(this, index, nowMs);
+		var noteToHit:MetaNote = noteIndex >= 0 ? File.getNote(noteIndex) : null;
 
 		if (noteToHit != null) {
-			var pf = parent.parent;
-
 			if (!note.confirmed()) {
 				note.confirm();
 			}
@@ -208,7 +209,7 @@ class Strumline {
 			}
 
 			File.setJudgeState(noteIndex, 1);
-			var skipFollowers = parent.resolveSkipFollowers(noteIndex, 1);
+			var skipFollowers = parent.resolveJudgeFollowers(noteIndex, 1);
 
 			var durMs = noteToHit.duration;
 			rec.sustainToHold_duration = Std.int(durMs);
@@ -220,8 +221,7 @@ class Strumline {
 				rec.sustainToHold_index = noteIndex;
 			}
 
-			var posWithLatency = pf.startedCountdown ? pf.noteTime : pf.songPosition;
-			var _timing = MetaNote.metaNotePositionToSongTime(noteToHit.position) - posWithLatency;
+			var _timing = MetaNote.metaNotePositionToSongTime(noteToHit.position) - nowMs;
 			var timing = (_timing / parent._cachedHitbox) * 0.9;
 
 			if (@:privateAccess pf.onNoteHit.__listeners.length != 0)
@@ -232,6 +232,10 @@ class Strumline {
 
 			if (durMs != 0 && durMs <= NoteSystem.SHORT_SUSTAIN_MAX_MS) {
 				parent.finishShortSustain(rec, noteToHit, noteIndex);
+			} else if (durMs > NoteSystem.SHORT_SUSTAIN_MAX_MS) {
+				var lane = parent.strumlines.indexOf(this);
+				if (lane >= 0)
+					parent.scheduleSustainCompletion(noteIndex, noteToHit, lane, index);
 			}
 
 			rec.noteToHit = null;

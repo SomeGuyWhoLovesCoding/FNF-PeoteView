@@ -81,6 +81,20 @@ int64_t timeSkipHi(void);
 uint64_t timeGuidHi(void);
 uint64_t timeGuidLo(void);
 
+int judgePrepare(double fromSec, double skipGapSec);
+bool judgeNext(void);
+double judgePos(void);
+double judgeDur(void);
+int64_t judgeKind(void);
+int64_t judgeId(void);
+int64_t judgeFollowers(void);
+int64_t judgeGroupSize(void);
+uint64_t judgeGuidHi(void);
+uint64_t judgeGuidLo(void);
+int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state);
+int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
+    int32_t strumlineCount);
+
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
 int64_t noteSystemSpamMarkerEndId(int64_t id);
 uint64_t noteGuidHi(int64_t id);

@@ -61,13 +61,11 @@ static bool readSpamShardTracks(const uint8_t* elems, const ShardStats& st,
 		if (i > 0) {
 			const SpamTrack& prev = out.back();
 			if (t.basePos < prev.basePos) return false;
-			if (t.basePos <= prevLast) {
-				// Overlap is allowed only for aligned chord tracks on distinct columns.
-				if (!spamDecodeAligned(prev, t)) return false;
-				for (size_t j = out.size(); j-- > 0;) {
-					if (!spamDecodeAligned(out[j], t)) break;
-					if (spamDecodeSameColumn(out[j], t)) return false;
-				}
+			// Overlapping markers are allowed on different columns, aligned
+			// or not. The same column still conflicts.
+			for (size_t j = out.size(); j-- > 0;) {
+				if (!(t.basePos <= spamTrackLastPos(out[j]))) continue;
+				if (spamDecodeSameColumn(out[j], t)) return false;
 			}
 		}
 		prevLast = spamTrackLastPos(t);
@@ -116,7 +114,12 @@ bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st) {
 		std::vector<SpamTrack> tracks;
 		if (!readSpamShardTracks(elems, st, tracks)) return false;
 		if (dblBits(tracks.front().basePos) != dblBits(st.firstPos)) return false;
-		if (dblBits(spamTrackLastPos(tracks.back())) != dblBits(st.lastPos)) return false;
+		double maxLast = spamTrackLastPos(tracks[0]);
+		for (const SpamTrack& t : tracks) {
+			const double l = spamTrackLastPos(t);
+			if (l > maxLast) maxLast = l;
+		}
+		if (dblBits(maxLast) != dblBits(st.lastPos)) return false;
 		uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 		for (const SpamTrack& t : tracks) {
 			if (t.lane() + 1u > laneRange) laneRange = t.lane() + 1u;

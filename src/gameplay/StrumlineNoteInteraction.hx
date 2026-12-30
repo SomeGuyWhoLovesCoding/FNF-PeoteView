@@ -1325,30 +1325,6 @@ class StrumlineNoteInteraction {
 			id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
 		}
 		if (id < 0) {
-			// Clicking inside an existing marker span on another column should
-			// create an aligned chord partner, not an unaligned overlap.
-			var tol = em.snapMs * 0.5;
-			var total = File.editorSpamCount();
-			for (i in 0...total) {
-				var eb = File.editorSpamBasePosAt(i) * 1000.0;
-				var es = File.editorSpamStepAt(i);
-				var ec = File.editorSpamCountAt(i);
-				if (baseTimeMs < eb - tol || baseTimeMs > eb + markerSpans(es, ec) + tol)
-					continue;
-				var ed = File.editorSpamDurAt(i);
-				var cand = File.editorSpamAdd(eb / 1000.0, es, ed, ec, index, type, lane);
-				if (cand < 0)
-					continue;
-				id = cand;
-				placeBaseSec = eb / 1000.0;
-				placeStep = es;
-				placeDensity = es > 0 ? 1.0 / es : density;
-				placeCount = ec;
-				placeDur = ed;
-				break;
-			}
-		}
-		if (id < 0) {
 			markerBlocked = true;
 			em.updateReadout();
 			return -1;

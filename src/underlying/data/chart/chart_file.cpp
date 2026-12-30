@@ -311,6 +311,44 @@ uint64_t timeGuidLo(void) {
     return core_timeGuidLo();
 }
 
+int judgePrepare(double fromSec, double skipGapSec) {
+    return core_judgePrepare(fromSec, skipGapSec);
+}
+bool judgeNext(void) {
+    return core_judgeNext();
+}
+double judgePos(void) {
+    return core_judgePos();
+}
+double judgeDur(void) {
+    return core_judgeDur();
+}
+int64_t judgeKind(void) {
+    return (int64_t)core_judgeKind();
+}
+int64_t judgeId(void) {
+    return core_judgeId();
+}
+int64_t judgeFollowers(void) {
+    return (int64_t)core_judgeFollowers();
+}
+int64_t judgeGroupSize(void) {
+    return (int64_t)core_judgeGroupSize();
+}
+uint64_t judgeGuidHi(void) {
+    return core_judgeGuidHi();
+}
+uint64_t judgeGuidLo(void) {
+    return core_judgeGuidLo();
+}
+int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
+    return core_judgeResolveFollowers(headId, skipGapSec, state);
+}
+int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
+    int32_t strumlineCount) {
+    return core_judgeFindPlayerHit(lane, index, posMs, hitboxMs, strumlineCount);
+}
+
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }

@@ -160,6 +160,11 @@ class NoteSpawner {
 			var d = File.timeDur();
 			var k = File.timeKind();
 			var id = File.timeId();
+			var skipLo = File.timeSkipLo();
+			var skipHi = File.timeSkipHi();
+			var skippedVisual:Int64 = 0;
+			if (skipLo >= 0 && skipHi >= skipLo)
+				skippedVisual = Int64.add(Int64.sub(skipHi, skipLo), Int64.ofInt(1));
 			cmd.setFields(p, d, k);
 			if (d > 0) {
 				var headMs = MetaNote.metaNotePositionToSongTime(p);
@@ -182,7 +187,7 @@ class NoteSpawner {
 				ghostHeadDur[lane] = cmd.duration;
 			}
 			var diff = (MetaNote.metaNotePositionToSongTime(cmd.renderPosition) - pos) * scrollSpeed;
-			parent.drawNote(pos, cmd, diff, id);
+			parent.drawNote(pos, cmd, diff, id, skippedVisual);
 		}
 	}
 

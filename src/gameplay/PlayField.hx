@@ -140,6 +140,18 @@ class PlayField {
 		noteLatency = latencyCompensation + Mixer.latency();
 	}
 
+	// Live clock for deterministic judgement and player input. During audio
+	// playback it reads the audio clock directly instead of the last frame's
+	// songPosition.
+	function currentJudgeTimeMs():Float {
+		var raw = songPosition;
+		if (startedCountdown && songStarted && !songEnded && !paused && !RenderingMode.enabled
+			&& MiniAudio.getMixerState() == 1) {
+			raw = MiniAudio.getPlaybackPosition();
+		}
+		return startedCountdown ? raw - noteLatency : raw;
+	}
+
 	var dispShake:Vec2 = {x: 0, y: 0};
 	var viewShake:Vec2 = {x: 0, y: 0};
 
@@ -188,6 +200,9 @@ class PlayField {
 
 	function set_botplay(value:Bool) {
 		if (noteSystem != null) {
+			var nowMs = currentJudgeTimeMs();
+			noteSystem.updateJudgement(nowMs);
+			noteSystem.resetJudgement();
 			var t = startedCountdown ? noteTime : songPosition;
 			var pos = t;
 			noteSystem.resetPlayerStrumlines();

@@ -435,11 +435,10 @@ static bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count) {
 		const SpamTrack& t = tracks[i];
 		const SpamTrack& prev = tracks[i - 1];
 		if (t.basePos < prev.basePos) return false;
-		if (t.basePos > spamTrackLastPos(prev)) continue;
-		// Overlap is allowed only for an aligned chord group on distinct columns.
-		if (!spamTrackAligned(prev, t)) return false;
+		// Overlapping markers are allowed on different columns, aligned or
+		// not. The same column still conflicts.
 		for (size_t j = i; j-- > 0;) {
-			if (!spamTrackAligned(tracks[j], t)) break;
+			if (!(t.basePos <= spamTrackLastPos(tracks[j]))) continue;
 			if (spamTrackSameColumn(tracks[j], t)) return false;
 		}
 	}
@@ -449,11 +448,16 @@ static bool buildSpamTrackGroups(const std::vector<SpamTrack>& tracks,
 		std::vector<std::vector<SpamTrack>>& groups) {
 	groups.clear();
 	if (!tracks.empty() && !spamTrackArrayOrderOk(tracks.data(), tracks.size())) return false;
+	double groupMaxLast = 0.0;
 	for (const SpamTrack& t : tracks) {
-		if (!groups.empty() && spamTrackAligned(groups.back()[0], t))
+		const double last = spamTrackLastPos(t);
+		if (!groups.empty() && t.basePos <= groupMaxLast) {
 			groups.back().push_back(t);
-		else
+			if (last > groupMaxLast) groupMaxLast = last;
+		} else {
 			groups.push_back({t});
+			groupMaxLast = last;
+		}
 	}
 	return true;
 }
@@ -470,7 +474,8 @@ static bool encodeSpamShardAt(const SpamTrack* tracks, size_t count, std::vector
 	for (size_t i = 0; i < count; ++i) {
 		const SpamTrack& t = tracks[i];
 		if (i == 0) firstPos = t.basePos;
-		lastPos = spamTrackLastPos(t);
+		const double tLast = spamTrackLastPos(t);
+		if (i == 0 || tLast > lastPos) lastPos = tLast;
 		totalNotes += t.count;
 		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
 		if (t.lane() + 1u > laneRange) laneRange = t.lane() + 1u;

@@ -189,6 +189,43 @@ HL_PRIM int64_t HL_NAME(timeGuidHi)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(timeGuidLo)(_NO_ARG) {
     return (int64_t)core_timeGuidLo();
 }
+HL_PRIM int HL_NAME(judgePrepare)(double fromSec, double skipGapSec) {
+    return core_judgePrepare(fromSec, skipGapSec);
+}
+HL_PRIM bool HL_NAME(judgeNext)(_NO_ARG) {
+    return core_judgeNext();
+}
+HL_PRIM double HL_NAME(judgePos)(_NO_ARG) {
+    return core_judgePos();
+}
+HL_PRIM double HL_NAME(judgeDur)(_NO_ARG) {
+    return core_judgeDur();
+}
+HL_PRIM int64_t HL_NAME(judgeKind)(_NO_ARG) {
+    return (int64_t)core_judgeKind();
+}
+HL_PRIM int64_t HL_NAME(judgeId)(_NO_ARG) {
+    return core_judgeId();
+}
+HL_PRIM int64_t HL_NAME(judgeFollowers)(_NO_ARG) {
+    return (int64_t)core_judgeFollowers();
+}
+HL_PRIM int64_t HL_NAME(judgeGroupSize)(_NO_ARG) {
+    return (int64_t)core_judgeGroupSize();
+}
+HL_PRIM int64_t HL_NAME(judgeGuidHi)(_NO_ARG) {
+    return (int64_t)core_judgeGuidHi();
+}
+HL_PRIM int64_t HL_NAME(judgeGuidLo)(_NO_ARG) {
+    return (int64_t)core_judgeGuidLo();
+}
+HL_PRIM int64_t HL_NAME(judgeResolveFollowers)(int64_t headId, double skipGapSec, int state) {
+    return core_judgeResolveFollowers(headId, skipGapSec, state);
+}
+HL_PRIM int64_t HL_NAME(judgeFindPlayerHit)(int lane, int index, double posMs, double hitboxMs,
+    int strumlineCount) {
+    return core_judgeFindPlayerHit(lane, index, posMs, hitboxMs, strumlineCount);
+}
 HL_PRIM double HL_NAME(holdThreshold)(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
@@ -302,6 +339,18 @@ DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
 DEFINE_PRIM(_I64,  timeGuidHi, _NO_ARG)
 DEFINE_PRIM(_I64,  timeGuidLo, _NO_ARG)
+DEFINE_PRIM(_I32,  judgePrepare, _F64 _F64)
+DEFINE_PRIM(_BOOL, judgeNext, _NO_ARG)
+DEFINE_PRIM(_F64,  judgePos, _NO_ARG)
+DEFINE_PRIM(_F64,  judgeDur, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeKind, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeId, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeFollowers, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeGroupSize, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeGuidHi, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeGuidLo, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeResolveFollowers, _I64 _F64 _I32)
+DEFINE_PRIM(_I64,  judgeFindPlayerHit, _I32 _I32 _F64 _F64 _I32)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
 DEFINE_PRIM(_I64,  spamMarkerEndId, _I64)

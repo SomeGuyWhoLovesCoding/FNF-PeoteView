@@ -4,6 +4,24 @@ import underlying.rhythm.NoteVB.VirtualNote;
 import underlying.rhythm.NoteVB.VirtualSustain;
 import underlying.rhythm.NoteMovementLUT;
 
+private typedef JudgeEvent = {
+	var id:Int64;
+	var timeMs:Float;
+	var seq:Int;
+	var lane:Int;
+	var index:Int;
+	var duration:Float;
+};
+
+private typedef JudgeSustainEvent = {
+	var id:Int64;
+	var timeMs:Float;
+	var seq:Int;
+	var lane:Int;
+	var index:Int;
+	var duration:Float;
+};
+
 @:publicFields
 class NoteSystem {
 	static var sustainProg(default, null):CustomProgram;
@@ -150,6 +168,9 @@ class NoteSystem {
 		if (noteSpawner != null)
 			noteSpawner.update(pos);
 
+		if (!parent.playfieldEditorMode)
+			updateJudgement(parent.currentJudgeTimeMs());
+
 		_lastDataPos = pos;
 		_renderDirty = false;
 		_bufferDirty = true;
@@ -157,6 +178,7 @@ class NoteSystem {
 
 	function onSongPositionJump(pos:Float, pushToOffset:Float = 0) {
 		_stableLastPos = pos;
+		resetJudgement();
 		resetStrumlines();
 
 		if (noteSpawner != null) {
@@ -166,6 +188,7 @@ class NoteSystem {
 
 	function onChartMutated(pos:Float) {
 		_stableLastPos = pos;
+		resetJudgement();
 		markRenderDirty();
 
 		virtualNoteBuffer.clear();
@@ -277,7 +300,7 @@ class NoteSystem {
 					headRow = row;
 					var handle = typeToHandle[virtualNote.ref.type];
 					var note = notePool.acquireNote();
-					note.addedAlpha = 0;
+					note.addedAlpha = virtualNote.addedAlpha;
 
 					if (note.handle != handle)
 						note.setHandle(handle);
@@ -391,20 +414,284 @@ class NoteSystem {
 		return File.resolveSkipFollowersInt64(index, NoteSpawner.SKIP_GAP_SECONDS, state);
 	}
 
-	function findPlayerHitNote(strumline:Strumline, index:Int):Int64 {
-		var spawner = noteSpawner;
-		if (spawner == null)
-			return -1;
+	inline function resolveJudgeFollowers(index:Int64, state:Int):Int64 {
+		return File.judgeResolveFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state);
+	}
 
+	function findPlayerHitNote(strumline:Strumline, index:Int, atMs:Float):Int64 {
 		var lane = strumlines.indexOf(strumline);
 		if (lane < 0)
 			return -1;
-
-		return File.findPlayerHitNote(lane, index, parent.songPosition, _cachedHitbox,
-			spawner.bottomTime, spawner.topTime, strumlines.length);
+		return File.judgeFindPlayerHit(lane, index, atMs, _cachedHitbox, strumlines.length);
 	}
 
-	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64):VirtualNote {
+	static inline var JUDGE_WINDOW_MS:Float = 160.0;
+
+	var _judgePrepared:Bool = false;
+	var _judgeHasPeek:Bool = false;
+	var _judgePeekId:Int64 = -1;
+	var _judgePeekPosMs:Float = 0;
+	var _judgePeekDur:Float = 0;
+	var _judgePeekLane:Int = 0;
+	var _judgePeekIndex:Int = 0;
+	var _judgeAutoQueue:Array<JudgeEvent> = [];
+	var _judgeMissQueue:Array<JudgeEvent> = [];
+	var _judgeAutoHead:Int = 0;
+	var _judgeMissHead:Int = 0;
+	var _judgeSustainQueue:Array<JudgeSustainEvent> = [];
+	var _judgeSustainHead:Int = 0;
+	var _judgeSeq:Int = 0;
+
+	function resetJudgement() {
+		_judgePrepared = false;
+		_judgeHasPeek = false;
+		_judgeAutoQueue = [];
+		_judgeMissQueue = [];
+		_judgeAutoHead = 0;
+		_judgeMissHead = 0;
+		_judgeSustainQueue = [];
+		_judgeSustainHead = 0;
+		_judgeSeq = 0;
+	}
+
+	function receptorAt(lane:Int, index:Int):Receptor {
+		if (lane < 0 || lane >= strumlines.length)
+			return null;
+		var recs = strumlines[lane].receptors;
+		if (index < 0 || index >= recs.length)
+			return null;
+		return recs[index];
+	}
+
+	function scheduleSustainCompletion(id:Int64, note:MetaNote, lane:Int, index:Int) {
+		var dur = note.duration;
+		if (!(dur > SHORT_SUSTAIN_MAX_MS))
+			return;
+		var noteMs = MetaNote.metaNotePositionToSongTime(note.position);
+		var ev:JudgeSustainEvent = {
+			id: id,
+			timeMs: noteMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END),
+			seq: _judgeSeq++,
+			lane: lane,
+			index: index,
+			duration: dur
+		};
+		// Keep the sustain queue sorted by (time, seq); active sustains are few.
+		var at = _judgeSustainQueue.length;
+		while (at > _judgeSustainHead) {
+			var prev = _judgeSustainQueue[at - 1];
+			if (prev.timeMs < ev.timeMs || (prev.timeMs == ev.timeMs && prev.seq <= ev.seq))
+				break;
+			--at;
+		}
+		_judgeSustainQueue.insert(at, ev);
+	}
+
+	function peekJudgeHead():Bool {
+		if (_judgeHasPeek)
+			return true;
+		if (!File.judgeNext())
+			return false;
+		_judgePeekId = File.judgeId();
+		_judgePeekPosMs = File.judgePos() * 1000.0;
+		_judgePeekDur = File.judgeDur();
+		var kind = File.judgeKind();
+		_judgePeekLane = clampLane(File.kindLane(kind), strumlines.length);
+		_judgePeekIndex = File.kindIndex(kind);
+		_judgeHasPeek = true;
+		return true;
+	}
+
+	function updateJudgement(atMs:Float) {
+		if (parent.playfieldEditorMode)
+			return;
+		if (!_judgePrepared) {
+			resetJudgement();
+			_judgePrepared = true;
+			File.judgePrepare(atMs / 1000.0 - 0.25, NoteSpawner.SKIP_GAP_SECONDS);
+		}
+
+		// Consume canonical judgement heads in fixed order up to the clock.
+		while (peekJudgeHead() && _judgePeekPosMs <= atMs) {
+			var id = _judgePeekId;
+			var posMs = _judgePeekPosMs;
+			var dur = _judgePeekDur;
+			var lane = _judgePeekLane;
+			var idx = _judgePeekIndex;
+			_judgeHasPeek = false;
+			if (File.getJudgeState(id) != 0)
+				continue;
+			var auto = !strumlines[lane].playable || parent.botplay || RenderingMode.enabled;
+			var ev:JudgeEvent = {
+				id: id,
+				timeMs: auto ? posMs : posMs + JUDGE_WINDOW_MS,
+				seq: _judgeSeq++,
+				lane: lane,
+				index: idx,
+				duration: dur
+			};
+			if (auto)
+				_judgeAutoQueue.push(ev);
+			else
+				_judgeMissQueue.push(ev);
+		}
+
+		// Merge auto hits, real-player miss deadlines, and sustain completions
+		// by event time so combo/score order is independent of frame timing.
+		while (true) {
+			var haveAuto = _judgeAutoHead < _judgeAutoQueue.length
+				&& _judgeAutoQueue[_judgeAutoHead].timeMs <= atMs;
+			var haveMiss = _judgeMissHead < _judgeMissQueue.length
+				&& _judgeMissQueue[_judgeMissHead].timeMs <= atMs;
+			var haveSus = _judgeSustainHead < _judgeSustainQueue.length
+				&& _judgeSustainQueue[_judgeSustainHead].timeMs <= atMs;
+			if (!haveAuto && !haveMiss && !haveSus)
+				break;
+			var bestKind = -1;
+			var bestTime = 0.0;
+			var bestSeq = 0;
+			if (haveAuto) {
+				var e = _judgeAutoQueue[_judgeAutoHead];
+				bestKind = 0; bestTime = e.timeMs; bestSeq = e.seq;
+			}
+			if (haveMiss) {
+				var e = _judgeMissQueue[_judgeMissHead];
+				if (bestKind < 0 || e.timeMs < bestTime || (e.timeMs == bestTime && (1 < bestKind || (1 == bestKind && e.seq < bestSeq)))) {
+					bestKind = 1; bestTime = e.timeMs; bestSeq = e.seq;
+				}
+			}
+			if (haveSus) {
+				var e = _judgeSustainQueue[_judgeSustainHead];
+				if (bestKind < 0 || e.timeMs < bestTime || (e.timeMs == bestTime && (2 < bestKind || (2 == bestKind && e.seq < bestSeq)))) {
+					bestKind = 2; bestTime = e.timeMs; bestSeq = e.seq;
+				}
+			}
+			if (bestKind == 0)
+				processJudgeAuto(_judgeAutoQueue[_judgeAutoHead++]);
+			else if (bestKind == 1)
+				processJudgeMiss(_judgeMissQueue[_judgeMissHead++]);
+			else
+				processJudgeSustain(_judgeSustainQueue[_judgeSustainHead++]);
+		}
+
+		if (_judgeAutoHead >= _judgeAutoQueue.length) {
+			_judgeAutoQueue = [];
+			_judgeAutoHead = 0;
+		} else if (_judgeAutoHead > 256) {
+			_judgeAutoQueue = _judgeAutoQueue.slice(_judgeAutoHead);
+			_judgeAutoHead = 0;
+		}
+		if (_judgeMissHead >= _judgeMissQueue.length) {
+			_judgeMissQueue = [];
+			_judgeMissHead = 0;
+		} else if (_judgeMissHead > 256) {
+			_judgeMissQueue = _judgeMissQueue.slice(_judgeMissHead);
+			_judgeMissHead = 0;
+		}
+		if (_judgeSustainHead >= _judgeSustainQueue.length) {
+			_judgeSustainQueue = [];
+			_judgeSustainHead = 0;
+		} else if (_judgeSustainHead > 256) {
+			_judgeSustainQueue = _judgeSustainQueue.slice(_judgeSustainHead);
+			_judgeSustainHead = 0;
+		}
+	}
+
+	function processJudgeAuto(ev:JudgeEvent) {
+		if (File.getJudgeState(ev.id) != 0)
+			return;
+		File.setJudgeState(ev.id, 1);
+		var followers = resolveJudgeFollowers(ev.id, 1);
+		var note = File.getNote(ev.id);
+		var lane = clampLane(note.lane, strumlines.length);
+		var rec = receptorAt(lane, note.index);
+		var dur = note.duration;
+		var sustainExists = dur != 0;
+		var shortSustain = sustainExists && dur <= SHORT_SUSTAIN_MAX_MS;
+		if (rec != null) {
+			var rn = rec.note;
+			if (rn != null && !rn.confirmed())
+				rn.confirm();
+			rec.confirmTimer.startTime = ev.timeMs;
+			var baseThreshold = sustainExists ? NOTE_HOLD_THRESHOLD_SUSTAIN : NOTE_HOLD_THRESHOLD;
+			var dynamicThreshold = computeDynamicHoldThreshold(ev.id, baseThreshold, sustainExists ? dur : 0);
+			var confirmWindow = sustainExists ? dur + dynamicThreshold : dynamicThreshold;
+			if (sustainExists) {
+				if (shortSustain)
+					rec.confirmTimer.tailTime = Math.POSITIVE_INFINITY;
+				else
+					rec.confirmTimer.tailTime = ev.timeMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END);
+			}
+			rec.confirmTimer.endTime = ev.timeMs + confirmWindow;
+			rec.sustainToHold_duration = 0;
+			if (sustainExists) {
+				rec.sustainResolved = false;
+				rec.sustainToHold_duration = Std.int(dur);
+			}
+		}
+		if (@:privateAccess parent.onNoteHit.__listeners.length != 0)
+			parent.onNoteHit.dispatch(note, 0);
+		if (parent.field != null)
+			parent.field.hitNote(note, 0);
+		parent.hitNote(note, 0, ev.id, followers);
+		if (shortSustain && rec != null)
+			finishShortSustain(rec, note, ev.id);
+		else if (sustainExists)
+			scheduleSustainCompletion(ev.id, note, lane, note.index);
+	}
+
+	function processJudgeMiss(ev:JudgeEvent) {
+		if (File.getJudgeState(ev.id) != 0)
+			return;
+		File.setJudgeState(ev.id, 3);
+		var followers = resolveJudgeFollowers(ev.id, 3);
+		var note = File.getNote(ev.id);
+		var lane = clampLane(note.lane, strumlines.length);
+		var rec = receptorAt(lane, note.index);
+		var sustainExists = note.duration != 0;
+		var wasResolved = rec != null && rec.sustainResolved;
+		if (rec != null) {
+			if (sustainExists && !wasResolved)
+				rec.sustainResolved = true;
+			rec.noteToHit = null;
+			rec.noteToHit_index = 0;
+		}
+		if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
+			parent.onNoteMiss.dispatch(note);
+		if (parent.field != null)
+			parent.field.missNote(note);
+		parent.missNote(note, ev.id, Int64.add(followers, Int64.ofInt(1)));
+		if (sustainExists && rec != null && !wasResolved)
+			parent.onSustainRelease.dispatch(note);
+		var hud = parent.hud;
+		if (SaveData.state.preferences.ratingPopup && hud != null)
+			hud.hideRatingPopup();
+	}
+
+	function processJudgeSustain(ev:JudgeSustainEvent) {
+		if (File.getJudgeState(ev.id) != 1)
+			return;
+		var lane = clampLane(ev.lane, strumlines.length);
+		var rec = receptorAt(lane, ev.index);
+		if (rec != null) {
+			if (rec.sustainResolved)
+				return;
+			rec.sustainResolved = true;
+			var playable = strumlines[lane].playable && !(parent.botplay || RenderingMode.enabled);
+			if (playable && rec.note != null && rec.note.confirmed())
+				rec.note.press();
+			rec.sustainToHold = null;
+			rec.sustainToHold_index = 0;
+		}
+		var note = File.getNote(ev.id);
+		if (@:privateAccess parent.onSustainComplete.__listeners.length != 0)
+			parent.onSustainComplete.dispatch(note);
+		if (parent.field != null)
+			parent.field.completeSustain(note);
+		parent.completeSustain(note, ev.id);
+	}
+
+	function drawNote(pos:Float, cmd:MetaNoteCmd, diff:Float, _id:Int64, extraVisualCount:Int64 = 0):VirtualNote {
 		var index = cmd.index;
 		var duration:Float = cmd.duration;
 		var position:Float = MetaNote.metaNotePositionToSongTime(cmd.position);
@@ -511,6 +798,11 @@ class NoteSystem {
 			visualRep = noteSpr;
 		}
 
+		if (visualRep != null && extraVisualCount > 0) {
+			visualRep.addedAlpha += tooling.Tools.int64ToFloat(extraVisualCount);
+			visualRep.notesInOne = Int64.add(visualRep.notesInOne, extraVisualCount);
+		}
+
 		var note:MetaNote;
 		if (noteSpr != null) {
 			note = noteSpr.ref;
@@ -547,103 +839,22 @@ class NoteSystem {
 
 		var playable = strumline.playable && !(parent.botplay || RenderingMode.enabled);
 
-		if (playable) {
-			if (!isHit) {
-				if (isMissed && visualRep != null)
-					visualRep.initialAlpha = Note.defaultMissAlpha;
-
-				if (!isMissed && judgeDiff < _cachedHitbox) {
-					var hitRef:MetaNote = visualRep != null ? visualRep.ref : note;
-					var hitId:Int64 = visualRep != null ? visualRep.globalIndex : _id;
-					var noteToHit = receptor.noteToHit;
-					if (noteToHit == null) {
-						receptor.noteToHit = hitRef;
-						receptor.noteToHit_index = hitId;
-					} else {
-						var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed;
-						if (receptor.noteToHit_index != hitId && Math.abs(judgeDiff) < Math.abs(_pos)) {
-							receptor.noteToHit = hitRef;
-							receptor.noteToHit_index = hitId;
-						}
-					}
-				}
-
-				if (judgeDiff < -_cachedHitbox && !isMissed) {
-					if (visualRep != null)
-						visualRep.initialAlpha = Note.defaultMissAlpha;
-					File.setJudgeState(_id, 3);
-					var skipFollowers:Int64 = resolveSkipFollowers(_id, 3);
-					isMissed = true;
-
-					if (@:privateAccess parent.onNoteMiss.__listeners.length != 0)
-						parent.onNoteMiss.dispatch(note);
-					if (parent.field != null)
-						parent.field.missNote(note);
-					parent.missNote(note, _id, Int64.add(skipFollowers, Int64.ofInt(1)));
-
-					if (sustainExists && !isResolved) {
-						sustainSpr.alpha = Sustain.defaultMissAlpha;
-						receptor.sustainResolved = true;
-						isResolved = true;
-						parent.onSustainRelease.dispatch(note);
-					}
-
-					receptor.noteToHit = null;
-					receptor.noteToHit_index = 0;
-
-					var hud = parent.hud;
-					if (SaveData.state.preferences.ratingPopup && hud != null) {
-						hud.hideRatingPopup();
-					}
-				}
-			}
-		}
-		else {
-			if (isMissed && visualRep != null)
-				visualRep.initialAlpha = Note.defaultMissAlpha;
-			if (!judged && judgeDiff < 0) {
-				File.setJudgeState(_id, 1);
-				isHit = true;
-				var skipFollowers:Int64 = resolveSkipFollowers(_id, 1);
-
-				if (!rec.confirmed())
-					rec.confirm();
-
-				receptor.confirmTimer.startTime = parent.startedCountdown ? parent.noteTime : parent.songPosition;
-
-				var baseThreshold = sustainExists ? NOTE_HOLD_THRESHOLD_SUSTAIN : NOTE_HOLD_THRESHOLD;
-				var dynamicThreshold = computeDynamicHoldThreshold(_id, baseThreshold, sustainExists ? duration : 0);
-
-				var confirmWindow = sustainExists ? duration + dynamicThreshold : dynamicThreshold;
-				if (sustainExists) {
-					if (shortSustain) {
-						receptor.confirmTimer.tailTime = Math.POSITIVE_INFINITY;
-					} else {
-						receptor.confirmTimer.tailTime = receptor.confirmTimer.startTime + duration - (SUSTAIN_TAIL + SUSTAIN_TAIL_END);
-					}
-				}
-				receptor.confirmTimer.endTime = receptor.confirmTimer.startTime + confirmWindow;
-
-				receptor.sustainToHold_duration = 0;
-
-				if (sustainExists && sustainSpr != null) {
-					receptor.sustainResolved = false;
-					receptor.sustainToHold_duration = Std.int(duration);
-					sustainSpr.followNote(rec.x + receptor.sustainPivotX, rec.y + receptor.sustainPivotY, index);
-					sustainSpr.w = sustainSpr.length - leftover;
-					if (sustainSpr.w < 0)
-						sustainSpr.w = 0;
-				}
-
-				if (@:privateAccess parent.onNoteHit.__listeners.length != 0)
-					parent.onNoteHit.dispatch(note, 0);
-				if (parent.field != null)
-					parent.field.hitNote(note, 0);
-				parent.hitNote(note, 0, _id, skipFollowers);
-
-				if (shortSustain) {
-					finishShortSustain(receptor, note, _id);
-					isResolved = true;
+		// Judgement is handled by the deterministic judge stream. Draw code
+		// only mirrors judge state for visuals and selects the next-hit sprite.
+		if (isMissed && visualRep != null)
+			visualRep.initialAlpha = Note.defaultMissAlpha;
+		if (playable && !isHit && !isMissed && judgeDiff < _cachedHitbox) {
+			var hitRef:MetaNote = visualRep != null ? visualRep.ref : note;
+			var hitId:Int64 = visualRep != null ? visualRep.globalIndex : _id;
+			var noteToHit = receptor.noteToHit;
+			if (noteToHit == null) {
+				receptor.noteToHit = hitRef;
+				receptor.noteToHit_index = hitId;
+			} else {
+				var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed;
+				if (receptor.noteToHit_index != hitId && Math.abs(judgeDiff) < Math.abs(_pos)) {
+					receptor.noteToHit = hitRef;
+					receptor.noteToHit_index = hitId;
 				}
 			}
 		}
@@ -672,24 +883,7 @@ class NoteSystem {
 						sustainSpr.w = 0;
 				}
 
-				if (sustainCompleted && !isResolved) {
-					if (!movingBackward) {
-						receptor.sustainResolved = true;
-						isResolved = true;
-					}
-
-					if (playable && rec.confirmed())
-						rec.press();
-
-					receptor.sustainToHold = null;
-					receptor.sustainToHold_index = 0;
-
-					if (@:privateAccess parent.onSustainComplete.__listeners.length != 0)
-						parent.onSustainComplete.dispatch(note);
-					if (parent.field != null)
-						parent.field.completeSustain(note);
-					parent.completeSustain(note, _id);
-				}
+				// Long-sustain completion is dispatched by processJudgeSustain.
 			}
 
 			if (diff + sustainLength - SUSTAIN_TAIL_END < 0)
