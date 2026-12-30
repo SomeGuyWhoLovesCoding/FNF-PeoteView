@@ -287,8 +287,8 @@ class NoteSystem {
 						&& virtualNote.ref.lane == headVirtual.ref.lane
 						&& virtualNote.ref.type == headVirtual.ref.type
 						&& virtualNote.ref.duration == headVirtual.ref.duration) {
-						headVirtual.addedAlpha += 1.0;
-						headVirtual.notesInOne++;
+						headVirtual.addedAlpha += 1.0 + virtualNote.addedAlpha;
+						headVirtual.notesInOne = Int64.add(headVirtual.notesInOne, virtualNote.notesInOne);
 						if (headNote != null)
 							headNote.addedAlpha = headVirtual.addedAlpha;
 						if (noteToHitIdx == virtualNote.globalIndex)
@@ -798,7 +798,7 @@ class NoteSystem {
 			visualRep = noteSpr;
 		}
 
-		if (visualRep != null && extraVisualCount > 0) {
+		if (!isHit && visualRep != null && extraVisualCount > 0) {
 			visualRep.addedAlpha += tooling.Tools.int64ToFloat(extraVisualCount);
 			visualRep.notesInOne = Int64.add(visualRep.notesInOne, extraVisualCount);
 		}

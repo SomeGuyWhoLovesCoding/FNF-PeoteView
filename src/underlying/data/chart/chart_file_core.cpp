@@ -551,7 +551,7 @@ public:
 		if (!u.spam) return u.notes[(size_t)local];
 		uint32_t track = 0;
 		uint64_t noteIdx = 0;
-		ChartNote cn;
+		ChartNote cn{};
 		if (!spamTrackInfo(u, local, track, noteIdx)) return cn;
 		const auto& t = u.spamTracks[track];
 		cn.pos = fvc8::spamTrackPos(t.basePos, t.step, noteIdx);

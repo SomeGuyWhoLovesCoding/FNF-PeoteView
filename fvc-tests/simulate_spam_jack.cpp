@@ -1025,9 +1025,9 @@ int main() {
 		CHECK(core_editorSpamIndexAt(0) == 1);
 		CHECK(core_editorSpamTypeAt(0) == 2);
 		CHECK(core_editorSpamLaneAt(0) == 3);
-		// A marker may not cover regular notes or another marker.
+		// A marker may not cover regular notes or overlap the same column.
 		CHECK(core_editorSpamAdd(0.5, edStep, 0.0, edCount, 0, 0, 0) < 0);
-		CHECK(core_editorSpamAdd(1.5, edStep, 0.0, edCount, 0, 0, 0) < 0);
+		CHECK(core_editorSpamAdd(1.5, edStep, 0.0, edCount, 1, 2, 3) < 0);
 		CHECK(core_editorSpamCount() == 1);
 		// Wheel density up one level, same duration.
 		const double newDensity = 2097152.0;
@@ -1189,10 +1189,10 @@ int main() {
 		// Duplicate column (same lane + index) is rejected even with another type.
 		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount, 1, 2, 3) < 0);
 		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount, 1, 0, 3) < 0);
-		// Unaligned overlap is rejected.
-		CHECK(core_editorSpamAdd(2.0, chStep * 2.0, 0.0, chCount, 0, 0, 1) < 0);
-		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount * 2.0, 0, 0, 1) < 0);
-		CHECK(core_editorSpamAdd(2.5, chStep, 0.0, chCount, 0, 0, 1) < 0);
+		// Same-column overlap is rejected even when unaligned.
+		CHECK(core_editorSpamAdd(2.0, chStep * 2.0, 0.0, chCount, 1, 2, 3) < 0);
+		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount * 2.0, 2, 0, 0) < 0);
+		CHECK(core_editorSpamAdd(2.5, chStep, 0.0, chCount, 1, 2, 3) < 0);
 		CHECK(core_editorSpamCount() == 2);
 		// Add/remove of the chord partner is undoable/redoable.
 		CHECK(core_editorUndo());
@@ -1606,6 +1606,207 @@ int main() {
 			streamMs, judgeMs, findMs);
 		core_clearJudgements();
 		core_destroyChart();
+	}
+
+	// ---------------------------------------------------------------
+	// 12. Deterministic judgement cursor: fixed groups anchored at track
+	//     index 0, independent of the render window phase.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		const double dStep = std::ldexp(1.0, -16);
+		const double dBase = 2.0;
+		fvc8::SpamTrack dt;
+		dt.basePos = dBase; dt.step = dStep; dt.dur = 0.0; dt.count = 10; dt.idx = 2; dt.setKind(3, 1);
+		std::vector<fvc8::Note> dReg = { mk(0.5, 0.0, 0, 0, 0), mk(5.0, 0.0, 0, 0, 0) };
+		std::vector<uint8_t> dBytes;
+		CHECK(fvc8::encodeFileWithTracks(dReg, std::vector<fvc8::SpamTrack>{ dt }, dBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(dBytes.data()), (std::streamsize)dBytes.size());
+		}
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 12);
+		const int64_t dbFirst = 1; // one regular note before the marker
+		CHECK(core_judgePrepare(dBase, gap) == 1);
+		std::vector<int64_t> dHeads;
+		std::vector<int64_t> dFollowers;
+		std::set<std::pair<uint64_t, uint64_t>> dGuids;
+		double dPrev = -1.0, dLastSpamPos = -1.0;
+		bool dOrderOk = true, dGuidOk = true;
+		while (core_judgeNext()) {
+			const double p = core_judgePos();
+			if (p > 4.0) break;
+			const int64_t id = core_judgeId();
+			dHeads.push_back(id);
+			dFollowers.push_back(core_judgeFollowers());
+			if (p < dPrev) dOrderOk = false;
+			dPrev = p;
+			dLastSpamPos = p;
+			if (core_judgeGuidHi() != core_noteGuidHi(id) || core_judgeGuidLo() != core_noteGuidLo(id)) dGuidOk = false;
+			dGuids.insert({ core_judgeGuidHi(), core_judgeGuidLo() });
+			if ((uint64_t)core_judgeKind() != kindOf(mk(0.0, 0.0, 2, 3, 1))) dOrderOk = false;
+		}
+		CHECK(dOrderOk);
+		CHECK(dGuidOk);
+		CHECK(dHeads.size() == 3u);
+		CHECK(dGuids.size() == dHeads.size());
+		if (dHeads.size() == 3u) {
+			CHECK(dHeads[0] == dbFirst && dHeads[1] == dbFirst + 4 && dHeads[2] == dbFirst + 8);
+			CHECK(dFollowers[0] == 3 && dFollowers[1] == 3 && dFollowers[2] == 1);
+			CHECK(fvc8::dblBits(dLastSpamPos) == fvc8::dblBits(fvc8::spamTrackPos(dBase, dStep, 8)));
+		}
+		// Starting inside a follower group always lands on the next fixed head.
+		CHECK(core_judgePrepare(dBase + 0.5 * dStep, gap) == 1);
+		CHECK(core_judgeNext() && core_judgeId() == dbFirst + 4);
+		CHECK(core_judgePrepare(dBase + 4.0 * dStep, gap) == 1);
+		CHECK(core_judgeNext() && core_judgeId() == dbFirst + 4);
+		CHECK(core_judgePrepare(dBase + 4.5 * dStep, gap) == 1);
+		CHECK(core_judgeNext() && core_judgeId() == dbFirst + 8);
+		// Followers resolve only within their own fixed group.
+		core_clearJudgements();
+		CHECK(core_judgePrepare(dBase, gap) == 1);
+		int64_t dCovered = 0;
+		int64_t dHeadCount = 0;
+		while (core_judgeNext()) {
+			if (core_judgePos() > 4.0) break;
+			const int64_t id = core_judgeId();
+			core_setJudgeState(id, 1);
+			const int64_t f = core_judgeResolveFollowers(id, gap, 1);
+			CHECK(f == core_judgeFollowers());
+			dCovered += 1 + f;
+			++dHeadCount;
+		}
+		CHECK(dHeadCount == 3);
+		CHECK(dCovered == 10);
+		for (int64_t i = 0; i < 10; ++i) CHECK(core_getJudgeState(dbFirst + i) == 1);
+		CHECK(core_getJudgeState(0) == 0 && core_getJudgeState(11) == 0);
+		// Hit test never returns a skipped follower; it lands on a fixed head.
+		core_clearJudgements();
+		const double hitMs = (dBase + 5.0 * dStep) * 1000.0;
+		const int64_t noFollowerHit = core_findPlayerHitNote(1, 2, hitMs, 0.02, 0.0, 100000.0, 4);
+		const int64_t judgeHit = core_judgeFindPlayerHit(1, 2, hitMs, 0.02, 4);
+		CHECK(noFollowerHit == dbFirst + 4);
+		CHECK(judgeHit == noFollowerHit);
+		CHECK(core_judgeFindPlayerHit(1, 2, (dBase + 1.0 * dStep) * 1000.0, 0.02, 4) == dbFirst);
+		core_clearJudgements();
+	}
+	// ---------------------------------------------------------------
+	// 13. Overlapping non-aligned spam markers on different columns:
+	//     new marker starts at the clicked position, not the old chord base.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> oReg = { mk(0.5, 0.0, 0, 0, 0), mk(5.0, 0.0, 0, 0, 0) };
+		std::vector<uint8_t> oBytes;
+		CHECK(fvc8::encodeFile(oReg, oBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(oBytes.data()), (std::streamsize)oBytes.size());
+		}
+		const double oStep = std::ldexp(1.0, -16);
+		const double oABase = 2.0;
+		const double oCBase = 2.02;
+		const double oACount = 4000.0;
+		const double oCCount = 2000.0;
+		core_setEditorMode(true);
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2);
+		const int64_t oA = core_editorSpamAdd(oABase, oStep, 0.0, oACount, 0, 0, 0);
+		const int64_t oB = core_editorSpamAdd(oABase, oStep, 0.0, oACount, 1, 1, 1);
+		const int64_t oC = core_editorSpamAdd(oCBase, oStep, 0.0, oCCount, 2, 2, 2);
+		CHECK(oA > 0 && oB > 0 && oC > 0);
+		CHECK(core_editorSpamCount() == 3);
+		// New marker base is the clicked time, not the chord base below it.
+		auto markerBaseById = [&](int64_t mid) -> double {
+			for (int32_t i = 0; i < core_editorSpamCount(); ++i)
+				if (core_editorSpamIdAt(i) == mid) return core_editorSpamBasePosAt(i);
+			return 0.0;
+		};
+		CHECK(fvc8::dblBits(markerBaseById(oC)) == fvc8::dblBits(oCBase));
+		CHECK(fvc8::dblBits(markerBaseById(oA)) == fvc8::dblBits(oABase));
+		// Same-column overlap is still rejected.
+		CHECK(core_editorSpamAdd(oCBase, oStep, 0.0, oCCount, 0, 0, 0) < 0);
+		CHECK(core_editorSpamAdd(oCBase, oStep, 0.0, oCCount, 1, 1, 1) < 0);
+		CHECK(core_editorSpamCount() == 3);
+		CHECK(core_saveChart());
+		core_destroyChart();
+		// Reopen in gameplay: one connected spam unit with 3 time-ordered tracks.
+		core_setEditorMode(false);
+		core_loadChart(editPath.string().c_str());
+		const int64_t oTotal = 2 + (int64_t)oACount + (int64_t)oACount + (int64_t)oCCount;
+		CHECK(core_getLength() == oTotal);
+		ShardedNoteStore* oStore = core_testStore();
+		CHECK(oStore != nullptr && oStore->units.size() == 3u);
+		if (oStore && oStore->units.size() == 3u) {
+			const auto& oUnit = oStore->units[1];
+			CHECK(oUnit.spam && oUnit.spamTracks.size() == 3u);
+			CHECK(oUnit.spamTracks[0].idx == 0u && oUnit.spamTracks[0].lane() == 0u);
+			CHECK(oUnit.spamTracks[1].idx == 1u && oUnit.spamTracks[1].lane() == 1u);
+			CHECK(oUnit.spamTracks[2].idx == 2u && oUnit.spamTracks[2].lane() == 2u);
+			CHECK(fvc8::dblBits(oUnit.spamTracks[2].basePos) == fvc8::dblBits(oCBase));
+			double prevP = -1.0;
+			bool orderOk = true;
+			for (int64_t local = 0; local < (int64_t)oUnit.noteCount; ++local) {
+				const double p = ShardedNoteStore::unitPosAtLocal(oUnit, (uint64_t)local);
+				if (p < prevP) orderOk = false;
+				prevP = p;
+			}
+			CHECK(orderOk);
+			CHECK(fvc8::dblBits(ShardedNoteStore::unitLastPosOf(oUnit)) == fvc8::dblBits(fvc8::spamTrackLastPos(oUnit.spamTracks[0])));
+		}
+		// Judge cursor walks every track's fixed groups in time order.
+		core_clearJudgements();
+		CHECK(core_judgePrepare(2.0, gap) == 1);
+		std::vector<std::pair<uint64_t, int64_t>> oHeads;
+		double oPrev = -1.0;
+		bool oOrder = true;
+		while (core_judgeNext()) {
+			const double p = core_judgePos();
+			if (p > 3.0) break;
+			oHeads.push_back({ fvc8::dblBits(p), core_judgeId() });
+			if (p < oPrev) oOrder = false;
+			oPrev = p;
+		}
+		CHECK(oOrder);
+		const size_t oExpectHeads = 2u * (size_t)((4000u + 3u) / 4u) + (size_t)((2000u + 3u) / 4u);
+		CHECK(oHeads.size() == oExpectHeads);
+		int64_t oCovered = 0;
+		CHECK(core_judgePrepare(2.0, gap) == 1);
+		while (core_judgeNext()) {
+			if (core_judgePos() > 3.0) break;
+			const int64_t id = core_judgeId();
+			core_setJudgeState(id, 1);
+			oCovered += 1 + core_judgeResolveFollowers(id, gap, 1);
+		}
+		CHECK(oCovered == (int64_t)oACount + (int64_t)oACount + (int64_t)oCCount);
+		// Starting mid-overlap matches the canonical stream suffix.
+		const double oMid = 2.005;
+		std::vector<int64_t> oSuffix;
+		for (const auto& h : oHeads)
+			if (fvc8::bitsDbl(h.first) >= oMid) oSuffix.push_back(h.second);
+		CHECK(core_judgePrepare(oMid, gap) == 1);
+		std::vector<int64_t> oMidHeads;
+		while (core_judgeNext()) {
+			if (core_judgePos() > 3.0) break;
+			oMidHeads.push_back(core_judgeId());
+		}
+		CHECK(oMidHeads == oSuffix);
+		// Hit search returns a canonical head of the overlapping track.
+		core_clearJudgements();
+		const double oHitMs = (oCBase + 1.0 * oStep) * 1000.0;
+		const int64_t oHit = core_judgeFindPlayerHit(2, 2, oHitMs, 0.02, 4);
+		CHECK(oHit >= 0);
+		bool hitIsHead = false;
+		for (const auto& h : oHeads) if (h.second == oHit) { hitIsHead = true; break; }
+		CHECK(hitIsHead);
+		CHECK(fvc8::dblBits(core_getNote_pos(oHit)) == fvc8::dblBits(oCBase));
+		core_clearJudgements();
+		core_destroyChart();
+		std::printf("[overlap] non-aligned markers on distinct columns: clicked base preserved, one 3-track unit, %zu canonical heads covering %lld raw notes, canonical mid-start stream match\n",
+			oHeads.size(), (long long)oCovered);
 	}
 
 	cleanup();
