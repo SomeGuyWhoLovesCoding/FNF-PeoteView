@@ -422,22 +422,55 @@ static bool encodeShardSorted(Note* sorted, size_t count, std::vector<uint8_t>& 
 	return ok;
 }
 
+static inline bool spamTrackAligned(const SpamTrack& a, const SpamTrack& b) {
+	return a.count == b.count && dblBits(a.basePos) == dblBits(b.basePos) && dblBits(a.step) == dblBits(b.step);
+}
+static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
+	return a.lane() == b.lane() && a.idx == b.idx;
+}
+static bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count) {
+	for (size_t i = 0; i < count; ++i) {
+		if (!spamTrackValid(tracks[i], true)) return false;
+		if (i == 0) continue;
+		const SpamTrack& t = tracks[i];
+		const SpamTrack& prev = tracks[i - 1];
+		if (t.basePos < prev.basePos) return false;
+		if (t.basePos > spamTrackLastPos(prev)) continue;
+		// Overlap is allowed only for an aligned chord group on distinct columns.
+		if (!spamTrackAligned(prev, t)) return false;
+		for (size_t j = i; j-- > 0;) {
+			if (!spamTrackAligned(tracks[j], t)) break;
+			if (spamTrackSameColumn(tracks[j], t)) return false;
+		}
+	}
+	return true;
+}
+static bool buildSpamTrackGroups(const std::vector<SpamTrack>& tracks,
+		std::vector<std::vector<SpamTrack>>& groups) {
+	groups.clear();
+	if (!tracks.empty() && !spamTrackArrayOrderOk(tracks.data(), tracks.size())) return false;
+	for (const SpamTrack& t : tracks) {
+		if (!groups.empty() && spamTrackAligned(groups.back()[0], t))
+			groups.back().push_back(t);
+		else
+			groups.push_back({t});
+	}
+	return true;
+}
+
 static bool encodeSpamShardAt(const SpamTrack* tracks, size_t count, std::vector<uint8_t>& out,
 		size_t outBase, ShardStats* statsOut) {
 	if (count == 0 || count > 0xFFFFFFFFull || !tracks) return false;
 	const uint64_t elemCount = spamShardElemCount((uint64_t)count);
 	if (elemCount > kMaxShardElems || elemCount > 0xFFFFFFFFull) return false;
+	if (!spamTrackArrayOrderOk(tracks, count)) return false;
 	uint64_t totalNotes = 0;
 	uint32_t laneRange = 1, typeRange = 1, indexRange = 1;
 	double firstPos = 0.0, lastPos = 0.0;
-	double prevLast = 0.0;
 	for (size_t i = 0; i < count; ++i) {
 		const SpamTrack& t = tracks[i];
-		if (!spamTrackValid(t, true)) return false;
-		if (i > 0 && !(t.basePos > prevLast)) return false;
 		if (i == 0) firstPos = t.basePos;
 		lastPos = spamTrackLastPos(t);
-		prevLast = lastPos;
 		totalNotes += t.count;
 		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
 		if (t.lane() + 1u > laneRange) laneRange = t.lane() + 1u;
@@ -616,15 +649,14 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	}
 	sortByPos(regular);
 	std::vector<SpamTrack> tr = tracks;
-	for (SpamTrack& t : tr) {
+	for (const SpamTrack& t : tr) {
 		if (!spamTrackValid(t, true)) return false;
 	}
 	std::stable_sort(tr.begin(), tr.end(), [](const SpamTrack& a, const SpamTrack& b) {
 		return a.basePos < b.basePos;
 	});
-	for (size_t i = 1; i < tr.size(); ++i) {
-		if (!(tr[i].basePos > spamTrackLastPos(tr[i - 1]))) return false;
-	}
+	std::vector<std::vector<SpamTrack>> groups;
+	if (!buildSpamTrackGroups(tr, groups)) return false;
 	// Compress exact spam runs still present in regular notes (for example after
 	// an editor materialized a track). Runs that collide with an explicit track
 	// stay literal.
@@ -655,9 +687,7 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 			std::stable_sort(tr.begin(), tr.end(), [](const SpamTrack& a, const SpamTrack& b) {
 				return a.basePos < b.basePos;
 			});
-			for (size_t i = 1; i < tr.size(); ++i) {
-				if (!(tr[i].basePos > spamTrackLastPos(tr[i - 1]))) return false;
-			}
+			if (!buildSpamTrackGroups(tr, groups)) return false;
 		}
 	}
 	// Regular notes may not sit inside a spam track span. Notes at the exact
@@ -676,25 +706,25 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 		bool spam = false;
 		size_t begin = 0;
 		size_t end = 0;
-		SpamTrack track;
+		std::vector<SpamTrack> tracks;
 	};
 	std::vector<PlanShard> plan;
 	const size_t R = regular.size();
 	const size_t plannedShards = R ? (R + kShardNoteBudget - 1) / kShardNoteBudget : 0;
 	const size_t perShard = plannedShards ? (R + plannedShards - 1) / plannedShards : 1;
-	size_t ri = 0, ti = 0;
-	while (ri < R || ti < tr.size()) {
-		if (ti < tr.size() && (ri >= R || regular[ri].pos > tr[ti].basePos)) {
+	size_t ri = 0, gi = 0;
+	while (ri < R || gi < groups.size()) {
+		if (gi < groups.size() && (ri >= R || regular[ri].pos > groups[gi][0].basePos)) {
 			PlanShard ps;
 			ps.spam = true;
-			ps.track = tr[ti];
+			ps.tracks = groups[gi];
 			plan.push_back(ps);
-			++ti;
+			++gi;
 			continue;
 		}
-		const double nextTrackBase = ti < tr.size() ? tr[ti].basePos : 0.0;
+		const double nextTrackBase = gi < groups.size() ? groups[gi][0].basePos : 0.0;
 		auto allowed = [&](size_t idx) {
-			return ti >= tr.size() || regular[idx].pos <= nextTrackBase;
+			return gi >= groups.size() || regular[idx].pos <= nextTrackBase;
 		};
 		const size_t start = ri;
 		const size_t limit = std::min(R, start + perShard);
@@ -718,7 +748,7 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 		const size_t payloadOffset = out.size();
 		ShardStats st;
 		if (ps.spam) {
-			if (!encodeSpamShardAt(&ps.track, 1, out, payloadOffset, &st)) {
+			if (!encodeSpamShardAt(ps.tracks.data(), ps.tracks.size(), out, payloadOffset, &st)) {
 				out.clear();
 				return false;
 			}

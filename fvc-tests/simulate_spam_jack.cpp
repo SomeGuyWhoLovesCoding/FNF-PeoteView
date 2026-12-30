@@ -212,7 +212,7 @@ int main() {
 				CHECK(u.notes.capacity() == 0u);
 				storedSpamNotes += u.noteCount;
 				CHECK(u.noteCount == N);
-				CHECK(u.spamTrack.count == N);
+				CHECK(u.spamTracks[0].count == N);
 			} else {
 				storedRegularNotes += u.notes.size();
 				unitSizes.push_back(u.notes.size());
@@ -578,10 +578,11 @@ int main() {
 			const auto* su = spamUnit();
 			CHECK(su != nullptr);
 			if (su) {
-				CHECK(!su->spamBlocks.empty());
-				CHECK(su->spamBlocks[0].lo == (uint64_t)(head - trackFirstId));
-				CHECK(su->spamBlocks[0].hi == (uint64_t)(head - trackFirstId));
-				CHECK(su->spamBlocks[0].state == 3);
+				CHECK(su->spamBlocks.size() == 1u);
+				CHECK(!su->spamBlocks[0].empty());
+				CHECK(su->spamBlocks[0][0].lo == (uint64_t)(head - trackFirstId));
+				CHECK(su->spamBlocks[0][0].hi == (uint64_t)(head - trackFirstId));
+				CHECK(su->spamBlocks[0][0].state == 3);
 				CHECK(!su->bitsInit);
 				CHECK(su->judge.w.empty());
 				CHECK(su->hit.w.empty());
@@ -595,9 +596,10 @@ int main() {
 			CHECK(core_getJudgeState(head + 4) == 0);
 			if (su) {
 				CHECK(su->spamBlocks.size() == 1u);
-				CHECK(su->spamBlocks[0].lo == (uint64_t)(head - trackFirstId));
-				CHECK(su->spamBlocks[0].hi == (uint64_t)(head - trackFirstId) + 3ull);
-				CHECK(su->spamBlocks[0].state == 3);
+				CHECK(su->spamBlocks[0].size() == 1u);
+				CHECK(su->spamBlocks[0][0].lo == (uint64_t)(head - trackFirstId));
+				CHECK(su->spamBlocks[0][0].hi == (uint64_t)(head - trackFirstId) + 3ull);
+				CHECK(su->spamBlocks[0][0].state == 3);
 			}
 		}
 		CHECK(core_resolveSkipFollowers(0, gap, 1) == 0); // regular notes are 0.5 s apart
@@ -608,7 +610,7 @@ int main() {
 			const auto* su = spamUnit();
 			CHECK(su != nullptr);
 			if (su) {
-				CHECK(su->spamBlocks.empty());
+				CHECK(su->spamBlocks.size() == 1u && su->spamBlocks[0].empty());
 				CHECK(!su->bitsInit);
 				CHECK(su->judge.w.empty() && su->hit.w.empty());
 			}
@@ -775,7 +777,7 @@ int main() {
 		bool stillMarker = false;
 		if (store) {
 			for (const auto& u : store->units) {
-				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) {
+				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTracks[0].count == N) {
 					stillMarker = true;
 					break;
 				}
@@ -793,7 +795,7 @@ int main() {
 		if (store) {
 			for (const auto& u : store->units) {
 				if (u.spam) {
-					if (u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) stillMarker = true;
+					if (u.notes.empty() && u.notes.capacity() == 0u && u.spamTracks[0].count == N) stillMarker = true;
 				}
 			}
 		}
@@ -820,7 +822,7 @@ int main() {
 		bool finalMarker = false;
 		if (store) {
 			for (const auto& u : store->units)
-				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTrack.count == N) finalMarker = true;
+				if (u.spam && u.notes.empty() && u.notes.capacity() == 0u && u.spamTracks[0].count == N) finalMarker = true;
 		}
 		CHECK(finalMarker);
 		std::printf("[save] after reload + add after track + save: notes=%lld still one spam marker (120 bytes)\n",
@@ -855,7 +857,7 @@ int main() {
 		bool marker = false;
 		if (store) {
 			for (const auto& u : store->units)
-				if (u.spam && u.notes.empty() && u.spamTrack.count == M) marker = true;
+				if (u.spam && u.notes.empty() && u.spamTracks[0].count == M) marker = true;
 		}
 		CHECK(marker);
 		if (store) {
@@ -871,7 +873,7 @@ int main() {
 			CHECK(core_getJudgeState(1 + 3) == 3);
 			CHECK(core_getJudgeState(1 + (int64_t)M - 1) == 1);
 			CHECK(core_getJudgeState(1 + 10) == 0);
-			CHECK(store->units[1].spam && !store->units[1].spamBlocks.empty());
+			CHECK(store->units[1].spam && !store->units[1].spamBlocks[0].empty());
 			CHECK(store->mirrorIndexRange(1, (int64_t)M, 12) == (int64_t)M);
 			CHECK(!store->units[1].spam && store->units[1].notes.size() == (size_t)M);
 			CHECK(core_getJudgeState(1) == 3);
@@ -942,8 +944,8 @@ int main() {
 		marker = false;
 		if (store) {
 			for (const auto& u : store->units) {
-				if (u.spam && u.notes.empty() && u.spamTrack.count == M
-						&& u.spamTrack.idx == 0u && u.spamTrack.lane() == 2u) marker = true;
+				if (u.spam && u.notes.empty() && u.spamTracks[0].count == M
+						&& u.spamTracks[0].idx == 0u && u.spamTracks[0].lane() == 2u) marker = true;
 			}
 		}
 		CHECK(marker);
@@ -969,8 +971,8 @@ int main() {
 		bool remMarker = false;
 		if (store) {
 			for (const auto& u : store->units) {
-				if (u.spam && u.notes.empty() && u.spamTrack.count == M - 1
-						&& u.spamTrack.basePos == fvc8::spamTrackPos(2.0, step, 1)) remMarker = true;
+				if (u.spam && u.notes.empty() && u.spamTracks[0].count == M - 1
+						&& u.spamTracks[0].basePos == fvc8::spamTrackPos(2.0, step, 1)) remMarker = true;
 			}
 		}
 		CHECK(remMarker);
@@ -1155,8 +1157,192 @@ int main() {
 	}
 
 	// ---------------------------------------------------------------
+	// 11b. Chord spam markers: two aligned markers on different columns.
+	// ---------------------------------------------------------------
+	{
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::vector<fvc8::Note> chordRegular = {
+			mk(1.0, 0.0, 0, 0, 0),
+			mk(4.0, 0.0, 2, 1, 3)
+		};
+		std::vector<uint8_t> chordBytes;
+		CHECK(fvc8::encodeFile(chordRegular, chordBytes));
+		{
+			std::ofstream out(editPath, std::ios::binary | std::ios::trunc);
+			out.write(reinterpret_cast<const char*>(chordBytes.data()), (std::streamsize)chordBytes.size());
+		}
+		core_setEditorMode(true);
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == 2);
+		CHECK(core_editorSpamCount() == 0);
+		const double chDensity = 1048576.0;
+		const double chStep = 1.0 / chDensity;
+		const double chDurSec = 0.6;
+		const double chCount = std::round(chDurSec * chDensity);
+		const int64_t midA = core_editorSpamAdd(2.0, chStep, 0.0, chCount, 1, 2, 3);
+		CHECK(midA > 0);
+		// Same location, different column and strumline: chord is allowed.
+		const int64_t midB = core_editorSpamAdd(2.0, chStep, 0.0, chCount, 2, 0, 0);
+		CHECK(midB > 0);
+		CHECK(core_editorSpamCount() == 2);
+		// Duplicate column (same lane + index) is rejected even with another type.
+		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount, 1, 2, 3) < 0);
+		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount, 1, 0, 3) < 0);
+		// Unaligned overlap is rejected.
+		CHECK(core_editorSpamAdd(2.0, chStep * 2.0, 0.0, chCount, 0, 0, 1) < 0);
+		CHECK(core_editorSpamAdd(2.0, chStep, 0.0, chCount * 2.0, 0, 0, 1) < 0);
+		CHECK(core_editorSpamAdd(2.5, chStep, 0.0, chCount, 0, 0, 1) < 0);
+		CHECK(core_editorSpamCount() == 2);
+		// Add/remove of the chord partner is undoable/redoable.
+		CHECK(core_editorUndo());
+		CHECK(core_editorSpamCount() == 1);
+		CHECK(core_editorRedo());
+		CHECK(core_editorSpamCount() == 2);
+		// Update stays aligned or fails on duplicate column.
+		CHECK(core_editorSpamUpdate(midB, 2.0, chStep, 0.0, chCount, 0, 1, 1));
+		CHECK(core_editorSpamUpdate(midB, 2.0, chStep, 0.0, chCount, 1, 2, 3) == false);
+		CHECK(core_editorSpamCount() == 2);
+		CHECK(core_saveChart());
+		{
+			std::vector<uint8_t> savedBytes;
+			std::ifstream in(editPath, std::ios::binary | std::ios::ate);
+			const std::streamsize sz = in.tellg();
+			in.seekg(0, std::ios::beg);
+			savedBytes.resize((size_t)sz);
+			in.read(reinterpret_cast<char*>(savedBytes.data()), sz);
+			uint32_t fsc = 0;
+			fvc8::U128 ftn;
+			CHECK(fvc8::parseFile(savedBytes.data(), savedBytes.size(), fsc, ftn));
+			CHECK(fsc == 3u);
+			CHECK(ftn == fvc8::U128((uint64_t)(2 + 2 * chCount)));
+			uint32_t chSpamShards = 0, chTracks = 0;
+			for (uint32_t s = 0; s < fsc; ++s) {
+				fvc8::DirEntry e;
+				fvc8::ShardStats st;
+				CHECK(fvc8::dirEntryAt(savedBytes.data(), savedBytes.size(), s, e));
+				CHECK(fvc8::parseShardHeader(savedBytes.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
+				if (st.spamShard) {
+					++chSpamShards;
+					chTracks = st.spamTrackCount;
+					CHECK(st.noteCount == (uint32_t)(2 * chCount));
+				}
+			}
+			CHECK(chSpamShards == 1u && chTracks == 2u);
+			std::vector<fvc8::Note> decRegular;
+			std::vector<fvc8::SpamTrack> decTracks;
+			CHECK(fvc8::decodeFileCompact(savedBytes.data(), savedBytes.size(), decRegular, decTracks));
+			CHECK(decRegular.size() == 2u && decTracks.size() == 2u);
+			if (decTracks.size() == 2u) {
+				CHECK(decTracks[0].count == decTracks[1].count);
+				CHECK(fvc8::dblBits(decTracks[0].basePos) == fvc8::dblBits(decTracks[1].basePos));
+				CHECK(fvc8::dblBits(decTracks[0].step) == fvc8::dblBits(decTracks[1].step));
+				CHECK(!(decTracks[0].lane() == decTracks[1].lane() && decTracks[0].idx == decTracks[1].idx));
+			}
+		}
+		// Gameplay streaming interleaves both tracks and judges them independently.
+		core_setEditorMode(false);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		const int64_t chTotal = 2 + (int64_t)(2 * chCount);
+		CHECK(core_getLength() == chTotal);
+		ShardedNoteStore* chStore = core_testStore();
+		CHECK(chStore != nullptr);
+		if (chStore) {
+			const auto* cu = chStore->units.size() > 1 ? &chStore->units[1] : nullptr;
+			CHECK(cu != nullptr && cu->spam && cu->notes.empty());
+			if (cu) {
+				CHECK(cu->spamTracks.size() == 2u);
+				CHECK(cu->spamBlocks.size() == 2u);
+				CHECK(cu->spamTracks[0].idx == 1u && cu->spamTracks[0].lane() == 3u && cu->spamTracks[0].type() == 2u);
+				CHECK(cu->spamTracks[1].idx == 0u && cu->spamTracks[1].lane() == 1u && cu->spamTracks[1].type() == 1u);
+			}
+		}
+		const int64_t chFirstId = 1; // one regular note sits before the marker
+		CHECK(fvc8::dblBits(core_getNote_pos(chFirstId)) == fvc8::dblBits(2.0));
+		CHECK(fvc8::dblBits(core_getNote_pos(chFirstId + 1)) == fvc8::dblBits(2.0));
+		CHECK(core_getNote_kind(chFirstId) != core_getNote_kind(chFirstId + 1));
+		CHECK(!(core_noteGuidHi(chFirstId) == core_noteGuidHi(chFirstId + 1)
+			&& core_noteGuidLo(chFirstId) == core_noteGuidLo(chFirstId + 1)));
+		CHECK(core_resolveSkipFollowers(chFirstId, gap, 3) == 52);
+		CHECK(core_getJudgeState(chFirstId) == 0);
+		CHECK(core_getJudgeState(chFirstId + 1) == 0);
+		CHECK(core_getJudgeState(chFirstId + 2) == 3);
+		CHECK(core_getJudgeState(chFirstId + 3) == 0);
+		CHECK(core_getJudgeState(chFirstId + 2 * 52) == 3);
+		CHECK(core_getJudgeState(chFirstId + 2 * 53) == 0);
+		CHECK(core_resolveSkipFollowers(chFirstId + 1, gap, 3) == 52);
+		CHECK(core_getJudgeState(chFirstId + 3) == 3);
+		CHECK(core_getJudgeState(chFirstId + 1 + 2 * 52) == 3);
+		CHECK(core_getJudgeState(chFirstId + 1 + 2 * 53) == 0);
+		core_clearJudgements();
+		CHECK(core_getJudgeState(chFirstId + 2) == 0 && core_getJudgeState(chFirstId + 3) == 0);
+		// Full marker pass: emitted heads cover every raw chord note once and
+		// all emitted heads have unique 128-bit GUIDs.
+		const double chEnd = 2.0 + chDurSec;
+		CHECK(core_timePrepare(2.0, chEnd + 0.0001, gap) == 1);
+		std::vector<int64_t> chordHeads;
+		std::set<std::pair<uint64_t, uint64_t>> chordGuids;
+		bool chordPosOk = true;
+		while (core_timeNext()) {
+			const int64_t eid = core_timeId();
+			chordHeads.push_back(eid);
+			const double p = core_timePos();
+			if (!(p >= 2.0 && p < chEnd)) chordPosOk = false;
+			chordGuids.insert({ core_timeGuidHi(), core_timeGuidLo() });
+		}
+		CHECK(chordPosOk);
+		CHECK(chordHeads.size() > 2u);
+		CHECK(chordHeads.size() % 2u == 0u);
+		if (chordHeads.size() >= 2u) {
+			CHECK(fvc8::dblBits(core_getNote_pos(chordHeads[0])) == fvc8::dblBits(2.0));
+			CHECK(fvc8::dblBits(core_getNote_pos(chordHeads[1])) == fvc8::dblBits(2.0));
+		}
+		CHECK(chordGuids.size() == chordHeads.size());
+		core_clearJudgements();
+		int64_t chordCovered = 0;
+		for (int64_t h : chordHeads) {
+			core_setJudgeState(h, 3);
+			const int64_t f = core_resolveSkipFollowers(h, gap, 3);
+			chordCovered += 1 + f;
+		}
+		CHECK(chordCovered == (int64_t)(2 * chCount));
+		CHECK(core_getJudgeState(chFirstId) == 3);
+		CHECK(core_getJudgeState(chFirstId + 1) == 3);
+		CHECK(core_getJudgeState(chTotal - 2) == 3);
+		CHECK(core_getJudgeState(chTotal - 1) == 0); // regular note after the marker
+		CHECK(core_getJudgeState(0) == 0);
+		if (chStore && chStore->units.size() > 1) {
+			CHECK(chStore->units[1].spamBlocks.size() == 2u);
+			CHECK(chStore->units[1].spamBlocks[0].size() <= 2u);
+			CHECK(chStore->units[1].spamBlocks[1].size() <= 2u);
+			CHECK(chStore->debugSpamJudgementBytes() <= 4096u);
+		}
+		// Editor reload still shows both markers and removing one saves one track.
+		core_setEditorMode(true);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_editorSpamCount() == 2);
+		const int64_t chId0 = core_editorSpamIdAt(0);
+		const int64_t chId1 = core_editorSpamIdAt(1);
+		CHECK(core_editorSpamRemove(chId1));
+		CHECK(core_editorSpamCount() == 1);
+		CHECK(core_editorSpamIdAt(0) == chId0);
+		CHECK(core_saveChart());
+		core_setEditorMode(false);
+		core_destroyChart();
+		core_loadChart(editPath.string().c_str());
+		CHECK(core_getLength() == (int64_t)(2 + chCount));
+		core_setEditorMode(false);
+		core_destroyChart();
+		std::printf("[chord] spam marker chords: editor add/update/reject duplicate, one spam shard with 2 tracks, gameplay emits %zu interleaved heads with unique GUIDs covering %lld raw notes, reload/remove saves 1 track\n",
+			chordHeads.size(), (long long)chordCovered);
+	}
+
+	// ---------------------------------------------------------------
 	// 12. Spam marker tail metadata and skip followers after the marker.
 	// ---------------------------------------------------------------
+
 	{
 		core_setEditorMode(false);
 		core_destroyChart();
@@ -1309,7 +1495,7 @@ int main() {
 		CHECK(core_getJudgeState(bigEndId - 1) == 3);
 		CHECK(core_getJudgeState(bigEndId) == 0); // second marker starts unjudged
 		if (store) {
-			CHECK(store->units[1].spamBlocks.size() == 1u);
+			CHECK(store->units[1].spamBlocks.size() == 1u && store->units[1].spamBlocks[0].size() == 1u);
 			CHECK(store->debugSpamJudgementBytes() <= 4096u);
 		}
 		const auto t2 = std::chrono::steady_clock::now();

@@ -32,7 +32,7 @@
 			all.reserve(total);
 			for (const auto& u : store.units) {
 				if (u.spam) {
-					tracks.push_back(u.spamTrack);
+					for (const auto& t : u.spamTracks) tracks.push_back(t);
 					continue;
 				}
 				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));

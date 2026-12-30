@@ -41,6 +41,12 @@ static inline bool isSpamShardHeaderWords(const uint8_t* elems, uint32_t elemCou
 	return getU64(elems + (size_t)kMarkerSlotElems * 8u) == kSpamTrackMarker;
 }
 
+static inline bool spamDecodeAligned(const SpamTrack& a, const SpamTrack& b) {
+	return a.count == b.count && dblBits(a.basePos) == dblBits(b.basePos) && dblBits(a.step) == dblBits(b.step);
+}
+static inline bool spamDecodeSameColumn(const SpamTrack& a, const SpamTrack& b) {
+	return a.lane() == b.lane() && a.idx == b.idx;
+}
 static bool readSpamShardTracks(const uint8_t* elems, const ShardStats& st,
 		std::vector<SpamTrack>& out) {
 	if (!st.spamShard || st.spamTrackCount == 0u) return false;
@@ -52,7 +58,18 @@ static bool readSpamShardTracks(const uint8_t* elems, const ShardStats& st,
 		const size_t at = (size_t)kSpamShardBaseElems + (size_t)i * kSpamTrackStructElems;
 		const SpamTrack t = readSpamTrack(elems + at * 8u);
 		if (!spamTrackValid(t, false)) return false;
-		if (i > 0 && !(t.basePos > prevLast)) return false;
+		if (i > 0) {
+			const SpamTrack& prev = out.back();
+			if (t.basePos < prev.basePos) return false;
+			if (t.basePos <= prevLast) {
+				// Overlap is allowed only for aligned chord tracks on distinct columns.
+				if (!spamDecodeAligned(prev, t)) return false;
+				for (size_t j = out.size(); j-- > 0;) {
+					if (!spamDecodeAligned(out[j], t)) break;
+					if (spamDecodeSameColumn(out[j], t)) return false;
+				}
+			}
+		}
 		prevLast = spamTrackLastPos(t);
 		totalNotes += t.count;
 		if (totalNotes > (uint64_t)kSpamTrackMaxNotes32) return false;
