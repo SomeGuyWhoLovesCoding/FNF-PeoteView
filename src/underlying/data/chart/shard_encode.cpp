@@ -320,13 +320,12 @@ static bool encodeHierarchy(const std::vector<Note>& sortedRegular, std::vector<
 
 static void fillHeader(std::vector<uint8_t>& out, uint64_t totalBytes, U128 totalNotes,
 		uint64_t regularNotes, uint64_t shardCount, uint64_t laneRoot,
-		uint64_t spamOffset, uint64_t spamCount, uint64_t shardTableOffset) {
+		uint64_t spamOffset, uint64_t spamCount, uint64_t shardTableOffset, uint32_t flags) {
 	std::memcpy(out.data(), kMagic, 16);
 	const uint16_t ver = kVersion;
 	const uint16_t hb = (uint16_t)kHeaderBytes;
 	std::memcpy(out.data() + kHeaderVersionOffset, &ver, 2);
 	std::memcpy(out.data() + kHeaderHeaderBytesOffset, &hb, 2);
-	const uint32_t flags = 0u;
 	std::memcpy(out.data() + kHeaderFlagsOffset, &flags, 4);
 	writeU64At(out, kHeaderTotalBytesOffset, totalBytes);
 	writeU64At(out, kHeaderTotalNotesLoOffset, totalNotes.lo);
@@ -404,9 +403,14 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 	}
 	uint64_t spamOff = 0;
 	U128 spamNotes;
+	bool wide = false;
+	for (const SpamTrack& t : tr) {
+		if (t.countHi != 0ull) { wide = true; break; }
+	}
+	const uint32_t stride = wide ? kWideSpamTrackStructBytes : kSpamTrackStructBytes;
 	if (!tr.empty()) {
 		if (tr.size() > (size_t)UINT64_MAX) { out.clear(); return false; }
-		const uint64_t spamBytes = (uint64_t)tr.size() * kSpamTrackStructBytes;
+		const uint64_t spamBytes = (uint64_t)tr.size() * stride;
 		if (spamBytes > (uint64_t)SIZE_MAX || spamBytes > (uint64_t)SIZE_MAX - (uint64_t)out.size()) {
 			out.clear();
 			return false;
@@ -415,18 +419,27 @@ bool encodeFileWithTracks(const std::vector<Note>& notes,
 		out.resize(out.size() + (size_t)spamBytes, 0u);
 		for (size_t i = 0; i < tr.size(); ++i) {
 			const SpamTrack& t = tr[i];
-			const size_t at = (size_t)spamOff + i * kSpamTrackStructBytes;
+			const size_t at = (size_t)spamOff + i * stride;
 			writeU64At(out, at + 0, dblBits(t.basePos));
 			writeU64At(out, at + 8, dblBits(t.step));
 			writeU64At(out, at + 16, dblBits(t.dur));
 			writeU64At(out, at + 24, t.count);
-			writeU64At(out, at + 32, spamTrackKindWord(t));
-			spamNotes += U128(t.count);
+			if (wide) writeU64At(out, at + 32, t.countHi);
+			writeU64At(out, at + (wide ? 40 : 32), spamTrackKindWord(t));
+			if (!u128AddChecked(spamNotes, spamTrackCount128(t), spamNotes)) {
+				out.clear();
+				return false;
+			}
 		}
 	}
-	const U128 totalNotes = regularCount + spamNotes;
+	U128 totalNotes;
+	if (!u128AddChecked(regularCount, spamNotes, totalNotes)) {
+		out.clear();
+		return false;
+	}
 	fillHeader(out, (uint64_t)out.size(), totalNotes, (uint64_t)regular.size(),
-		shardCount, laneRoot, spamOff, (uint64_t)tr.size(), shardTableOffset);
+		shardCount, laneRoot, spamOff, (uint64_t)tr.size(), shardTableOffset,
+		wide ? kFlagWideSpamCount : 0u);
 	return true;
 }
 

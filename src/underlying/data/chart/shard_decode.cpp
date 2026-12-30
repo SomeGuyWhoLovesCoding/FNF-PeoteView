@@ -141,7 +141,9 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	if (std::memcmp(data, kMagic, 16) != 0) return false;
 	if (readU16(data + kHeaderVersionOffset) != kVersion) return false;
 	if (readU16(data + kHeaderHeaderBytesOffset) != (uint16_t)kHeaderBytes) return false;
-	if (getU32(data + kHeaderFlagsOffset) != 0u) return false;
+	const uint32_t flags = getU32(data + kHeaderFlagsOffset);
+	if ((flags & ~kFlagWideSpamCount) != 0u) return false;
+	const bool wideSpam = (flags & kFlagWideSpamCount) != 0u;
 	const uint64_t totalBytes = getU64(data + kHeaderTotalBytesOffset);
 	if (totalBytes != (uint64_t)size) return false;
 	const U128 totalNotes(getU64(data + kHeaderTotalNotesLoOffset),
@@ -264,27 +266,31 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 		if (spamOff != 0) return false;
 	} else {
 		if (spamOff < (uint64_t)kHeaderBytes || spamOff > (uint64_t)size) return false;
+		const uint32_t stride = wideSpam ? kWideSpamTrackStructBytes : kSpamTrackStructBytes;
 		const uint64_t avail = (uint64_t)size - spamOff;
-		if (spamCount > avail / (uint64_t)kSpamTrackStructBytes) return false;
-		const uint64_t spamBytes = spamCount * (uint64_t)kSpamTrackStructBytes;
+		if (spamCount > avail / (uint64_t)stride) return false;
+		const uint64_t spamBytes = spamCount * (uint64_t)stride;
 		if (!addRange(spamOff, spamBytes)) return false;
 		if (spamCount > (uint64_t)SIZE_MAX / sizeof(SpamTrack)) return false;
 		pf.spam.reserve((size_t)spamCount);
 		for (uint64_t i = 0; i < spamCount; ++i) {
-			const uint8_t* p = data + (size_t)spamOff + (size_t)i * kSpamTrackStructBytes;
+			const uint8_t* p = data + (size_t)spamOff + (size_t)i * stride;
 			SpamTrack t;
 			t.basePos = bitsDbl(getU64(p + 0));
 			t.step = bitsDbl(getU64(p + 8));
 			t.dur = bitsDbl(getU64(p + 16));
 			t.count = getU64(p + 24);
-			spamTrackSetKindWord(t, getU64(p + 32));
+			if (wideSpam) t.countHi = getU64(p + 32);
+			spamTrackSetKindWord(t, getU64(p + (wideSpam ? 40 : 32)));
 			if (!spamTrackValid(t, false)) return false;
-			spamNotes += U128(t.count);
+			if (!u128AddChecked(spamNotes, spamTrackCount128(t), spamNotes)) return false;
 			pf.spam.push_back(t);
 		}
 		if (!spamTrackArrayOrderOk(pf.spam.data(), pf.spam.size(), false)) return false;
 	}
-	if (U128(regularNotes) + spamNotes != totalNotes) return false;
+	U128 checkedTotal;
+	if (!u128AddChecked(U128(regularNotes), spamNotes, checkedTotal)) return false;
+	if (checkedTotal != totalNotes) return false;
 
 	std::sort(ranges.begin(), ranges.end(), [](const std::pair<uint64_t, uint64_t>& a,
 			const std::pair<uint64_t, uint64_t>& b) { return a.first < b.first; });
@@ -393,7 +399,7 @@ static bool decodeCurrentFull(const uint8_t* data, size_t size, std::vector<Note
 	if (!pf.spam.empty()) {
 		if (pf.spam.size() == 1u) {
 			const SpamTrack& t = pf.spam[0];
-			if (t.count > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+			if (t.countHi != 0ull || t.count > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
 			expanded.reserve((size_t)t.count);
 			for (uint64_t j = 0; j < t.count; ++j) {
 				Note n;

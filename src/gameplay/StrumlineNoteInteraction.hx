@@ -47,7 +47,7 @@ class StrumlineNoteInteraction {
 	// Spam marker editing (marker mode). Duration is the marker's time span,
 	// density is notes per second (step = 1 / density).
 	static inline var MARKER_MIN_NOTES:Float = 8.0;
-	static inline var MARKER_MAX_NOTES:Float = 4294967295.0;
+	static inline var MARKER_MAX_NOTES:Float = 1.7014118346046923e38;
 	static inline var SPAM_MARKER_SPRITES:Int = 128;
 	static inline var SPAM_MARKER_MAX_VISIBLE:Int = 64;
 

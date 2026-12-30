@@ -21,6 +21,8 @@ static constexpr uint32_t kIndexEntryBytes = 16;
 static constexpr uint32_t kShardEntryBytes = 16;
 static constexpr uint32_t kShardHeaderBytes = 32;
 static constexpr uint32_t kSpamTrackStructBytes = 40;
+static constexpr uint32_t kWideSpamTrackStructBytes = 48;
+static constexpr uint32_t kFlagWideSpamCount = 0x80000000u;
 
 static constexpr uint32_t kHeaderVersionOffset = 16;
 static constexpr uint32_t kHeaderHeaderBytesOffset = 18;
@@ -62,6 +64,7 @@ struct SpamTrack {
 	double step = 0.0;
 	double dur = 0.0;
 	uint64_t count = 0;
+	uint64_t countHi = 0;
 	uint32_t idx = 0;
 	uint32_t kindLo = 0;
 
@@ -112,6 +115,15 @@ static inline U128& operator-=(U128& a, const U128& b) {
 	a = a - b;
 	return a;
 }
+static inline bool u128AddChecked(const U128& a, const U128& b, U128& out) {
+	const uint64_t lo = a.lo + b.lo;
+	const uint64_t carry = lo < a.lo ? 1ull : 0ull;
+	const uint64_t hi = a.hi + b.hi;
+	if (hi < a.hi) return false;
+	if (carry != 0ull && hi == ~0ull) return false;
+	out = U128(lo, hi + carry);
+	return true;
+}
 
 struct ShardStats {
 	int64_t sec = 0;
@@ -158,12 +170,28 @@ static inline double normDur(double dur) {
 	if (!(dur > 0.0) || !std::isfinite(dur)) return 0.0;
 	return dur;
 }
+static inline U128 spamTrackCount128(const SpamTrack& t) {
+	return U128(t.count, t.countHi);
+}
+static inline double u128ToDouble(const U128& v) {
+	return (double)v.hi * 18446744073709551616.0 + (double)v.lo;
+}
+static inline double spamTrackPos128(double basePos, double step, const U128& index) {
+	return basePos + u128ToDouble(index) * step;
+}
 static inline double spamTrackPos(double basePos, double step, uint64_t index) {
 	const double offset = (double)index * step;
 	return basePos + offset;
 }
 static inline double spamTrackLastPos(const SpamTrack& t) {
-	return t.count ? spamTrackPos(t.basePos, t.step, t.count - 1) : t.basePos;
+	const U128 cnt = spamTrackCount128(t);
+	return cnt.lo == 0ull && cnt.hi == 0ull ? t.basePos
+		: spamTrackPos128(t.basePos, t.step, cnt - U128(1ull));
+}
+static inline bool spamTrackSameTiming(const SpamTrack& a, const SpamTrack& b) {
+	return a.count == b.count && a.countHi == b.countHi
+		&& std::memcmp(&a.basePos, &b.basePos, 8) == 0
+		&& std::memcmp(&a.step, &b.step, 8) == 0;
 }
 static inline uint64_t spamTrackKindWord(const SpamTrack& t) {
 	return ((uint64_t)t.idx << 32) | (uint64_t)t.kindLo;
@@ -171,11 +199,6 @@ static inline uint64_t spamTrackKindWord(const SpamTrack& t) {
 static inline void spamTrackSetKindWord(SpamTrack& t, uint64_t word) {
 	t.idx = (uint32_t)(word >> 32);
 	t.kindLo = (uint32_t)(word & 0xFFFFFFFFull);
-}
-static inline bool spamTrackSameTiming(const SpamTrack& a, const SpamTrack& b) {
-	return a.count == b.count
-		&& std::memcmp(&a.basePos, &b.basePos, 8) == 0
-		&& std::memcmp(&a.step, &b.step, 8) == 0;
 }
 static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
 	return a.lane() == b.lane() && a.idx == b.idx;
@@ -185,19 +208,22 @@ static inline bool spamTrackInteriorSameColumn(const SpamTrack& t, double pos,
 	return pos > t.basePos && pos < spamTrackLastPos(t)
 		&& t.idx == idx && t.lane() == lane;
 }
+static constexpr U128 kSpamTrackMaxNotes = U128(0ull, 0x8000000000000000ull);
 static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	if (!(t.basePos >= 0.0) || !std::isfinite(t.basePos) || std::signbit(t.basePos)) return false;
 	if (!(t.step > 0.0) || !(t.step <= kSpamTrackMaxStep)) return false;
 	if (!(t.dur >= 0.0) || !std::isfinite(t.dur) || std::signbit(t.dur)) return false;
-	if (t.count < (forEncode ? (uint64_t)kSpamTrackMinNotes : 2ull)) return false;
-	if (t.count > (uint64_t)kSpamTrackMaxNotes32) return false;
+	const U128 cnt = spamTrackCount128(t);
+	const U128 minNotes = forEncode ? U128((uint64_t)kSpamTrackMinNotes) : U128(2ull);
+	if (cnt < minNotes) return false;
+	if (cnt > kSpamTrackMaxNotes) return false;
 	if (t.idx == 0xFFFFFFFFu) return false;
 	if ((t.kindLo >> 8) > kMaxType) return false;
 	if ((t.kindLo & 0xFFu) > kMaxLane) return false;
-	const double last = spamTrackPos(t.basePos, t.step, t.count - 1);
+	const double last = spamTrackPos128(t.basePos, t.step, cnt - U128(1ull));
 	if (!std::isfinite(last) || dblBits(last) >= 0x7FF0000000000000ull) return false;
 	if (!(last > t.basePos)) return false;
-	if (!(t.step > last * 0x1p-49)) return false;
+	if (t.countHi == 0ull && t.count <= kSpamTrackMaxNotes32 && !(t.step > last * 0x1p-49)) return false;
 	return true;
 }
 static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count,

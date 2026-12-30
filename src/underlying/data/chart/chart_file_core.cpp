@@ -370,6 +370,9 @@ public:
 		double to = 0.0, skipGap = 0.0;
 		size_t ui = 0;
 		uint64_t local = 0;
+		bool haveHead = false;
+		uint32_t headTrack = 0;
+		uint64_t headIdx = 0;
 		ChartNote out{};
 		int64_t outId = -1;
 		int64_t skipLo = -1;
@@ -477,6 +480,14 @@ public:
 	static inline uint64_t spamLowerBoundLocal(const fvc8::SpamTrack& t, double target, bool strictGreater) {
 		const uint64_t count = t.count;
 		if (count == 0ull) return 0ull;
+		const double lastPos = fvc8::spamTrackLastPos(t);
+		if (strictGreater) {
+			if (target < t.basePos) return 0ull;
+			if (target >= lastPos) return count;
+		} else {
+			if (target <= t.basePos) return 0ull;
+			if (target > lastPos) return count;
+		}
 		auto atOrPast = [&](uint64_t idx) {
 			const double p = fvc8::spamTrackPos(t.basePos, t.step, idx);
 			return strictGreater ? (p > target) : (p >= target);
@@ -618,6 +629,55 @@ public:
 			return noteIdxOut < tracks[(size_t)trackOut].count;
 		}
 		if (spamTrackAtLocalSameStep(tracks, local, trackOut, noteIdxOut)) return true;
+		bool havePos = false;
+		double minPos = 0.0, maxPos = 0.0;
+		for (const auto& t : tracks) {
+			if (t.count == 0ull) continue;
+			const double first = t.basePos;
+			const double last = fvc8::spamTrackLastPos(t);
+			if (!havePos) {
+				minPos = first;
+				maxPos = last;
+				havePos = true;
+			} else {
+				if (first < minPos) minPos = first;
+				if (last > maxPos) maxPos = last;
+			}
+		}
+		if (havePos) {
+			uint64_t loBits = fvc8::dblBits(minPos);
+			uint64_t hiBits = fvc8::dblBits(maxPos);
+			while (loBits < hiBits) {
+				const uint64_t midBits = loBits + (hiBits - loBits) / 2ull;
+				const double p = fvc8::bitsDbl(midBits);
+				uint64_t countLE = 0;
+				for (const auto& t : tracks)
+					countLE += spamLowerBoundLocal(t, p, true);
+				if (countLE > local) hiBits = midBits; else loBits = midBits + 1ull;
+			}
+			const double p = fvc8::bitsDbl(loBits);
+			uint64_t before = 0, upto = 0;
+			for (const auto& t : tracks) {
+				before += spamLowerBoundLocal(t, p, false);
+				upto += spamLowerBoundLocal(t, p, true);
+			}
+			if (before <= local && local < upto) {
+				uint64_t rank = local - before;
+				for (uint32_t t = 0; t < (uint32_t)tracks.size(); ++t) {
+					const auto& tr = tracks[t];
+					const uint64_t ni = spamLowerBoundLocal(tr, p, false);
+					if (ni >= tr.count) continue;
+					if (fvc8::dblBits(fvc8::spamTrackPos(tr.basePos, tr.step, ni)) != fvc8::dblBits(p)) continue;
+					if (rank != 0ull) { --rank; continue; }
+					if (spamLocalOfTrack(tracks, t, ni) == local) {
+						trackOut = t;
+						noteIdxOut = ni;
+						return true;
+					}
+					break;
+				}
+			}
+		}
 		for (uint32_t t = 0; t < (uint32_t)tracks.size(); ++t) {
 			const uint64_t count = tracks[t].count;
 			uint64_t lo = 0, hi = count;
@@ -861,12 +921,30 @@ public:
 	// skip gap. Local order is time-ordered, so a binary search works.
 	static uint64_t mixedSpamSkipStop(const Unit& u, uint64_t headLocal, double p, double skipGap) {
 		const uint64_t limit = mixedNextRegularLocalAfter(u, headLocal);
-		uint64_t a = headLocal + 1ull, b = limit;
-		while (a < b) {
-			const uint64_t mid = a + (b - a) / 2ull;
-			if ((mixedPosAtLocal(u, mid) - p) < skipGap) a = mid + 1ull; else b = mid;
+		bool have = false;
+		double bestPos = 0.0;
+		uint32_t bestTrack = 0;
+		uint64_t bestIdx = 0;
+		for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
+			const auto& tr = u.spamTracks[ti];
+			uint64_t lo = 0, hi = tr.count;
+			while (lo < hi) {
+				const uint64_t mid = lo + (hi - lo) / 2ull;
+				if ((fvc8::spamTrackPos(tr.basePos, tr.step, mid) - p) < skipGap) lo = mid + 1ull; else hi = mid;
+			}
+			if (lo >= tr.count) continue;
+			const double pos = fvc8::spamTrackPos(tr.basePos, tr.step, lo);
+			if (!have || pos < bestPos || (pos == bestPos && ti < bestTrack)) {
+				have = true;
+				bestPos = pos;
+				bestTrack = ti;
+				bestIdx = lo;
+			}
 		}
-		return a;
+		if (!have) return limit;
+		const uint64_t sl = spamLocalOfTrack(u.spamTracks, bestTrack, bestIdx);
+		const uint64_t loc = mixedLocalOfSpamLocal(u, sl, bestPos);
+		return loc < limit ? loc : limit;
 	}
 	// Unique 128-bit GUID for a note id. Both halves are bijective mixes of
 	// the global id (odd multipliers), so distinct ids can never collide.
@@ -1241,6 +1319,12 @@ public:
 			std::stable_sort(notes.begin(), notes.end(), [](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
 		}
 		std::vector<fvc8::SpamTrack> tr = tracks;
+		for (const fvc8::SpamTrack& t : tr) {
+			if (t.countHi != 0ull) {
+				clear();
+				return false;
+			}
+		}
 		std::stable_sort(tr.begin(), tr.end(), [](const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
 			return a.basePos < b.basePos;
 		});
@@ -2549,6 +2633,56 @@ public:
 		return lo;
 	}
 
+	static bool spamNonAlignedNextAfter(const Unit& u, uint32_t curTrack, double p,
+			uint32_t& outTrack, uint64_t& outIdx, double& outPos) {
+		bool have = false;
+		for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
+			const auto& tr = u.spamTracks[ti];
+			uint64_t ni = spamLowerBoundLocal(tr, p, false);
+			if (ni < tr.count && ti <= curTrack) {
+				const double pos = fvc8::spamTrackPos(tr.basePos, tr.step, ni);
+				if (pos == p) ++ni;
+			}
+			if (ni >= tr.count) continue;
+			const double pos = fvc8::spamTrackPos(tr.basePos, tr.step, ni);
+			if (!have || pos < outPos || (pos == outPos && ti < outTrack)) {
+				have = true;
+				outPos = pos;
+				outTrack = ti;
+				outIdx = ni;
+			}
+		}
+		return have;
+	}
+	void addFlatSpamSkipGroups(const Unit& u, double p, double skipGap) {
+		for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
+			const auto& tr = u.spamTracks[ti];
+			const uint64_t first = spamLowerBoundLocal(tr, p, true);
+			if (first >= tr.count) continue;
+			const uint64_t end = spamSkipLowerBound(tr, first, p, skipGap);
+			if (end <= first) continue;
+			addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
+				(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), end - first);
+		}
+	}
+	static bool spamNonAlignedLanding(const Unit& u, double p, double skipGap,
+			uint32_t& outTrack, uint64_t& outIdx, double& outPos) {
+		bool have = false;
+		for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
+			const auto& tr = u.spamTracks[ti];
+			const uint64_t ni = spamSkipLowerBound(tr, 0ull, p, skipGap);
+			if (ni >= tr.count) continue;
+			const double pos = fvc8::spamTrackPos(tr.basePos, tr.step, ni);
+			if (!have || pos < outPos || (pos == outPos && ti < outTrack)) {
+				have = true;
+				outPos = pos;
+				outTrack = ti;
+				outIdx = ni;
+			}
+		}
+		return have;
+	}
+
 	bool seekSkipLandingRange(size_t startUi, uint64_t startLocal, size_t endUi,
 			double last, double skipGap, size_t& outUi, uint64_t& outLocal) const {
 		if (endUi > units.size()) endUi = units.size();
@@ -2579,6 +2713,35 @@ public:
 			if (u.spam) {
 				const uint64_t total = u.noteCount;
 				if (local >= total || !((unitLastPosOf(u) - last) >= skipGap)) {
+					++ui;
+					local = 0;
+					continue;
+				}
+				if (!unitMixed(u)) {
+					bool have = false;
+					double bestPos = 0.0;
+					uint32_t bestTrack = 0;
+					uint64_t bestIdx = 0;
+					for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
+						const auto& tr = u.spamTracks[ti];
+						const uint64_t ni = spamSkipLowerBound(tr, 0ull, last, skipGap);
+						if (ni >= tr.count) continue;
+						const double pos = fvc8::spamTrackPos(tr.basePos, tr.step, ni);
+						if (!have || pos < bestPos || (pos == bestPos && ti < bestTrack)) {
+							have = true;
+							bestPos = pos;
+							bestTrack = ti;
+							bestIdx = ni;
+						}
+					}
+					if (have) {
+						const uint64_t loc = spamLocalOfTrack(u.spamTracks, bestTrack, bestIdx);
+						if (loc >= local) {
+							outUi = ui;
+							outLocal = loc;
+							return true;
+						}
+					}
 					++ui;
 					local = 0;
 					continue;
@@ -2657,7 +2820,32 @@ public:
 			return false;
 		}
 		const Unit& u = units[tc.ui];
-		const ChartNote n = unitNoteAtLocal(u, tc.local);
+		const bool fastSpam = u.spam && !unitMixed(u) && u.spamTracks.size() > 1u && !spamUnitAligned(u);
+		ChartNote n{};
+		if (fastSpam) {
+			if (!tc.haveHead) {
+				uint32_t tr = 0;
+				uint64_t ni = 0;
+				if (spamTrackAtLocal(u.spamTracks, false, tc.local, tr, ni)) {
+					tc.headTrack = tr;
+					tc.headIdx = ni;
+					tc.haveHead = true;
+				}
+			}
+			if (tc.haveHead && tc.headTrack < (uint32_t)u.spamTracks.size()
+					&& tc.headIdx < u.spamTracks[tc.headTrack].count) {
+				const auto& tr = u.spamTracks[tc.headTrack];
+				n.pos = fvc8::spamTrackPos(tr.basePos, tr.step, tc.headIdx);
+				n.dur = tr.dur;
+				n.idx = tr.idx;
+				n.kindLo = tr.kindLo;
+			} else {
+				n = unitNoteAtLocal(u, tc.local);
+			}
+		} else {
+			tc.haveHead = false;
+			n = unitNoteAtLocal(u, tc.local);
+		}
 		const double p = n.pos;
 		if (!(p < tc.to)) {
 			tc.active = false;
@@ -2672,6 +2860,56 @@ public:
 		while (nUi < units.size() && nLocal >= units[nUi].noteCount) {
 			++nUi;
 			nLocal = 0;
+		}
+		if (fastSpam) {
+			if (nUi == tc.ui) {
+				uint32_t nt = 0;
+				uint64_t ni = 0;
+				double np = 0.0;
+				if (spamNonAlignedNextAfter(u, tc.headTrack, p, nt, ni, np)) {
+					if (tc.skipGap > 0.0 && np > p && (np - p) < tc.skipGap) {
+						uint32_t lt = 0;
+						uint64_t li = 0;
+						double lp = 0.0;
+						if (spamNonAlignedLanding(u, p, tc.skipGap, lt, li, lp)) {
+							const uint64_t nl = spamLocalOfTrack(u.spamTracks, lt, li);
+							const int64_t firstSkipped = emittedId + 1;
+							const int64_t hi = u.baseId + (int64_t)nl - 1;
+							if (hi >= firstSkipped) {
+								tc.skipLo = firstSkipped;
+								tc.skipHi = hi;
+								addFlatSpamSkipGroups(u, p, tc.skipGap);
+							}
+							tc.local = nl;
+							tc.headTrack = lt;
+							tc.headIdx = li;
+							tc.haveHead = true;
+							return true;
+						}
+						const int64_t firstSkipped = emittedId + 1;
+						const int64_t hi = u.baseId + (int64_t)u.noteCount - 1;
+						if (hi >= firstSkipped) {
+							tc.skipLo = firstSkipped;
+							tc.skipHi = hi;
+							addFlatSpamSkipGroups(u, p, tc.skipGap);
+						}
+						tc.ui = tc.ui + 1;
+						tc.local = 0;
+						tc.haveHead = false;
+						return true;
+					}
+					const uint64_t nl = spamLocalOfTrack(u.spamTracks, nt, ni);
+					tc.local = nl;
+					tc.headTrack = nt;
+					tc.headIdx = ni;
+					tc.haveHead = true;
+					return true;
+				}
+			}
+			tc.ui = nUi;
+			tc.local = nLocal;
+			tc.haveHead = false;
+			return true;
 		}
 		if (unitMixed(u)) {
 			// In a mixed unit only spam heads skip, and only over a
@@ -3505,15 +3743,33 @@ public:
 		return nullptr;
 	}
 
+	static bool edCountFromDouble(double countD, uint64_t& lo, uint64_t& hi) {
+		if (!(countD >= 0.0) || !std::isfinite(countD) || std::floor(countD) != countD) return false;
+		const double limit = 1.7014118346046923e38;
+		if (countD > limit) return false;
+		const double two64 = 18446744073709551616.0;
+		if (countD < two64) {
+			lo = (uint64_t)countD;
+			hi = 0ull;
+			return true;
+		}
+		const double h = std::floor(countD / two64);
+		if (!(h < two64)) return false;
+		lo = (uint64_t)(countD - h * two64);
+		hi = (uint64_t)h;
+		return true;
+	}
 	bool edMarkerTrackFromArgs(fvc8::SpamTrack& t, double basePos, double step,
 			double dur, double countD, int32_t index, int32_t type, int32_t lane) {
-		if (!(countD >= 0.0) || countD > 4294967295.0 || std::floor(countD) != countD) return false;
+		uint64_t lo = 0ull, hi = 0ull;
+		if (!edCountFromDouble(countD, lo, hi)) return false;
 		if (index < 0 || type < 0 || lane < 0) return false;
 		t = fvc8::SpamTrack();
 		t.basePos = basePos;
 		t.step = step;
 		t.dur = dur;
-		t.count = (uint64_t)countD;
+		t.count = lo;
+		t.countHi = hi;
 		t.idx = (uint32_t)index;
 		t.setKind((uint32_t)type, (uint32_t)lane);
 		return true;
@@ -3529,7 +3785,7 @@ public:
 	}
 
 	static bool edMarkerAligned(const fvc8::SpamTrack& a, const fvc8::SpamTrack& b) {
-		return a.count == b.count
+		return a.count == b.count && a.countHi == b.countHi
 			&& fvc8::dblBits(a.basePos) == fvc8::dblBits(b.basePos)
 			&& fvc8::dblBits(a.step) == fvc8::dblBits(b.step);
 	}
@@ -3613,6 +3869,7 @@ public:
 					p.basePos = t.basePos;
 					p.step = t.step;
 					p.count = t.count;
+					p.countHi = t.countHi;
 					afterTracks.push_back(p);
 				}
 			}
@@ -4242,7 +4499,7 @@ double core_editorSpamDurAt(int32_t at) {
 }
 double core_editorSpamCountAt(int32_t at) {
 	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;
-	return m ? (double)m->track.count : 0.0;
+	return m ? fvc8::u128ToDouble(fvc8::spamTrackCount128(m->track)) : 0.0;
 }
 int32_t core_editorSpamIndexAt(int32_t at) {
 	const auto* m = gReader ? gReader->edSpamAt(at) : nullptr;

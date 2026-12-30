@@ -9,6 +9,7 @@
 		double step;
 		double duration;
 		uint64_t count;
+		uint64_t countHi;
 		uint32_t index, type, lane;
 	};
 	std::vector<ClipNote> clipboard;
@@ -152,6 +153,7 @@
 				cm.step = t.step;
 				cm.duration = t.dur;
 				cm.count = t.count;
+				cm.countHi = t.countHi;
 				cm.index = t.idx;
 				cm.type = t.type();
 				cm.lane = t.lane();
@@ -195,6 +197,7 @@
 				t.step = cm.step;
 				t.dur = cm.duration;
 				t.count = cm.count;
+				t.countHi = cm.countHi;
 				t.idx = (uint32_t)wrapMod((int64_t)originIndex + ((int64_t)cm.index - (int64_t)anchor.index), mania);
 				const uint32_t landLane = (uint32_t)wrapMod((int64_t)originLane + ((int64_t)cm.lane - (int64_t)anchor.lane), strumlineCount);
 				t.setKind(cm.type, landLane);
