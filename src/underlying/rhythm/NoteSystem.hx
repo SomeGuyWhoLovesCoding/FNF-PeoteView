@@ -155,8 +155,11 @@ class NoteSystem {
 
 		virtualNoteBuffer.clear();
 
-		if (noteSpawner != null)
+		if (noteSpawner != null) {
+			notePool.beginNoteWindow();
 			noteSpawner.update(pos);
+			notePool.endNoteWindow();
+		}
 
 		if (!parent.playfieldEditorMode)
 			updateJudgement(parent.currentJudgeTimeMs());

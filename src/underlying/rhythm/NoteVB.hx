@@ -206,6 +206,8 @@ class VirtualNote {
 
 	var onFreeStack:Bool = false;
 
+	var poolStamp:Int = 0;
+
 	inline static function toSigned16(u:Int):Int {
 		var v = u & 0xFFFF;
 		return (v & 0x8000) != 0 ? (v - 0x10000) : v;
@@ -296,6 +298,8 @@ class VirtualSustain {
 	}
 
 	var onFreeStack:Bool = false;
+
+	var poolStamp:Int = 0;
 
 	var wh:Int;
 	var w(get, set):Int;
