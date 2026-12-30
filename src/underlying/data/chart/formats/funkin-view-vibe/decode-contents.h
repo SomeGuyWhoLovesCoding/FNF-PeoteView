@@ -4,14 +4,14 @@ private:
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
 		if (!in) return false;
 		const std::streamsize fileSize = in.tellg();
-		if (fileSize < 4) return false;
+		if (fileSize < (std::streamsize)fvc8::kHeaderBytes) return false;
 		in.seekg(0, std::ios::beg);
 		std::vector<uint8_t> bytes((size_t)fileSize);
 		in.read(reinterpret_cast<char*>(bytes.data()), fileSize);
 		if (in.gcount() != fileSize) return false;
 		in.close();
 
-		if (std::memcmp(bytes.data(), "FVC8", 4) != 0) return false;
+		if (std::memcmp(bytes.data(), fvc8::kMagic, fvc8::kMagicBytes) != 0) return false;
 		std::vector<fvc8::Note> decoded;
 		std::vector<fvc8::SpamTrack> tracks;
 		if (!fvc8::decodeFileCompact(bytes.data(), bytes.size(), decoded, tracks)) return false;
@@ -79,9 +79,10 @@ public:
 				bool fvcIsCurrent = false;
 				{
 					std::ifstream fvcHead(fvcPath, std::ios::binary);
-					char magic[4] = { 0, 0, 0, 0 };
-					if (fvcHead.read(magic, 4) && fvcHead.gcount() == 4) {
-						if (std::memcmp(magic, "FVC8", 4) == 0) {
+					uint8_t magic[fvc8::kMagicBytes] = {};
+					if (fvcHead.read(reinterpret_cast<char*>(magic), (std::streamsize)fvc8::kMagicBytes)
+							&& fvcHead.gcount() == (std::streamsize)fvc8::kMagicBytes) {
+						if (std::memcmp(magic, fvc8::kMagic, fvc8::kMagicBytes) == 0) {
 							unsigned char ver[2] = { 0, 0 };
 							if (fvcHead.read(reinterpret_cast<char*>(ver), 2) && fvcHead.gcount() == 2)
 								fvcIsCurrent = (ver[0] == (unsigned char)(fvc8::kVersion & 0xFF)

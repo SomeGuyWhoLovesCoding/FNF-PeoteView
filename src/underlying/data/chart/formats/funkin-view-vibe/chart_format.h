@@ -9,19 +9,105 @@
 
 namespace fvc8 {
 
-static constexpr char kMagic[4] = { 'F', 'V', 'C', '8' };
-static constexpr uint16_t kVersion = 11;
-static constexpr size_t kShardNoteBudget = 4096;
-static constexpr uint32_t kHeaderBytes = 56;
-static constexpr uint32_t kDirEntryBytes = 56;
-static constexpr uint32_t kShardHeaderBytes = 40;
-static constexpr uint32_t kMarkerPadElems = 1u;
-static constexpr uint32_t kMarkerSlotElems = 1u + kMarkerPadElems;
-static constexpr uint32_t kFixedMarkerElems = 2u * kMarkerSlotElems;
+// FVC8 v12 binary layout (little-endian):
+//
+//   File header (144 bytes)
+//     [0]   16-byte magic "FVC8-SOA-500MS12"
+//     [16]  uint16 version (12), uint16 header bytes (144), uint32 flags (0)
+//     [24]  uint64 laneRange,  uint64 laneOffset   (absolute file position)
+//     [40]  uint64 typeRange,  uint64 typeOffset   (absolute file position)
+//     [56]  uint64 indexRange, uint64 indexOffset  (absolute file position)
+//     [72]  uint64 positionsOffset (absolute file position)
+//     [80]  uint64 regularNoteCount
+//     [88]  U128 totalNotes (lo, hi)
+//     [104] uint64 spamOffset, uint64 spamBytes, uint64 spamTrackCount
+//     [128] uint64 totalBytes, uint64 dataOffset (144)
+//
+//   Structure-of-arrays data (four containers in fixed order):
+//     positions, lane, type, index
+//     Each container begins with:
+//       uint64 shardCount, uint64 containerBytes, uint64 reserved0, uint64 reserved1
+//     Then one 32-byte directory entry per 1-second mini shard:
+//       int64 sec, uint64 payloadOffset, uint64 payloadBytes, uint64 valueCount
+//     Then the shard payloads in directory order. Each payload has a 64-byte
+//     shard header and then two 500 ms containers (half 0 and half 1):
+//       double startSec (absolute), double spanSec (1.0),
+//       uint64 noteCount, uint64 halfNoteCount[2], uint64 halfBytes[2],
+//       uint64 reserved (0)
+//     The positions plane is a stream of ordered float64 values:
+//       sign bit 0: tap note position
+//       sign bit 1: hold note position; the next float64 is the duration,
+//                   then the next note position follows (sign bit 0 or 1)
+//     The lane plane stores one uint8 per note; type and index planes store
+//     one uint32 per note. Each plane has the same shard/half note counts.
+//
+//   Spam-track section (at spamOffset):
+//     uint64 trackCount, uint64 reserved (0), then 40-byte track records:
+//     basePos bits, step bits, dur bits, uint64 count, uint64 kindWord
+//     (kindWord = (idx << 32) | kindLo).
+//
+// A mini shard covers [sec, sec + 1). Its two 500 ms containers cover
+// [sec, sec + 0.5) and [sec + 0.5, sec + 1).
+static constexpr char kMagic[16] = {
+	'F', 'V', 'C', '8', '-', 'S', 'O', 'A', '-', '5', '0', '0', 'M', 'S', '1', '2'
+};
+static constexpr size_t kMagicBytes = 16;
+static constexpr uint16_t kVersion = 12;
+static constexpr uint32_t kHeaderBytes = 144;
+static constexpr uint32_t kContainerHeaderBytes = 32;
+static constexpr uint32_t kShardDirEntryBytes = 32;
+static constexpr uint32_t kShardHeaderBytes = 64;
+static constexpr uint32_t kSpamHeaderBytes = 16;
+static constexpr uint32_t kSpamTrackBytes = 40;
 
-// In-memory shards hold one second of notes. A spam track is stored in its
-// own shard and may span any number of seconds.
+// A mini shard has an absolute length of one second. Inside it, each SoA
+// array is split into two 500 ms containers (shards).
 static constexpr double kShardDurationSec = 1.0;
+static constexpr double kContainerDurationSec = 0.5;
+static constexpr uint32_t kContainersPerShard = 2;
+
+// File header field offsets.
+static constexpr uint32_t kOffMagic = 0;
+static constexpr uint32_t kOffVersion = 16;
+static constexpr uint32_t kOffHeaderBytes = 18;
+static constexpr uint32_t kOffFlags = 20;
+static constexpr uint32_t kOffLaneRange = 24;
+static constexpr uint32_t kOffLaneOffset = 32;
+static constexpr uint32_t kOffTypeRange = 40;
+static constexpr uint32_t kOffTypeOffset = 48;
+static constexpr uint32_t kOffIndexRange = 56;
+static constexpr uint32_t kOffIndexOffset = 64;
+static constexpr uint32_t kOffPositionsOffset = 72;
+static constexpr uint32_t kOffRegularNoteCount = 80;
+static constexpr uint32_t kOffTotalNotesLo = 88;
+static constexpr uint32_t kOffTotalNotesHi = 96;
+static constexpr uint32_t kOffSpamOffset = 104;
+static constexpr uint32_t kOffSpamBytes = 112;
+static constexpr uint32_t kOffSpamTrackCount = 120;
+static constexpr uint32_t kOffTotalBytes = 128;
+static constexpr uint32_t kOffDataOffset = 136;
+
+// Container header field offsets.
+static constexpr uint32_t kContainerOffShardCount = 0;
+static constexpr uint32_t kContainerOffBytes = 8;
+static constexpr uint32_t kContainerOffReserved0 = 16;
+static constexpr uint32_t kContainerOffReserved1 = 24;
+
+// Shard directory entry field offsets.
+static constexpr uint32_t kShardDirOffSec = 0;
+static constexpr uint32_t kShardDirOffPayloadOffset = 8;
+static constexpr uint32_t kShardDirOffPayloadBytes = 16;
+static constexpr uint32_t kShardDirOffValueCount = 24;
+
+// Shard header field offsets.
+static constexpr uint32_t kShardOffStartSec = 0;
+static constexpr uint32_t kShardOffSpanSec = 8;
+static constexpr uint32_t kShardOffNoteCount = 16;
+static constexpr uint32_t kShardOffHalfCount0 = 24;
+static constexpr uint32_t kShardOffHalfCount1 = 32;
+static constexpr uint32_t kShardOffHalfBytes0 = 40;
+static constexpr uint32_t kShardOffHalfBytes1 = 48;
+static constexpr uint32_t kShardOffReserved = 56;
 
 // Notes closer than this gap are skipped by the note stream.
 static constexpr double kNoteSkipGapSec = 0.00005;
@@ -29,44 +115,23 @@ static constexpr double kNoteSkipGapSec = 0.00005;
 static constexpr double kSpamAutoDetectMaxStep = kNoteSkipGapSec;
 
 static constexpr uint64_t kSignBit = 0x8000000000000000ull;
-static constexpr uint64_t kNotePosMarker = 0x7FF0000000000001ull;
-static constexpr uint64_t kNoteDurMarker = 0xFFF0000000000000ull;
-static constexpr uint64_t kLaneIncrementMarker  = 0x7FF000007FF00000ull;
-static constexpr uint64_t kTypeIncrementMarker  = 0x7FF0000000000000ull;
-static constexpr uint64_t kIndexIncrementMarker = 0x000000007FF00000ull;
-static constexpr uint64_t kSpamTrackMarker = 0x7FF0000000000002ull;
-static constexpr uint32_t kPositionPart = 0;
-static constexpr uint32_t kDurationPart = 1;
+static constexpr double kMaxShardStartSec = 9000000000000000.0;
 
 static constexpr uint32_t kMaxLane = 0xFFu;
 static constexpr uint32_t kMaxType = 0xFFFFFFu;
-static constexpr uint64_t kMaxShardElems = 16ull * 1024ull * 1024ull;
+static constexpr uint64_t kMaxLaneRange = (uint64_t)kMaxLane + 1ull;
+static constexpr uint64_t kMaxTypeRange = (uint64_t)kMaxType + 1ull;
+static constexpr uint64_t kMaxIndexRange = 0xFFFFFFFFull;
 static constexpr uint64_t kMaxExactIndex = 9007199254740992ull; // 2^53
 
-// A spam track is a compact description of a whole array of notes. It lives
-// in a spam-track shard whose position part is:
-//   [0] kNotePosMarker      [1] pad (0)
-//   [2] kSpamTrackMarker    [3] pad (0)
-//   [4] trackCount          (number of SpamTrack structs in the array)
-//   [5 + i * kSpamTrackStructElems ...] SpamTrack i
-// Each SpamTrack struct is an array of five 64-bit words:
-//   [0] basePos bits (float64, first note position)
-//   [1] step bits    (float64, seconds between notes, <= 0.25 s)
-//   [2] dur bits     (float64, constant sustain duration)
-//   [3] count        (uint64, number of notes in the track)
-//   [4] kind word    ((uint64_t)idx << 32) | kindLo
-// Note j of the track has position basePos + (double)j * step. The encoder
-// only emits a track when every original position matches this formula
-// bit-for-bit, so every position is preserved exactly.
-static constexpr uint32_t kSpamTrackStructElems = 5u;
+// A spam track is a compact description of a whole array of notes. It is
+// stored as one 40-byte record. Note j has position basePos + (double)j * step.
+// The encoder only emits a track when every original position matches this
+// formula bit-for-bit, so every position is preserved exactly.
 static constexpr uint32_t kSpamTrackMinNotes = 8u;
 // Explicit editor markers are allowed down to 2^2 notes/s (step 0.25 s).
-// Version 11 stays compatible; only the accepted step range is wider.
 static constexpr double kSpamTrackMaxStep = 0.25;
-// A spam shard carries the position marker slot, the spam track marker slot,
-// the track array length word and the track structs. It has no duration part.
-static constexpr uint32_t kSpamShardBaseElems = kFixedMarkerElems + 1u;
-// Maximum notes carried by one spam track and by one shard header count.
+// Maximum notes carried by one spam track.
 static constexpr uint32_t kSpamTrackMaxNotes32 = 0xFFFFFFFFu;
 
 struct Note {
@@ -95,62 +160,16 @@ struct SpamTrack {
 };
 
 struct ShardStats {
-	uint32_t noteCount = 0;
-	uint32_t elemCount = 0;
-	uint32_t incrementCount = 0;
-	uint32_t laneRange = 1;
-	uint32_t typeRange = 1;
-	uint32_t indexRange = 1;
-	uint32_t spamTrackCount = 0;
-	uint32_t spamTrackNotes = 0;
-	bool spamShard = false;
+	int64_t sec = 0;
+	double startSec = 0.0;
+	double spanSec = 0.0;
+	uint64_t noteCount = 0;
+	uint64_t holdCount = 0;
+	uint64_t halfNoteCount[2] = { 0, 0 };
+	uint64_t halfBytes[2] = { 0, 0 };
 	double firstPos = 0.0;
 	double lastPos = 0.0;
 };
-// Regular shard element count. Spam track shards have no increment markers
-// and no duration part; use spamShardElemCount for them.
-static inline uint64_t shardElemCount(uint64_t incrementCount, uint64_t noteCount) {
-	return (uint64_t)kFixedMarkerElems
-		+ incrementCount * (uint64_t)kMarkerSlotElems
-		+ 2ull * noteCount;
-}
-static inline uint64_t spamShardElemCount(uint64_t trackCount) {
-	return (uint64_t)kSpamShardBaseElems
-		+ trackCount * (uint64_t)kSpamTrackStructElems;
-}
-static inline uint32_t noteElemCount(const ShardStats& st) {
-	return (uint32_t)(2ull * st.noteCount);
-}
-static inline uint32_t partElemCount(const ShardStats& st, uint32_t part) {
-	if (st.spamShard)
-		return part == kPositionPart ? st.elemCount : 0u;
-	if (part == kPositionPart) {
-		return (uint32_t)((uint64_t)kMarkerSlotElems
-			+ (uint64_t)st.incrementCount * (uint64_t)kMarkerSlotElems
-			+ (uint64_t)st.noteCount);
-	}
-	return (uint32_t)((uint64_t)kMarkerSlotElems + (uint64_t)st.noteCount);
-}
-static inline uint32_t partStartElem(const ShardStats& st, uint32_t part) {
-	return part == kPositionPart ? 0u : partElemCount(st, kPositionPart);
-}
-static inline const uint8_t* partData(const uint8_t* shard, const ShardStats& st, uint32_t part) {
-	return shard + kShardHeaderBytes + (size_t)partStartElem(st, part) * 8u;
-}
-static inline double spamTrackPos(double basePos, double step, uint64_t index) {
-	const double offset = (double)index * step;
-	return basePos + offset;
-}
-static inline double spamTrackLastPos(const SpamTrack& t) {
-	return t.count ? spamTrackPos(t.basePos, t.step, t.count - 1) : t.basePos;
-}
-static inline uint64_t spamTrackKindWord(const SpamTrack& t) {
-	return ((uint64_t)t.idx << 32) | (uint64_t)t.kindLo;
-}
-static inline void spamTrackSetKindWord(SpamTrack& t, uint64_t word) {
-	t.idx = (uint32_t)(word >> 32);
-	t.kindLo = (uint32_t)(word & 0xFFFFFFFFull);
-}
 
 // Unsigned 128-bit note count, split into two 64-bit words.
 struct U128 {
@@ -205,6 +224,26 @@ struct DirEntry {
 	double lastPos = 0.0;
 };
 
+struct FileHeaderInfo {
+	uint16_t version = 0;
+	uint16_t headerBytes = 0;
+	uint32_t flags = 0;
+	uint64_t laneRange = 0;
+	uint64_t laneOffset = 0;
+	uint64_t typeRange = 0;
+	uint64_t typeOffset = 0;
+	uint64_t indexRange = 0;
+	uint64_t indexOffset = 0;
+	uint64_t positionsOffset = 0;
+	uint64_t regularNoteCount = 0;
+	U128 totalNotes;
+	uint64_t spamOffset = 0;
+	uint64_t spamBytes = 0;
+	uint64_t spamTrackCount = 0;
+	uint64_t totalBytes = 0;
+	uint64_t dataOffset = 0;
+};
+
 static inline uint64_t dblBits(double d) {
 	uint64_t b = 0;
 	std::memcpy(&b, &d, 8);
@@ -222,6 +261,7 @@ void putU32(std::vector<uint8_t>& o, uint32_t v);
 void putU64(std::vector<uint8_t>& o, uint64_t v);
 void putF64(std::vector<uint8_t>& o, double d);
 void writeU32At(std::vector<uint8_t>& o, size_t at, uint32_t v);
+void writeU64At(std::vector<uint8_t>& o, size_t at, uint64_t v);
 
 static inline double normPos(double pos) {
 	if (!(pos > 0.0)) return 0.0;
@@ -233,10 +273,47 @@ static inline double normDur(double dur) {
 	return dur;
 }
 
+// Absolute 1-second mini shard index of a position.
 static inline int64_t secondOf(double pos) {
 	const double p = normPos(pos);
-	if (p >= 9.0e15) return 9000000000000000LL;
+	if (p >= kMaxShardStartSec) return 9000000000000000LL;
 	return (int64_t)p;
+}
+
+// 500 ms container index inside the mini shard: 0 for [sec, sec+0.5),
+// 1 for [sec+0.5, sec+1).
+static inline uint32_t containerOfPos(double pos) {
+	const double p = normPos(pos);
+	if (!(p < kMaxShardStartSec)) return 0u;
+	const double twice = std::floor(p * 2.0);
+	const double secD = std::floor(p);
+	if (!(twice < 18000000000000000.0)) return 0u;
+	const int64_t t = (int64_t)twice;
+	const int64_t s = (int64_t)secD;
+	return (t - 2 * s) >= 1 ? 1u : 0u;
+}
+
+static inline double spamTrackPos(double basePos, double step, uint64_t index) {
+	const double offset = (double)index * step;
+	return basePos + offset;
+}
+static inline double spamTrackLastPos(const SpamTrack& t) {
+	return t.count ? spamTrackPos(t.basePos, t.step, t.count - 1) : t.basePos;
+}
+static inline uint64_t spamTrackKindWord(const SpamTrack& t) {
+	return ((uint64_t)t.idx << 32) | (uint64_t)t.kindLo;
+}
+static inline void spamTrackSetKindWord(SpamTrack& t, uint64_t word) {
+	t.idx = (uint32_t)(word >> 32);
+	t.kindLo = (uint32_t)(word & 0xFFFFFFFFull);
+}
+static inline bool spamTrackSameTiming(const SpamTrack& a, const SpamTrack& b) {
+	return a.count == b.count
+		&& dblBits(a.basePos) == dblBits(b.basePos)
+		&& dblBits(a.step) == dblBits(b.step);
+}
+static inline bool spamTrackSameColumn(const SpamTrack& a, const SpamTrack& b) {
+	return a.lane() == b.lane() && a.idx == b.idx;
 }
 
 // Validates a spam track descriptor without expanding its notes. The step
@@ -260,33 +337,35 @@ static inline bool spamTrackValid(const SpamTrack& t, bool forEncode = false) {
 	return true;
 }
 
-uint64_t markerCost(const std::vector<Note>& seq,
-		uint32_t laneRange, uint32_t typeRange, uint32_t indexRange);
+// Sorted nondecreasing by basePos. Overlapping tracks on different columns
+// are allowed; the same column (lane + index) still conflicts.
+static inline bool spamTrackArrayOrderOk(const SpamTrack* tracks, size_t count, bool forEncode) {
+	for (size_t i = 0; i < count; ++i) {
+		if (!spamTrackValid(tracks[i], forEncode)) return false;
+		if (i == 0) continue;
+		const SpamTrack& t = tracks[i];
+		if (t.basePos < tracks[i - 1].basePos) return false;
+		for (size_t j = i; j-- > 0;) {
+			if (!(t.basePos <= spamTrackLastPos(tracks[j]))) continue;
+			if (spamTrackSameColumn(tracks[j], t)) return false;
+		}
+	}
+	return true;
+}
 
+bool parseFileHeader(const uint8_t* data, size_t size, FileHeaderInfo& out);
+// Parses and validates one positions-plane shard payload.
 bool parseShardHeader(const uint8_t* data, size_t size, ShardStats& st);
+// Validates the whole file; shardCount is the number of 1-second mini shards.
 bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, U128& totalNotes);
 bool dirEntryAt(const uint8_t* data, size_t size, uint32_t idx, DirEntry& out);
 
-// Regular shard (literal positions, no spam tracks).
-bool encodeShard(const Note* notes, size_t count, std::vector<uint8_t>& out,
-		ShardStats* statsOut = nullptr);
-// Spam track shard: an array of SpamTrack structs behind one marker.
-bool encodeSpamShard(const SpamTrack* tracks, size_t count, std::vector<uint8_t>& out,
-		ShardStats* statsOut = nullptr);
-// Detects spam runs in the notes and writes one spam-track shard per run.
-bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out);
-// Writes regular notes and explicit spam tracks; tracks are stored as markers
-// only, never as expanded notes.
+// Writes regular notes and explicit spam tracks; tracks stay compact records.
 bool encodeFileWithTracks(const std::vector<Note>& notes,
 		const std::vector<SpamTrack>& tracks, std::vector<uint8_t>& out);
+// Detects spam runs in the notes and writes one track per run.
+bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out);
 
-// Full note expansion of one shard (spam shards expand every note).
-bool decodeShard(const uint8_t* data, size_t size, std::vector<Note>& out,
-		ShardStats* statsOut = nullptr);
-// Compact decode: regular notes go to `notes`, spam tracks stay descriptors in
-// `tracks`. Spam notes are never materialized here.
-bool decodeShardCompact(const uint8_t* data, size_t size, std::vector<Note>& notes,
-		std::vector<SpamTrack>& tracks, ShardStats* statsOut = nullptr);
 // Full note expansion of a file (spam tracks expand every note).
 bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out);
 // Compact file decode used by the core store and streaming reader.

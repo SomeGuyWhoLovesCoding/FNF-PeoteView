@@ -302,7 +302,7 @@ static void testSparseShardReplace() {
 	uint32_t shardCount = 0;
 	fvc8::U128 totalNotes;
 	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
-	CHECK(shardCount == 1 && totalNotes == 4);
+	CHECK(shardCount == 4 && totalNotes == 4); // one mini shard per second: 0, 1, 2, 3
 	core_destroyChart();
 	core_loadChart(path.c_str());
 	CHECK(core_getLength() == 4);
