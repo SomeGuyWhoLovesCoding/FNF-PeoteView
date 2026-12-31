@@ -110,6 +110,8 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 		n.pos = normPos(n.pos);
 		n.dur = normDur(n.dur);
 		if (n.idx == 0xFFFFFFFFu) return false;
+		uint64_t sec = 0;
+		if (!posMsToSecond(n.pos, sec)) return false;
 		notes.push_back(n);
 	}
 	if (notes.size() > 0xFFFFFFFFull) return false;
@@ -127,6 +129,7 @@ bool encodeFile(const std::vector<Note>& in, std::vector<uint8_t>& out) {
 			if (leaves.empty() || leafLess(leaves.back(), k)) leaves.push_back(k);
 		}
 	}
+	if (leaves.empty() && !notes.empty()) return false;
 	if (leaves.size() > 0xFFFFFFFFull) return false;
 	const uint32_t leafBytes = leafIdBytesForCount((uint64_t)leaves.size());
 	std::vector<uint32_t> noteLeaf(notes.size(), 0u);
