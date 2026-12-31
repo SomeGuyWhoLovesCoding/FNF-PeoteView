@@ -61,10 +61,11 @@ class StrumlineNoteInteraction {
 	var tripleLastX:Float = 0;
 	var tripleLastY:Float = 0;
 
-	var eventGhost:RepeatSprite;
 	var editorEvents:Array<{name:String, value1:String, value2:String, time:Float}> = [];
 	var hoverEventLane:Bool = false;
 	var hoverEventTimeMs:Float = 0;
+	var hoverEventMarker:Int = -1;
+	var hoverEventMarkerTimeMs:Float = 0;
 	var eventsLoaded:Bool = false;
 	var chartPath:String = "";
 
@@ -164,10 +165,6 @@ class StrumlineNoteInteraction {
 		holdTail.c = 0xFF0000FF;
 		holdTail.c.aF = 0.4;
 		holdTail.r = 0;
-		eventGhost = new RepeatSprite(0, 0, SQUARE_SIZE, SQUARE_SIZE);
-		eventGhost.c = 0x8000FFFF;
-		eventGhost.c.aF = 0.35;
-		eventGhost.r = 45;
 		eventMarkerBuf = new Buffer<RepeatSprite>(EVENT_MAX_MARKERS, 2, true);
 		eventMarkerProg = new CustomProgram(eventMarkerBuf);
 		gridBuf = new Buffer<RepeatSprite>(GRID_MAX_ROWS * 2, 2, true);
@@ -708,9 +705,32 @@ class StrumlineNoteInteraction {
 			panFlingMs = 0;
 	}
 
+	/** Hit half-size of an event marker diamond. */
+	function eventMarkerHitHalf():Float {
+		var half = eventObjectSize() * 0.75;
+		return half < 10 ? 10 : half;
+	}
+
+	/** Index of the event marker whose hitbox is under (x, y), or -1. */
+	function eventMarkerAt(x:Float, y:Float):Int {
+		var half = eventMarkerHitHalf();
+		for (i in 0...eventMarkers.length) {
+			var m = eventMarkers[i];
+			if (m.y <= -999)
+				continue;
+			var cx = m.x + m.w * 0.5;
+			var cy = m.y + m.h * 0.5;
+			if (Math.abs(x - cx) <= half && Math.abs(y - cy) <= half)
+				return i;
+		}
+		return -1;
+	}
+
 	function detectEventLane(x:Float, y:Float):Bool {
 		hoverEventLane = false;
 		hoverEventTimeMs = 0;
+		hoverEventMarker = -1;
+		hoverEventMarkerTimeMs = 0;
 
 		var noteSystem = parent.noteSystem;
 		if (noteSystem == null || noteSystem.strumlines.length == 0) {
@@ -719,6 +739,16 @@ class StrumlineNoteInteraction {
 		var strumline = noteSystem.strumlines[0];
 		if (strumline.length == 0 || strumline.receptors[0] == null)
 			return false;
+
+		var mi = eventMarkerAt(x, y);
+		if (mi >= 0) {
+			hoverEventMarker = mi;
+			hoverEventMarkerTimeMs = eventMarkerTimes[mi];
+			hoverEventTimeMs = snapTime(hoverEventMarkerTimeMs);
+			hoverEventLane = true;
+			return true;
+		}
+
 		var laneW = eventObjectSize() + 8;
 		var cx = eventLaneX();
 		if (x < cx - laneW * 0.5 || x > cx + laneW * 0.5)
@@ -1025,10 +1055,19 @@ class StrumlineNoteInteraction {
 		var local = toLocal(x, y);
 
 		if (detectEventLane(local.x, local.y)) {
-			if (button == MouseButton.LEFT)
-				addEventAt(hoverEventTimeMs);
-			else if (button == MouseButton.RIGHT)
-				removeEventNear(hoverEventTimeMs);
+			if (button == MouseButton.LEFT) {
+				if (hoverEventMarker >= 0) {
+					if (em != null && em.eventPopup != null)
+						em.eventPopup.open();
+				} else {
+					addEventAt(hoverEventTimeMs);
+				}
+			} else if (button == MouseButton.RIGHT) {
+				if (hoverEventMarker >= 0)
+					removeEventNear(hoverEventMarkerTimeMs);
+				else
+					removeEventNear(hoverEventTimeMs);
+			}
 			return;
 		}
 
@@ -1166,7 +1205,7 @@ class StrumlineNoteInteraction {
 			var local = toLocal(x, y);
 			var acted = false;
 			if (detectEventLane(local.x, local.y)) {
-				acted = removeEventNear(hoverEventTimeMs);
+				acted = removeEventNear(hoverEventMarker >= 0 ? hoverEventMarkerTimeMs : hoverEventTimeMs);
 			}
 			if (!acted && detectHitbox(local.x, local.y) && hoverLane >= 0) {
 				var ids = findNotesNear(hoverLane, hoverStrumline, hoverTimeMs);
@@ -1315,25 +1354,6 @@ class StrumlineNoteInteraction {
 				squareBuf.updateElement(holdTail);
 				squareBuf.update();
 			} catch (e) {}
-		}
-
-		if (eventGhost != null && parent.noteSystem != null && parent.noteSystem.strumlines.length > 0) {
-			var strumline = parent.noteSystem.strumlines[0];
-			if (strumline.length > 0 && strumline.receptors[0] != null) {
-				var scale = strumline.scale;
-				var size = Std.int(SQUARE_SIZE * scale);
-				eventGhost.w = size;
-				eventGhost.h = size;
-				eventGhost.x = Std.int(eventLaneX() - size * 0.5);
-				eventGhost.y = Std.int((Main.INITIAL_HEIGHT - size) * 0.5);
-				eventGhost.c = hoverEventLane ? 0xB880FFFF : 0x8000FFFF;
-				eventGhost.c.aF = hoverEventLane ? 0.6 : 0.35;
-				if (squareBuf != null) {
-					try {
-						squareBuf.updateElement(eventGhost);
-					} catch (e) {}
-				}
-			}
 		}
 	}
 
@@ -1501,13 +1521,11 @@ class StrumlineNoteInteraction {
 		selectionBounds.hideBox();
 		squareBuf.addElement(square);
 		squareBuf.addElement(holdTail);
-		squareBuf.addElement(eventGhost);
 		selectionBox.addToBuffer(selBuf);
 		selectionBounds.addToBuffer(selBuf);
 		try {
 			squareBuf.updateElement(square);
 			squareBuf.updateElement(holdTail);
-			squareBuf.updateElement(eventGhost);
 			squareBuf.update();
 			selectionBox.updateIn(selBuf);
 			selectionBounds.updateIn(selBuf);
@@ -1526,7 +1544,6 @@ class StrumlineNoteInteraction {
 		try {
 			squareBuf.removeElement(square);
 			squareBuf.removeElement(holdTail);
-			squareBuf.removeElement(eventGhost);
 			selectionBox.removeFromBuffer(selBuf);
 			selectionBounds.removeFromBuffer(selBuf);
 		} catch (e) {}
@@ -1550,7 +1567,6 @@ class StrumlineNoteInteraction {
 		detach();
 		square = null;
 		holdTail = null;
-		eventGhost = null;
 		selectionBox = null;
 		selectionBounds = null;
 		if (squareBuf != null) {

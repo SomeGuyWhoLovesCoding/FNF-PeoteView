@@ -42,10 +42,20 @@ class EditorFormPopup {
 	var panel:RepeatSprite;
 	var titleBar:RepeatSprite;
 	var closeButton:RepeatSprite;
+	var minButton:RepeatSprite;
+	var maxButton:RepeatSprite;
 	var title:Text;
 	var body:Text;
 	var buf:Buffer<RepeatSprite>;
 	var prog:CustomProgram;
+
+	// --- Window state ---
+	var minimized:Bool = false;
+	var maximized:Bool = false;
+	var normalX:Int = 0;
+	var normalY:Int = 0;
+	var normalW:Int = 0;
+	var normalH:Int = 0;
 
 	// --- Drag state ---
 	var dragging:Bool = false;
@@ -78,7 +88,7 @@ class EditorFormPopup {
 		for (i in 0...rowLabels.length)
 			rowValues.push("");
 
-		buf = new Buffer<RepeatSprite>(6, 2, true);
+		buf = new Buffer<RepeatSprite>(8, 2, true);
 		prog = new CustomProgram(buf);
 
 		backdrop = new RepeatSprite(0, 0, Main.INITIAL_WIDTH, Main.INITIAL_HEIGHT);
@@ -97,7 +107,7 @@ class EditorFormPopup {
 		body.outlineColor = 0x000000FF;
 		body.outlineSize = 1;
 		// Selected row text is drawn in this highlight color with markup markers.
-		body.setMarkerPairs([new TextFormatMarkerPair('#SEL#', 0xFFFFA0FF)]);
+		body.setMarkerPairs([new TextFormatMarkerPair('#SEL#', 0xFFFFD2FF)]);
 		body.text = buildBodyString();
 		if (body.lineHeight > 0)
 			rowH = Std.int(Math.max(1, Math.ceil(body.lineHeight)));
@@ -116,8 +126,12 @@ class EditorFormPopup {
 		var panelH = TITLE_H + PAD_TOP + (visibleRows * 2 + 2) * rowH + PAD_BOTTOM;
 		var panelX = Std.int((Main.INITIAL_WIDTH - PANEL_W) * 0.5);
 		var panelY = Std.int((Main.INITIAL_HEIGHT - panelH) * 0.5);
+		normalX = panelX;
+		normalY = panelY;
+		normalW = PANEL_W;
+		normalH = panelH;
 
-		panel = new RepeatSprite(panelX, panelY, PANEL_W, panelH);
+		panel = new RepeatSprite(panelX, panelY, normalW, normalH);
 		panel.c = 0x181818FF;
 		panel.c.aF = 0.95;
 
@@ -126,6 +140,12 @@ class EditorFormPopup {
 
 		closeButton = new RepeatSprite(panelX + PANEL_W - CLOSE_SZ - 6, panelY + 7, CLOSE_SZ, CLOSE_SZ);
 		closeButton.c = 0x882020FF;
+
+		minButton = new RepeatSprite(0, 0, CLOSE_SZ, CLOSE_SZ);
+		minButton.c = 0x3A5A8AFF;
+
+		maxButton = new RepeatSprite(0, 0, CLOSE_SZ, CLOSE_SZ);
+		maxButton.c = 0x8A6A2AFF;
 
 		layout();
 		setSelectedColors();
@@ -228,9 +248,15 @@ class EditorFormPopup {
 			return;
 		opened = true;
 		editingTextRow = -1;
+		minimized = false;
+		maximized = false;
+		panel.x = normalX;
+		panel.y = normalY;
+		panel.w = normalW;
+		panel.h = normalH;
 		scrollRow = 0;
 		onOpen();
-		ensureVisible(rowSelected);
+		updateVisibleRows();
 		rebuildBody();
 		var display = parent.field.display;
 		if (!prog.isIn(display))
@@ -240,6 +266,8 @@ class EditorFormPopup {
 		buf.addElement(panel);
 		buf.addElement(titleBar);
 		buf.addElement(closeButton);
+		buf.addElement(minButton);
+		buf.addElement(maxButton);
 		title.addProgram();
 		body.addProgram();
 		layout();
@@ -252,6 +280,8 @@ class EditorFormPopup {
 			return;
 		opened = false;
 		dragging = false;
+		minimized = false;
+		maximized = false;
 		onClose();
 		try {
 			if (!floating)
@@ -259,6 +289,8 @@ class EditorFormPopup {
 			buf.removeElement(panel);
 			buf.removeElement(titleBar);
 			buf.removeElement(closeButton);
+			buf.removeElement(minButton);
+			buf.removeElement(maxButton);
 		} catch (e:Dynamic) {}
 		title.removeProgram();
 		body.removeProgram();
@@ -317,10 +349,80 @@ class EditorFormPopup {
 			scrollRow = maxScroll;
 	}
 
+	/** Recomputes how many rows fit in the current panel height. */
+	function updateVisibleRows() {
+		var rows = rowLabels.length;
+		var avail = panel.h - TITLE_H - PAD_TOP - PAD_BOTTOM;
+		var fit = (avail > 0 && rowH > 0) ? Std.int(Math.floor((avail / rowH - 2) / 2)) : 0;
+		if (fit < 1)
+			fit = 1;
+		visibleRows = rows < fit ? rows : fit;
+		if (visibleRows < 1)
+			visibleRows = 1;
+		ensureVisible(rowSelected);
+	}
+
+	/** Collapses the window to its title bar, or restores it. */
+	function toggleMinimize() {
+		if (minimized) {
+			minimized = false;
+			panel.w = normalW;
+			panel.h = normalH;
+			if (panel.y + panel.h > Main.INITIAL_HEIGHT)
+				panel.y = Main.INITIAL_HEIGHT - panel.h;
+			if (panel.y < 0)
+				panel.y = 0;
+		} else {
+			if (maximized) {
+				maximized = false;
+				panel.x = normalX;
+				panel.y = normalY;
+				panel.w = normalW;
+				panel.h = normalH;
+			}
+			minimized = true;
+			normalW = panel.w;
+			normalH = panel.h;
+			panel.h = TITLE_H;
+		}
+		updateVisibleRows();
+		layout();
+		rebuildBody();
+		flush();
+	}
+
+	/** Fills the screen with the window, or restores the normal size. */
+	function toggleMaximize() {
+		if (maximized) {
+			maximized = false;
+			panel.x = normalX;
+			panel.y = normalY;
+			panel.w = normalW;
+			panel.h = normalH;
+		} else {
+			if (!minimized) {
+				normalX = panel.x;
+				normalY = panel.y;
+				normalW = panel.w;
+				normalH = panel.h;
+			}
+			minimized = false;
+			maximized = true;
+			panel.x = 12;
+			panel.y = 12;
+			panel.w = Main.INITIAL_WIDTH - 24;
+			panel.h = Main.INITIAL_HEIGHT - 24;
+		}
+		updateVisibleRows();
+		layout();
+		rebuildBody();
+		flush();
+	}
+
 	function setSelectedColors() {
 		// Selection is drawn as highlighted text inside the body (see buildBodyString).
-		if (body != null)
-			body.color = 0xFFFFFFFF;
+		// Do NOT touch body.color here: setting it recolors every character and
+		// would erase the marker highlight span.
 	}
 
 	function handleKey(code:KeyCode, mod:KeyModifier) {
@@ -461,19 +563,30 @@ class EditorFormPopup {
 			close();
 			return;
 		}
-		// Title bar: begin a drag.
-		if (ly >= titleBar.y && ly <= titleBar.y + titleBar.h
+		// Minimize / maximize buttons.
+		if (lx >= minButton.x && lx <= minButton.x + CLOSE_SZ
+			&& ly >= minButton.y && ly <= minButton.y + CLOSE_SZ) {
+			toggleMinimize();
+			return;
+		}
+		if (lx >= maxButton.x && lx <= maxButton.x + CLOSE_SZ
+			&& ly >= maxButton.y && ly <= maxButton.y + CLOSE_SZ) {
+			toggleMaximize();
+			return;
+		}
+		// Title bar: begin a drag (not while maximized).
+		if (!maximized && ly >= titleBar.y && ly <= titleBar.y + titleBar.h
 			&& lx >= titleBar.x && lx <= titleBar.x + titleBar.w) {
 			dragging = true;
 			dragOffX = Std.int(lx) - panel.x;
 			dragOffY = Std.int(ly) - panel.y;
 			return;
 		}
-		// Rows (visible window only).
+		// Rows (visible window only, never while minimized).
 		var rowEnd = scrollRow + visibleRows;
 		if (rowEnd > rowLabels.length || visibleRows <= 0)
 			rowEnd = rowLabels.length;
-		for (i in scrollRow...rowEnd) {
+		if (!minimized) for (i in scrollRow...rowEnd) {
 			var ry = rowY(i);
 			if (ly >= ry && ly < ry + rowH * 2) {
 				selectRow(i);
@@ -515,7 +628,7 @@ class EditorFormPopup {
 	}
 
 	function drag(x:Float, y:Float) {
-		if (!dragging || !opened)
+		if (!dragging || !opened || maximized)
 			return;
 		var peoteView = Main.current.peoteView;
 		var display = parent.field.display;
@@ -573,10 +686,20 @@ class EditorFormPopup {
 		titleBar.h = TITLE_H;
 		closeButton.x = px + panel.w - CLOSE_SZ - 6;
 		closeButton.y = py + 7;
+		maxButton.x = closeButton.x - CLOSE_SZ - 4;
+		maxButton.y = closeButton.y;
+		minButton.x = maxButton.x - CLOSE_SZ - 4;
+		minButton.y = closeButton.y;
 		title.x = px + PAD_X;
 		title.y = py + 9;
 		body.x = px + PAD_X;
 		body.y = py + TITLE_H + PAD_TOP;
+		if (body != null)
+			body.alpha = minimized ? 0 : 1;
+		if (backdrop != null) {
+			backdrop.w = minimized ? 0 : Main.INITIAL_WIDTH;
+			backdrop.h = minimized ? 0 : Main.INITIAL_HEIGHT;
+		}
 	}
 
 	function flush() {
@@ -585,6 +708,8 @@ class EditorFormPopup {
 			buf.updateElement(panel);
 			buf.updateElement(titleBar);
 			buf.updateElement(closeButton);
+			buf.updateElement(minButton);
+			buf.updateElement(maxButton);
 			buf.update();
 		} catch (e:Dynamic) {}
 	}
@@ -608,5 +733,7 @@ class EditorFormPopup {
 		panel = null;
 		titleBar = null;
 		closeButton = null;
+		minButton = null;
+		maxButton = null;
 	}
 }
