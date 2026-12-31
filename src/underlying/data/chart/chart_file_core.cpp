@@ -338,13 +338,6 @@ public:
 	};
 	TimeCursor tc;
 
-	struct SkipRange {
-		int64_t head = -1;
-		int64_t lo = -1;
-		int64_t hi = -1;
-	};
-	std::vector<SkipRange> skipRanges;
-
 	struct SkipGroup {
 		uint32_t lane = 0;
 		uint32_t idx = 0;
@@ -355,7 +348,6 @@ public:
 
 	struct JudgeCursor {
 		bool active = false;
-		double skipGap = 0.0;
 		size_t ui = 0;
 		size_t local = 0;
 		int64_t outId = -1;
@@ -376,7 +368,6 @@ public:
 	static inline bool posLess(const ChartNote& n, double v) { return n.pos < v; }
 
 	void rebuildTotals() {
-		skipRanges.clear();
 		int64_t base = 0;
 		for (auto& u : units) {
 			u.noteCount = u.notes.size();
@@ -866,81 +857,6 @@ public:
 	}
 	void clearJudged() {
 		for (auto& u : units) if (u.bitsInit) { u.judge.clearAll(); u.hit.clearAll(); }
-		skipRanges.clear();
-	}
-	void setJudgeStateRange(int64_t lo, int64_t hi, int state) {
-		if (totalNotes <= 0) return;
-		if (lo < 0) lo = 0;
-		if (hi >= totalNotes) hi = totalNotes - 1;
-		if (lo > hi) return;
-		const bool judged = (state & 1) != 0;
-		const bool hit = (state & 2) != 0;
-		size_t ui = unitById(lo);
-		int64_t id = lo;
-		while (id <= hi && ui < units.size()) {
-			Unit& u = units[ui];
-			const int64_t uStart = u.baseId;
-			const int64_t uEnd = u.baseId + (int64_t)u.notes.size() - 1;
-			if (uEnd < id) { ++ui; continue; }
-			const int64_t a = id > uStart ? id : uStart;
-			const int64_t b = hi < uEnd ? hi : uEnd;
-			if (a <= b) {
-				ensureBits(u);
-				for (int64_t k = a; k <= b; ++k) {
-					const uint64_t local = (uint64_t)(k - uStart);
-					u.judge.set(local, judged);
-					u.hit.set(local, hit);
-				}
-			}
-			id = b + 1;
-			++ui;
-		}
-	}
-	bool isSkippedFollower(int64_t id) const {
-		if (id < 0 || skipRanges.empty()) return false;
-		size_t lo = 0, hi = skipRanges.size();
-		while (lo < hi) {
-			const size_t mid = lo + (hi - lo) / 2;
-			if (skipRanges[mid].lo <= id) lo = mid + 1; else hi = mid;
-		}
-		if (lo == 0) return false;
-		const SkipRange& r = skipRanges[lo - 1];
-		return id >= r.lo && id <= r.hi;
-	}
-	int64_t resolveSkipFollowers(int64_t headId, double skipGapSec, int state) {
-		if (headId < 0 || headId >= totalNotes) return 0;
-		int64_t lo = -1, hi = -1;
-		size_t a = 0, b = skipRanges.size();
-		while (a < b) {
-			const size_t mid = a + (b - a) / 2;
-			if (skipRanges[mid].head < headId) a = mid + 1; else b = mid;
-		}
-		if (a < skipRanges.size() && skipRanges[a].head == headId) {
-			lo = skipRanges[a].lo;
-			hi = skipRanges[a].hi;
-		} else if (skipGapSec > 0.0 && headId + 1 < totalNotes) {
-			size_t hUi = unitById(headId);
-			if (hUi >= units.size()) return 0;
-			const Unit& hu = units[hUi];
-			const size_t hLocal = (size_t)(headId - hu.baseId);
-			if (hLocal >= hu.notes.size()) return 0;
-			const double p = hu.notes[hLocal].pos;
-			size_t nUi = hUi, nLocal = hLocal + 1;
-			while (nUi < units.size() && nLocal >= units[nUi].notes.size()) { ++nUi; nLocal = 0; }
-			if (nUi >= units.size()) return 0;
-			const double np = units[nUi].notes[nLocal].pos;
-			if (!(np > p) || !((np - p) < skipGapSec)) return 0;
-			size_t lUi = 0, lLocal = 0;
-			lo = headId + 1;
-			if (seekSkipLanding(nUi, nLocal, p, skipGapSec, lUi, lLocal))
-				hi = units[lUi].baseId + (int64_t)lLocal - 1;
-			else
-				hi = totalNotes - 1;
-			if (hi >= totalNotes) hi = totalNotes - 1;
-		}
-		if (lo < 0 || hi < lo) return 0;
-		setJudgeStateRange(lo, hi, state);
-		return hi - lo + 1;
 	}
 
 	bool seekFirstAtOrAfter(double target, size_t& outUi, size_t& outLocal) const {
@@ -1009,7 +925,6 @@ public:
 	}
 
 	int64_t timePrepare(double fromSec, double toSec, double skipGapSec) {
-		skipRanges.clear();
 		skipGroups.clear();
 		tc = TimeCursor();
 		if (units.empty() || !(toSec > fromSec)) return 0;
@@ -1073,7 +988,6 @@ public:
 				if (hi >= firstSkipped) {
 					tc.skipLo = firstSkipped;
 					tc.skipHi = hi;
-					skipRanges.push_back(SkipRange{ emittedId, firstSkipped, hi });
 					tc.skipGroupsPending = true;
 				}
 			} else {
@@ -1143,8 +1057,8 @@ public:
 	}
 
 	int judgePrepare(double fromSec, double skipGapSec) {
+		(void)skipGapSec;
 		jc = JudgeCursor();
-		jc.skipGap = skipGapSec > 0.0 ? skipGapSec : 0.0;
 		if (units.empty()) return 0;
 		size_t ui = 0, local = 0;
 		if (!seekFirstAtOrAfter(fromSec, ui, local)) return 0;
@@ -1178,12 +1092,6 @@ public:
 	double judgePos() const { return jc.outPos; }
 	double judgeDur() const { return jc.outDur; }
 	uint64_t judgeKind() const { return jc.outKind; }
-	int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
-		(void)headId;
-		(void)skipGapSec;
-		(void)state;
-		return 0;
-	}
 
 	int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
 			int32_t strumlineCount) {
@@ -1253,52 +1161,6 @@ public:
 			}
 		}
 		return dynamicThreshold;
-	}
-
-	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
-			double winLoMs, double winHiMs, int32_t strumlineCount) {
-		const int64_t winLo = lowerBoundPos(winLoMs / 1000.0);
-		const int64_t winHi = upperBoundPos(winHiMs / 1000.0);
-		int64_t p = lowerBoundPos(posMs / 1000.0);
-		if (p < winLo) p = winLo;
-		if (p > winHi) p = winHi;
-		int64_t bi = p;
-		if (bi >= winHi) bi = winHi - 1;
-		const double late = posMs - hitboxMs;
-		const double early = posMs + hitboxMs;
-		const uint32_t wantIndex = (uint32_t)index;
-		int64_t bestId = -1;
-		bool found = false;
-		auto consider = [&](int64_t i, const ChartNote& n, double nPosMs) {
-			if (nPosMs < late || nPosMs > early) return;
-			const int32_t noteLane = (int32_t)chart_laneOf(n);
-			int32_t clamped;
-			if (noteLane < 0) clamped = 0;
-			else if (strumlineCount <= 1) clamped = 0;
-			else if (noteLane >= strumlineCount) clamped = strumlineCount - 1;
-			else clamped = noteLane;
-			if (n.idx == wantIndex && clamped == lane && (getJudgeState(i) & 1) == 0
-					&& !isSkippedFollower(i)) {
-				if (!found || i < bestId) {
-					found = true;
-					bestId = i;
-				}
-			}
-		};
-		ChartNote n;
-		for (int64_t i = bi; i >= winLo; --i) {
-			if (!noteAt(i, n)) break;
-			const double nPosMs = n.pos * 1000.0;
-			if (nPosMs < late) break;
-			consider(i, n, nPosMs);
-		}
-		for (int64_t i = p + 1; i < winHi; ++i) {
-			if (!noteAt(i, n)) break;
-			const double nPosMs = n.pos * 1000.0;
-			if (nPosMs > early) break;
-			consider(i, n, nPosMs);
-		}
-		return found ? bestId : -1;
 	}
 
 };
@@ -1607,10 +1469,6 @@ public:
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.judgeId();
 	}
-	int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.judgeResolveFollowers(headId, skipGapSec, state);
-	}
 	int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
 			int32_t strumlineCount) {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
@@ -1622,16 +1480,6 @@ public:
 		return store.computeHoldThreshold(id, baseThreshold, sustainDuration,
 			minThreshold, resetBuffer, farFactor);
 	}
-	int64_t findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
-			double winLoMs, double winHiMs, int32_t strumlineCount) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
-	}
-	int64_t resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
-		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		return store.resolveSkipFollowers(headIndex, skipGapSec, state);
-	}
-
 	void clearJudgements() {
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.clearJudged();
@@ -1946,9 +1794,6 @@ double core_judgePos() { return gReader ? gReader->judgePos() : 0.0; }
 double core_judgeDur() { return gReader ? gReader->judgeDur() : 0.0; }
 uint64_t core_judgeKind() { return gReader ? gReader->judgeKind() : 0ull; }
 int64_t core_judgeId() { return gReader ? gReader->judgeId() : -1; }
-int64_t core_judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
-	return gReader ? gReader->judgeResolveFollowers(headId, skipGapSec, state) : 0;
-}
 int64_t core_judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
 		int32_t strumlineCount) {
 	if (!gReader) return -1;
@@ -1960,16 +1805,6 @@ double core_holdThreshold(int64_t id, double baseThreshold, double sustainDurati
 	return gReader->holdThreshold(id, baseThreshold, sustainDuration,
 		minThreshold, resetBuffer, farFactor);
 }
-int64_t core_findPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
-		double winLoMs, double winHiMs, int32_t strumlineCount) {
-	if (!gReader) return -1;
-	return gReader->findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
-}
-int64_t core_resolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
-	if (!gReader) return 0;
-	return gReader->resolveSkipFollowers(headIndex, skipGapSec, state);
-}
-
 void core_setHitFlag(int64_t globalIndex, bool value) {
 	if (!gReader) return;
 	gReader->setHitFlag(globalIndex, value);

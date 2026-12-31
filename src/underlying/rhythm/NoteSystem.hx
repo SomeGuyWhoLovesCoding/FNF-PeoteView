@@ -401,10 +401,6 @@ class NoteSystem {
 			NOTE_HOLD_THRESHOLD_MIN, NOTE_HOLD_RESET_BUFFER, NOTE_HOLD_TIME_FAR_FACTOR);
 	}
 
-	inline function resolveJudgeFollowers(index:Int64, state:Int):Int64 {
-		return File.judgeResolveFollowers(index, NoteSpawner.SKIP_GAP_SECONDS, state);
-	}
-
 	function findPlayerHitNote(strumline:Strumline, index:Int, atMs:Float):Int64 {
 		var lane = strumlines.indexOf(strumline);
 		if (lane < 0)
@@ -626,7 +622,6 @@ class NoteSystem {
 		if (File.getJudgeState(ev.id) != 0)
 			return;
 		File.setJudgeState(ev.id, 1);
-		var followers = resolveJudgeFollowers(ev.id, 1);
 		var note = readJudgeNote(ev.id);
 		var lane = clampLane(note.lane, strumlines.length);
 		var rec = receptorAt(lane, note.index);
@@ -658,7 +653,7 @@ class NoteSystem {
 			parent.onNoteHit.dispatch(note, 0);
 		if (parent.field != null)
 			parent.field.hitNote(note, 0);
-		parent.hitNote(note, 0, ev.id, followers);
+		parent.hitNote(note, 0, ev.id);
 		if (shortSustain && rec != null)
 			finishShortSustain(rec, note, ev.id);
 		else if (sustainExists)
@@ -669,7 +664,6 @@ class NoteSystem {
 		if (File.getJudgeState(ev.id) != 0)
 			return;
 		File.setJudgeState(ev.id, 3);
-		var followers = resolveJudgeFollowers(ev.id, 3);
 		var note = readJudgeNote(ev.id);
 		var lane = clampLane(note.lane, strumlines.length);
 		var rec = receptorAt(lane, note.index);
@@ -685,7 +679,7 @@ class NoteSystem {
 			parent.onNoteMiss.dispatch(note);
 		if (parent.field != null)
 			parent.field.missNote(note);
-		parent.missNote(note, ev.id, Int64.add(followers, Int64.ofInt(1)));
+		parent.missNote(note, ev.id);
 		if (sustainExists && rec != null && !wasResolved)
 			parent.onSustainRelease.dispatch(note);
 		var hud = parent.hud;

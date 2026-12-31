@@ -332,16 +332,9 @@ int64_t judgeKind(void) {
 int64_t judgeId(void) {
     return core_judgeId();
 }
-int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
-    return core_judgeResolveFollowers(headId, skipGapSec, state);
-}
 int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
     int32_t strumlineCount) {
     return core_judgeFindPlayerHit(lane, index, posMs, hitboxMs, strumlineCount);
-}
-
-int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
-    return core_resolveSkipFollowers(headIndex, skipGapSec, state);
 }
 
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
@@ -349,10 +342,6 @@ double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainD
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
 }
 
-int64_t noteSystemFindPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
-    double winLoMs, double winHiMs, int32_t strumlineCount) {
-    return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
-}
 void editorClearSelection(void) { core_editorClearSelection(); }
 bool editorHasSelection(void) { return core_editorHasSelection(); }
 int64_t editorSelectionSize(void) { return core_editorSelectionSize(); }
