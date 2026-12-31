@@ -209,6 +209,7 @@ class Strumline {
 			}
 
 			File.setJudgeState(noteIndex, 1);
+			var skipFollowers = parent.resolveJudgeFollowers(noteIndex, 1);
 
 			var durMs = noteToHit.duration;
 			rec.sustainToHold_duration = Std.int(durMs);
@@ -227,7 +228,7 @@ class Strumline {
 				pf.onNoteHit.dispatch(noteToHit, timing);
 			if (pf.field != null)
 				pf.field.hitNote(noteToHit, timing);
-			pf.hitNote(noteToHit, timing, noteIndex);
+			pf.hitNote(noteToHit, timing, noteIndex, skipFollowers);
 
 			if (durMs != 0 && durMs <= NoteSystem.SHORT_SUSTAIN_MAX_MS) {
 				parent.finishShortSustain(rec, noteToHit, noteIndex);

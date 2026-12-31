@@ -209,6 +209,9 @@ HL_PRIM int64_t HL_NAME(judgeKind)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(judgeId)(_NO_ARG) {
     return core_judgeId();
 }
+HL_PRIM int64_t HL_NAME(judgeResolveFollowers)(int64_t headId, double skipGapSec, int state) {
+    return core_judgeResolveFollowers(headId, skipGapSec, state);
+}
 HL_PRIM int64_t HL_NAME(judgeFindPlayerHit)(int lane, int index, double posMs, double hitboxMs,
     int strumlineCount) {
     return core_judgeFindPlayerHit(lane, index, posMs, hitboxMs, strumlineCount);
@@ -217,6 +220,14 @@ HL_PRIM double HL_NAME(holdThreshold)(int64_t id, double baseThreshold, double s
     double minThreshold, double resetBuffer, double farFactor) {
     return core_holdThreshold(id, baseThreshold, sustainDuration, minThreshold, resetBuffer, farFactor);
 }
+HL_PRIM int64_t HL_NAME(findPlayerHitNote)(int lane, int index, double posMs, double hitboxMs,
+    double winLoMs, double winHiMs, int strumlineCount) {
+    return core_findPlayerHitNote(lane, index, posMs, hitboxMs, winLoMs, winHiMs, strumlineCount);
+}
+HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapSec, int state) {
+    return core_resolveSkipFollowers(headIndex, skipGapSec, state);
+}
+
 DEFINE_PRIM(_VOID, loadChart, _STRING)
 DEFINE_PRIM(_I64,  lowerBoundPos, _F64)
 DEFINE_PRIM(_I64,  upperBoundPos, _F64)
@@ -300,8 +311,11 @@ DEFINE_PRIM(_F64,  judgePos, _NO_ARG)
 DEFINE_PRIM(_F64,  judgeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  judgeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  judgeId, _NO_ARG)
+DEFINE_PRIM(_I64,  judgeResolveFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  judgeFindPlayerHit, _I32 _I32 _F64 _F64 _I32)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
+DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
+DEFINE_PRIM(_I64,  resolveSkipFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  kindIndex, _I64)
 DEFINE_PRIM(_I32,  kindType, _I64)

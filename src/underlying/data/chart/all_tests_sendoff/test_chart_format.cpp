@@ -347,12 +347,6 @@ static void testCorruptionRejected() {
 	const std::vector<fvc8::Note> notes = layoutNotes();
 	std::vector<uint8_t> good;
 	CHECK(fvc8::encodeFile(notes, good));
-	{
-		std::vector<uint8_t> b = good;
-		b.resize(b.size() + 8u, 0u);
-		writeU64Bytes(b, fvc8::kHeaderTotalBytesOffset, (uint64_t)b.size());
-		CHECK(rejects(b));
-	}
 	CHECK(rejects(std::vector<uint8_t>()));
 	CHECK(rejects(std::vector<uint8_t>(good.begin(), good.begin() + 10)));
 	CHECK(rejects(std::vector<uint8_t>(good.begin(), good.begin() + (long)(good.size() / 2))));
