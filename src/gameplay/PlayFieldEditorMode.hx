@@ -34,9 +34,10 @@ class PlayFieldEditorMode {
 	var exitPopup:EditorExitPopup;
 
 	var instructionsPopup:EditorInstructionsPopup;
+	var headerEditor:HeaderEditorPanel;
 
 	function anyPopupOpen():Bool {
-		return (exitPopup != null && exitPopup.opened) || (instructionsPopup != null && instructionsPopup.opened);
+		return (exitPopup != null && exitPopup.opened) || (instructionsPopup != null && instructionsPopup.opened) || (headerEditor != null && headerEditor.opened);
 	}
 
 	var dirtyChart:Bool = false;
@@ -109,6 +110,7 @@ class PlayFieldEditorMode {
 		#end
 		exitPopup = new EditorExitPopup(this);
 		instructionsPopup = new EditorInstructionsPopup(this);
+		headerEditor = new HeaderEditorPanel(this);
 	}
 
 
@@ -134,6 +136,10 @@ class PlayFieldEditorMode {
 		if (field.disposed)
 			return;
 
+		if (headerEditor != null && headerEditor.opened) {
+			headerEditor.handleKey(code, mod);
+			return;
+		}
 		if (exitPopup != null && exitPopup.opened) {
 			exitPopup.handleKey(code, mod);
 			return;
@@ -146,6 +152,11 @@ class PlayFieldEditorMode {
 		if (code == KeyCode.F1) {
 			if (instructionsPopup != null)
 				instructionsPopup.open();
+			return;
+		}
+		if (code == KeyCode.F3) {
+			if (headerEditor != null)
+				headerEditor.open();
 			return;
 		}
 
@@ -552,6 +563,10 @@ class PlayFieldEditorMode {
 		if (instructionsPopup != null) {
 			instructionsPopup.dispose();
 			instructionsPopup = null;
+		}
+		if (headerEditor != null) {
+			headerEditor.dispose();
+			headerEditor = null;
 		}
 		if (strumlineInput != null) {
 			strumlineInput.dispose();

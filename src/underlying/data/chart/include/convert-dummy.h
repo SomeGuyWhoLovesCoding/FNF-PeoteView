@@ -37,10 +37,13 @@
 public:
 	void createNew(const char* path, int64_t initialCapacity = 4096) {
 		(void)initialCapacity;
-		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		store.clear();
-		filename = path;
-		dirty = false;
-		loadedFromDisk = true;
-		std::ofstream file(path, std::ios::binary | std::ios::trunc);
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			store.clear();
+			filename = path;
+			dirty = false;
+			loadedFromDisk = true;
+		}
+		std::vector<tfvc::Note> empty;
+		tfvc::encodeChartDir(filename, empty, tfvc::EncodeOptions());
 	}

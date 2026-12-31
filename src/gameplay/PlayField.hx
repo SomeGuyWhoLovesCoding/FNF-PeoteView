@@ -550,6 +550,9 @@ class PlayField {
 
 			if (editorMode != null && editorMode.instructionsPopup != null)
 				editorMode.instructionsPopup.update(deltaTime);
+
+			if (editorMode != null && editorMode.headerEditor != null)
+				editorMode.headerEditor.update(deltaTime);
 			return;
 		}
 

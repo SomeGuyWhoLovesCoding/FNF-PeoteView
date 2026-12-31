@@ -1,19 +1,23 @@
 private:
-	bool loadFromFvc(const char* path) {
-		std::ifstream in(path, std::ios::binary | std::ios::ate);
-		if (!in) return false;
-		const std::streamsize fileSize = in.tellg();
-		if (fileSize < (std::streamsize)fvc8::kHeaderBytes) return false;
-		in.seekg(0, std::ios::beg);
-		std::vector<uint8_t> bytes((size_t)fileSize);
-		in.read(reinterpret_cast<char*>(bytes.data()), fileSize);
-		if (in.gcount() != fileSize) return false;
-		in.close();
-		std::vector<fvc8::Note> decoded;
-		if (!fvc8::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
+	static bool pathHasDictionary(const std::filesystem::path& p) {
+		std::error_code ec;
+		return std::filesystem::exists(p / "dictionary.bin", ec) && !ec;
+	}
+
+	static bool regularFileExists(const std::filesystem::path& p) {
+		std::error_code ec;
+		return std::filesystem::exists(p, ec) && !ec && std::filesystem::is_regular_file(p, ec) && !ec;
+	}
+
+	bool loadFromChartDir(const std::string& dir) {
+		std::vector<tfvc::Note> decoded;
+		tfvc::ChartInfo info;
+		if (!tfvc::decodeChartDir(dir, decoded, tfvc::kMaterializeDefault, &info)) return false;
+		if (decoded.size() > (size_t)((std::numeric_limits<int64_t>::max)()))
+			return false;
 		std::vector<ChartNote> notes;
 		notes.reserve(decoded.size());
-		for (const fvc8::Note& n : decoded) {
+		for (const tfvc::Note& n : decoded) {
 			notes.push_back(packNote(n.pos, n.dur, n.idx, n.type(), n.lane()));
 		}
 		chart_router_reset();
@@ -21,83 +25,38 @@ private:
 		return store.adoptDecoded(std::move(notes));
 	}
 
-	static bool fileIsCurrent(const std::string& path) {
-		std::ifstream in(path, std::ios::binary);
-		char head[18] = { 0 };
-		if (!in.read(head, 18) || in.gcount() != 18) return false;
-		if (std::memcmp(head, fvc8::kMagic, 16) != 0) return false;
-		uint16_t ver = 0;
-		std::memcpy(&ver, head + 16, 2);
-		return ver == fvc8::kVersion;
-	}
-
 public:
 	bool open(const char* path) {
-		std::string pathStr(path);
-		size_t lastSlash = pathStr.find_last_of("/\\");
-		std::string songDir = (lastSlash == std::string::npos) ? "." : pathStr.substr(0, lastSlash);
-
-#ifdef CHART_FILE_NO_TRANSPILER
-		if (!ends_with(pathStr, ".fvc")) {
-			return false;
+		if (!path || !*path) return false;
+		std::filesystem::path requested(path);
+		std::filesystem::path chartDir;
+		std::filesystem::path songDir;
+		std::error_code ec;
+		if (pathHasDictionary(requested)) {
+			chartDir = requested;
+			songDir = requested.parent_path();
+		} else if (pathHasDictionary(requested / "chart")) {
+			chartDir = requested / "chart";
+			songDir = requested;
+		} else if (requested.filename() == "chart") {
+			chartDir = requested;
+			songDir = requested.parent_path();
+		} else {
+			songDir = requested;
+			chartDir = requested / "chart";
 		}
-		filename = pathStr;
-#else
-		std::string headerPath = songDir + "/header.txt";
-		std::ifstream headerTest(headerPath);
-		bool headerExists = headerTest.good();
-		headerTest.close();
-
-		if (ends_with(pathStr, ".fvc")) {
-			filename = pathStr;
-			if (!headerExists) {
-				std::string jsonPath = pathStr.substr(0, pathStr.length() - 4) + ".json";
-				std::ifstream jsonTest(jsonPath);
-				bool jsonExists = jsonTest.good();
-				jsonTest.close();
-				if (jsonExists) {
-					generateHeaderOnly(jsonPath.c_str(), songDir);
-				}
-			}
-		}
-		else {
-			std::string fvcPath = pathStr.substr(0, pathStr.length() - 5) + ".fvc";
-			std::ifstream fvcTest(fvcPath);
-			bool fvcExists = fvcTest.good();
-			fvcTest.close();
-			if (fvcExists) {
-				if (fileIsCurrent(fvcPath)) {
-					filename = fvcPath;
-				}
-				else {
-					transpileJsonToFvc(pathStr.c_str());
-				}
-				if (!headerExists) generateHeaderOnly(pathStr.c_str(), songDir);
-			}
-			else {
-				transpileJsonToFvc(pathStr.c_str());
-			}
-		}
-#endif
-
-		if (!loadFromFvc(filename.c_str())) {
+		if (!pathHasDictionary(chartDir)) {
 #ifndef CHART_FILE_NO_TRANSPILER
-			if (ends_with(filename, ".fvc")) {
-				const std::string jsonPath = filename.substr(0, filename.length() - 4) + ".json";
-				std::ifstream jsonTest(jsonPath);
-				const bool jsonExists = jsonTest.good();
-				jsonTest.close();
-				if (jsonExists) {
-					transpileJsonToFvc(jsonPath.c_str());
-					if (!loadFromFvc(filename.c_str())) return false;
-				}
-				else return false;
+			const std::filesystem::path jsonPath = songDir / "chart.json";
+			if (regularFileExists(jsonPath)) {
+				std::string js = jsonPath.string();
+				transpileJsonToFvc(js.c_str());
 			}
-			else return false;
-#else
-			return false;
 #endif
 		}
+		if (!pathHasDictionary(chartDir)) return false;
+		filename = chartDir.string();
+		if (!loadFromChartDir(filename)) return false;
 		loadedFromDisk = true;
 		return true;
 	}
