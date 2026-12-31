@@ -36,6 +36,11 @@ private:
 		extras.reserve(decoded.size());
 		for (const fvc8::Note& n : decoded) {
 			const ChartNote cn = packNote(n.pos, n.dur, n.idx, n.type(), n.lane());
+			if (!notes.empty() && notes.back().pos == cn.pos && notes.back().dur == cn.dur
+					&& notes.back().idx == cn.idx && notes.back().kindLo == cn.kindLo) {
+				++extras.back();
+				continue;
+			}
 			notes.push_back(cn);
 			extras.push_back(0ull);
 		}

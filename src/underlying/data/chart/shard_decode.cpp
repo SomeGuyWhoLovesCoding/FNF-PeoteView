@@ -792,7 +792,6 @@ bool decodeChartFile(const std::string& path, std::vector<Note>& out, uint64_t m
 
 bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std::vector<uint64_t>& extras,
 		uint64_t compactThreshold, uint64_t maxMaterialize, ChartInfo* infoOut) {
-	(void)compactThreshold;
 	out.clear();
 	extras.clear();
 	std::vector<uint8_t> bytes;
@@ -818,7 +817,8 @@ bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std
 				if (!u128Add(total, sr.notes, sum)) return false;
 				total = sum;
 				const double dur = (double)sr.durUs / 1000.0;
-				if (sr.deltaUs == 0ull) {
+				if (sr.deltaUs < tfvc::kCompactStackMaxDeltaUs
+						&& u128Cmp(sr.notes, u128From(compactThreshold)) >= 0) {
 					if (sr.notes.hi != 0ull) return false;
 					if (out.size() >= (size_t)((std::numeric_limits<size_t>::max)() / sizeof(Note))) return false;
 					const double p = u128ToSeconds(sr.firstPosUs);

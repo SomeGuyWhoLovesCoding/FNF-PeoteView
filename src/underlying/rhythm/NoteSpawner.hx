@@ -247,7 +247,7 @@ class NoteSpawner {
 		var holdCrossLo = lastHoldPos;
 
 		pendingCount = 0;
-		var skipGap = SKIP_GAP_SECONDS;
+		var skipGap = parent.parent.playfieldEditorMode ? 0.0 : SKIP_GAP_SECONDS;
 		File.timePrepare(toSec(fromMs), toSec(toMs), skipGap);
 		while (File.timeNext()) {
 			var p = File.timePos();
