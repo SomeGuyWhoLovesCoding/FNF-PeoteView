@@ -16,3 +16,6 @@ test/
 # System files
 .DS_Store
 Thumbs.db
+
+# die
+.freebuff/
