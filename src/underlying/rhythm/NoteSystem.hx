@@ -280,7 +280,7 @@ class NoteSystem {
 						&& virtualNote.ref.lane == headVirtual.ref.lane
 						&& virtualNote.ref.type == headVirtual.ref.type
 						&& virtualNote.ref.duration == headVirtual.ref.duration) {
-						headVirtual.addedAlpha += 1.0 + virtualNote.addedAlpha;
+						headVirtual.addedAlpha = Math.min(255.0, headVirtual.addedAlpha + 1.0 + virtualNote.addedAlpha);
 						headVirtual.notesInOne = Int64.add(headVirtual.notesInOne, virtualNote.notesInOne);
 						if (headNote != null)
 							headNote.addedAlpha = headVirtual.addedAlpha;
@@ -293,7 +293,7 @@ class NoteSystem {
 					headRow = row;
 					var handle = typeToHandle[virtualNote.ref.type];
 					var note = notePool.acquireNote();
-					note.addedAlpha = virtualNote.addedAlpha;
+					note.addedAlpha = Math.min(255.0, virtualNote.addedAlpha);
 
 					if (note.handle != handle)
 						note.setHandle(handle);
@@ -768,7 +768,7 @@ class NoteSystem {
 			}
 
 			if (extraVisualCount > 0) {
-				editorNote.addedAlpha += tooling.Tools.int64ToFloat(extraVisualCount);
+				editorNote.addedAlpha = Math.min(255.0, editorNote.addedAlpha + tooling.Tools.int64ToFloat(extraVisualCount));
 				editorNote.notesInOne = Int64.add(editorNote.notesInOne, extraVisualCount);
 			}
 
@@ -800,7 +800,7 @@ class NoteSystem {
 			if (!isHit) {
 				if (coalesced) {
 					visualRep.notesInOne++;
-					visualRep.addedAlpha += 1.0;
+					visualRep.addedAlpha = Math.min(255.0, visualRep.addedAlpha + 1.0);
 				} else {
 					noteSpr = notePool.getNote(index, cmd, _id);
 					if (noteSpr == null)
@@ -820,7 +820,7 @@ class NoteSystem {
 		}
 
 		if (!isHit && visualRep != null && extraVisualCount > 0) {
-			visualRep.addedAlpha += tooling.Tools.int64ToFloat(extraVisualCount);
+			visualRep.addedAlpha = Math.min(255.0, visualRep.addedAlpha + tooling.Tools.int64ToFloat(extraVisualCount));
 			visualRep.notesInOne = Int64.add(visualRep.notesInOne, extraVisualCount);
 		}
 

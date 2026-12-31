@@ -2,6 +2,7 @@
 		double position;
 		double duration;
 		uint32_t index, type, lane;
+		uint64_t extra = 0ull;
 	};
 	std::vector<ClipNote> clipboard;
 	std::vector<StagedRange> stagedClipRanges;
@@ -46,6 +47,7 @@
 				cn.index = (uint32_t)(k >> 32);
 				cn.type = (uint32_t)((k >> 8) & 0xFFFFFFu);
 				cn.lane = (uint32_t)(k & 0xFFu);
+				cn.extra = store.getNoteExtra(i);
 				clipboard.push_back(cn);
 			}
 		}
@@ -86,6 +88,7 @@
 				sn.index = landIndex;
 				sn.type = cn.type;
 				sn.lane = landLane;
+				sn.extra = cn.extra;
 				toAdd.push_back(sn);
 			}
 		}
