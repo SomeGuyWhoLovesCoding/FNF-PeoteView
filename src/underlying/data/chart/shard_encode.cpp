@@ -76,7 +76,24 @@ bool SegmentBuilder::appendChunks(uint64_t count, uint64_t deltaUs, uint64_t dur
 
 bool SegmentBuilder::appendRun(const U128& firstUs, uint64_t deltaUs, uint64_t durUs, uint64_t count) {
 	if (count == 0ull) return true;
-	SegmentBuilder backup = *this;
+	const bool wasStarted = started_;
+	const U128 oldStart = startUs_;
+	const U128 oldLast = lastPos_;
+	const U128 oldCount = noteCount_;
+	const size_t oldSize = runs_.size();
+	OuterRun oldBack{};
+	OuterRun oldPrev{};
+	if (oldSize >= 1) oldBack = runs_[oldSize - 1];
+	if (oldSize >= 2) oldPrev = runs_[oldSize - 2];
+	auto rollback = [&]() {
+		runs_.resize(oldSize);
+		if (oldSize >= 1) runs_[oldSize - 1] = oldBack;
+		if (oldSize >= 2) runs_[oldSize - 2] = oldPrev;
+		started_ = wasStarted;
+		startUs_ = oldStart;
+		lastPos_ = oldLast;
+		noteCount_ = oldCount;
+	};
 	if (!started_) {
 		reset();
 		started_ = true;
@@ -84,22 +101,22 @@ bool SegmentBuilder::appendRun(const U128& firstUs, uint64_t deltaUs, uint64_t d
 		lastPos_ = firstUs;
 		noteCount_ = u128From(count);
 		if (!appendChunks(1ull, 0ull, durUs)) {
-			*this = backup;
+			rollback();
 			return false;
 		}
 		if (count > 1ull) {
 			if (!appendChunks(count - 1ull, deltaUs, durUs)) {
-				*this = backup;
+				rollback();
 				return false;
 			}
 			U128 span;
 			if (!u128Mul(u128From(count - 1ull), deltaUs, span)) {
-				*this = backup;
+				rollback();
 				return false;
 			}
 			U128 endPos;
 			if (!u128Add(firstUs, span, endPos)) {
-				*this = backup;
+				rollback();
 				return false;
 			}
 			lastPos_ = endPos;
@@ -112,22 +129,22 @@ bool SegmentBuilder::appendRun(const U128& firstUs, uint64_t deltaUs, uint64_t d
 	U128 newNoteCount;
 	if (!u128Add(noteCount_, u128From(count), newNoteCount)) return false;
 	if (!appendChunks(1ull, d.lo, durUs)) {
-		*this = backup;
+		rollback();
 		return false;
 	}
 	U128 newLast = firstUs;
 	if (count > 1ull) {
 		if (!appendChunks(count - 1ull, deltaUs, durUs)) {
-			*this = backup;
+			rollback();
 			return false;
 		}
 		U128 span;
 		if (!u128Mul(u128From(count - 1ull), deltaUs, span)) {
-			*this = backup;
+			rollback();
 			return false;
 		}
 		if (!u128Add(firstUs, span, newLast)) {
-			*this = backup;
+			rollback();
 			return false;
 		}
 	}

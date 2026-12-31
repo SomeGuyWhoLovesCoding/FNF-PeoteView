@@ -397,58 +397,199 @@
 
 	int64_t edAddJack(double firstPos, double lastPos, double duration, uint64_t count, int32_t index, int32_t type, int32_t lane) {
 		if (count == 0ull) return 0;
-		if (count > tfvc::kCompactStackThreshold) {
-			if (format != 1) {
-				if (!convertFormat(1)) return 0;
-			}
-			EdNote d;
-			d.pos = firstPos;
-			d.dur = duration > 0.0 ? duration : 0.0;
-			d.idx = (int64_t)(uint32_t)index;
-			d.type = (int64_t)(uint32_t)type & 0xFFFFFF;
-			d.lane = (int64_t)(uint32_t)lane & 0xFF;
-			d.extra = count - 1ull;
-			int64_t id = -1;
-			{
-				std::unique_lock<std::shared_mutex> lk(dataMutex);
-				id = store.add(packNote(firstPos, duration, (uint32_t)index,
-					(uint32_t)type, (uint32_t)lane));
-				if (id >= 0) store.setNoteExtra(id, d.extra);
-				dirty = true;
-			}
-			if (id < 0) return 0;
-			std::vector<EdRange> ranges;
-			EdRange r; r.lo = id; r.hi = id;
-			ranges.push_back(r);
-			edRemapForInsertSpan(ranges);
-			EdCmd cmd;
-			cmd.kind = 0;
-			cmd.afters.push_back(d);
-			cmd.addedRanges = ranges;
-			cmd.ids.push_back(id);
-			edPushCmd(std::move(cmd));
-			return 1;
+		if (count > tfvc::kCompactStackThreshold && format != 1) {
+			if (!convertFormat(1)) return 0;
 		}
+		uint64_t firstUs = 0ull;
+		uint64_t lastUs = 0ull;
+		const double fScaled = firstPos * 1000000.0;
+		const double lScaled = lastPos * 1000000.0;
+		if (std::isfinite(fScaled) && fScaled > 0.0) firstUs = (uint64_t)std::llround(fScaled);
+		if (std::isfinite(lScaled) && lScaled > 0.0) lastUs = (uint64_t)std::llround(lScaled);
+		if (lastUs < firstUs) lastUs = firstUs;
+		const double dur = duration > 0.0 ? duration : 0.0;
+		const uint32_t idxU = (uint32_t)index;
+		const uint32_t typeU = (uint32_t)type & 0xFFFFFFu;
+		const uint32_t laneU = (uint32_t)lane & 0xFFu;
 		std::vector<EdNote> datas;
-		datas.reserve((size_t)count);
-		for (uint64_t i = 0; i < count; ++i) {
+		auto pushEd = [&](uint64_t us, uint64_t extra) {
 			EdNote d;
-			d.pos = count == 1ull ? firstPos : firstPos + (lastPos - firstPos) * (double)i / (double)(count - 1ull);
-			d.dur = duration;
-			d.idx = (int64_t)(uint32_t)index;
-			d.type = (int64_t)(uint32_t)type & 0xFFFFFF;
-			d.lane = (int64_t)(uint32_t)lane & 0xFF;
+			d.pos = (double)us / 1000000.0;
+			d.dur = dur;
+			d.idx = (int64_t)idxU;
+			d.type = (int64_t)typeU;
+			d.lane = (int64_t)laneU;
+			d.extra = extra;
 			datas.push_back(d);
+		};
+		if (count == 1ull) {
+			pushEd(firstUs, 0ull);
+		} else if (firstUs == lastUs) {
+			pushEd(firstUs, count - 1ull);
+		} else {
+			const uint64_t span = lastUs - firstUs;
+			const uint64_t m = count - 1ull;
+			if (m <= span) {
+				if (count > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(EdNote))) return 0;
+				datas.reserve((size_t)count);
+				const uint64_t q = span / m;
+				const uint64_t r = span % m;
+				uint64_t rem = 0ull;
+				uint64_t cur = firstUs;
+				for (uint64_t i = 0; i < count; ++i) {
+					pushEd(cur, 0ull);
+					if (i + 1ull < count) {
+						cur += q;
+						const uint64_t room = m - rem;
+						if (r >= room) { rem = r - room; cur += 1ull; }
+						else rem += r;
+					}
+				}
+			} else {
+				if (span >= (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(EdNote)) - 1ull) return 0;
+				datas.reserve((size_t)(span + 1ull));
+				const uint64_t q = m / span;
+				const uint64_t r = m % span;
+				uint64_t acc = span - 1ull;
+				uint64_t cur = firstUs;
+				for (uint64_t u = 0; u < span; ++u) {
+					uint64_t inc = 0ull;
+					if (r > 0ull) {
+						const uint64_t threshold = span - r;
+						if (acc >= threshold) { acc -= threshold; inc = 1ull; }
+						else acc += r;
+					}
+					const uint64_t c = q + inc;
+					if (c > 0ull) pushEd(cur, c - 1ull);
+					++cur;
+				}
+				pushEd(cur, 0ull);
+			}
 		}
-		const std::vector<EdRange> ranges = edBulkAdd(datas);
-		if (ranges.empty()) return 0;
-		edRemapForInsertSpan(ranges);
+		std::vector<EdRange> ranges;
 		int64_t added = 0;
-		for (const EdRange& r : ranges) added += r.hi - r.lo + 1;
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			dirty = true;
+			addedRangeCount = 0;
+			addedRanges.clear();
+			struct LocalRange { size_t ui; size_t lo; size_t count; };
+			std::vector<LocalRange> localRanges;
+			std::vector<size_t> written;
+			size_t i = 0;
+			while (i < datas.size()) {
+				const int64_t sec = ShardedNoteStore::secondOf(datas[i].pos);
+				size_t j = i + 1;
+				while (j < datas.size() && ShardedNoteStore::secondOf(datas[j].pos) == sec) ++j;
+				size_t ui = store.routeOf(datas[i].pos);
+				if (ui == store.shardCount()) ui = store.createUnit(sec);
+				written.push_back(ui);
+				ShardedNoteStore::Unit& u = store.units[ui];
+				const size_t oldN = u.notes.size();
+				const size_t addN = j - i;
+				if (oldN == 0) {
+					u.notes.resize(addN);
+					u.extras.resize(addN);
+					for (size_t z = 0; z < addN; ++z) {
+						const EdNote& d = datas[i + z];
+						u.notes[z] = packNote(d.pos, dur, idxU, typeU, laneU);
+						u.extras[z] = d.extra;
+					}
+					if (u.bitsInit) {
+						u.judge.reset(addN);
+						u.hit.reset(addN);
+					}
+					u.noteCount = addN;
+					LocalRange lr; lr.ui = ui; lr.lo = 0; lr.count = addN;
+					localRanges.push_back(lr);
+				} else {
+					const bool bits = u.bitsInit;
+					std::vector<ChartNote> mn;
+					std::vector<uint64_t> me;
+					mn.reserve(oldN + addN);
+					me.reserve(oldN + addN);
+					FlagBits nj, nh;
+					if (bits) {
+						nj.reset(oldN + addN);
+						nh.reset(oldN + addN);
+					}
+					std::vector<std::pair<size_t, size_t>> runs;
+					size_t a = 0;
+					size_t b = 0;
+					while (a < oldN && b < addN) {
+						if (datas[i + b].pos <= u.notes[a].pos) {
+							const EdNote& d = datas[i + b];
+							mn.push_back(packNote(d.pos, dur, idxU, typeU, laneU));
+							me.push_back(d.extra);
+							const size_t at = mn.size() - 1;
+							if (!runs.empty() && runs.back().second + 1 == at) runs.back().second = at;
+							else runs.push_back({ at, at });
+							++b;
+						} else {
+							mn.push_back(u.notes[a]);
+							me.push_back(a < u.extras.size() ? u.extras[a] : 0ull);
+							if (bits) {
+								const size_t at = mn.size() - 1;
+								nj.set(at, u.judge.get(a));
+								nh.set(at, u.hit.get(a));
+							}
+							++a;
+						}
+					}
+					while (b < addN) {
+						const EdNote& d = datas[i + b];
+						mn.push_back(packNote(d.pos, dur, idxU, typeU, laneU));
+						me.push_back(d.extra);
+						const size_t at = mn.size() - 1;
+						if (!runs.empty() && runs.back().second + 1 == at) runs.back().second = at;
+						else runs.push_back({ at, at });
+						++b;
+					}
+					while (a < oldN) {
+						mn.push_back(u.notes[a]);
+						me.push_back(a < u.extras.size() ? u.extras[a] : 0ull);
+						if (bits) {
+							const size_t at = mn.size() - 1;
+							nj.set(at, u.judge.get(a));
+							nh.set(at, u.hit.get(a));
+						}
+						++a;
+					}
+					u.notes.swap(mn);
+					u.extras.swap(me);
+					if (bits) {
+						u.judge = std::move(nj);
+						u.hit = std::move(nh);
+					}
+					u.noteCount = u.notes.size();
+					for (const auto& r : runs) {
+						LocalRange lr; lr.ui = ui; lr.lo = r.first; lr.count = r.second - r.first + 1;
+						localRanges.push_back(lr);
+					}
+				}
+				i = j;
+			}
+			std::sort(written.begin(), written.end());
+			written.erase(std::unique(written.begin(), written.end()), written.end());
+			store.rebuildAccounting(written);
+			for (const LocalRange& lr : localRanges) {
+				const int64_t firstId = store.shardBaseId(lr.ui) + (int64_t)lr.lo;
+				pushAddedRange(firstId, firstId + (int64_t)lr.count - 1);
+			}
+			for (int32_t k = 0; k < addedRangeCount; ++k) {
+				EdRange er;
+				er.lo = addedRanges[(size_t)(2 * k)];
+				er.hi = addedRanges[(size_t)(2 * k + 1)];
+				ranges.push_back(er);
+				added += er.hi - er.lo + 1;
+			}
+		}
+		if (added <= 0) return 0;
+		edRemapForInsertSpan(ranges);
 		EdCmd cmd;
 		cmd.kind = 5;
-		cmd.afters = datas;
-		cmd.addedRanges = ranges;
+		cmd.afters = std::move(datas);
+		cmd.addedRanges = std::move(ranges);
 		edPushCmd(std::move(cmd));
 		return added;
 	}

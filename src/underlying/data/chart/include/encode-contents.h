@@ -65,20 +65,53 @@
 		return encodeChartNotesCountedToBytes(all, extras, format, out);
 	}
 
+	bool encodeStoreForSave(std::vector<uint8_t>& bytes, std::string& target, bool& switched) {
+		switched = false;
+		target = filename;
+		if (encodeStoreContents(bytes)) return true;
+		if (format != 0) return false;
+		std::vector<ChartNote> all;
+		std::vector<uint64_t> extras;
+		store.collectAll(all, extras);
+		if (!encodeChartNotesCountedToBytes(all, extras, 1, bytes)) return false;
+		std::filesystem::path src(filename);
+		std::string stem = src.stem().string();
+		if (stem.empty()) stem = "chart";
+		std::filesystem::path tp = src.parent_path().empty()
+			? std::filesystem::path(stem + ".tfvc")
+			: (src.parent_path() / (stem + ".tfvc"));
+		target = tp.string();
+		switched = true;
+		return true;
+	}
+
 	bool save() {
 		std::vector<uint8_t> bytes;
+		std::string target;
+		bool switched = false;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			if (filename.empty()) return false;
-			if (!encodeStoreContents(bytes)) return false;
+			if (!encodeStoreForSave(bytes, target, switched)) return false;
 			dirty = false;
-			ChartSaver::queue(filename, std::move(bytes));
+			ChartSaver::queue(target, std::move(bytes));
 		}
 		ChartSaver::drain();
 		if (!ChartSaver::lastWriteOk()) {
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			dirty = true;
 			return false;
+		}
+		if (switched) {
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			const std::string oldPath = filename;
+			filename = target;
+			format = 1;
+			loadedFromDisk = true;
+			if (oldPath != target && ends_with(oldPath, ".fvc")) {
+				std::error_code ec;
+				std::filesystem::remove(oldPath, ec);
+			}
 		}
 		return true;
 	}
