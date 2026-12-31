@@ -42,7 +42,6 @@ class EditorFormPopup {
 	var panel:RepeatSprite;
 	var titleBar:RepeatSprite;
 	var closeButton:RepeatSprite;
-	var rowHighlight:RepeatSprite;
 	var title:Text;
 	var body:Text;
 	var buf:Buffer<RepeatSprite>;
@@ -88,16 +87,20 @@ class EditorFormPopup {
 		body = new Text('formBody' + titleText, 0, 0, display, "");
 		body.multiline = true;
 		body.scale = BODY_SCALE;
+		body.color = 0xFFFFFFFF;
 		body.outlineColor = 0x000000FF;
 		body.outlineSize = 1;
+		// Selected row text is drawn in this highlight color with markup markers.
+		body.setMarkerPairs([new TextFormatMarkerPair('#SEL#', 0xFFFFA0FF)]);
 		body.text = buildBodyString();
 		if (body.lineHeight > 0)
-			rowH = Std.int(Math.max(24, Math.ceil(body.lineHeight)));
+			rowH = Std.int(Math.max(1, Math.ceil(body.lineHeight)));
 		else
-			rowH = 30;
+			rowH = 24;
 
 		var rows = rowLabels.length;
-		var panelH = TITLE_H + PAD_TOP + (rows + 3) * rowH + PAD_BOTTOM;
+		// Every row takes two lines (row text + a blank style line).
+		var panelH = TITLE_H + PAD_TOP + (rows * 2 + 2) * rowH + PAD_BOTTOM;
 		var panelX = Std.int((Main.INITIAL_WIDTH - PANEL_W) * 0.5);
 		var panelY = Std.int((Main.INITIAL_HEIGHT - panelH) * 0.5);
 
@@ -111,10 +114,6 @@ class EditorFormPopup {
 		closeButton = new RepeatSprite(panelX + PANEL_W - CLOSE_SZ - 6, panelY + 7, CLOSE_SZ, CLOSE_SZ);
 		closeButton.c = 0x882020FF;
 
-		rowHighlight = new RepeatSprite(panelX + 10, panelY + TITLE_H + PAD_TOP, PANEL_W - 20, rowH - 2);
-		rowHighlight.c = 0x333366FF;
-		rowHighlight.c.aF = 0.9;
-
 		layout();
 		setSelectedColors();
 	}
@@ -125,9 +124,13 @@ class EditorFormPopup {
 			var label = rowLabels[i];
 			while (label.length < 24)
 				label += " ";
-			lines.push('$label ${rowValues[i]}');
+			var line = '$label ${rowValues[i]}';
+			if (i == rowSelected)
+				line = '#SEL#$line#SEL#';
+			lines.push(line);
+			// Extra newline for style: one blank line between rows.
+			lines.push("");
 		}
-		lines.push("");
 		if (hintText != null && hintText != "")
 			lines.push(hintText);
 		return lines.join("\n");
@@ -217,7 +220,6 @@ class EditorFormPopup {
 		buf.addElement(backdrop);
 		buf.addElement(panel);
 		buf.addElement(titleBar);
-		buf.addElement(rowHighlight);
 		buf.addElement(closeButton);
 		title.addProgram();
 		body.addProgram();
@@ -236,7 +238,6 @@ class EditorFormPopup {
 			buf.removeElement(backdrop);
 			buf.removeElement(panel);
 			buf.removeElement(titleBar);
-			buf.removeElement(rowHighlight);
 			buf.removeElement(closeButton);
 		} catch (e:Dynamic) {}
 		title.removeProgram();
@@ -268,15 +269,15 @@ class EditorFormPopup {
 		if (index == rowSelected)
 			return;
 		rowSelected = index;
+		rebuildBody();
 		setSelectedColors();
-		layout();
 		flush();
 	}
 
 	function setSelectedColors() {
-		// Body text uses color spans? keep plain; the row highlight shows the selection.
-		if (rowHighlight != null)
-			rowHighlight.w = PANEL_W - 20;
+		// Selection is drawn as highlighted text inside the body (see buildBodyString).
+		if (body != null)
+			body.color = 0xFFFFFFFF;
 	}
 
 	function handleKey(code:KeyCode, mod:KeyModifier) {
@@ -400,7 +401,7 @@ class EditorFormPopup {
 	}
 
 	function rowY(i:Int):Int {
-		return panel.y + TITLE_H + PAD_TOP + i * rowH;
+		return panel.y + TITLE_H + PAD_TOP + i * rowH * 2;
 	}
 
 	function click(x:Float, y:Float) {
@@ -428,14 +429,14 @@ class EditorFormPopup {
 		// Rows.
 		for (i in 0...rowLabels.length) {
 			var ry = rowY(i);
-			if (ly >= ry && ly < ry + rowH) {
+			if (ly >= ry && ly < ry + rowH * 2) {
 				selectRow(i);
 				if (isTextRow(i)) {
 					// A click opens the text row for typing.
 					editingTextRow = i;
 					rowSelected = i;
+					rebuildBody();
 					setSelectedColors();
-					layout();
 					flush();
 					return;
 				}
@@ -517,10 +518,6 @@ class EditorFormPopup {
 		title.y = py + 9;
 		body.x = px + PAD_X;
 		body.y = py + TITLE_H + PAD_TOP;
-		rowHighlight.x = px + 10;
-		rowHighlight.y = rowY(rowSelected);
-		rowHighlight.w = PANEL_W - 20;
-		rowHighlight.h = rowH - 2;
 	}
 
 	function flush() {
@@ -528,7 +525,6 @@ class EditorFormPopup {
 			buf.updateElement(backdrop);
 			buf.updateElement(panel);
 			buf.updateElement(titleBar);
-			buf.updateElement(rowHighlight);
 			buf.updateElement(closeButton);
 			buf.update();
 		} catch (e:Dynamic) {}
@@ -553,6 +549,5 @@ class EditorFormPopup {
 		panel = null;
 		titleBar = null;
 		closeButton = null;
-		rowHighlight = null;
 	}
 }
