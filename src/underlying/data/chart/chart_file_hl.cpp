@@ -178,6 +178,9 @@ HL_PRIM int64_t HL_NAME(timeKind)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(timeId)(_NO_ARG) {
     return core_timeId();
 }
+HL_PRIM int64_t HL_NAME(timeExtra)(_NO_ARG) {
+    return core_timeExtra();
+}
 HL_PRIM int64_t HL_NAME(timeSkipLo)(_NO_ARG) {
     return core_timeSkipLo();
 }
@@ -263,8 +266,9 @@ HL_PRIM int64_t HL_NAME(editorReplaceNote)(int64_t oldId, double position, doubl
     return core_editorReplaceNote(oldId, position, duration, index, type, lane);
 }
 HL_PRIM int HL_NAME(editorNoteType)(int64_t id) { return core_editorNoteType(id); }
-HL_PRIM int64_t HL_NAME(editorAddJack)(double firstPos, double lastPos, double duration, int count, int index, int type, int lane) {
-    return core_editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
+HL_PRIM int64_t HL_NAME(editorAddJack)(double firstPos, double lastPos, double duration, vstring* count, int index, int type, int lane) {
+    const char* text = count ? hl_to_utf8(count->bytes) : "";
+    return core_editorAddJack(firstPos, lastPos, duration, text, index, type, lane);
 }
 
 DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
@@ -282,7 +286,7 @@ DEFINE_PRIM(_VOID, clearJudgements, _NO_ARG)
 DEFINE_PRIM(_I64,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
 DEFINE_PRIM(_I64,  getRangeNoteAt, _I32)
 DEFINE_PRIM(_VOID, stageNote, _F64 _F64 _I32 _I32 _I32)
-DEFINE_PRIM(_I64,  editorAddJack, _F64 _F64 _F64 _I32 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  editorAddJack, _F64 _F64 _F64 _STRING _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  addNotes, _NO_ARG)
 DEFINE_PRIM(_VOID, stageRemovalRange, _I64 _I64)
 DEFINE_PRIM(_I64,  removeNotesFromRangeArray, _NO_ARG)
@@ -301,6 +305,7 @@ DEFINE_PRIM(_F64,  timePos, _NO_ARG)
 DEFINE_PRIM(_F64,  timeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  timeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  timeId, _NO_ARG)
+DEFINE_PRIM(_I64,  timeExtra, _NO_ARG)
 DEFINE_PRIM(_I64,  timeSkipLo, _NO_ARG)
 DEFINE_PRIM(_I32,  timeSkipGroupCount, _NO_ARG)
 DEFINE_PRIM(_I32,  timeSkipGroupLane, _I32)

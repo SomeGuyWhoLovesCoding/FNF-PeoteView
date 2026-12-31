@@ -790,4 +790,76 @@ bool decodeChartFile(const std::string& path, std::vector<Note>& out, uint64_t m
 	return true;
 }
 
+bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std::vector<uint64_t>& extras,
+		uint64_t compactThreshold, uint64_t maxMaterialize, ChartInfo* infoOut) {
+	out.clear();
+	extras.clear();
+	std::vector<uint8_t> bytes;
+	if (!readFileBytes(std::filesystem::path(path), bytes)) return false;
+	std::map<std::string, std::vector<uint8_t>> entries;
+	if (!readZipEntries(bytes.data(), bytes.size(), entries)) return false;
+	ChartInfo info;
+	std::map<LeafKey, std::vector<const std::vector<uint8_t>*>> leaves;
+	if (!inspectEntriesInternal(entries, info, &leaves)) return false;
+	if (infoOut) *infoOut = info;
+	U128 total;
+	uint64_t materialized = 0;
+	for (const auto& kv : leaves) {
+		for (const std::vector<uint8_t>* sb : kv.second) {
+			const LeafKey key = kv.first;
+			bool ok = streamSegmentRuns(sb->data(), sb->size(), [&](const StreamRun& sr) -> bool {
+				if (sr.notes.hi == 0ull && sr.notes.lo == 0ull) return true;
+				U128 sum;
+				if (!u128Add(total, sr.notes, sum)) return false;
+				total = sum;
+				if (sr.deltaUs == 0ull && u128Cmp(sr.notes, u128From(compactThreshold)) > 0) {
+					if (sr.notes.hi != 0ull) return false;
+					if (out.size() >= (size_t)((std::numeric_limits<size_t>::max)() / sizeof(Note))) return false;
+					Note n;
+					n.pos = u128ToSeconds(sr.firstPosUs);
+					n.dur = (double)sr.durUs / 1000.0;
+					n.idx = key.index;
+					n.setKind(key.type, key.lane);
+					out.push_back(n);
+					extras.push_back(sr.notes.lo - 1ull);
+					return true;
+				}
+				if (sr.notes.hi != 0ull || sr.notes.lo > maxMaterialize - materialized) return false;
+				const uint64_t nCount = sr.notes.lo;
+				if (nCount > (uint64_t)((std::numeric_limits<size_t>::max)() - out.size())) return false;
+				U128 pos = sr.firstPosUs;
+				out.reserve(out.size() + (size_t)nCount);
+				extras.reserve(extras.size() + (size_t)nCount);
+				for (uint64_t i = 0; i < nCount; ++i) {
+					Note n;
+					n.pos = u128ToSeconds(pos);
+					n.dur = (double)sr.durUs / 1000.0;
+					n.idx = key.index;
+					n.setKind(key.type, key.lane);
+					out.push_back(n);
+					extras.push_back(0ull);
+					U128 next;
+					if (i + 1ull < nCount) {
+						if (!u128Add(pos, u128From(sr.deltaUs), next)) return false;
+						pos = next;
+					}
+				}
+				materialized += nCount;
+				return true;
+			}, nullptr);
+			if (!ok) {
+				out.clear();
+				extras.clear();
+				return false;
+			}
+		}
+	}
+	if (u128Cmp(total, info.totalNotes) != 0 || out.size() != extras.size()) {
+		out.clear();
+		extras.clear();
+		return false;
+	}
+	return true;
+}
+
 }

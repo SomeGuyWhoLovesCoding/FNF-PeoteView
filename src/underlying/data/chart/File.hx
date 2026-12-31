@@ -60,7 +60,11 @@ extern class File {
 	@:native("editorSelectionRangeLo") static function editorSelectionRangeLo(at:Int):Int64;
 	@:native("editorSelectionRangeHi") static function editorSelectionRangeHi(at:Int):Int64;
 	@:native("editorAdd") static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
-	@:native("editorAddJack") static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):Int64;
+	@:native("editorAddJack") static function _editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:ConstCharStar, index:Int, type:Int, lane:Int):Int64;
+	@:runtime inline static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:String, index:Int, type:Int, lane:Int):Int64 {
+		final str = ConstCharStar.fromString(count);
+		return _editorAddJack(firstPos, lastPos, duration, str, index, type, lane);
+	}
 	@:native("getChartFormat") static function getChartFormat():Int;
 	@:native("convertChartFormat") static function convertChartFormat(format:Int):Bool;
 	@:native("editorRemove") static function editorRemove(id:Int64):Bool;
@@ -108,6 +112,7 @@ extern class File {
 	@:native("timeDur") static function timeDur():Float;
 	@:native("timeKind") static function timeKind():Int64;
 	@:native("timeId") static function timeId():Int64;
+	@:native("timeExtra") static function timeExtra():Int64;
 	@:native("timeSkipLo") static function timeSkipLo():Int64;
 	@:native("timeSkipHi") static function timeSkipHi():Int64;
 	@:native("timeSkipGroupCount") static function timeSkipGroupCount():Int;
@@ -323,7 +328,7 @@ class File {
 	public static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
 
 	@:hlNative("chart_file", "editorAddJack")
-	public static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):hl.I64 { return 0; }
+	public static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:String, index:Int, type:Int, lane:Int):hl.I64 { return 0; }
 
 	@:hlNative("chart_file", "getChartFormat")
 	public static function getChartFormat():Int { return 0; }
@@ -469,6 +474,11 @@ class File {
 	@:hlNative("chart_file", "timeId")
 	public static function timeId():hl.I64 {
 		return -1;
+	}
+
+	@:hlNative("chart_file", "timeExtra")
+	public static function timeExtra():hl.I64 {
+		return 0;
 	}
 
 	@:hlNative("chart_file", "timeSkipLo")

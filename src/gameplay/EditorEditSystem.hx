@@ -95,8 +95,8 @@ class EditorEditSystem {
 	function recordRemoveNote(id:Int64):Bool
 		return File.editorRemove(id);
 
-	function addJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):Bool {
-		if (count <= 0 || editingActive())
+	function addJack(firstPos:Float, lastPos:Float, duration:Float, count:String, index:Int, type:Int, lane:Int):Bool {
+		if (count.length == 0 || count == "0" || editingActive())
 			return false;
 		final added = File.editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
 		if (added <= 0)

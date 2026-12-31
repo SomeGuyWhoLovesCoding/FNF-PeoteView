@@ -244,6 +244,7 @@
 		int64_t idx = 0;
 		int64_t type = 0;
 		int64_t lane = 0;
+		uint64_t extra = 0ull;
 		bool operator==(const EdNote& o) const {
 			return pos == o.pos && dur == o.dur && idx == o.idx && type == o.type && lane == o.lane;
 		}
@@ -268,6 +269,7 @@
 		out.idx = (int64_t)(k >> 32);
 		out.type = (int64_t)((k >> 8) & 0xFFFFFFu);
 		out.lane = (int64_t)(k & 0xFFu);
+		out.extra = store.getNoteExtra(id);
 		return true;
 	}
 
@@ -303,13 +305,19 @@
 
 	int64_t edSilentAdd(const EdNote& d) {
 		const int64_t id = addNote(d.pos, d.dur, (uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane);
-		if (id >= 0) edRemapForInsert(id);
+		if (id >= 0) {
+			if (d.extra > 0ull) store.setNoteExtra(id, d.extra);
+			edRemapForInsert(id);
+		}
 		return id;
 	}
 
 	int64_t edSilentInsertAt(int64_t id, const EdNote& d) {
 		const int64_t got = insertNoteAtId(id, d.pos, d.dur, (uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane);
-		if (got >= 0) edRemapForInsert(got);
+		if (got >= 0) {
+			if (d.extra > 0ull) store.setNoteExtra(got, d.extra);
+			edRemapForInsert(got);
+		}
 		return got;
 	}
 
@@ -380,13 +388,57 @@
 		return ranges[0].lo;
 	}
 
-	int64_t edAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
-		if (count <= 0) return 0;
+	int64_t edAddJack(double firstPos, double lastPos, double duration, uint64_t count, int32_t index, int32_t type, int32_t lane) {
+		if (count == 0ull) return 0;
+		const uint64_t materializeMax = 200000ull;
+		uint64_t firstUs = 0ull, lastUs = 0ull;
+		const double firstScaled = firstPos * 1000000.0;
+		const double lastScaled = lastPos * 1000000.0;
+		if (std::isfinite(firstScaled) && firstScaled > 0.0)
+			firstUs = (uint64_t)std::llround(firstScaled);
+		if (std::isfinite(lastScaled) && lastScaled > 0.0)
+			lastUs = (uint64_t)std::llround(lastScaled);
+		uint64_t deltaUs = 0ull;
+		if (count > 1ull && lastUs > firstUs) {
+			const double d = (double)(lastUs - firstUs) / (double)(count - 1ull);
+			deltaUs = (uint64_t)std::llround(d);
+		}
+		if (deltaUs == 0ull && count > tfvc::kCompactStackThreshold) {
+			if (format != 1) return 0;
+			EdNote d;
+			d.pos = firstPos;
+			d.dur = duration > 0.0 ? duration : 0.0;
+			d.idx = (int64_t)(uint32_t)index;
+			d.type = (int64_t)(uint32_t)type & 0xFFFFFF;
+			d.lane = (int64_t)(uint32_t)lane & 0xFF;
+			d.extra = count - 1ull;
+			int64_t id = -1;
+			{
+				std::unique_lock<std::shared_mutex> lk(dataMutex);
+				id = store.add(packNote(firstPos, duration, (uint32_t)index,
+					(uint32_t)type, (uint32_t)lane));
+				if (id >= 0) store.setNoteExtra(id, d.extra);
+				dirty = true;
+			}
+			if (id < 0) return 0;
+			std::vector<EdRange> ranges;
+			EdRange r; r.lo = id; r.hi = id;
+			ranges.push_back(r);
+			edRemapForInsertSpan(ranges);
+			EdCmd cmd;
+			cmd.kind = 0;
+			cmd.afters.push_back(d);
+			cmd.addedRanges = ranges;
+			cmd.ids.push_back(id);
+			edPushCmd(std::move(cmd));
+			return 1;
+		}
+		if (count > materializeMax) return 0;
 		std::vector<EdNote> datas;
 		datas.reserve((size_t)count);
-		for (int32_t i = 0; i < count; ++i) {
+		for (uint64_t i = 0; i < count; ++i) {
 			EdNote d;
-			d.pos = count == 1 ? firstPos : firstPos + (lastPos - firstPos) * (double)i / (double)(count - 1);
+			d.pos = count == 1ull ? firstPos : firstPos + (lastPos - firstPos) * (double)i / (double)(count - 1ull);
 			d.dur = duration;
 			d.idx = (int64_t)(uint32_t)index;
 			d.type = (int64_t)(uint32_t)type & 0xFFFFFF;

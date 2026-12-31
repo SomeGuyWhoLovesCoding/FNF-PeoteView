@@ -44,9 +44,11 @@ private:
 
 	bool loadFromTfvcFile(const std::string& path) {
 		std::vector<tfvc::Note> decoded;
+		std::vector<uint64_t> extraCounts;
 		tfvc::ChartInfo info;
-		if (!tfvc::decodeChartFile(path, decoded, tfvc::kMaterializeDefault, &info)) return false;
+		if (!tfvc::decodeChartFileCounted(path, decoded, extraCounts, tfvc::kCompactStackThreshold, tfvc::kMaterializeDefault, &info)) return false;
 		if (decoded.size() > (size_t)((std::numeric_limits<int64_t>::max)())) return false;
+		if (extraCounts.size() != decoded.size()) return false;
 		std::vector<ChartNote> notes;
 		notes.reserve(decoded.size());
 		for (const tfvc::Note& n : decoded) {
@@ -54,7 +56,7 @@ private:
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (!store.adoptDecoded(std::move(notes))) return false;
+		if (!store.adoptDecoded(std::move(notes), std::move(extraCounts))) return false;
 		format = 1;
 		return true;
 	}

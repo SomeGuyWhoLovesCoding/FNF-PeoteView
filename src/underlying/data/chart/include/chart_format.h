@@ -26,6 +26,7 @@ static constexpr uint32_t kDefaultSegmentRunMax = 4096;
 static constexpr uint32_t kMaxLane = 0xFFu;
 static constexpr uint32_t kMaxType = 0xFFFFFFu;
 static constexpr uint64_t kMaterializeDefault = 50000000ull;
+static constexpr uint64_t kCompactStackThreshold = 1024ull;
 
 static constexpr uint32_t kDictOffVersion = 4;
 static constexpr uint32_t kDictOffHeaderBytes = 6;
@@ -258,6 +259,11 @@ struct NoteRunSpec {
 	uint64_t count = 0;
 };
 
+struct CountedNote {
+	Note note;
+	uint64_t extra = 0;
+};
+
 struct EncodeOptions {
 	uint32_t segmentRunMax = kDefaultSegmentRunMax;
 };
@@ -338,10 +344,12 @@ bool encodeRunsToDir(const std::string& root, const std::vector<NoteRunSpec>& ru
 bool inspectChartDir(const std::string& root, ChartInfo& info);
 bool decodeChartDir(const std::string& root, std::vector<Note>& out, uint64_t maxNotes = kMaterializeDefault, ChartInfo* infoOut = nullptr);
 bool encodeChartBytes(const std::vector<Note>& notes, const EncodeOptions& options, std::vector<uint8_t>& out);
+bool encodeChartBytesCounted(const std::vector<CountedNote>& notes, const EncodeOptions& options, std::vector<uint8_t>& out);
 bool encodeChartFile(const std::string& path, const std::vector<Note>& notes, const EncodeOptions& options = EncodeOptions());
 bool encodeRunsToFile(const std::string& path, const std::vector<NoteRunSpec>& runs, const EncodeOptions& options = EncodeOptions());
 bool inspectChartFile(const std::string& path, ChartInfo& info);
 bool decodeChartFile(const std::string& path, std::vector<Note>& out, uint64_t maxNotes = kMaterializeDefault, ChartInfo* infoOut = nullptr);
+bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std::vector<uint64_t>& extras, uint64_t compactThreshold = kCompactStackThreshold, uint64_t maxMaterialize = kMaterializeDefault, ChartInfo* infoOut = nullptr);
 bool appendRunToChartDir(const std::string& root, const NoteRunSpec& spec);
 bool appendRunToChartFile(const std::string& path, const NoteRunSpec& spec);
 bool readZipEntries(const uint8_t* data, size_t size, std::map<std::string, std::vector<uint8_t>>& entries);

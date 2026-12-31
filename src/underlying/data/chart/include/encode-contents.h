@@ -16,18 +16,41 @@
 		return n;
 	}
 
-	bool encodeChartNotesToBytes(const std::vector<ChartNote>& notes, int targetFormat, std::vector<uint8_t>& out) {
+	bool encodeChartNotesCountedToBytes(const std::vector<ChartNote>& notes,
+			const std::vector<uint64_t>& extras, int targetFormat, std::vector<uint8_t>& out) {
 		out.clear();
+		const bool haveExtras = extras.size() == notes.size();
 		if (targetFormat == 1) {
-			std::vector<tfvc::Note> conv;
+			std::vector<tfvc::CountedNote> conv;
 			conv.reserve(notes.size());
-			for (const ChartNote& cn : notes) conv.push_back(tfvcFromChartNote(cn));
-			return tfvc::encodeChartBytes(conv, tfvc::EncodeOptions(), out);
+			for (size_t i = 0; i < notes.size(); ++i) {
+				tfvc::CountedNote cn;
+				cn.note = tfvcFromChartNote(notes[i]);
+				cn.extra = haveExtras ? extras[i] : 0ull;
+				conv.push_back(cn);
+			}
+			return tfvc::encodeChartBytesCounted(conv, tfvc::EncodeOptions(), out);
+		}
+		const uint64_t limit = 5000000ull;
+		uint64_t total = 0ull;
+		for (size_t i = 0; i < notes.size(); ++i) {
+			const uint64_t extra = haveExtras ? extras[i] : 0ull;
+			if (extra >= limit || extra + 1ull > limit - total) return false;
+			total += extra + 1ull;
 		}
 		std::vector<fvc8::Note> conv;
-		conv.reserve(notes.size());
-		for (const ChartNote& cn : notes) conv.push_back(fvc8FromChartNote(cn));
+		conv.reserve((size_t)total);
+		for (size_t i = 0; i < notes.size(); ++i) {
+			const fvc8::Note n = fvc8FromChartNote(notes[i]);
+			const uint64_t repeat = (haveExtras ? extras[i] : 0ull) + 1ull;
+			for (uint64_t k = 0; k < repeat; ++k) conv.push_back(n);
+		}
 		return fvc8::encodeFile(conv, out);
+	}
+
+	bool encodeChartNotesToBytes(const std::vector<ChartNote>& notes, int targetFormat, std::vector<uint8_t>& out) {
+		static const std::vector<uint64_t> noExtras;
+		return encodeChartNotesCountedToBytes(notes, noExtras, targetFormat, out);
 	}
 
 	bool encodeNoteContents(const std::vector<ChartNote>& notes, std::vector<uint8_t>& out) {
@@ -37,12 +60,9 @@
 	bool encodeStoreContents(std::vector<uint8_t>& out) {
 		out.clear();
 		std::vector<ChartNote> all;
-		size_t total = 0;
-		for (const auto& u : store.units) total += u.notes.size();
-		all.reserve(total);
-		for (const auto& u : store.units)
-			for (const ChartNote& cn : u.notes) all.push_back(cn);
-		return encodeChartNotesToBytes(all, format, out);
+		std::vector<uint64_t> extras;
+		store.collectAll(all, extras);
+		return encodeChartNotesCountedToBytes(all, extras, format, out);
 	}
 
 	bool save() {
@@ -73,12 +93,9 @@
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			std::vector<ChartNote> all;
-			size_t total = 0;
-			for (const auto& u : store.units) total += u.notes.size();
-			all.reserve(total);
-			for (const auto& u : store.units)
-				for (const ChartNote& cn : u.notes) all.push_back(cn);
-			if (!encodeChartNotesToBytes(all, targetFormat, bytes)) return false;
+			std::vector<uint64_t> extras;
+			store.collectAll(all, extras);
+			if (!encodeChartNotesCountedToBytes(all, extras, targetFormat, bytes)) return false;
 			dirty = false;
 			ChartSaver::queue(target, std::move(bytes));
 		}

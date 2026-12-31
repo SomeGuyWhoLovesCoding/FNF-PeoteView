@@ -110,7 +110,9 @@ class EditorInstructionsPopup {
 		"F1 or triple-click - open / close this help",
 		"F3 - edit header.txt properties (saves every 1s)",
 		"F4 - bulk note jack adder (wheel / CTRL+J+UP/DOWN density",
-		"  SHIFT+J+UP/DOWN duration, click a lane to add)",
+		"  CTRL+SHIFT+J+UP/DOWN x2 or /2 count",
+		"  SHIFT+J+UP/DOWN duration; click a lane to add)",
+		"  stacked notes use the additive-alpha treatment)",
 		"F5 - switch chart format (FVC / TFVC)",
 		"Drag the title bar to move this window"
 	];

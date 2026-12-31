@@ -275,7 +275,7 @@ class NoteSpawner {
 			e.kind = k;
 			e.id = id;
 			e.diff = diff;
-			e.extra = Int64.ofInt(0);
+			e.extra = File.timeExtra();
 			e.lane = lane;
 			e.index = cmd.index;
 			e.type = cmd.type;

@@ -46,6 +46,7 @@
 		double position;
 		double duration;
 		uint64_t kind;
+		uint64_t extra;
 	};
 	std::unordered_map<int32_t, std::vector<UndoNote>> removalSnapshots;
 	int32_t nextRemovalSnapshotId = 1;
@@ -78,6 +79,7 @@
 					un.position = p;
 					un.duration = d;
 					un.kind = k;
+					un.extra = store.getNoteExtra(i);
 					snap.push_back(un);
 				}
 			}
@@ -106,6 +108,7 @@
 				(uint32_t)(un.kind & 0xFFu));
 			const int64_t at = store.insertAtId(un.id, cn);
 			if (at < 0) continue;
+			if (un.extra > 0ull) store.setNoteExtra(at, un.extra);
 			pushAddedRange(at, at);
 			++reAdded;
 		}

@@ -132,8 +132,8 @@ void clearStaged(void) {
     core_clearStaged();
 }
 
-int64_t editorAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
-    return core_editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
+int64_t editorAddJack(double firstPos, double lastPos, double duration, const char* countText, int32_t index, int32_t type, int32_t lane) {
+    return core_editorAddJack(firstPos, lastPos, duration, countText, index, type, lane);
 }
 
 int32_t getAddedRangeCount(void) {
@@ -296,6 +296,10 @@ int editorNoteType(int64_t id) {
 
 int64_t timeId(void) {
     return core_timeId();
+}
+
+int64_t timeExtra(void) {
+    return core_timeExtra();
 }
 
 int64_t timeSkipLo(void) {
