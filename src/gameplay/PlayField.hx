@@ -43,14 +43,66 @@ class PlayField {
 	inline function luaCall(fname:String, args:haxe.Rest<Dynamic>) {
 		#if linc_luajit_funkinview
 		if (frontend != null)
-			frontend.luaCall(fname, args);
+			frontend.luaCall(fname, ...args);
 		#end
 	}
 
 	inline function luaCallStop(fname:String, args:haxe.Rest<Dynamic>):Bool {
 		#if linc_luajit_funkinview
 		if (frontend != null)
-			return frontend.luaCallStop(fname, args);
+			return frontend.luaCallStop(fname, ...args);
+		#end
+		return false;
+	}
+
+	inline function luaCallVoid(fname:String) {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			frontend.funkinviewlua.callVoid(fname);
+		#end
+	}
+
+	inline function luaCallStopVoid(fname:String):Bool {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			return frontend.funkinviewlua.callVoidStop(fname);
+		#end
+		return false;
+	}
+
+	inline function luaCallUpdate(fname:String, value:Float) {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			frontend.funkinviewlua.callUpdate(fname, value);
+		#end
+	}
+
+	inline function luaCallNote6(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, timing:Float, lane:Int) {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			frontend.funkinviewlua.callNote6(fname, notePos, index, noteDurMs, type, timing, lane);
+		#end
+	}
+
+	inline function luaCallStopNote6(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, timing:Float, lane:Int):Bool {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			return frontend.funkinviewlua.callNote6Stop(fname, notePos, index, noteDurMs, type, timing, lane);
+		#end
+		return false;
+	}
+
+	inline function luaCallNote5(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, lane:Int) {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			frontend.funkinviewlua.callNote5(fname, notePos, index, noteDurMs, type, lane);
+		#end
+	}
+
+	inline function luaCallStopNote5(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, lane:Int):Bool {
+		#if linc_luajit_funkinview
+		if (frontend != null && frontend.funkinviewlua != null)
+			return frontend.funkinviewlua.callNote5Stop(fname, notePos, index, noteDurMs, type, lane);
 		#end
 		return false;
 	}
@@ -390,7 +442,7 @@ class PlayField {
 
 		if (luaCallStop('startCountdown', formatCustomSongName(Chart.header.title), Chart.header.difficulty))
 			startedCountdown = true;
-		luaCall('createPost', null);
+		luaCallVoid('createPost');
 
 		if (onRestartingForBackwardTimeSetting) {
 			onRestartingForBackwardTimeSetting = false;
@@ -455,7 +507,7 @@ class PlayField {
 		if (funkinviewlua != null)
 			funkinviewlua.updateVariablesList();
 		#end
-		luaCall('update', deltaTime);
+		luaCallUpdate('update', deltaTime);
 
 		if (!ready) {
 			ready = true;
@@ -546,8 +598,8 @@ class PlayField {
 				noteSystem.update(pos);
 			}
 
-			luaCall('updatePost', deltaTime);
-			luaCall('postUpdate', deltaTime);
+			luaCallUpdate('updatePost', deltaTime);
+			luaCallUpdate('postUpdate', deltaTime);
 
 			return;
 		}
@@ -573,7 +625,7 @@ class PlayField {
 			return;
 		}
 
-		luaCall('render', null);
+		luaCallVoid('render');
 
 		var renderingModeEnabled = RenderingMode.enabled;
 		if (renderingModeEnabled)
@@ -601,15 +653,15 @@ class PlayField {
 		if (renderingModeEnabled)
 			RenderingMode.pipeFrame();
 
-		luaCall('renderPost', null);
-		luaCall('postRender', null);
+		luaCallVoid('renderPost');
+		luaCallVoid('postRender');
 	}
 
 	function pause(showpausescreen:Bool = true) {
 		if (disposed || paused || died || RenderingMode.enabled)
 			return;
 
-		if (luaCallStop('pause', null))
+		if (luaCallStopVoid('pause'))
 			return;
 
 		if (showpausescreen && pauseScreen != null)
@@ -628,15 +680,15 @@ class PlayField {
 		if (showpausescreen)
 			Main.current.playScrollSound();
 
-		luaCall('pausePost', null);
-		luaCall('postPause', null);
+		luaCallVoid('pausePost');
+		luaCallVoid('postPause');
 	}
 
 	function resume() {
 		if (disposed || !paused || died)
 			return;
 
-		luaCall('resume', null);
+		luaCallVoid('resume');
 
 		if (pauseScreen != null)
 			pauseScreen.close();
@@ -648,8 +700,8 @@ class PlayField {
 
 		paused = false;
 
-		luaCall('resumePost', null);
-		luaCall('postResume', null);
+		luaCallVoid('resumePost');
+		luaCallVoid('postResume');
 	}
 
 	function countdownBeatHit(beat:Float) {
@@ -666,15 +718,15 @@ class PlayField {
 	}
 
 	function stepHit(step:Float) {
-		luaCall('stepHit', step);
+		luaCallUpdate('stepHit', step);
 	}
 
 	function beatHit(beat:Float) {
-		luaCall('beatHit', beat);
+		luaCallUpdate('beatHit', beat);
 	}
 
 	function measureHit(measure:Float) {
-		luaCall('measureHit', measure);
+		luaCallUpdate('measureHit', measure);
 
 		if (measure >= 0 && !playfieldEditorMode && SaveData.state.preferences.cameraZooming && songStarted) {
 			display.fov += 0.025;
@@ -686,7 +738,7 @@ class PlayField {
 		var judgedCount:Int64 = skipFollowers > 0 ? Int64.add(skipFollowers, Int64.ofInt(1)) : Int64.ofInt(1);
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
-		if (luaCallStop('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
+		if (luaCallStopNote6('hitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane)) {
 			return;
 		}
 
@@ -708,7 +760,7 @@ class PlayField {
 			return;
 		}
 
-		combo = Int128.add(combo, Int128.ofInt64(judgedCount));
+		Int128.addInt64InPlace(combo, judgedCount);
 
 		health += healthGain[lane];
 		if (health > 1) {
@@ -744,9 +796,9 @@ class PlayField {
 		if (hud != null && preferences.ratingPopup)
 			hud.respondWithRatingID(judgementID);
 		playJudgementHitsound(judgementID);
-		accuracy.addScored(Int128.mul(ratingAccDeltas[rating], Int128.ofInt64(judgedCount)),
-			Int128.mul(Int128.ofInt(10000), Int128.ofInt64(judgedCount)));
-		score += Int128.mul(Int128.ofInt(ratingScores[rating]), Int128.ofInt64(judgedCount));
+		Int128.addMulInt64InPlace(accuracy.earned, ratingAccDeltas[rating], judgedCount);
+		Int128.addScaledInPlace(accuracy.total, 10000, judgedCount);
+		Int128.addScaledInPlace(score, ratingScores[rating], judgedCount);
 		postHitNote(notePos, note, timing);
 	}
 
@@ -757,8 +809,8 @@ class PlayField {
 
 	function postHitNote(notePos:Float, note:MetaNote, timing:Float) {
 		var noteDurMs = note.duration;
-		luaCall('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
-		luaCall('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane);
+		luaCallNote6('hitNotePost', notePos, note.index, noteDurMs, note.type, timing, note.lane);
+		luaCallNote6('postHitNote', notePos, note.index, noteDurMs, note.type, timing, note.lane);
 	}
 
 	function missNote(note:MetaNote, _i:Int64, judgedCount:Int64 = 1) {
@@ -766,7 +818,7 @@ class PlayField {
 			judgedCount = Int64.ofInt(1);
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
-		if (luaCallStop('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
+		if (luaCallStopNote5('missNote', notePos, note.index, noteDurMs, note.type, note.lane)) {
 			return;
 		}
 
@@ -784,22 +836,22 @@ class PlayField {
 
 		health -= healthLoss[lane];
 
-		combo = 0;
-		score -= Int128.mul(Int128.ofInt(50), Int128.ofInt64(judgedCount));
+		Int128.zeroInPlace(combo);
+		Int128.addScaledInPlace(score, -50, judgedCount);
 		misses += judgedCount;
-		accuracy.addMissed(Int128.mul(Int128.ofInt(10000), Int128.ofInt64(judgedCount)));
+		Int128.addScaledInPlace(accuracy.total, 10000, judgedCount);
 
 		if (health < 0 && !disposed)
 			onDeath.dispatch(Chart.header, lane);
 
-		luaCall('missNotePost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postMissNote', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('missNotePost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('postMissNote', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
 	function completeSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
-		luaCall('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('completeSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		var lane = noteSystem != null ? NoteSystem.clampLane(note.lane, noteSystem.strumlines.length) : note.lane;
 
@@ -822,19 +874,19 @@ class PlayField {
 			}
 		}
 
-		luaCall('completeSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postCompleteSustain', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('completeSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('postCompleteSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
 	inline function releaseSustain(note:MetaNote, _i:Int64) {
 		var notePos = MetaNote.metaNotePositionToSongTime(note.position);
 		var noteDurMs = note.duration;
-		luaCall('releaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('releaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 
 		combo = 0;
 
-		luaCall('releaseSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
-		luaCall('postReleaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('releaseSustainPost', notePos, note.index, noteDurMs, note.type, note.lane);
+		luaCallNote5('postReleaseSustain', notePos, note.index, noteDurMs, note.type, note.lane);
 	}
 
 	var songStartTime:Float = 0.0;
@@ -891,7 +943,7 @@ class PlayField {
 	}
 
 	function gameOver(header:Header, lane:Int) {
-		luaCall('gameOver', null);
+		luaCallVoid('gameOver');
 
 		if (inputSystem != null) {
 			inputSystem.removeEvents();
@@ -929,8 +981,8 @@ class PlayField {
 
 		Tools.forSync(disposeNoteSystemAndHUD);
 
-		luaCall('gameOverPost', null);
-		luaCall('postGameOverPost', null);
+		luaCallVoid('gameOverPost');
+		luaCallVoid('postGameOverPost');
 
 		deathCounter++;
 	}
@@ -1022,7 +1074,7 @@ class PlayField {
 		ready = false;
 		disposed = true;
 
-		luaCall('dispose', null);
+		luaCallVoid('dispose');
 
 		detachDebugKey();
 
@@ -1094,7 +1146,7 @@ class PlayField {
 			view.r = 0;
 		}
 
-		luaCall('disposePost', null);
-		luaCall('postDispose', null);
+		luaCallVoid('disposePost');
+		luaCallVoid('postDispose');
 	}
 }

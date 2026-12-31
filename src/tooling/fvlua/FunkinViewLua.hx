@@ -147,6 +147,104 @@ class FunkinViewLua {
 		return noteMovementInterp.run(diff, scrollSpeed, receptorX, receptorY, index, type, noteMovementResult);
 	}
 
+	/**
+		Allocation-free callback dispatch for the fixed-arity hot callbacks.
+		`argc` selects the argument order:
+		0: none, 1: `a`, 5: (a, b, c, d, f), 6: (a, b, c, d, e, f).
+		Returns true only when the first script returns Function_Stop.
+	**/
+	function runTyped(fname:String, argc:Int, a:Float, b:Int, c:Float, d:Int, e:Float, f:Int, checkStop:Bool):Bool {
+		if (vms == null)
+			return false;
+		var firstChecked = false;
+		var stopped = false;
+		for (script in vms) {
+			if (disposed)
+				return false;
+			var lua:State = script.vm;
+			var scriptStop = false;
+			try {
+				if (lua != null) {
+					Lua.getglobal(lua, fname);
+					var type:Int = Lua.type(lua, -1);
+					if (type != Lua.LUA_TFUNCTION) {
+						if (type > Lua.LUA_TNIL) {
+							error("attempt to call a " + typeToString(type) + " value at " + fname);
+						}
+						Lua.pop(lua, 1);
+					} else {
+						if (argc >= 1)
+							Lua.pushnumber(lua, a);
+						if (argc >= 2)
+							Lua.pushinteger(lua, b);
+						if (argc >= 3)
+							Lua.pushnumber(lua, c);
+						if (argc >= 4)
+							Lua.pushinteger(lua, d);
+						if (argc >= 5) {
+							if (argc >= 6)
+								Lua.pushnumber(lua, e);
+							Lua.pushinteger(lua, f);
+						}
+						if (checkStop) {
+							var status:Int = Lua.pcall(lua, argc, 1, 0);
+							if (status != Lua.LUA_OK) {
+								var errorMessage:String = getErrorMessage(lua, status);
+								error(errorMessage + "(at " + fname + ")");
+							} else {
+								var result:Dynamic = cast Convert.fromLua(lua, -1);
+								if (result == Function_Stop)
+									scriptStop = true;
+								Lua.pop(lua, 1);
+							}
+						} else {
+							var status:Int = Lua.pcall(lua, argc, 0, 0);
+							if (status != Lua.LUA_OK) {
+								var errorMessage:String = getErrorMessage(lua, status);
+								error(errorMessage + "(at " + fname + ")");
+							}
+						}
+					}
+				}
+			} catch (e:Dynamic) {
+				trace(e);
+			}
+			if (!firstChecked) {
+				firstChecked = true;
+				stopped = scriptStop;
+			}
+		}
+		return stopped;
+	}
+
+	public inline function callVoid(fname:String):Void {
+		runTyped(fname, 0, 0, 0, 0, 0, 0, 0, false);
+	}
+
+	public inline function callVoidStop(fname:String):Bool {
+		return runTyped(fname, 0, 0, 0, 0, 0, 0, 0, true);
+	}
+
+	public inline function callUpdate(fname:String, value:Float):Void {
+		runTyped(fname, 1, value, 0, 0, 0, 0, 0, false);
+	}
+
+	public inline function callNote6(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, timing:Float, lane:Int):Void {
+		runTyped(fname, 6, notePos, index, noteDurMs, type, timing, lane, false);
+	}
+
+	public inline function callNote6Stop(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, timing:Float, lane:Int):Bool {
+		return runTyped(fname, 6, notePos, index, noteDurMs, type, timing, lane, true);
+	}
+
+	public inline function callNote5(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, lane:Int):Void {
+		runTyped(fname, 5, notePos, index, noteDurMs, type, 0, lane, false);
+	}
+
+	public inline function callNote5Stop(fname:String, notePos:Float, index:Int, noteDurMs:Float, type:Int, lane:Int):Bool {
+		return runTyped(fname, 5, notePos, index, noteDurMs, type, 0, lane, true);
+	}
+
 	// --- Standard Lua Function Calls ---
 	private static var NO_ARGS(default, null):Array<Dynamic> = [];
 

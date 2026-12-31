@@ -9,15 +9,14 @@ class NotePool {
 	var inactiveVirtualNotes(default, null):Stack<VirtualNote>;
 	var inactiveVirtualSusses(default, null):Stack<VirtualSustain>;
 
-	// Sparse slots keyed by the note's unique Int64 id. Spam markers can have
-	// billions of notes (and ids above 2^31), so a dense id-indexed array is
-	// never used. Only notes that actually got a pool slot exist as entries,
-	// and recycled ids are released through recycleWindowRange.
-	var virtualNoteSlots:Map<Int64, VirtualNote>;
-	var virtualSustainSlots:Map<Int64, VirtualSustain>;
-	var virtualNoteIds:Array<Int64>;
-	var virtualSustainIds:Array<Int64>;
-	var poolEpoch:Int = 0;
+	// Slots currently shown in the note window. Every field of a virtual note
+	// is rebuilt from the chart on each update, and spam skip emission is
+	// anchored at the window start, so the emitted ids change every frame.
+	// Keying slots by id would allocate a new hash entry per visible note
+	// every frame. Instead, all slots are returned to the inactive stacks at
+	// the start of the next note update and reused without allocation.
+	var activeVirtualNotes:Array<VirtualNote>;
+	var activeVirtualSusses:Array<VirtualSustain>;
 
 	var noteStore(default, null):Array<Note>;
 	var sustainStore(default, null):Array<Sustain>;
@@ -26,10 +25,7 @@ class NotePool {
 	var sustainSlot:Int = 0;
 	var prevNoteCount:Int = 0;
 	var prevSustainCount:Int = 0;
-	var virtualNoteCount:Int = 0;
-	var virtualSustainCount:Int = 0;
 
-	static var GC_TRIM:Int = 2048;
 	static inline var MAX_WINDOW_RESERVE:Int = 4000000;
 
 	var frameOpen:Bool = false;
@@ -38,33 +34,23 @@ class NotePool {
 
 	var parent(default, null):NoteSystem;
 
-	var recycleKeyScratch:Array<Int64> = [];
-
 	function new(parent:NoteSystem) {
 		this.parent = parent;
 		inactiveVirtualNotes = new Stack<VirtualNote>();
 		inactiveVirtualSusses = new Stack<VirtualSustain>();
-		virtualNoteSlots = new Map<Int64, VirtualNote>();
-		virtualSustainSlots = new Map<Int64, VirtualSustain>();
-		virtualNoteIds = [];
-		virtualSustainIds = [];
+		activeVirtualNotes = [];
+		activeVirtualSusses = [];
 		noteStore = [];
 		sustainStore = [];
 	}
 
 	function getNote(id:Int, cmd:MetaNoteCmd, index:Int64):VirtualNote {
-		var obj = virtualNoteSlots.get(index);
+		var obj = inactiveVirtualNotes.pop();
 		if (obj == null) {
-			obj = inactiveVirtualNotes.pop();
-			if (obj == null) {
-				obj = new VirtualNote(0, 0, 0);
-			}
-			obj.onFreeStack = false;
-			virtualNoteSlots.set(index, obj);
-			virtualNoteIds.push(index);
-			virtualNoteCount++;
+			obj = new VirtualNote(0, 0, 0);
 		}
-		obj.poolStamp = poolEpoch;
+		obj.onFreeStack = false;
+		activeVirtualNotes.push(obj);
 
 		obj.initialAlpha = Note.defaultAlpha;
 		obj.addedAlpha = 0;
@@ -76,23 +62,12 @@ class NotePool {
 		return obj;
 	}
 
-	inline function peekNote(index:Int64):MetaNote {
-		var obj = virtualNoteSlots.get(index);
-		return obj == null ? null : obj.ref;
-	}
-
 	function getSustain(id:Int, n:MetaNote, index:Int64):VirtualSustain {
-		var obj = virtualSustainSlots.get(index);
-		if (obj == null) {
-			obj = inactiveVirtualSusses.pop();
-			if (obj == null)
-				obj = new VirtualSustain(-9999, -9999, 0, 0);
-			obj.onFreeStack = false;
-			virtualSustainSlots.set(index, obj);
-			virtualSustainIds.push(index);
-			virtualSustainCount++;
-		}
-		obj.poolStamp = poolEpoch;
+		var obj = inactiveVirtualSusses.pop();
+		if (obj == null)
+			obj = new VirtualSustain(-9999, -9999, 0, 0);
+		obj.onFreeStack = false;
+		activeVirtualSusses.push(obj);
 
 		obj.alpha = Sustain.defaultAlpha;
 		obj.ref = null;
@@ -104,141 +79,35 @@ class NotePool {
 		return obj;
 	}
 
-	function putNote(cmd:MetaNoteCmd, index:Int64) {
-		var obj = virtualNoteSlots.get(index);
-		if (obj != null && (obj.ref == null || !MetaNote.sameFields(obj.ref,
-			cmd.position, cmd.duration, cmd.index, cmd.type, cmd.lane))) {
-			if (parent.noteSpawner != null)
-				parent.noteSpawner.recycleWindowForEdit();
-			else
-				recycleNoteAt(index);
-			return;
-		}
-		recycleNoteAt(index);
-	}
-
-	function recycleNoteAt(index:Int64) {
-		var obj = virtualNoteSlots.get(index);
-		if (obj != null) {
-			if (!obj.onFreeStack) {
+	function recycleActiveVirtual() {
+		var notes = activeVirtualNotes;
+		var i = notes.length;
+		while (i > 0) {
+			var obj = notes[--i];
+			if (obj != null && !obj.onFreeStack) {
 				obj.onFreeStack = true;
 				inactiveVirtualNotes.push(obj);
 			}
-			virtualNoteSlots.remove(index);
-			virtualNoteCount--;
 		}
-	}
+		notes.resize(0);
 
-	function putSustain(cmd:MetaNoteCmd, index:Int64) {
-		var obj = virtualSustainSlots.get(index);
-		if (obj != null && (obj.ref == null || obj.ref.ref == null
-			|| !MetaNote.sameFields(obj.ref.ref, cmd.position, cmd.duration,
-				cmd.index, cmd.type, cmd.lane))) {
-			if (parent.noteSpawner != null)
-				parent.noteSpawner.recycleWindowForEdit();
-			else
-				recycleSustainAt(index);
-			return;
-		}
-		recycleSustainAt(index);
-	}
-
-	function recycleSustainAt(index:Int64) {
-		var obj = virtualSustainSlots.get(index);
-		if (obj != null) {
-			obj.ref = null;
-			if (!obj.onFreeStack) {
-				obj.onFreeStack = true;
-				inactiveVirtualSusses.push(obj);
+		var sustains = activeVirtualSusses;
+		i = sustains.length;
+		while (i > 0) {
+			var obj = sustains[--i];
+			if (obj != null) {
+				obj.ref = null;
+				if (!obj.onFreeStack) {
+					obj.onFreeStack = true;
+					inactiveVirtualSusses.push(obj);
+				}
 			}
-			virtualSustainSlots.remove(index);
-			virtualSustainCount--;
 		}
-	}
-
-	function recycleWindowRange(lo:Int64, hi:Int64) {
-		if (lo >= hi)
-			return;
-		if (virtualNoteCount == 0 && virtualSustainCount == 0)
-			return;
-		recycleNoteRange(lo, hi);
-		recycleSustainRange(lo, hi);
-	}
-
-	function recycleNoteRange(lo:Int64, hi:Int64) {
-		var ids = virtualNoteIds;
-		var n = ids.length;
-		var w = 0;
-		var i = 0;
-		while (i < n) {
-			var k = ids[i++];
-			if (k >= lo && k < hi)
-				recycleNoteAt(k);
-			else
-				ids[w++] = k;
-		}
-		if (w != n)
-			ids.resize(w);
-	}
-
-	function recycleSustainRange(lo:Int64, hi:Int64) {
-		var ids = virtualSustainIds;
-		var n = ids.length;
-		var w = 0;
-		var i = 0;
-		while (i < n) {
-			var k = ids[i++];
-			if (k >= lo && k < hi)
-				recycleSustainAt(k);
-			else
-				ids[w++] = k;
-		}
-		if (w != n)
-			ids.resize(w);
+		sustains.resize(0);
 	}
 
 	function beginNoteWindow() {
-		poolEpoch++;
-	}
-
-	function endNoteWindow() {
-		var ids = virtualNoteIds;
-		var n = ids.length;
-		var w = 0;
-		var i = 0;
-		while (i < n) {
-			var k = ids[i++];
-			var obj = virtualNoteSlots.get(k);
-			if (obj == null)
-				continue;
-			if (obj.poolStamp != poolEpoch)
-				recycleNoteAt(k);
-			else
-				ids[w++] = k;
-		}
-		if (w != n)
-			ids.resize(w);
-
-		var sids = virtualSustainIds;
-		n = sids.length;
-		w = 0;
-		i = 0;
-		while (i < n) {
-			var k = sids[i++];
-			var obj = virtualSustainSlots.get(k);
-			if (obj == null)
-				continue;
-			if (obj.poolStamp != poolEpoch)
-				recycleSustainAt(k);
-			else
-				sids[w++] = k;
-		}
-		if (w != n)
-			sids.resize(w);
-	}
-
-	inline function liveVirtualCount():Int {
-		return virtualNoteCount + virtualSustainCount;
+		recycleActiveVirtual();
 	}
 
 	inline function beginFrame() {
@@ -278,27 +147,6 @@ class NotePool {
 			return;
 		frameOpen = false;
 
-		var keepVirtual = liveVirtualCount() + 1024;
-		var virtualRemoved = 0;
-		while (inactiveVirtualNotes.length > keepVirtual) {
-			inactiveVirtualNotes.pop();
-			++virtualRemoved;
-		}
-		while (inactiveVirtualSusses.length > keepVirtual) {
-			inactiveVirtualSusses.pop();
-			++virtualRemoved;
-		}
-		if (virtualRemoved >= GC_TRIM) {
-			var keptNotes = inactiveVirtualNotes;
-			inactiveVirtualNotes = new Stack<VirtualNote>();
-			for (n in keptNotes)
-				inactiveVirtualNotes.push(n);
-			var keptSusses = inactiveVirtualSusses;
-			inactiveVirtualSusses = new Stack<VirtualSustain>();
-			for (s in keptSusses)
-				inactiveVirtualSusses.push(s);
-		}
-
 		var n = noteStore.length;
 		var parkEnd = prevNoteCount < n ? prevNoteCount : n;
 		var i = noteSlot;
@@ -334,11 +182,8 @@ class NotePool {
 		sustainStore = null;
 		inactiveVirtualNotes = null;
 		inactiveVirtualSusses = null;
-		virtualNoteSlots = null;
-		virtualSustainSlots = null;
-		virtualNoteIds = null;
-		virtualSustainIds = null;
-		recycleKeyScratch = null;
+		activeVirtualNotes = null;
+		activeVirtualSusses = null;
 		frameOpen = false;
 	}
 
@@ -424,25 +269,6 @@ class NotePool {
 		sustainSlot = 0;
 		frameOpen = false;
 		noteGeneration++;
-
-		inactiveVirtualNotes = new Stack<VirtualNote>();
-		for (obj in virtualNoteSlots) {
-			obj.onFreeStack = false;
-			inactiveVirtualNotes.push(obj);
-		}
-		virtualNoteSlots.clear();
-		virtualNoteCount = 0;
-
-		inactiveVirtualSusses = new Stack<VirtualSustain>();
-		for (obj in virtualSustainSlots) {
-			obj.onFreeStack = false;
-			obj.ref = null;
-			inactiveVirtualSusses.push(obj);
-		}
-		virtualSustainSlots.clear();
-		virtualSustainCount = 0;
-		virtualNoteIds.resize(0);
-		virtualSustainIds.resize(0);
-		recycleKeyScratch.resize(0);
+		recycleActiveVirtual();
 	}
 }

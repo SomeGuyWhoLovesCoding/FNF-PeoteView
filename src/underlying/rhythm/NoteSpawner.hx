@@ -69,8 +69,6 @@ class NoteSpawner {
 
 	static var FAST_WINDOW_WALK:Int = 1024;
 
-	var notePoolNeedsEdgeRecycle:Bool = false;
-
 	inline function toSec(ms:Float):Float {
 		return ms / MetaNote.MS_PER_SECOND;
 	}
@@ -307,24 +305,10 @@ class NoteSpawner {
 		var newTop = pos + spawnDist;
 		if (newBottom == bottomTime && newTop == topTime)
 			return;
-		var oldLo = windowLoId;
-		var oldHi = windowHiId;
 		bottomTime = newBottom;
 		topTime = newTop;
-		var newLo = File.lowerBoundPos(toSec(newBottom));
-		var newHi = File.upperBoundPos(toSec(newTop));
-		if (newLo > oldLo && oldHi > oldLo) {
-			var rHi = newLo < oldHi ? newLo : oldHi;
-			if (rHi > oldLo)
-				parent.notePool.recycleWindowRange(oldLo, rHi);
-		}
-		if (newHi < oldHi && oldHi > oldLo) {
-			var rLo = newHi > oldLo ? newHi : oldLo;
-			if (oldHi > rLo)
-				parent.notePool.recycleWindowRange(rLo, oldHi);
-		}
-		windowLoId = newLo;
-		windowHiId = newHi;
+		windowLoId = File.lowerBoundPos(toSec(newBottom));
+		windowHiId = File.upperBoundPos(toSec(newTop));
 	}
 
 	function syncEditorWindow(pos:Float) {
@@ -348,16 +332,6 @@ class NoteSpawner {
 		} else {
 			bottomTime = newBottom;
 			topTime = newTop;
-			var oldLo = windowLoId;
-			var oldHi = windowHiId;
-			if (probeBottom > oldLo && oldHi > oldLo) {
-				var rHi = probeBottom < oldHi ? probeBottom : oldHi;
-				if (rHi > oldLo) parent.notePool.recycleWindowRange(oldLo, rHi);
-			}
-			if (probeTop < oldHi && oldHi > oldLo) {
-				var rLo = probeTop > oldLo ? probeTop : oldLo;
-				if (oldHi > rLo) parent.notePool.recycleWindowRange(rLo, oldHi);
-			}
 			windowLoId = probeBottom;
 			windowHiId = probeTop;
 		}
@@ -366,17 +340,12 @@ class NoteSpawner {
 
 	function jumpWindow(newBottom:Float, newTop:Float, probeBottom:Int64, probeTop:Int64) {
 		clearHolds();
-		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
 		bottomTime = newBottom;
 		topTime = newTop;
 		windowLoId = probeBottom;
 		windowHiId = probeTop;
 		curBottomNote = null;
 		curTopNote = null;
-	}
-
-	function recycleWindowForEdit() {
-		parent.notePool.recycleWindowRange(windowLoId, windowHiId);
 	}
 
 	function resetNotes(songPosition:Float, pushToOffset:Float = 0, resetStrumlinesAfter:Bool = true, lightReset:Bool = false) {
@@ -388,8 +357,6 @@ class NoteSpawner {
 
 		if (!lightReset)
 			parent.notePool.reset();
-		else
-			notePoolNeedsEdgeRecycle = true;
 
 		var len = File.getLength();
 		var songPos = songPosition;
@@ -404,11 +371,6 @@ class NoteSpawner {
 
 		var newBottomTime = songPos - despawnDist;
 		var newTopTime = songPos + spawnDist;
-
-		if (notePoolNeedsEdgeRecycle) {
-			notePoolNeedsEdgeRecycle = false;
-			parent.notePool.recycleWindowRange(windowLoId, windowHiId);
-		}
 
 		bottomTime = newBottomTime;
 		topTime = newTopTime;

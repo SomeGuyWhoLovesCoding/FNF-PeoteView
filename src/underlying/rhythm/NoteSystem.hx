@@ -4,13 +4,15 @@ import underlying.rhythm.NoteVB.VirtualNote;
 import underlying.rhythm.NoteVB.VirtualSustain;
 import underlying.rhythm.NoteMovementLUT;
 
-private typedef JudgeEvent = {
-	var id:Int64;
-	var timeMs:Float;
-	var seq:Int;
-	var lane:Int;
-	var index:Int;
-};
+private class JudgeEvent {
+	public var id:Int64;
+	public var timeMs:Float;
+	public var seq:Int;
+	public var lane:Int;
+	public var index:Int;
+
+	public inline function new() {}
+}
 
 @:publicFields
 class NoteSystem {
@@ -158,7 +160,6 @@ class NoteSystem {
 		if (noteSpawner != null) {
 			notePool.beginNoteWindow();
 			noteSpawner.update(pos);
-			notePool.endNoteWindow();
 		}
 
 		if (!parent.playfieldEditorMode)
@@ -427,29 +428,72 @@ class NoteSystem {
 	var _judgeSustainQueue:Array<JudgeEvent> = [];
 	var _judgeSustainHead:Int = 0;
 	var _judgeSeq:Int = 0;
+	var _judgeEventPool:Array<JudgeEvent> = [];
+	var _judgeNote:MetaNote = new MetaNote(0, 0, 0, 0, 0);
+	var _judgeNoteCmd:MetaNoteCmd = new MetaNoteCmd();
+
+	inline function acquireJudgeEvent(id:Int64, timeMs:Float, seq:Int, lane:Int, index:Int):JudgeEvent {
+		var ev = _judgeEventPool.pop();
+		if (ev == null)
+			ev = new JudgeEvent();
+		ev.id = id;
+		ev.timeMs = timeMs;
+		ev.seq = seq;
+		ev.lane = lane;
+		ev.index = index;
+		return ev;
+	}
+
+	inline function releaseJudgeEvent(ev:JudgeEvent) {
+		_judgeEventPool.push(ev);
+	}
+
+	function releaseJudgePrefix(queue:Array<JudgeEvent>, count:Int) {
+		var i = 0;
+		while (i < count) {
+			var ev = queue[i++];
+			if (ev != null)
+				_judgeEventPool.push(ev);
+		}
+	}
+
+	function releaseJudgeQueue(queue:Array<JudgeEvent>) {
+		releaseJudgePrefix(queue, queue.length);
+		queue.resize(0);
+	}
+
+	inline function readJudgeNote(id:Int64):MetaNote {
+		File.readCmd(id, _judgeNoteCmd);
+		_judgeNote.setFields(_judgeNoteCmd.position, _judgeNoteCmd.duration, _judgeNoteCmd.kind);
+		return _judgeNote;
+	}
 
 	function resetJudgement(keepSustains:Bool = false) {
 		_judgePrepared = false;
 		_judgeHasPeek = false;
-		_judgeAutoQueue = [];
-		_judgeMissQueue = [];
+		releaseJudgeQueue(_judgeAutoQueue);
+		releaseJudgeQueue(_judgeMissQueue);
 		_judgeAutoHead = 0;
 		_judgeMissHead = 0;
 		if (!keepSustains) {
-			_judgeSustainQueue = [];
+			releaseJudgeQueue(_judgeSustainQueue);
 			_judgeSustainHead = 0;
 			_judgeSeq = 0;
 			return;
 		}
 		// Re-preparing the judge cursor must not cancel pending completions
 		// of holds that are already hit.
+		var i = 0;
+		while (i < _judgeSustainHead) {
+			releaseJudgeEvent(_judgeSustainQueue[i++]);
+		}
 		var kept:Array<JudgeEvent> = [];
-		var i = _judgeSustainHead;
 		while (i < _judgeSustainQueue.length) {
-			var ev = _judgeSustainQueue[i];
+			var ev = _judgeSustainQueue[i++];
 			if (File.getJudgeState(ev.id) == 1)
 				kept.push(ev);
-			++i;
+			else
+				releaseJudgeEvent(ev);
 		}
 		_judgeSustainQueue = kept;
 		_judgeSustainHead = 0;
@@ -469,13 +513,7 @@ class NoteSystem {
 		if (!(dur > SHORT_SUSTAIN_MAX_MS))
 			return;
 		var noteMs = MetaNote.metaNotePositionToSongTime(note.position);
-		var ev:JudgeEvent = {
-			id: id,
-			timeMs: noteMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END),
-			seq: _judgeSeq++,
-			lane: lane,
-			index: index
-		};
+		var ev = acquireJudgeEvent(id, noteMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END), _judgeSeq++, lane, index);
 		// Keep the sustain queue sorted by (time, seq); active sustains are few.
 		var at = _judgeSustainQueue.length;
 		while (at > _judgeSustainHead) {
@@ -520,13 +558,7 @@ class NoteSystem {
 			if (File.getJudgeState(id) != 0)
 				continue;
 			var auto = !strumlines[lane].playable || parent.botplay || RenderingMode.enabled;
-			var ev:JudgeEvent = {
-				id: id,
-				timeMs: auto ? posMs : posMs + JUDGE_WINDOW_MS,
-				seq: _judgeSeq++,
-				lane: lane,
-				index: idx
-			};
+			var ev = acquireJudgeEvent(id, auto ? posMs : posMs + JUDGE_WINDOW_MS, _judgeSeq++, lane, idx);
 			if (auto)
 				_judgeAutoQueue.push(ev);
 			else
@@ -576,23 +608,26 @@ class NoteSystem {
 		}
 
 		if (_judgeAutoHead >= _judgeAutoQueue.length) {
-			_judgeAutoQueue = [];
+			releaseJudgeQueue(_judgeAutoQueue);
 			_judgeAutoHead = 0;
 		} else if (_judgeAutoHead > 256) {
+			releaseJudgePrefix(_judgeAutoQueue, _judgeAutoHead);
 			_judgeAutoQueue = _judgeAutoQueue.slice(_judgeAutoHead);
 			_judgeAutoHead = 0;
 		}
 		if (_judgeMissHead >= _judgeMissQueue.length) {
-			_judgeMissQueue = [];
+			releaseJudgeQueue(_judgeMissQueue);
 			_judgeMissHead = 0;
 		} else if (_judgeMissHead > 256) {
+			releaseJudgePrefix(_judgeMissQueue, _judgeMissHead);
 			_judgeMissQueue = _judgeMissQueue.slice(_judgeMissHead);
 			_judgeMissHead = 0;
 		}
 		if (_judgeSustainHead >= _judgeSustainQueue.length) {
-			_judgeSustainQueue = [];
+			releaseJudgeQueue(_judgeSustainQueue);
 			_judgeSustainHead = 0;
 		} else if (_judgeSustainHead > 256) {
+			releaseJudgePrefix(_judgeSustainQueue, _judgeSustainHead);
 			_judgeSustainQueue = _judgeSustainQueue.slice(_judgeSustainHead);
 			_judgeSustainHead = 0;
 		}
@@ -603,7 +638,7 @@ class NoteSystem {
 			return;
 		File.setJudgeState(ev.id, 1);
 		var followers = resolveJudgeFollowers(ev.id, 1);
-		var note = File.getNote(ev.id);
+		var note = readJudgeNote(ev.id);
 		var lane = clampLane(note.lane, strumlines.length);
 		var rec = receptorAt(lane, note.index);
 		var dur = note.duration;
@@ -646,7 +681,7 @@ class NoteSystem {
 			return;
 		File.setJudgeState(ev.id, 3);
 		var followers = resolveJudgeFollowers(ev.id, 3);
-		var note = File.getNote(ev.id);
+		var note = readJudgeNote(ev.id);
 		var lane = clampLane(note.lane, strumlines.length);
 		var rec = receptorAt(lane, note.index);
 		var sustainExists = note.duration != 0;
@@ -684,7 +719,7 @@ class NoteSystem {
 			rec.sustainToHold = null;
 			rec.sustainToHold_index = 0;
 		}
-		var note = File.getNote(ev.id);
+		var note = readJudgeNote(ev.id);
 		if (@:privateAccess parent.onSustainComplete.__listeners.length != 0)
 			parent.onSustainComplete.dispatch(note);
 		if (parent.field != null)
@@ -848,12 +883,12 @@ class NoteSystem {
 			var hitRef:MetaNote = visualRep != null ? visualRep.ref : note;
 			var hitId:Int64 = visualRep != null ? visualRep.globalIndex : _id;
 			var noteToHit = receptor.noteToHit;
-			if (noteToHit == null) {
+			if (noteToHit == null || receptor.noteToHit_index == hitId) {
 				receptor.noteToHit = hitRef;
 				receptor.noteToHit_index = hitId;
 			} else {
 				var _pos = (MetaNote.metaNotePositionToSongTime(noteToHit.position) - pos) * _cachedScrollSpeed;
-				if (receptor.noteToHit_index != hitId && Math.abs(judgeDiff) < Math.abs(_pos)) {
+				if (Math.abs(judgeDiff) < Math.abs(_pos)) {
 					receptor.noteToHit = hitRef;
 					receptor.noteToHit_index = hitId;
 				}

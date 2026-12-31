@@ -35,14 +35,14 @@ class PlayFieldFrontEnd {
 	inline function luaCall(fname:String, args:haxe.Rest<Dynamic>) {
 		#if linc_luajit_funkinview
 		if (funkinviewlua != null)
-			funkinviewlua.callFunction(fname, args);
+			funkinviewlua.callFunction(fname, ...args);
 		#end
 	}
 
 	inline function luaCallStop(fname:String, args:haxe.Rest<Dynamic>):Bool {
 		#if linc_luajit_funkinview
 		if (funkinviewlua != null)
-			return funkinviewlua.callFunction(fname, args)[0] == FunkinViewLua.Function_Stop;
+			return funkinviewlua.callFunction(fname, ...args)[0] == FunkinViewLua.Function_Stop;
 		#end
 		return false;
 	}

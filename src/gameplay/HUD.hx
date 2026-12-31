@@ -268,7 +268,7 @@ class HUD {
 			return;
 
 		if (parent.combo != lastComboNum) {
-			lastComboNum = parent.combo;
+			lastComboNum = parent.combo.copy();
 			comboNumStr = Int128.toStr(parent.combo);
 		}
 		var numStr = comboNumStr;
@@ -333,10 +333,10 @@ class HUD {
 		// Compare the Int128 counters directly instead of building strings.
 		if (lastScoreText == null || parent.score != lastScore || parent.misses != lastMisses
 			|| parent.accuracy.earned != lastAccEarned || parent.accuracy.total != lastAccTotal) {
-			lastScore = parent.score;
+			lastScore = parent.score.copy();
 			lastMisses = parent.misses;
-			lastAccEarned = parent.accuracy.earned;
-			lastAccTotal = parent.accuracy.total;
+			lastAccEarned = parent.accuracy.earned.copy();
+			lastAccTotal = parent.accuracy.total.copy();
 			lastScoreText = 'Score: ${Int128.toStr(parent.score)} | Misses: ${parent.misses} | Accuracy: ${parent.accuracy.toString()}';
 		}
 		// The editor replaces this line with its own readout right after

@@ -344,6 +344,92 @@ abstract Int128(__Int128) from __Int128 to __Int128 {
 	@:op(A * B) public static inline function int64Mul(a:Int64, b:Int128):Int128
 		return mul(a, b);
 
+	/** Adds `value` to `target` in place without allocation. **/
+	public static function addInt64InPlace(target:Int128, value:Int64):Int128 {
+		var t:___Int128 = cast target;
+		var low = t.low + value;
+		var high = t.high;
+		if (Int64.ucompare(low, t.low) < 0)
+			high++;
+		high += value >> 63;
+		t.low = low;
+		t.high = high;
+		return target;
+	}
+
+	/** Adds `factor * value` to `target` in place without allocation. **/
+	public static function addScaledInPlace(target:Int128, factor:Int, value:Int64):Int128 {
+		var t:___Int128 = cast target;
+		var f:Int64 = factor;
+		var mask = Int128Helper.maxValue32U.low;
+		var fLow = f & mask, fHigh = f >>> 32;
+		var vLow = value & mask, vHigh = value >>> 32;
+		var part00 = fLow * vLow;
+		var part10 = fHigh * vLow;
+		var part01 = fLow * vHigh;
+		var part11 = fHigh * vHigh;
+		var low = part00;
+		var high = part11 + (part01 >>> 32) + (part10 >>> 32);
+		part01 <<= 32;
+		low += part01;
+		if (Int64.ucompare(low, part01) < 0)
+			high++;
+		part10 <<= 32;
+		low += part10;
+		if (Int64.ucompare(low, part10) < 0)
+			high++;
+		if (f < 0)
+			high -= value;
+		if (value < 0)
+			high -= f;
+		var newLow = t.low + low;
+		var newHigh = t.high + high;
+		if (Int64.ucompare(newLow, t.low) < 0)
+			newHigh++;
+		t.low = newLow;
+		t.high = newHigh;
+		return target;
+	}
+
+	/** Adds `factor * value` to `target` in place without allocation. **/
+	public static function addMulInt64InPlace(target:Int128, factor:Int128, value:Int64):Int128 {
+		var t:___Int128 = cast target;
+		var a:___Int128 = cast factor;
+		var mask = Int128Helper.maxValue32U.low;
+		var aLow = a.low & mask, aHigh = a.low >>> 32;
+		var bLow = value & mask, bHigh = value >>> 32;
+		var part00 = aLow * bLow;
+		var part10 = aHigh * bLow;
+		var part01 = aLow * bHigh;
+		var part11 = aHigh * bHigh;
+		var low = part00;
+		var high = part11 + (part01 >>> 32) + (part10 >>> 32);
+		part01 <<= 32;
+		low += part01;
+		if (Int64.ucompare(low, part01) < 0)
+			high++;
+		part10 <<= 32;
+		low += part10;
+		if (Int64.ucompare(low, part10) < 0)
+			high++;
+		high += a.low * (value >> 63) + a.high * value;
+		var newLow = t.low + low;
+		var newHigh = t.high + high;
+		if (Int64.ucompare(newLow, t.low) < 0)
+			newHigh++;
+		t.low = newLow;
+		t.high = newHigh;
+		return target;
+	}
+
+	/** Sets `target` to zero in place without allocation. **/
+	public static function zeroInPlace(target:Int128):Int128 {
+		var t:___Int128 = cast target;
+		t.low = 0;
+		t.high = 0;
+		return target;
+	}
+
 	/**
 		Returns the quotient of `a` divided by `b`.
 	**/
