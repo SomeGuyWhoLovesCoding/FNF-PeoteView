@@ -927,6 +927,12 @@ class StrumlineNoteInteraction {
 			return;
 		}
 
+		if (button == MouseButton.LEFT && em != null && em.jackMode) {
+			if (detectHitbox(local.x, local.y) && em.placeJack(hoverLane, hoverStrumline, hoverTimeMs))
+				updateSquareVisual();
+			return;
+		}
+
 		if (button == MouseButton.LEFT && ctrlPressed && em != null && em.edits != null) {
 			isDown = true;
 			moved = false;
@@ -1086,11 +1092,16 @@ class StrumlineNoteInteraction {
 		if (parent.editorMode != null && parent.editorMode.anyPopupOpen())
 			return;
 
-		haltPlaybackForScroll();
-
 		var notches = -Math.floor(deltaY);
 		if (notches == 0)
 			return;
+
+		if (parent.editorMode != null && parent.editorMode.jackMode) {
+			parent.editorMode.adjustJackDensity(notches);
+			return;
+		}
+
+		haltPlaybackForScroll();
 
 		if (holdEditing && downNoteId >= 0) {
 			setHoldDuration(holdDurationMs + notches * parent.editorMode.snapMs);

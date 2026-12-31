@@ -46,6 +46,14 @@ HL_PRIM bool HL_NAME(saveChart)(_NO_ARG) {
     return core_saveChart();
 }
 
+HL_PRIM int HL_NAME(getChartFormat)(_NO_ARG) {
+    return core_getChartFormat();
+}
+
+HL_PRIM bool HL_NAME(convertChartFormat)(int format) {
+    return core_convertChartFormat(format);
+}
+
 HL_PRIM int64_t HL_NAME(getLength)(_NO_ARG) {
     return core_getLength();
 }
@@ -255,8 +263,13 @@ HL_PRIM int64_t HL_NAME(editorReplaceNote)(int64_t oldId, double position, doubl
     return core_editorReplaceNote(oldId, position, duration, index, type, lane);
 }
 HL_PRIM int HL_NAME(editorNoteType)(int64_t id) { return core_editorNoteType(id); }
+HL_PRIM int64_t HL_NAME(editorAddJack)(double firstPos, double lastPos, double duration, int count, int index, int type, int lane) {
+    return core_editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
+}
 
 DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
+DEFINE_PRIM(_I32, getChartFormat, _NO_ARG)
+DEFINE_PRIM(_BOOL, convertChartFormat, _I32)
 DEFINE_PRIM(_I64,  getLength, _NO_ARG)
 DEFINE_PRIM(_VOID, destroyChart, _NO_ARG)
 DEFINE_PRIM(_BOOL, getJudgement, _I64)
@@ -269,6 +282,7 @@ DEFINE_PRIM(_VOID, clearJudgements, _NO_ARG)
 DEFINE_PRIM(_I64,  getNotesFromRange, _I32 _I32 _I32 _I64 _I64)
 DEFINE_PRIM(_I64,  getRangeNoteAt, _I32)
 DEFINE_PRIM(_VOID, stageNote, _F64 _F64 _I32 _I32 _I32)
+DEFINE_PRIM(_I64,  editorAddJack, _F64 _F64 _F64 _I32 _I32 _I32 _I32)
 DEFINE_PRIM(_I64,  addNotes, _NO_ARG)
 DEFINE_PRIM(_VOID, stageRemovalRange, _I64 _I64)
 DEFINE_PRIM(_I64,  removeNotesFromRangeArray, _NO_ARG)

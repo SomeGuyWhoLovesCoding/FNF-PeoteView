@@ -380,6 +380,32 @@
 		return ranges[0].lo;
 	}
 
+	int64_t edAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
+		if (count <= 0) return 0;
+		std::vector<EdNote> datas;
+		datas.reserve((size_t)count);
+		for (int32_t i = 0; i < count; ++i) {
+			EdNote d;
+			d.pos = count == 1 ? firstPos : firstPos + (lastPos - firstPos) * (double)i / (double)(count - 1);
+			d.dur = duration;
+			d.idx = (int64_t)(uint32_t)index;
+			d.type = (int64_t)(uint32_t)type & 0xFFFFFF;
+			d.lane = (int64_t)(uint32_t)lane & 0xFF;
+			datas.push_back(d);
+		}
+		const std::vector<EdRange> ranges = edBulkAdd(datas);
+		if (ranges.empty()) return 0;
+		edRemapForInsertSpan(ranges);
+		int64_t added = 0;
+		for (const EdRange& r : ranges) added += r.hi - r.lo + 1;
+		EdCmd cmd;
+		cmd.kind = 5;
+		cmd.afters = datas;
+		cmd.addedRanges = ranges;
+		edPushCmd(std::move(cmd));
+		return added;
+	}
+
 	int64_t edReplace(int64_t oldId, double position, double duration, int32_t index, int32_t type, int32_t lane) {
 		if (oldId < 0 || oldId >= (int64_t)store.size()) return -1;
 		EdNote before;

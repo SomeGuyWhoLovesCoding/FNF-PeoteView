@@ -36,6 +36,14 @@ class PlayFieldEditorMode {
 	var instructionsPopup:EditorInstructionsPopup;
 	var headerEditor:HeaderEditorPanel;
 
+	var jackMode:Bool = false;
+	var jackDensity:Int = 8;
+	var jackDurationMs:Float = 0;
+	var jHeld:Bool = false;
+	var jackDensityArmed:Bool = false;
+	var jackDurationArmed:Bool = false;
+	var reloadScheduled:Bool = false;
+
 	function anyPopupOpen():Bool {
 		return (exitPopup != null && exitPopup.opened) || (instructionsPopup != null && instructionsPopup.opened) || (headerEditor != null && headerEditor.opened);
 	}
@@ -120,6 +128,7 @@ class PlayFieldEditorMode {
 		keysActive = true;
 		#if !android
 		Application.current.window.onKeyDown.add(keyDown);
+		Application.current.window.onKeyUp.add(keyUp);
 		#end
 	}
 
@@ -129,12 +138,20 @@ class PlayFieldEditorMode {
 		keysActive = false;
 		#if !android
 		Application.current.window.onKeyDown.remove(keyDown);
+		Application.current.window.onKeyUp.remove(keyUp);
 		#end
+	}
+
+	function keyUp(code:KeyCode, mod:KeyModifier) {
+		if (code == KeyCode.J)
+			jHeld = false;
 	}
 
 	function keyDown(code:KeyCode, mod:KeyModifier) {
 		if (field.disposed)
 			return;
+		if (code == KeyCode.J)
+			jHeld = true;
 
 		if (headerEditor != null && headerEditor.opened) {
 			headerEditor.handleKey(code, mod);
@@ -157,6 +174,14 @@ class PlayFieldEditorMode {
 		if (code == KeyCode.F3) {
 			if (headerEditor != null)
 				headerEditor.open();
+			return;
+		}
+		if (code == KeyCode.F4) {
+			toggleJackMode();
+			return;
+		}
+		if (code == KeyCode.F5) {
+			toggleChartFormat();
 			return;
 		}
 
@@ -185,6 +210,30 @@ class PlayFieldEditorMode {
 
 		if (field.paused)
 			return;
+
+		if (code == KeyCode.J && jackMode) {
+			if ((mod & KeyModifier.CTRL) != 0) {
+				jackDensityArmed = true;
+				return;
+			}
+			if ((mod & KeyModifier.SHIFT) != 0) {
+				jackDurationArmed = true;
+				return;
+			}
+		}
+		if (jackMode && (code == KeyCode.UP || code == KeyCode.DOWN)) {
+			final dir = code == KeyCode.UP ? 1 : -1;
+			if (jackDensityArmed || (jHeld && (mod & KeyModifier.CTRL) != 0)) {
+				jackDensityArmed = false;
+				adjustJackDensity(dir);
+				return;
+			}
+			if (jackDurationArmed || (jHeld && (mod & KeyModifier.SHIFT) != 0)) {
+				jackDurationArmed = false;
+				adjustJackDuration(dir);
+				return;
+			}
+		}
 
 		if ((mod & KeyModifier.CTRL) != 0) {
 			switch (code) {
@@ -524,6 +573,65 @@ class PlayFieldEditorMode {
 	}
 
 
+	function toggleJackMode() {
+		jackMode = !jackMode;
+		jackDensityArmed = false;
+		jackDurationArmed = false;
+		if (jackMode && jackDurationMs <= 0) {
+			final step = snapMs > 0 ? snapMs : 1.0;
+			jackDurationMs = step * 4;
+		}
+		Main.current.playScrollSound();
+		updateReadout();
+	}
+
+	function adjustJackDensity(dir:Int) {
+		jackDensity = Std.int(Math.max(1, Math.min(1024, jackDensity + dir)));
+		Main.current.playScrollSound();
+		updateReadout();
+	}
+
+	function adjustJackDuration(dir:Int) {
+		final step = snapMs > 0 ? snapMs : 1.0;
+		jackDurationMs = Math.max(0, jackDurationMs + dir * step);
+		Main.current.playScrollSound();
+		updateReadout();
+	}
+
+	function placeJack(lane:Int, strumlineIdx:Int, startMs:Float):Bool {
+		if (edits == null || jackDensity <= 0)
+			return false;
+		final first = MetaNote.floatToMetaNotePosition(startMs);
+		final last = MetaNote.floatToMetaNotePosition(startMs + Math.max(0, jackDurationMs));
+		return edits.addJack(first, last, 0, jackDensity, lane, notetype, strumlineIdx);
+	}
+
+	function toggleChartFormat() {
+		if (field == null || field.disposed)
+			return;
+		final target = File.getChartFormat() == 1 ? 0 : 1;
+		if (File.convertChartFormat(target)) {
+			dirtyChart = false;
+			Main.current.playHitsound();
+		} else {
+			Main.current.playCancelSound();
+		}
+		updateReadout();
+	}
+
+	function reloadEditorSession() {
+		if (field == null || field.disposed || reloadScheduled)
+			return;
+		reloadScheduled = true;
+		if (dirtyChart)
+			saveChartToDisk(true);
+		Tools.forSync(() -> {
+			reloadScheduled = false;
+			if (field != null && !field.disposed)
+				Main.switchState(GAMEPLAY, true);
+		});
+	}
+
 	function updateReadout() {
 		if (field.hud == null)
 			return;
@@ -541,13 +649,9 @@ class PlayFieldEditorMode {
 		var selStr = '';
 		if (edits != null && edits.hasSelection())
 			selStr = ' | sel: ${Int128.toStr(edits.selectionSize())}' ;
-		if (field.noteSystem != null && field.noteSystem.noteSpawner != null) {
-			var spawner = field.noteSystem.noteSpawner;
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr'
-				+ ' | bottomTime: ${spawner.bottomTime} | topTime: ${spawner.topTime}';
-		} else {
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr | bottomTime: - | topTime: -';
-		}
+		final fmtStr = ' | fmt: ${File.getChartFormat() == 1 ? "tfvc" : "fvc"}';
+		final jackStr = jackMode ? ' | JACK: ${jackDensity} notes ${Std.int(jackDurationMs)}ms' : '';
+		scoreTxt.text = 'rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr$fmtStr$jackStr';
 
 		var healthBar = field.hud.healthBar;
 		scoreTxt.x = healthBar.bg.x + ((healthBar.bg.w - scoreTxt.width) * 0.5);

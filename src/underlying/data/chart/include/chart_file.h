@@ -18,6 +18,8 @@ int64_t addNote(double position, double duration, int index, int type, int lane)
 int64_t insertNoteAtId(int64_t id, double position, double duration, int index, int type, int lane);
 void removeNote(int64_t id);
 bool saveChart(void);
+int getChartFormat(void);
+bool convertChartFormat(int format);
 bool getJudgement(int64_t globalIndex);
 void setJudgement(int64_t globalIndex, bool value);
 bool getHitFlag(int64_t globalIndex);
@@ -124,6 +126,7 @@ int32_t editorSelectionRangeCount(void);
 int64_t editorSelectionRangeLo(int32_t at);
 int64_t editorSelectionRangeHi(int32_t at);
 int64_t editorAdd(double position, double duration, int32_t index, int32_t type, int32_t lane);
+int64_t editorAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane);
 bool editorRemove(int64_t id);
 int64_t editorRemoveStagedRanges(void);
 int64_t editorReplace(int64_t oldId, double position, double duration, int32_t index, int32_t type, int32_t lane);

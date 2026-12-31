@@ -546,4 +546,248 @@ bool decodeChartDir(const std::string& root, std::vector<Note>& out, uint64_t ma
 	return true;
 }
 
+static uint16_t zipU16(const uint8_t* p) {
+	return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t zipU32(const uint8_t* p) {
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static bool validZipName(const std::string& name) {
+	if (name.empty() || name[0] == '/') return false;
+	for (char c : name) {
+		if (c == '\\' || c == ':' || c == '\0') return false;
+	}
+	size_t start = 0;
+	while (start < name.size()) {
+		size_t slash = name.find('/', start);
+		const bool last = slash == std::string::npos;
+		std::string part = last ? name.substr(start) : name.substr(start, slash - start);
+		if (!last || !part.empty()) {
+			if (part.empty() || part == "." || part == "..") return false;
+		}
+		if (last) break;
+		start = slash + 1;
+	}
+	return true;
+}
+
+bool readZipEntries(const uint8_t* data, size_t size, std::map<std::string, std::vector<uint8_t>>& entries) {
+	entries.clear();
+	if (!data || size < 22u) return false;
+	size_t eocd = (size_t)-1;
+	const size_t lo = size > 22u + 65535u ? size - (22u + 65535u) : 0u;
+	for (size_t i = size - 22u; ; --i) {
+		if (zipU32(data + i) == 0x06054b50u) {
+			eocd = i;
+			break;
+		}
+		if (i == lo) break;
+	}
+	if (eocd == (size_t)-1) return false;
+	const uint16_t disk = zipU16(data + eocd + 4);
+	const uint16_t cdDisk = zipU16(data + eocd + 6);
+	const uint16_t entriesDisk = zipU16(data + eocd + 8);
+	const uint16_t entriesTotal = zipU16(data + eocd + 10);
+	const uint32_t cdSize = zipU32(data + eocd + 12);
+	const uint32_t cdOff = zipU32(data + eocd + 16);
+	const uint16_t commentLen = zipU16(data + eocd + 20);
+	if (disk != 0u || cdDisk != 0u || entriesDisk != entriesTotal) return false;
+	if (eocd + 22u + (size_t)commentLen != size) return false;
+	if ((uint64_t)cdOff + (uint64_t)cdSize > (uint64_t)size) return false;
+	size_t pos = (size_t)cdOff;
+	const size_t cdEnd = pos + (size_t)cdSize;
+	for (uint16_t i = 0; i < entriesTotal; ++i) {
+		if (pos + 46u > cdEnd) return false;
+		if (zipU32(data + pos) != 0x02014b50u) return false;
+		const uint16_t flags = zipU16(data + pos + 8);
+		const uint16_t method = zipU16(data + pos + 10);
+		const uint32_t crc = zipU32(data + pos + 16);
+		const uint32_t compSize = zipU32(data + pos + 20);
+		const uint32_t uncompSize = zipU32(data + pos + 24);
+		const uint16_t nameLen = zipU16(data + pos + 28);
+		const uint16_t extraLen = zipU16(data + pos + 30);
+		const uint16_t commentLenEntry = zipU16(data + pos + 32);
+		const uint16_t diskStart = zipU16(data + pos + 34);
+		const uint32_t localOff = zipU32(data + pos + 42);
+		if (pos + 46u + (size_t)nameLen + (size_t)extraLen + (size_t)commentLenEntry > cdEnd) return false;
+		if ((flags & 1u) != 0u || diskStart != 0u) return false;
+		if (method != 0u || compSize != uncompSize) return false;
+		const std::string name(reinterpret_cast<const char*>(data + pos + 46u), nameLen);
+		pos += 46u + (size_t)nameLen + (size_t)extraLen + (size_t)commentLenEntry;
+		if (!validZipName(name)) return false;
+		if (!name.empty() && name.back() == '/') continue;
+		if (entries.find(name) != entries.end()) return false;
+		if ((uint64_t)localOff + 30ull > (uint64_t)size) return false;
+		if (zipU32(data + localOff) != 0x04034b50u) return false;
+		const uint16_t lflags = zipU16(data + localOff + 6);
+		const uint16_t lmethod = zipU16(data + localOff + 8);
+		const uint16_t lnameLen = zipU16(data + localOff + 26);
+		const uint16_t lextraLen = zipU16(data + localOff + 28);
+		if ((lflags & 1u) != 0u || lmethod != 0u) return false;
+		const uint64_t dataStart = (uint64_t)localOff + 30ull + (uint64_t)lnameLen + (uint64_t)lextraLen;
+		if (dataStart > (uint64_t)size || (uint64_t)compSize > (uint64_t)size - dataStart) return false;
+		if ((size_t)lnameLen != (size_t)nameLen) return false;
+		if (std::memcmp(data + localOff + 30u, name.data(), nameLen) != 0) return false;
+		std::vector<uint8_t> content(compSize);
+		if (compSize > 0u) std::memcpy(content.data(), data + (size_t)dataStart, compSize);
+		if (crc32(content.data(), content.size()) != crc) return false;
+		entries.emplace(name, std::move(content));
+	}
+	if (pos != cdEnd) return false;
+	return true;
+}
+
+static bool parseEntryOrdinal(const std::string& stem, uint64_t& out) {
+	if (stem.empty() || stem.size() > 20u) return false;
+	if (stem.size() > 1u && stem[0] == '0') return false;
+	uint64_t v = 0;
+	for (char c : stem) {
+		if (c < '0' || c > '9') return false;
+		const uint64_t digit = (uint64_t)(c - '0');
+		if (v > ((std::numeric_limits<uint64_t>::max)() - digit) / 10ull) return false;
+		v = v * 10ull + digit;
+	}
+	if (std::to_string(v) != stem) return false;
+	out = v;
+	return true;
+}
+
+static bool parseSegEntryKey(const std::string& key, LeafKey& out, uint64_t& ord) {
+	size_t s1 = key.find('/');
+	if (s1 == std::string::npos) return false;
+	size_t s2 = key.find('/', s1 + 1);
+	if (s2 == std::string::npos) return false;
+	size_t s3 = key.find('/', s2 + 1);
+	if (s3 == std::string::npos) return false;
+	if (key.find('/', s3 + 1) != std::string::npos) return false;
+	if (!parseCanonicalU32(key.substr(0, s1), out.lane) || out.lane > kMaxLane) return false;
+	if (!parseCanonicalU32(key.substr(s1 + 1, s2 - s1 - 1), out.type) || out.type > kMaxType) return false;
+	if (!parseCanonicalU32(key.substr(s2 + 1, s3 - s2 - 1), out.index)) return false;
+	const std::string file = key.substr(s3 + 1);
+	if (file.size() <= 4u) return false;
+	if (file.compare(file.size() - 4u, 4u, ".seg") != 0) return false;
+	return parseEntryOrdinal(file.substr(0, file.size() - 4u), ord);
+}
+
+static bool inspectEntriesInternal(const std::map<std::string, std::vector<uint8_t>>& entries, ChartInfo& info, std::map<LeafKey, std::vector<const std::vector<uint8_t>*>>* leavesOut) {
+	info = ChartInfo();
+	auto dictIt = entries.find("dictionary.bin");
+	if (dictIt == entries.end()) return false;
+	DictInfo d;
+	if (!parseDictionary(dictIt->second, d)) return false;
+	auto dictBytes = (uint64_t)dictIt->second.size();
+	std::map<LeafKey, std::vector<std::pair<uint64_t, const std::vector<uint8_t>*>>> found;
+	for (const auto& kv : entries) {
+		if (kv.first == "dictionary.bin") continue;
+		if (kv.first.find('/') == std::string::npos) return false;
+		LeafKey key;
+		uint64_t ord = 0;
+		if (!parseSegEntryKey(kv.first, key, ord)) return false;
+		found[key].push_back({ ord, &kv.second });
+	}
+	std::set<uint32_t> lanes;
+	std::set<std::pair<uint32_t, uint32_t>> types;
+	U128 totalNotes;
+	U128 logicalBytes;
+	U128 innerBytes;
+	uint64_t physical = dictBytes;
+	uint64_t segmentCount = 0;
+	if (leavesOut) leavesOut->clear();
+	for (auto& kv : found) {
+		auto& segs = kv.second;
+		std::sort(segs.begin(), segs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+		U128 prevEnd;
+		bool havePrev = false;
+		for (size_t i = 0; i < segs.size(); ++i) {
+			if (segs[i].first != (uint64_t)i) return false;
+			const std::vector<uint8_t>* sb = segs[i].second;
+			if (!sb) return false;
+			SegmentInfo si;
+			if (!summarizeSegment(sb->data(), sb->size(), si)) return false;
+			if (havePrev && u128Cmp(si.startUs, prevEnd) < 0) return false;
+			prevEnd = si.endUs;
+			havePrev = true;
+			U128 sum;
+			if (!u128Add(totalNotes, si.noteCount, sum)) return false;
+			totalNotes = sum;
+			if (!u128Add(logicalBytes, si.logicalBytes, sum)) return false;
+			logicalBytes = sum;
+			if (!u128Add(innerBytes, si.innerBytes, sum)) return false;
+			innerBytes = sum;
+			if ((uint64_t)sb->size() > (std::numeric_limits<uint64_t>::max)() - physical) return false;
+			physical += (uint64_t)sb->size();
+			++segmentCount;
+			if (leavesOut) (*leavesOut)[kv.first].push_back(sb);
+		}
+		lanes.insert(kv.first.lane);
+		types.insert({ kv.first.lane, kv.first.type });
+	}
+	if (lanes.size() != (size_t)d.laneCount) return false;
+	if (types.size() != (size_t)d.typeCount) return false;
+	if (found.size() != (size_t)d.indexCount) return false;
+	if (segmentCount != d.segmentCount) return false;
+	if (physical != d.physicalBytes) return false;
+	if (u128Cmp(totalNotes, d.totalNotes) != 0 || u128Cmp(logicalBytes, d.logicalBytes) != 0) return false;
+	info.totalNotes = d.totalNotes;
+	info.logicalBytes = d.logicalBytes;
+	info.segmentCount = segmentCount;
+	info.physicalBytes = physical;
+	info.laneCount = d.laneCount;
+	info.typeCount = d.typeCount;
+	info.indexCount = d.indexCount;
+	info.innerRunMax = d.innerRunMax;
+	info.segmentRunMax = d.segmentRunMax;
+	return true;
+}
+
+bool inspectChartFile(const std::string& path, ChartInfo& info) {
+	std::vector<uint8_t> bytes;
+	if (!readFileBytes(std::filesystem::path(path), bytes)) return false;
+	std::map<std::string, std::vector<uint8_t>> entries;
+	if (!readZipEntries(bytes.data(), bytes.size(), entries)) return false;
+	return inspectEntriesInternal(entries, info, nullptr);
+}
+
+bool decodeChartFile(const std::string& path, std::vector<Note>& out, uint64_t maxNotes, ChartInfo* infoOut) {
+	out.clear();
+	std::vector<uint8_t> bytes;
+	if (!readFileBytes(std::filesystem::path(path), bytes)) return false;
+	std::map<std::string, std::vector<uint8_t>> entries;
+	if (!readZipEntries(bytes.data(), bytes.size(), entries)) return false;
+	ChartInfo info;
+	std::map<LeafKey, std::vector<const std::vector<uint8_t>*>> leaves;
+	if (!inspectEntriesInternal(entries, info, &leaves)) return false;
+	if (infoOut) *infoOut = info;
+	if (info.totalNotes.hi != 0ull || info.totalNotes.lo > maxNotes) return false;
+	if (info.totalNotes.lo > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(Note))) return false;
+	out.reserve((size_t)info.totalNotes.lo);
+	uint64_t remaining = maxNotes;
+	for (const auto& kv : leaves) {
+		for (const std::vector<uint8_t>* sb : kv.second) {
+			std::vector<Note> part;
+			if (!decodeSegment(sb->data(), sb->size(), part, remaining, nullptr)) {
+				out.clear();
+				return false;
+			}
+			if ((uint64_t)part.size() > remaining) {
+				out.clear();
+				return false;
+			}
+			remaining -= (uint64_t)part.size();
+			for (Note n : part) {
+				n.idx = kv.first.index;
+				n.setKind(kv.first.type, kv.first.lane);
+				out.push_back(n);
+			}
+		}
+	}
+	if (u128Cmp(u128From((uint64_t)out.size()), info.totalNotes) != 0) {
+		out.clear();
+		return false;
+	}
+	return true;
+}
+
 }

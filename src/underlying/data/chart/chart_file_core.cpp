@@ -28,6 +28,7 @@
 #include <unistd.h>
 #endif
 
+#include "./include/fvc_format.h"
 #include "./include/chart_format.h"
 
 #ifndef CHART_FILE_NO_TRANSPILER
@@ -1268,6 +1269,7 @@ private:
 class ChartFileReader {
 private:
 	std::string filename;
+	int format = 0;
 	ShardedNoteStore store;
 	bool editorMode = false;
 	bool loadedFromDisk = false;
@@ -1282,16 +1284,57 @@ public:
 	ChartFileReader() = default;
 	~ChartFileReader() {
 		if (dirty && loadedFromDisk && !filename.empty()) {
-			std::vector<tfvc::Note> notes;
-			std::string target;
-			{
-				std::unique_lock<std::shared_mutex> lk(dataMutex);
-				gatherStoreNotesLocked(notes);
-				target = filename;
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			std::vector<uint8_t> bytes;
+			if (encodeStoreContents(bytes)) {
 				dirty = false;
+				ChartSaver::queue(filename, std::move(bytes));
 			}
-			tfvc::encodeChartDir(target, notes, tfvc::EncodeOptions());
 		}
+	}
+
+	int currentFormat() const { return format; }
+
+	bool convertFormat(int target) {
+		if (target != 0 && target != 1) return false;
+		std::vector<ChartNote> notes;
+		std::string oldPath;
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			if (filename.empty()) return false;
+			oldPath = filename;
+			size_t total = 0;
+			for (const auto& u : store.units) total += u.notes.size();
+			notes.reserve(total);
+			for (const auto& u : store.units)
+				for (const ChartNote& cn : u.notes) notes.push_back(cn);
+		}
+		std::filesystem::path src(oldPath);
+		std::string stem = src.stem().string();
+		if (stem.empty()) stem = "chart";
+		std::filesystem::path targetPath = src.parent_path().empty()
+			? std::filesystem::path(stem + (target == 1 ? ".tfvc" : ".fvc"))
+			: (src.parent_path() / (stem + (target == 1 ? ".tfvc" : ".fvc")));
+		std::vector<uint8_t> bytes;
+		if (!encodeChartNotesToBytes(notes, target, bytes)) return false;
+		ChartSaver::queue(targetPath.string(), std::move(bytes));
+		ChartSaver::drain();
+		if (!ChartSaver::lastWriteOk()) return false;
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			filename = targetPath.string();
+			format = target;
+			loadedFromDisk = true;
+			dirty = false;
+		}
+		if (oldPath != targetPath.string() && (oldPath.size() > 5 && oldPath.compare(oldPath.size() - 4, 4, ".fvc") == 0)) {
+			std::error_code ec;
+			std::filesystem::remove(oldPath, ec);
+		} else if (oldPath != targetPath.string() && (oldPath.size() > 6 && oldPath.compare(oldPath.size() - 5, 5, ".tfvc") == 0)) {
+			std::error_code ec;
+			std::filesystem::remove(oldPath, ec);
+		}
+		return true;
 	}
 
 	void setEditorMode(bool enabled) { editorMode = enabled; }
@@ -1645,6 +1688,8 @@ void core_destroyChart() {
 }
 
 bool core_saveChart() { if (!gReader) return false; return gReader->save(); }
+int core_getChartFormat() { return gReader ? gReader->currentFormat() : 0; }
+bool core_convertChartFormat(int target) { return gReader && gReader->convertFormat(target); }
 void core_setEditorMode(bool enabled) { if (gReader) gReader->setEditorMode(enabled); }
 double core_getNote_pos(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_pos(index); }
 double core_getNote_dur(int64_t index) { if (!gReader) return 0.0; return gReader->getNote_dur(index); }
@@ -1989,6 +2034,10 @@ int64_t core_editorSelectionRangeHi(int32_t at) { return gReader ? gReader->edSe
 int64_t core_editorAdd(double position, double duration, int32_t index, int32_t type, int32_t lane) {
 	if (!gReader) return -1;
 	return gReader->edAdd(position, duration, index, type, lane);
+}
+int64_t core_editorAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
+	if (!gReader) return 0;
+	return gReader->edAddJack(firstPos, lastPos, duration, count, index, type, lane);
 }
 bool core_editorRemove(int64_t id) { return gReader && gReader->edRemove(id); }
 int64_t core_editorRemoveStagedRanges() {

@@ -50,6 +50,14 @@ bool saveChart() {
     return core_saveChart();
 }
 
+int getChartFormat() {
+    return core_getChartFormat();
+}
+
+bool convertChartFormat(int format) {
+    return core_convertChartFormat(format);
+}
+
 int64_t getLength() {
     return core_getLength();
 }
@@ -122,6 +130,10 @@ int64_t shiftNotesFromSelectionRanges(int32_t dIndex, int32_t dLane,
 
 void clearStaged(void) {
     core_clearStaged();
+}
+
+int64_t editorAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
+    return core_editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
 }
 
 int32_t getAddedRangeCount(void) {

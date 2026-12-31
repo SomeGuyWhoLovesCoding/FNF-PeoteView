@@ -12,9 +12,9 @@ class Chart {
 		destroyed = false;
 		Sys.println('  [ Chart System ]  Parsing chart(s) from folder...');
 
-		var chartPath = '$path/chart';
-		if (!FileSystem.exists('$chartPath/dictionary.bin') && FileSystem.exists('$path/dictionary.bin'))
-			chartPath = path;
+		var tfvcPath = '$path/chart.tfvc';
+		var fvcPath = '$path/chart.fvc';
+		var chartPath = FileSystem.exists(tfvcPath) ? tfvcPath : (FileSystem.exists(fvcPath) ? fvcPath : '$path/chart.json');
 		var stamp = haxe.Timer.stamp();
 		File.loadChart(chartPath);
 		Sys.println('  [ Chart System ]  Done! Took ${Tools.formatTime((haxe.Timer.stamp() - stamp) * 1000.0, true)} to load.');

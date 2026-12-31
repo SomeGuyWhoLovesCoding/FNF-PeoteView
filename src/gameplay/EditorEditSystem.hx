@@ -95,6 +95,17 @@ class EditorEditSystem {
 	function recordRemoveNote(id:Int64):Bool
 		return File.editorRemove(id);
 
+	function addJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):Bool {
+		if (count <= 0 || editingActive())
+			return false;
+		final added = File.editorAddJack(firstPos, lastPos, duration, count, index, type, lane);
+		if (added <= 0)
+			return false;
+		Main.current.playScrollSound();
+		parent.onChartEdited();
+		return true;
+	}
+
 	/** Removes every id in the set as ONE recorded command; returns the count removed. */
 	function removeNotesByIds(ids:Array<Int64>):Int128 {
 		if (ids.length == 0)
