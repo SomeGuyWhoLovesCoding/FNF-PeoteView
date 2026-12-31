@@ -704,7 +704,9 @@ class EditorFormPopup {
 
 	function flush() {
 		try {
-			buf.updateElement(backdrop);
+			// Floating windows do not add the backdrop to the buffer.
+			if (!floating)
+				buf.updateElement(backdrop);
 			buf.updateElement(panel);
 			buf.updateElement(titleBar);
 			buf.updateElement(closeButton);
