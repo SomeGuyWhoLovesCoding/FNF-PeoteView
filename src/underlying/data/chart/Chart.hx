@@ -12,25 +12,14 @@ class Chart {
 		destroyed = false;
 		Sys.println('  [ Chart System ]  Parsing chart(s) from folder...');
 
-		var chartPath = '$path/chart';
-		if (!FileSystem.exists('$chartPath/dictionary.bin') && FileSystem.exists('$path/dictionary.bin'))
-			chartPath = path;
+		var preferredPath = '$path/chart.json';
+		if (FileSystem.exists('$path/chart.fvc'))
+			preferredPath = '$path/chart.fvc';
 		var stamp = haxe.Timer.stamp();
-		File.loadChart(chartPath);
+		File.loadChart(preferredPath);
 		Sys.println('  [ Chart System ]  Done! Took ${Tools.formatTime((haxe.Timer.stamp() - stamp) * 1000.0, true)} to load.');
 
 		header = Tools.parseHeader(path);
-	}
-
-	static function reloadHeader() {
-		if (header == null)
-			return;
-		final dir = header.dir;
-		if (dir == null || dir == "")
-			return;
-		try {
-			header = Tools.parseHeader(dir);
-		} catch (e:Dynamic) {}
 	}
 
 	static function destroy() {

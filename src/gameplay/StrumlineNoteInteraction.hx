@@ -900,10 +900,6 @@ class StrumlineNoteInteraction {
 			tripleClicks = 0;
 		}
 
-		if (em != null && em.headerEditor != null && em.headerEditor.opened) {
-			tripleClicks = 0;
-			return;
-		}
 		if (em != null && em.exitPopup != null && em.exitPopup.opened) {
 			if (button == MouseButton.LEFT)
 				em.exitPopup.click(x, y);

@@ -47,7 +47,7 @@ class Tools {
 		if (path == null || path == "")
 			return false;
 
-		if (!FileSystem.exists('$path/chart/dictionary.bin') && !FileSystem.exists('$path/chart.json') && !FileSystem.exists('$path/chart.fvc'))
+		if (!FileSystem.exists('$path/chart.json') && !FileSystem.exists('$path/chart.fvc'))
 			return false;
 		if (!FileSystem.exists('$path/header.txt'))
 			return false;

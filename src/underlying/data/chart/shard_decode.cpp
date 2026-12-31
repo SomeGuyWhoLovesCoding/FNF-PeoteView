@@ -1,548 +1,310 @@
 #include "include/chart_format.h"
 
-#include <filesystem>
-#include <fstream>
-#include <algorithm>
-#include <cstdio>
-#include <set>
+#include <cstddef>
+#include <utility>
 
-namespace tfvc {
+namespace fvc8 {
 
-static bool readU16(const uint8_t* p, uint16_t& v) {
-	v = (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-	return true;
+uint32_t getU32(const uint8_t* p) {
+	uint32_t v = 0;
+	std::memcpy(&v, p, 4);
+	return v;
 }
-
-struct ParsedSegment {
-	SegmentInfo info;
-	std::vector<SegmentRun> runs;
-};
-
-static bool parseSegmentInternal(const uint8_t* data, size_t size, ParsedSegment& out) {
-	out = ParsedSegment();
-	if (!data || size < (size_t)kSegmentHeaderBytes) return false;
-	if (std::memcmp(data, kSegMagic, 4) != 0) return false;
-	uint16_t ver = 0, hb = 0;
-	readU16(data + kSegOffVersion, ver);
-	readU16(data + kSegOffHeaderBytes, hb);
-	if (ver != kVersion || hb != (uint16_t)kSegmentHeaderBytes) return false;
-	if (getU32(data + kSegOffFlags) != 0u) return false;
-	if (data[kSegOffInnerAlgo] != kInnerAlgo || data[kSegOffOuterAlgo] != kOuterAlgo) return false;
-	if (data[kSegOffVarint] != kVarintKind || data[kSegOffReserved] != 0u) return false;
-	SegmentInfo info;
-	info.startUs.lo = getU64(data + kSegOffStartUs);
-	info.startUs.hi = getU64(data + kSegOffStartUs + 8);
-	info.noteCount.lo = getU64(data + kSegOffNoteCount);
-	info.noteCount.hi = getU64(data + kSegOffNoteCount + 8);
-	info.logicalBytes.lo = getU64(data + kSegOffLogicalBytes);
-	info.logicalBytes.hi = getU64(data + kSegOffLogicalBytes + 8);
-	info.innerBytes.lo = getU64(data + kSegOffInnerBytes);
-	info.innerBytes.hi = getU64(data + kSegOffInnerBytes + 8);
-	info.payloadBytes = getU64(data + kSegOffPayloadBytes);
-	info.outerRuns = getU32(data + kSegOffOuterRuns);
-	info.checksum = getU32(data + kSegOffChecksum);
-	if (info.payloadBytes != (uint64_t)(size - (size_t)kSegmentHeaderBytes)) return false;
-	if (u128Zero(info.noteCount) || info.outerRuns == 0u) return false;
-	U128 expectLogical;
-	if (!u128Mul16(info.noteCount, expectLogical)) return false;
-	if (u128Cmp(expectLogical, info.logicalBytes) != 0) return false;
-	const uint8_t* payload = data + kSegmentHeaderBytes;
-	if (crc32(payload, (size_t)info.payloadBytes) != info.checksum) return false;
-	size_t pos = (size_t)kSegmentHeaderBytes;
-	const size_t end = size;
-	U128 totalNotes;
-	U128 innerBytes;
-	U128 curPos = info.startUs;
-	uint32_t runCount = 0;
-	bool havePrev = false;
-	OuterRun prev;
-	while (pos < end) {
-		uint64_t repeat = 0, blobLen = 0;
-		if (!getVar(data, end, pos, repeat) || repeat == 0ull) return false;
-		if (!getVar(data, end, pos, blobLen) || blobLen == 0ull || blobLen > 30ull) return false;
-		if (blobLen > (uint64_t)(end - pos)) return false;
-		const size_t blobEnd = pos + (size_t)blobLen;
-		size_t bp = pos;
-		uint64_t count64 = 0, deltaUs = 0, durUs = 0;
-		if (!getVar(data, blobEnd, bp, count64)) return false;
-		if (!getVar(data, blobEnd, bp, deltaUs)) return false;
-		if (!getVar(data, blobEnd, bp, durUs)) return false;
-		if (bp != blobEnd) return false;
-		if (count64 == 0ull || count64 > (uint64_t)kInnerRunMax) return false;
-		const uint32_t count = (uint32_t)count64;
-		if (repeat > 1ull && count < kInnerRunMax) return false;
-		if (runCount == 0u && deltaUs != 0ull) return false;
-		if (havePrev) {
-			if (prev.count == count && prev.deltaUs == deltaUs && prev.durUs == durUs) return false;
-			if (prev.count < kInnerRunMax && prev.deltaUs == deltaUs && prev.durUs == durUs) return false;
-		}
-		U128 notes;
-		if (!u128Mul(u128From(repeat), (uint64_t)count, notes)) return false;
-		U128 sum;
-		if (!u128Add(totalNotes, notes, sum)) return false;
-		totalNotes = sum;
-		U128 blk;
-		if (!u128Mul(u128From(repeat), (uint64_t)blobLen, blk)) return false;
-		if (!u128Add(innerBytes, blk, sum)) return false;
-		innerBytes = sum;
-		U128 firstPos;
-		if (!u128Add(curPos, u128From(deltaUs), firstPos)) return false;
-		U128 span;
-		U128 lastPos = firstPos;
-		if (u128Cmp(notes, u128From(1ull)) > 0) {
-			U128 nMinus1;
-			if (!u128Sub(notes, u128From(1ull), nMinus1)) return false;
-			if (!u128Mul(nMinus1, deltaUs, span)) return false;
-			if (!u128Add(firstPos, span, lastPos)) return false;
-		}
-		curPos = lastPos;
-		SegmentRun r;
-		r.repeat = repeat;
-		r.count = count;
-		r.deltaUs = deltaUs;
-		r.durUs = durUs;
-		out.runs.push_back(r);
-		prev.repeat = repeat;
-		prev.count = count;
-		prev.deltaUs = deltaUs;
-		prev.durUs = durUs;
-		havePrev = true;
-		++runCount;
-		pos = blobEnd;
-	}
-	if (pos != end) return false;
-	if (runCount != info.outerRuns) return false;
-	if (u128Cmp(totalNotes, info.noteCount) != 0) return false;
-	if (u128Cmp(innerBytes, info.innerBytes) != 0) return false;
-	info.endUs = curPos;
-	out.info = info;
-	return true;
-}
-
-bool decodeSegmentRuns(const uint8_t* data, size_t size, std::vector<SegmentRun>& runs, SegmentInfo* info) {
-	ParsedSegment ps;
-	if (!parseSegmentInternal(data, size, ps)) return false;
-	runs.swap(ps.runs);
-	if (info) *info = ps.info;
-	return true;
-}
-
-bool summarizeSegment(const uint8_t* data, size_t size, SegmentInfo& info) {
-	ParsedSegment ps;
-	if (!parseSegmentInternal(data, size, ps)) return false;
-	info = ps.info;
-	return true;
-}
-
-bool streamSegmentRuns(const uint8_t* data, size_t size, const std::function<bool(const StreamRun&)>& cb, SegmentInfo* info) {
-	ParsedSegment ps;
-	if (!parseSegmentInternal(data, size, ps)) return false;
-	if (info) *info = ps.info;
-	U128 curPos = ps.info.startUs;
-	U128 startIndex;
-	for (const SegmentRun& r : ps.runs) {
-		U128 notes;
-		if (!u128Mul(u128From(r.repeat), (uint64_t)r.count, notes)) return false;
-		U128 firstPos;
-		if (!u128Add(curPos, u128From(r.deltaUs), firstPos)) return false;
-		U128 nMinus1;
-		U128 span;
-		U128 lastPos = firstPos;
-		if (u128Cmp(notes, u128From(1ull)) > 0) {
-			if (!u128Sub(notes, u128From(1ull), nMinus1)) return false;
-			if (!u128Mul(nMinus1, r.deltaUs, span)) return false;
-			if (!u128Add(firstPos, span, lastPos)) return false;
-		}
-		StreamRun sr;
-		sr.repeat = r.repeat;
-		sr.count = r.count;
-		sr.deltaUs = r.deltaUs;
-		sr.durUs = r.durUs;
-		sr.notes = notes;
-		sr.startIndex = startIndex;
-		sr.firstPosUs = firstPos;
-		sr.lastPosUs = lastPos;
-		if (cb) {
-			if (!cb(sr)) return false;
-		}
-		U128 nextIndex;
-		if (!u128Add(startIndex, notes, nextIndex)) return false;
-		startIndex = nextIndex;
-		curPos = lastPos;
-	}
-	return u128Cmp(startIndex, ps.info.noteCount) == 0;
-}
-
-static double u128ToSeconds(const U128& us) {
-	const long double v = (long double)us.lo + (long double)us.hi * 18446744073709551616.0L;
-	return (double)(v / 1000000.0L);
-}
-
-bool decodeSegment(const uint8_t* data, size_t size, std::vector<Note>& out, uint64_t maxNotes, SegmentInfo* info) {
-	out.clear();
-	ParsedSegment ps;
-	if (!parseSegmentInternal(data, size, ps)) return false;
-	if (info) *info = ps.info;
-	if (ps.info.noteCount.hi != 0ull || ps.info.noteCount.lo > maxNotes) return false;
-	if (ps.info.noteCount.lo > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(Note))) return false;
-	out.reserve((size_t)ps.info.noteCount.lo);
-	U128 curPos = ps.info.startUs;
-	for (const SegmentRun& r : ps.runs) {
-		for (uint64_t rep = 0; rep < r.repeat; ++rep) {
-			for (uint32_t i = 0; i < r.count; ++i) {
-				U128 next;
-				if (!u128Add(curPos, u128From(r.deltaUs), next)) {
-					out.clear();
-					return false;
-				}
-				curPos = next;
-				Note n;
-				n.pos = u128ToSeconds(curPos);
-				n.dur = (double)r.durUs / 1000.0;
-				out.push_back(n);
-			}
-		}
-	}
-	return (uint64_t)out.size() == ps.info.noteCount.lo;
-}
-
-static bool readFileBytes(const std::filesystem::path& p, std::vector<uint8_t>& out) {
-	out.clear();
-	std::ifstream in(p, std::ios::binary | std::ios::ate);
-	if (!in) return false;
-	const std::streamoff sz = in.tellg();
-	if (sz < 0) return false;
-	out.resize((size_t)sz);
-	in.seekg(0, std::ios::beg);
-	if (sz > 0) {
-		in.read(reinterpret_cast<char*>(out.data()), sz);
-		if (in.gcount() != sz) return false;
-	}
-	return true;
-}
-
-static bool parseCanonicalU32(const std::string& s, uint32_t& out) {
-	if (s.empty() || s.size() > 10u) return false;
-	if (s.size() > 1u && s[0] == '0') return false;
+uint64_t getU64(const uint8_t* p) {
 	uint64_t v = 0;
-	for (char c : s) {
-		if (c < '0' || c > '9') return false;
-		v = v * 10ull + (uint64_t)(c - '0');
-		if (v > 0xFFFFFFFFull) return false;
-	}
-	if (std::to_string((uint32_t)v) != s) return false;
-	out = (uint32_t)v;
-	return true;
+	std::memcpy(&v, p, 8);
+	return v;
+}
+double getF64(const uint8_t* p) {
+	double d = 0.0;
+	std::memcpy(&d, p, 8);
+	return d;
 }
 
-struct DictInfo {
-	U128 totalNotes;
-	U128 logicalBytes;
-	uint64_t segmentCount = 0;
-	uint64_t physicalBytes = 0;
-	uint32_t laneCount = 0;
-	uint32_t typeCount = 0;
-	uint32_t indexCount = 0;
-	uint32_t innerRunMax = 0;
-	uint32_t segmentRunMax = 0;
-};
-
-static bool parseDictionary(const std::vector<uint8_t>& bytes, DictInfo& d) {
-	if (bytes.size() < (size_t)kDictionaryHeaderBytes) return false;
-	const uint8_t* p = bytes.data();
-	if (std::memcmp(p, kDictMagic, 4) != 0) return false;
-	uint16_t ver = 0, hb = 0;
-	readU16(p + kDictOffVersion, ver);
-	readU16(p + kDictOffHeaderBytes, hb);
-	if (ver != kVersion || hb != (uint16_t)kDictionaryHeaderBytes) return false;
-	if (getU32(p + kDictOffFlags) != 0u) return false;
-	if (p[kDictOffInnerAlgo] != kInnerAlgo || p[kDictOffOuterAlgo] != kOuterAlgo) return false;
-	if (p[kDictOffVarint] != kVarintKind || p[kDictOffReserved] != 0u) return false;
-	d.totalNotes.lo = getU64(p + kDictOffTotalNotes);
-	d.totalNotes.hi = getU64(p + kDictOffTotalNotes + 8);
-	d.logicalBytes.lo = getU64(p + kDictOffLogicalBytes);
-	d.logicalBytes.hi = getU64(p + kDictOffLogicalBytes + 8);
-	d.segmentCount = getU64(p + kDictOffSegmentCount);
-	d.physicalBytes = getU64(p + kDictOffPhysicalBytes);
-	d.laneCount = getU32(p + kDictOffLaneCount);
-	d.typeCount = getU32(p + kDictOffTypeCount);
-	d.indexCount = getU32(p + kDictOffIndexCount);
-	const uint32_t dictBytes = getU32(p + kDictOffDictBytes);
-	d.innerRunMax = getU32(p + kDictOffInnerRunMax);
-	d.segmentRunMax = getU32(p + kDictOffSegmentRunMax);
-	if (getU32(p + kDictOffReserved2) != 0u || getU32(p + kDictOffReserved3) != 0u) return false;
-	if (d.innerRunMax != kInnerRunMax || d.segmentRunMax == 0u) return false;
-	if ((uint64_t)dictBytes != (uint64_t)bytes.size() - (uint64_t)kDictionaryHeaderBytes) return false;
-	U128 expectLogical;
-	if (!u128Mul16(d.totalNotes, expectLogical)) return false;
-	if (u128Cmp(expectLogical, d.logicalBytes) != 0) return false;
-	const size_t end = bytes.size();
-	size_t pos = (size_t)kDictionaryHeaderBytes;
-	std::map<std::string, std::string> entries;
-	while (pos < end) {
-		if (end - pos < 4u) return false;
-		const uint16_t klen = (uint16_t)p[pos] | ((uint16_t)p[pos + 1] << 8);
-		const uint16_t vlen = (uint16_t)p[pos + 2] | ((uint16_t)p[pos + 3] << 8);
-		pos += 4u;
-		if (klen == 0u || (size_t)klen + (size_t)vlen > end - pos) return false;
-		const std::string key(reinterpret_cast<const char*>(p + pos), klen);
-		pos += klen;
-		const std::string val(reinterpret_cast<const char*>(p + pos), vlen);
-		pos += vlen;
-		if (!entries.emplace(key, val).second) return false;
-	}
-	const struct { const char* k; const char* v; } expected[] = {
-		{ "format", "tfvc" },
-		{ "position", "microsecond-delta" },
-		{ "inner", "delta-run-v1" },
-		{ "outer", "coding-run-v1" },
-		{ "tree", "lane/type/index" },
-		{ "logical-record", "delta_u64+duration_u64" }
-	};
-	if (entries.size() != sizeof(expected) / sizeof(expected[0])) return false;
-	for (const auto& e : expected) {
-		auto it = entries.find(e.k);
-		if (it == entries.end() || it->second != e.v) return false;
-	}
-	return pos == end;
+static inline uint16_t getU16(const uint8_t* p) {
+	uint16_t v = 0;
+	std::memcpy(&v, p, 2);
+	return v;
 }
 
-struct LeafDir {
+static inline uint32_t readLeafId(const uint8_t* p, uint32_t bytes) {
+	if (bytes == 1u) return (uint32_t)p[0];
+	if (bytes == 2u) return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct ParsedLeaf {
 	uint32_t lane = 0;
 	uint32_t type = 0;
-	uint32_t index = 0;
-	std::filesystem::path path;
+	uint32_t idx = 0;
 };
 
-static bool listNumberedDirs(const std::filesystem::path& dir, uint32_t maxVal, std::vector<std::pair<uint32_t, std::filesystem::path>>& out) {
+struct ParsedShard {
+	uint64_t offset = 0;
+	uint64_t bytes = 0;
+	int64_t sec = 0;
+	uint64_t noteCount = 0;
+	uint64_t durationCount = 0;
+	bool hasDurations = false;
+	uint32_t leafBytes = 0;
+};
+
+struct ParsedFile {
+	uint64_t noteCount = 0;
+	std::vector<ParsedLeaf> leaves;
+	std::vector<ParsedShard> shards;
+};
+
+static bool parseTable(const uint8_t* data, size_t size, uint64_t off,
+		uint64_t entryBytes, uint64_t& count) {
+	if (off < (uint64_t)kHeaderBytes || off > (uint64_t)size) return false;
+	if ((uint64_t)size - off < (uint64_t)kTableHeaderBytes) return false;
+	count = getU64(data + off);
+	if (count == 0) return false;
+	const uint64_t avail = (uint64_t)size - off - (uint64_t)kTableHeaderBytes;
+	if (count > avail / entryBytes) return false;
+	return true;
+}
+
+static bool parseShard(const uint8_t* data, size_t size, const ParsedFile& pf,
+		const uint8_t* entry, ParsedShard& ps) {
+	const uint64_t off = getU64(entry);
+	const uint64_t bytes = getU64(entry + 8);
+	if (off < (uint64_t)kHeaderBytes || off > (uint64_t)size) return false;
+	if (bytes < (uint64_t)kShardHeaderBytes || bytes > (uint64_t)size - off) return false;
+	const uint8_t* const p = data + off;
+	const uint64_t secRaw = getU64(p + 0);
+	if (secRaw > kMaxExactIndex) return false;
+	const uint64_t noteCount = getU64(p + 8);
+	if (noteCount == 0 || noteCount > 0xFFFFFFFFull) return false;
+	const uint64_t hasRaw = getU64(p + 16);
+	if (hasRaw > 1ull) return false;
+	const bool hasDur = hasRaw == 1ull;
+	const uint64_t leafRaw = getU64(p + 24);
+	if (leafRaw != 1ull && leafRaw != 2ull && leafRaw != 4ull) return false;
+	const uint32_t leafBytes = (uint32_t)leafRaw;
+	if (leafBytes != leafIdBytesForCount((uint64_t)pf.leaves.size())) return false;
+	const uint64_t leafRegion = noteCount * (uint64_t)leafBytes;
+	if (leafRegion > (uint64_t)SIZE_MAX || leafRegion > bytes - (uint64_t)kShardHeaderBytes) return false;
+	const uint64_t posStart = (uint64_t)kShardHeaderBytes + leafRegion;
+	const uint64_t posBytes = noteCount * 8ull;
+	if (posBytes > bytes - posStart) return false;
+	const uint64_t dataEnd = posStart + posBytes;
+	uint64_t durCount = 0;
+	const uint8_t* bits = nullptr;
+	if (!hasDur) {
+		if (bytes != dataEnd) return false;
+	} else {
+		const uint64_t bitBytes = (noteCount + 7ull) / 8ull;
+		if (bytes < dataEnd + bitBytes) return false;
+		const uint64_t durBytes = bytes - dataEnd - bitBytes;
+		if ((durBytes % 8ull) != 0ull) return false;
+		durCount = durBytes / 8ull;
+		if (durCount == 0 || durCount > noteCount) return false;
+		bits = p + bytes - bitBytes;
+		uint64_t ones = 0;
+		for (uint64_t i = 0; i < noteCount; ++i)
+			if ((bits[i >> 3] >> (i & 7u)) & 1u) ++ones;
+		for (uint64_t i = noteCount; i < bitBytes * 8ull; ++i)
+			if ((bits[i >> 3] >> (i & 7u)) & 1u) return false;
+		if (ones != durCount) return false;
+		const uint8_t* durPtr = p + dataEnd;
+		for (uint64_t i = 0; i < durCount; ++i) {
+			const uint64_t db = getU64(durPtr + i * 8ull);
+			if (db == 0ull || db >= 0x7FF0000000000000ull) return false;
+		}
+	}
+	const uint8_t* const leafPtr = p + kShardHeaderBytes;
+	for (uint64_t i = 0; i < noteCount; ++i) {
+		const uint32_t leafId = readLeafId(leafPtr + i * leafBytes, leafBytes);
+		if ((uint64_t)leafId >= (uint64_t)pf.leaves.size()) return false;
+	}
+	const uint8_t* const posPtr = p + posStart;
+	double prev = 0.0;
+	bool havePrev = false;
+	for (uint64_t i = 0; i < noteCount; ++i) {
+		const uint64_t pb = getU64(posPtr + i * 8ull);
+		if (pb >= 0x7FF0000000000000ull) return false;
+		const double ms = bitsDbl(pb);
+		if (!(ms >= 0.0) || !std::isfinite(ms)) return false;
+		const double sd = std::floor(ms / 1000.0);
+		if (!(sd >= 0.0) || !(sd <= (double)kMaxExactIndex)) return false;
+		if ((uint64_t)sd != secRaw) return false;
+		if (havePrev && ms < prev) return false;
+		prev = ms;
+		havePrev = true;
+	}
+	ps.offset = off;
+	ps.bytes = bytes;
+	ps.sec = (int64_t)secRaw;
+	ps.noteCount = noteCount;
+	ps.durationCount = durCount;
+	ps.hasDurations = hasDur;
+	ps.leafBytes = leafBytes;
+	return true;
+}
+
+static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) {
+	pf = ParsedFile();
+	if (!data || size < (size_t)kHeaderBytes) return false;
+	if (std::memcmp(data, kMagic, 16) != 0) return false;
+	if (getU16(data + kHeaderVersionOffset) != kVersion) return false;
+	if (getU16(data + kHeaderHeaderBytesOffset) != (uint16_t)kHeaderBytes) return false;
+	if (getU32(data + kHeaderFlagsOffset) != 0u) return false;
+	if (getU64(data + kHeaderTotalBytesOffset) != (uint64_t)size) return false;
+	const uint64_t totalLo = getU64(data + kHeaderTotalNotesLoOffset);
+	const uint64_t totalHi = getU64(data + kHeaderTotalNotesHiOffset);
+	const uint64_t regularNotes = getU64(data + kHeaderRegularNotesOffset);
+	const uint64_t shardCount = getU64(data + kHeaderShardCountOffset);
+	const uint64_t laneRoot = getU64(data + kHeaderLaneRootOffset);
+	const uint64_t spamOff = getU64(data + kHeaderSpamOffset);
+	const uint64_t spamCount = getU64(data + kHeaderSpamCountOffset);
+	const uint64_t shardTableOff = getU64(data + kHeaderShardTableOffset);
+	if (totalHi != 0ull || totalLo != regularNotes) return false;
+	if (spamOff != 0ull || spamCount != 0ull) return false;
+	if (regularNotes == 0ull) {
+		if (shardCount != 0ull || laneRoot != 0ull || shardTableOff != 0ull) return false;
+		if (size != (size_t)kHeaderBytes) return false;
+		return true;
+	}
+	if (shardCount == 0ull || shardCount > 0xFFFFFFFFull) return false;
+	if (laneRoot == 0ull || shardTableOff == 0ull) return false;
+
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(64);
+	ranges.push_back({ 0ull, (uint64_t)kHeaderBytes });
+	auto addRange = [&](uint64_t off, uint64_t len) -> bool {
+		if (off < (uint64_t)kHeaderBytes || off > (uint64_t)size) return false;
+		if (len > (uint64_t)size - off) return false;
+		ranges.push_back({ off, off + len });
+		return true;
+	};
+
+	uint64_t laneCount = 0;
+	if (!parseTable(data, size, laneRoot, kLaneEntryBytes, laneCount)) return false;
+	if (!addRange(laneRoot, (uint64_t)kTableHeaderBytes + laneCount * (uint64_t)kLaneEntryBytes)) return false;
+	if (laneCount > (uint64_t)kMaxLane + 1ull) return false;
+	uint32_t prevLane = 0;
+	uint64_t expectedLeaf = 0;
+	for (uint64_t li = 0; li < laneCount; ++li) {
+		const size_t at = (size_t)laneRoot + kTableHeaderBytes + (size_t)li * kLaneEntryBytes;
+		const uint32_t lane = getU32(data + at);
+		if (getU32(data + at + 4) != 0u) return false;
+		const uint64_t typeOff = getU64(data + at + 8);
+		if (lane > kMaxLane) return false;
+		if (li > 0 && lane <= prevLane) return false;
+		prevLane = lane;
+		uint64_t typeCount = 0;
+		if (!parseTable(data, size, typeOff, kTypeEntryBytes, typeCount)) return false;
+		if (!addRange(typeOff, (uint64_t)kTableHeaderBytes + typeCount * (uint64_t)kTypeEntryBytes)) return false;
+		if (typeCount > (uint64_t)kMaxType + 1ull) return false;
+		uint32_t prevType = 0;
+		for (uint64_t ti = 0; ti < typeCount; ++ti) {
+			const size_t tat = (size_t)typeOff + kTableHeaderBytes + (size_t)ti * kTypeEntryBytes;
+			const uint32_t type = getU32(data + tat);
+			if (getU32(data + tat + 4) != 0u) return false;
+			const uint64_t indexOff = getU64(data + tat + 8);
+			if (type > kMaxType) return false;
+			if (ti > 0 && type <= prevType) return false;
+			prevType = type;
+			uint64_t indexCount = 0;
+			if (!parseTable(data, size, indexOff, kIndexEntryBytes, indexCount)) return false;
+			if (!addRange(indexOff, (uint64_t)kTableHeaderBytes + indexCount * (uint64_t)kIndexEntryBytes)) return false;
+			uint32_t prevIdx = 0;
+			for (uint64_t ii = 0; ii < indexCount; ++ii) {
+				const size_t iat = (size_t)indexOff + kTableHeaderBytes + (size_t)ii * kIndexEntryBytes;
+				const uint32_t idx = getU32(data + iat);
+				const uint32_t leafId = getU32(data + iat + 4);
+				if (getU64(data + iat + 8) != 0ull) return false;
+				if (idx == 0xFFFFFFFFu) return false;
+				if (ii > 0 && idx <= prevIdx) return false;
+				prevIdx = idx;
+				if ((uint64_t)leafId != expectedLeaf) return false;
+				if (expectedLeaf > 0xFFFFFFFFull) return false;
+				ParsedLeaf leaf;
+				leaf.lane = lane;
+				leaf.type = type;
+				leaf.idx = idx;
+				pf.leaves.push_back(leaf);
+				++expectedLeaf;
+			}
+		}
+	}
+	if (pf.leaves.empty()) return false;
+	if (shardCount > 0xFFFFFFFFull) return false;
+	if (shardTableOff < (uint64_t)kHeaderBytes || shardTableOff > (uint64_t)size) return false;
+	const uint64_t tableBytes = shardCount * (uint64_t)kShardEntryBytes;
+	if (tableBytes / kShardEntryBytes != shardCount) return false;
+	if (tableBytes > (uint64_t)size - shardTableOff) return false;
+	if (!addRange(shardTableOff, tableBytes)) return false;
+	uint64_t sum = 0;
+	int64_t prevSec = 0;
+	bool havePrev = false;
+	for (uint64_t si = 0; si < shardCount; ++si) {
+		const size_t at = (size_t)shardTableOff + (size_t)si * kShardEntryBytes;
+		ParsedShard ps;
+		if (!parseShard(data, size, pf, data + at, ps)) return false;
+		if (!addRange(ps.offset, ps.bytes)) return false;
+		if (havePrev && ps.sec <= prevSec) return false;
+		prevSec = ps.sec;
+		havePrev = true;
+		if (ps.noteCount > regularNotes - sum) return false;
+		sum += ps.noteCount;
+		pf.shards.push_back(ps);
+	}
+	if (sum != regularNotes) return false;
+	std::sort(ranges.begin(), ranges.end());
+	uint64_t expect = 0;
+	for (const auto& r : ranges) {
+		if (r.first != expect) return false;
+		expect = r.second;
+	}
+	if (expect != (uint64_t)size) return false;
+	pf.noteCount = regularNotes;
+	return true;
+}
+
+bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 	out.clear();
-	std::error_code ec;
-	std::filesystem::directory_iterator it(dir, ec);
-	if (ec) return false;
-	for (const auto& entry : it) {
-		std::error_code ec2;
-		const bool isDir = entry.is_directory(ec2);
-		if (ec2 || !isDir) return false;
-		uint32_t val = 0;
-		if (!parseCanonicalU32(entry.path().filename().string(), val) || val > maxVal) return false;
-		out.push_back({ val, entry.path() });
+	ParsedFile pf;
+	if (!parseFileInternal(data, size, pf)) return false;
+	if (pf.noteCount > (uint64_t)(SIZE_MAX / sizeof(Note))) return false;
+	out.reserve((size_t)pf.noteCount);
+	for (const ParsedShard& ps : pf.shards) {
+		const uint8_t* const p = data + ps.offset;
+		const uint64_t n = ps.noteCount;
+		const uint32_t leafBytes = ps.leafBytes;
+		const uint8_t* const leafPtr = p + kShardHeaderBytes;
+		const uint8_t* const posPtr = leafPtr + (size_t)n * leafBytes;
+		const uint8_t* const durPtr = posPtr + (size_t)n * 8u;
+		const uint64_t bitBytes = (n + 7ull) / 8ull;
+		const uint8_t* const bits = ps.hasDurations ? p + ps.bytes - bitBytes : nullptr;
+		uint64_t durAt = 0;
+		for (uint64_t i = 0; i < n; ++i) {
+			const uint32_t leafId = readLeafId(leafPtr + i * leafBytes, leafBytes);
+			const ParsedLeaf& leaf = pf.leaves[leafId];
+			Note note;
+			note.pos = getF64(posPtr + i * 8ull) / 1000.0;
+			if (ps.hasDurations && ((bits[i >> 3] >> (i & 7u)) & 1u)) {
+				note.dur = getF64(durPtr + durAt * 8ull);
+				++durAt;
+			} else {
+				note.dur = 0.0;
+			}
+			note.idx = leaf.idx;
+			note.kindLo = ((leaf.type & kMaxType) << 8) | (leaf.lane & kMaxLane);
+			out.push_back(note);
+		}
 	}
-	std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-	for (size_t i = 1; i < out.size(); ++i)
-		if (out[i].first == out[i - 1].first) return false;
-	return true;
+	return (uint64_t)out.size() == pf.noteCount;
 }
 
-static bool listSegmentFiles(const std::filesystem::path& dir, std::vector<std::filesystem::path>& out) {
-	out.clear();
-	std::error_code ec;
-	std::filesystem::directory_iterator it(dir, ec);
-	if (ec) return false;
-	std::vector<std::pair<uint64_t, std::filesystem::path>> found;
-	for (const auto& entry : it) {
-		std::error_code ec2;
-		if (entry.is_directory(ec2) || ec2) return false;
-		const std::string name = entry.path().filename().string();
-		const std::string suffix = ".seg";
-		if (name.size() <= suffix.size() || name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0) return false;
-		const std::string stem = name.substr(0, name.size() - suffix.size());
-		if (stem.empty() || (stem.size() > 1u && stem[0] == '0')) return false;
-		uint64_t ord = 0;
-		for (char c : stem) {
-			if (c < '0' || c > '9') return false;
-			const uint64_t digit = (uint64_t)(c - '0');
-			if (ord > ((std::numeric_limits<uint64_t>::max)() - digit) / 10ull) return false;
-			ord = ord * 10ull + digit;
-		}
-		if (std::to_string(ord) != stem) return false;
-		found.push_back({ ord, entry.path() });
-	}
-	std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-	if (found.empty()) return false;
-	for (size_t i = 0; i < found.size(); ++i)
-		if (found[i].first != (uint64_t)i) return false;
-	for (const auto& f : found) out.push_back(f.second);
-	return true;
-}
-
-static bool collectLeafDirs(const std::filesystem::path& root, std::vector<LeafDir>& leaves, uint32_t& laneCount, uint32_t& typeCount) {
-	leaves.clear();
-	laneCount = 0;
-	typeCount = 0;
-	std::vector<std::pair<uint32_t, std::filesystem::path>> lanes;
-	std::error_code ec;
-	std::filesystem::directory_iterator rootIt(root, ec);
-	if (ec) return false;
-	for (const auto& entry : rootIt) {
-		std::error_code ec2;
-		const bool isDir = entry.is_directory(ec2);
-		if (ec2) return false;
-		if (!isDir) continue;
-		uint32_t val = 0;
-		if (!parseCanonicalU32(entry.path().filename().string(), val) || val > kMaxLane) return false;
-		lanes.push_back({ val, entry.path() });
-	}
-	std::sort(lanes.begin(), lanes.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-	for (const auto& lane : lanes) {
-		std::vector<std::pair<uint32_t, std::filesystem::path>> types;
-		if (!listNumberedDirs(lane.second, kMaxType, types)) return false;
-		if (types.empty()) return false;
-		++laneCount;
-		for (const auto& type : types) {
-			std::vector<std::pair<uint32_t, std::filesystem::path>> indexes;
-			if (!listNumberedDirs(type.second, 0xFFFFFFFFu, indexes)) return false;
-			if (indexes.empty()) return false;
-			++typeCount;
-			for (const auto& idx : indexes) {
-				LeafDir ld;
-				ld.lane = lane.first;
-				ld.type = type.first;
-				ld.index = idx.first;
-				ld.path = idx.second;
-				leaves.push_back(ld);
-			}
-		}
-	}
-	return true;
-}
-
-static bool inspectChartDirInternal(const std::filesystem::path& root, ChartInfo& info) {
-	info = ChartInfo();
-	std::error_code ec;
-	if (!std::filesystem::exists(root, ec) || ec || !std::filesystem::is_directory(root, ec) || ec) return false;
-	bool haveDict = false;
-	std::filesystem::path dictPath;
-	std::vector<std::pair<uint32_t, std::filesystem::path>> lanes;
-	std::filesystem::directory_iterator it(root, ec);
-	if (ec) return false;
-	for (const auto& entry : it) {
-		std::error_code ec2;
-		const bool isDir = entry.is_directory(ec2);
-		if (ec2) return false;
-		const std::string name = entry.path().filename().string();
-		if (!isDir) {
-			if (name != "dictionary.bin" || haveDict) return false;
-			haveDict = true;
-			dictPath = entry.path();
-			continue;
-		}
-		uint32_t laneVal = 0;
-		if (!parseCanonicalU32(name, laneVal) || laneVal > kMaxLane) return false;
-		lanes.push_back({ laneVal, entry.path() });
-	}
-	if (!haveDict) return false;
-	std::sort(lanes.begin(), lanes.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-	std::vector<uint8_t> dictBytes;
-	if (!readFileBytes(dictPath, dictBytes)) return false;
-	DictInfo d;
-	if (!parseDictionary(dictBytes, d)) return false;
-	info.totalNotes = d.totalNotes;
-	info.logicalBytes = d.logicalBytes;
-	info.innerRunMax = d.innerRunMax;
-	info.segmentRunMax = d.segmentRunMax;
-	info.physicalBytes = (uint64_t)dictBytes.size();
-	if (lanes.size() != (size_t)d.laneCount) return false;
-	info.laneCount = d.laneCount;
-	info.typeCount = 0;
-	info.indexCount = 0;
-	info.segmentCount = 0;
-	U128 totalNotes;
-	U128 logicalBytes;
-	U128 innerBytes;
-	for (const auto& lane : lanes) {
-		std::vector<std::pair<uint32_t, std::filesystem::path>> types;
-		if (!listNumberedDirs(lane.second, kMaxType, types) || types.empty()) return false;
-		for (const auto& type : types) {
-			std::vector<std::pair<uint32_t, std::filesystem::path>> indexes;
-			if (!listNumberedDirs(type.second, 0xFFFFFFFFu, indexes) || indexes.empty()) return false;
-			++info.typeCount;
-			for (const auto& idx : indexes) {
-				++info.indexCount;
-				std::vector<std::filesystem::path> segs;
-				if (!listSegmentFiles(idx.second, segs)) return false;
-				U128 prevEnd;
-				bool havePrev = false;
-				for (const auto& sp : segs) {
-					std::vector<uint8_t> sb;
-					if (!readFileBytes(sp, sb)) return false;
-					SegmentInfo si;
-					if (!summarizeSegment(sb.data(), sb.size(), si)) return false;
-					if (havePrev && u128Cmp(si.startUs, prevEnd) < 0) return false;
-					prevEnd = si.endUs;
-					havePrev = true;
-					U128 sum;
-					if (!u128Add(totalNotes, si.noteCount, sum)) return false;
-					totalNotes = sum;
-					if (!u128Add(logicalBytes, si.logicalBytes, sum)) return false;
-					logicalBytes = sum;
-					if (!u128Add(innerBytes, si.innerBytes, sum)) return false;
-					innerBytes = sum;
-					++info.segmentCount;
-					if ((uint64_t)sb.size() > (std::numeric_limits<uint64_t>::max)() - info.physicalBytes) return false;
-					info.physicalBytes += (uint64_t)sb.size();
-				}
-			}
-		}
-	}
-	if (info.typeCount != d.typeCount || info.indexCount != d.indexCount) return false;
-	if (info.segmentCount != d.segmentCount) return false;
-	if (info.physicalBytes != d.physicalBytes) return false;
-	if (u128Cmp(totalNotes, d.totalNotes) != 0 || u128Cmp(logicalBytes, d.logicalBytes) != 0) return false;
-	return true;
-}
-
-bool inspectChartDir(const std::string& root, ChartInfo& info) {
-	return inspectChartDirInternal(std::filesystem::path(root), info);
-}
-
-bool decodeChartDir(const std::string& root, std::vector<Note>& out, uint64_t maxNotes, ChartInfo* infoOut) {
-	out.clear();
-	ChartInfo info;
-	if (!inspectChartDirInternal(std::filesystem::path(root), info)) return false;
-	if (infoOut) *infoOut = info;
-	if (info.totalNotes.hi != 0ull || info.totalNotes.lo > maxNotes) return false;
-	if (info.totalNotes.lo > (uint64_t)((std::numeric_limits<size_t>::max)() / sizeof(Note))) return false;
-	std::vector<LeafDir> leaves;
-	uint32_t lc = 0, tc = 0;
-	if (!collectLeafDirs(std::filesystem::path(root), leaves, lc, tc)) {
-		out.clear();
-		return false;
-	}
-	out.reserve((size_t)info.totalNotes.lo);
-	uint64_t remaining = maxNotes;
-	for (const LeafDir& leaf : leaves) {
-		std::vector<std::filesystem::path> segs;
-		if (!listSegmentFiles(leaf.path, segs)) {
-			out.clear();
-			return false;
-		}
-		for (const auto& sp : segs) {
-			std::vector<uint8_t> sb;
-			if (!readFileBytes(sp, sb)) {
-				out.clear();
-				return false;
-			}
-			std::vector<Note> part;
-			if (!decodeSegment(sb.data(), sb.size(), part, remaining, nullptr)) {
-				out.clear();
-				return false;
-			}
-			if ((uint64_t)part.size() > remaining) {
-				out.clear();
-				return false;
-			}
-			remaining -= (uint64_t)part.size();
-			for (Note n : part) {
-				n.idx = leaf.index;
-				n.setKind(leaf.type, leaf.lane);
-				out.push_back(n);
-			}
-		}
-	}
-	if (u128Cmp(u128From((uint64_t)out.size()), info.totalNotes) != 0) {
-		out.clear();
-		return false;
-	}
+bool parseFile(const uint8_t* data, size_t size, uint32_t& shardCount, uint64_t& noteCount) {
+	ParsedFile pf;
+	if (!parseFileInternal(data, size, pf)) return false;
+	if (pf.shards.size() > 0xFFFFFFFFull) return false;
+	shardCount = (uint32_t)pf.shards.size();
+	noteCount = pf.noteCount;
 	return true;
 }
 

@@ -12,7 +12,6 @@
 #include <thread>
 #include <condition_variable>
 #include <memory>
-#include <filesystem>
 
 #include <atomic>
 #include <exception>
@@ -1282,15 +1281,12 @@ public:
 	ChartFileReader() = default;
 	~ChartFileReader() {
 		if (dirty && loadedFromDisk && !filename.empty()) {
-			std::vector<tfvc::Note> notes;
-			std::string target;
-			{
-				std::unique_lock<std::shared_mutex> lk(dataMutex);
-				gatherStoreNotesLocked(notes);
-				target = filename;
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			std::vector<uint8_t> bytes;
+			if (encodeStoreContents(bytes)) {
 				dirty = false;
+				ChartSaver::queue(filename, std::move(bytes));
 			}
-			tfvc::encodeChartDir(target, notes, tfvc::EncodeOptions());
 		}
 	}
 

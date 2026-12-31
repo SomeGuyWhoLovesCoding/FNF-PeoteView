@@ -1,5 +1,5 @@
-	static tfvc::Note tfvcFromChartNote(const ChartNote& cn) {
-		tfvc::Note n;
+	static fvc8::Note fvc8FromChartNote(const ChartNote& cn) {
+		fvc8::Note n;
 		n.pos = cn.pos;
 		n.dur = cn.dur;
 		n.idx = cn.idx;
@@ -7,59 +7,60 @@
 		return n;
 	}
 
-	bool encodeNoteContentsToDir(const std::vector<ChartNote>& notes, const std::string& dir) {
-		std::vector<tfvc::Note> conv;
+	static bool encodeNoteContents(const std::vector<ChartNote>& notes, std::vector<uint8_t>& out) {
+		std::vector<fvc8::Note> conv;
 		conv.reserve(notes.size());
-		for (const ChartNote& cn : notes) conv.push_back(tfvcFromChartNote(cn));
-		return tfvc::encodeChartDir(dir, conv, tfvc::EncodeOptions());
+		for (const ChartNote& cn : notes) conv.push_back(fvc8FromChartNote(cn));
+		return fvc8::encodeFile(conv, out);
 	}
 
-	bool gatherStoreNotesLocked(std::vector<tfvc::Note>& all) {
-		all.clear();
+	bool encodeStoreContents(std::vector<uint8_t>& out) {
+		out.clear();
+		std::vector<fvc8::Note> all;
 		size_t total = 0;
 		for (const auto& u : store.units) total += u.notes.size();
 		all.reserve(total);
 		for (const auto& u : store.units)
-			for (const ChartNote& cn : u.notes) all.push_back(tfvcFromChartNote(cn));
-		return true;
-	}
-
-	bool encodeStoreContents(std::vector<uint8_t>& out) {
-		(void)out;
-		return false;
+			for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
+		return fvc8::encodeFile(all, out);
 	}
 
 	bool save() {
-		std::vector<tfvc::Note> notes;
-		std::string target;
+		std::vector<uint8_t> bytes;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			if (filename.empty()) return false;
-			gatherStoreNotesLocked(notes);
-			target = filename;
-		}
-		if (!tfvc::encodeChartDir(target, notes, tfvc::EncodeOptions())) return false;
-		{
-			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			if (!encodeStoreContents(bytes)) return false;
 			dirty = false;
+			ChartSaver::queue(filename, std::move(bytes));
+		}
+		ChartSaver::drain();
+		if (!ChartSaver::lastWriteOk()) {
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			dirty = true;
+			return false;
 		}
 		return true;
 	}
 
 	bool saveAs(const char* path) {
-		if (!path || !*path) return false;
-		std::vector<tfvc::Note> notes;
+		std::vector<uint8_t> bytes;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
-			gatherStoreNotesLocked(notes);
-		}
-		const std::string target(path);
-		if (!tfvc::encodeChartDir(target, notes, tfvc::EncodeOptions())) return false;
-		{
-			std::unique_lock<std::shared_mutex> lk(dataMutex);
-			filename = target;
-			loadedFromDisk = true;
+			if (!encodeStoreContents(bytes)) return false;
 			dirty = false;
+			ChartSaver::queue(path, std::move(bytes));
+		}
+		ChartSaver::drain();
+		if (!ChartSaver::lastWriteOk()) {
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			dirty = true;
+			return false;
+		}
+		{
+			std::unique_lock<std::shared_mutex> lk(dataMutex);
+			filename = path;
+			loadedFromDisk = true;
 		}
 		return true;
 	}

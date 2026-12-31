@@ -108,7 +108,6 @@ class EditorInstructionsPopup {
 		"F2 - keybind placement: player keys toggle notes at the playhead",
 		"ESC - exit popup   |   7 (debug) - toggle editor / gameplay",
 		"F1 or triple-click - open / close this help",
-		"F3 - edit header.txt properties (saves every 1s)",
 		"Drag the title bar to move this window"
 	];
 

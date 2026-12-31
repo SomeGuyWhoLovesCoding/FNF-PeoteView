@@ -208,7 +208,15 @@
 		}
 		if (totalColumns < 4) totalColumns = ammo[totalColumns];
 
-		const std::string chartDir = songDir + "/chart";
+		std::string fvcPath = std::string(jsonPath);
+		size_t dot = fvcPath.find_last_of('.');
+		if (dot != std::string::npos) fvcPath = fvcPath.substr(0, dot);
+		fvcPath += ".fvc";
+
+		std::ofstream out(fvcPath, std::ios::binary | std::ios::trunc);
+		if (!out) {
+			return;
+		}
 
 		std::vector<ChartNote> collected;
 		ChartNote currentNote;
@@ -254,7 +262,19 @@
 			}
 		}
 
-		if (!encodeNoteContentsToDir(collected, chartDir)) return;
+		radix_sort_notes_inplace(collected.data(), collected.size());
+		if (collected.empty()) {
+			out.close();
+			std::remove(fvcPath.c_str());
+			return;
+		}
+
+		{
+			std::vector<uint8_t> file;
+			if (!encodeNoteContents(collected, file)) return;
+			out.write(reinterpret_cast<const char*>(file.data()), (std::streamsize)file.size());
+		}
+		out.close();
 
 		writeHeaderFile(songDir, doc, totalColumns);
 
@@ -273,7 +293,7 @@
 			}
 			generateEventJson(songDir, evtDoc);
 		}
-		filename = chartDir;
+		filename = fvcPath;
 	}
 
 #endif

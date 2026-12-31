@@ -141,6 +141,8 @@ bool editorCanUndo(void);
 bool editorCanRedo(void);
 int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs);
 int64_t editorRetypeHeld(int64_t id, int32_t penType);
+    int32_t index, int32_t type, int32_t lane);
+    int32_t index, int32_t type, int32_t lane);
 int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane);
 bool noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB);
 #endif
