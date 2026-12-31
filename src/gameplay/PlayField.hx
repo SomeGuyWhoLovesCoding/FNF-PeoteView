@@ -1052,9 +1052,6 @@ class PlayField {
 		if (paused)
 			return;
 
-		if (playfieldEditorMode && editorMode != null && editorMode.headerEditor != null && editorMode.headerEditor.opened)
-			return;
-
 		toggleEditorMode();
 	}
 

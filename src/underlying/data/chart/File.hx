@@ -60,9 +60,6 @@ extern class File {
 	@:native("editorSelectionRangeLo") static function editorSelectionRangeLo(at:Int):Int64;
 	@:native("editorSelectionRangeHi") static function editorSelectionRangeHi(at:Int):Int64;
 	@:native("editorAdd") static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
-	@:native("editorAddJack") static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):Int64;
-	@:native("getChartFormat") static function getChartFormat():Int;
-	@:native("convertChartFormat") static function convertChartFormat(format:Int):Bool;
 	@:native("editorRemove") static function editorRemove(id:Int64):Bool;
 	@:native("editorRemoveStagedRanges") static function _editorRemoveStagedRanges():Int64;
 	@:runtime inline static function editorRemoveStagedRanges():Int128 {
@@ -321,15 +318,6 @@ class File {
 	public static function editorSelectionRangeHi(at:Int):hl.I64 { return -1; }
 	@:hlNative("chart_file", "editorAdd")
 	public static function editorAdd(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
-
-	@:hlNative("chart_file", "editorAddJack")
-	public static function editorAddJack(firstPos:Float, lastPos:Float, duration:Float, count:Int, index:Int, type:Int, lane:Int):hl.I64 { return 0; }
-
-	@:hlNative("chart_file", "getChartFormat")
-	public static function getChartFormat():Int { return 0; }
-
-	@:hlNative("chart_file", "convertChartFormat")
-	public static function convertChartFormat(format:Int):Bool { return false; }
 	@:hlNative("chart_file", "editorRemove")
 	public static function editorRemove(id:hl.I64):Bool { return false; }
 	@:hlNative("chart_file", "editorRemoveStagedRanges")

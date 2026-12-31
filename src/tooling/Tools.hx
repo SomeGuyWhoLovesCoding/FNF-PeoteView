@@ -40,14 +40,14 @@ class Tools {
 
 	/**
 		Returns true if the given song/chart directory is complete and playable:
-		it needs a chart file (`chart.json`, `chart.fvc`, or `chart.tfvc`), a `header.txt`,
+		it needs a chart file (`chart.json` or `chart.fvc`), a `header.txt`,
 		and every audio file referenced by the header must exist.
 	**/
 	public static function isChartComplete(path:String):Bool {
 		if (path == null || path == "")
 			return false;
 
-		if (!FileSystem.exists('$path/chart.json') && !FileSystem.exists('$path/chart.fvc') && !FileSystem.exists('$path/chart.tfvc'))
+		if (!FileSystem.exists('$path/chart/dictionary.bin') && !FileSystem.exists('$path/chart.json') && !FileSystem.exists('$path/chart.fvc'))
 			return false;
 		if (!FileSystem.exists('$path/header.txt'))
 			return false;

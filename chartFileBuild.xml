@@ -11,7 +11,6 @@
 			<depend name="${PROJECT_DIR}/data/chart/chart_file_core.cpp" />
 			<depend name="${PROJECT_DIR}/data/chart/include/chart_file.h" />
 			<depend name="${PROJECT_DIR}/data/chart/include/chart_format.h" />
-			<depend name="${PROJECT_DIR}/data/chart/include/fvc_format.h" />
 			<depend name="${PROJECT_DIR}/data/chart/include/convert-dummy.h" />
 			<depend name="${PROJECT_DIR}/data/chart/include/convert-og.h" />
 			<depend name="${PROJECT_DIR}/data/chart/include/decode-contents.h" />
@@ -33,12 +32,6 @@
 		</file>
 		<file name="${PROJECT_DIR}/data/chart/shard_decode.cpp">
 			<depend name="${PROJECT_DIR}/data/chart/include/chart_format.h" />
-		</file>
-		<file name="${PROJECT_DIR}/data/chart/fvc_encode.cpp">
-			<depend name="${PROJECT_DIR}/data/chart/include/fvc_format.h" />
-		</file>
-		<file name="${PROJECT_DIR}/data/chart/fvc_decode.cpp">
-			<depend name="${PROJECT_DIR}/data/chart/include/fvc_format.h" />
 		</file>
 	</files>
 	

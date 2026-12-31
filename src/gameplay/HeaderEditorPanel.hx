@@ -18,12 +18,12 @@ private typedef HeaderRow = {
 
 @:publicFields
 class HeaderEditorPanel {
-	static inline var VISIBLE_ROWS:Int = 13;
+	static inline var VISIBLE_ROWS:Int = 20;
 	static inline var SAVE_INTERVAL_SECONDS:Float = 1.0;
-	static inline var PANEL_X:Int = 70;
-	static inline var PANEL_Y:Int = 24;
-	static inline var PANEL_W:Int = 1140;
-	static inline var PANEL_H:Int = 672;
+	static inline var PANEL_X:Int = 110;
+	static inline var PANEL_Y:Int = 32;
+	static inline var PANEL_W:Int = 1060;
+	static inline var PANEL_H:Int = 656;
 
 	var parent(default, null):PlayFieldEditorMode;
 	var opened(default, null):Bool = false;
@@ -52,10 +52,6 @@ class HeaderEditorPanel {
 	var editOriginal:String = "";
 	var checkAccumulator:Float = 0.0;
 	var inputAttached:Bool = false;
-	var initialInstrumental:String = "";
-	var initialVoices:String = "";
-	var initialMania:String = "";
-	var reloadRequested:Bool = false;
 
 	function new(parent:PlayFieldEditorMode) {
 		this.parent = parent;
@@ -75,18 +71,18 @@ class HeaderEditorPanel {
 		titleBar.c = 0x2A2A4FFF;
 
 		title = new Text('headerEditorTitle', PANEL_X + 24, PANEL_Y + 10, display, 'CHART HEADER: $filePath');
-		title.scale = 0.9;
+		title.scale = 0.8;
 		title.outlineColor = 0x000000FF;
 		title.outlineSize = 1;
 
-		body = new Text('headerEditorBody', PANEL_X + 24, PANEL_Y + 78, display, '', 'inconsolata');
+		body = new Text('headerEditorBody', PANEL_X + 24, PANEL_Y + 74, display, '', 'inconsolata');
 		body.multiline = true;
-		body.scale = 0.95;
+		body.scale = 0.68;
 		body.outlineColor = 0x000000FF;
 		body.outlineSize = 1;
 
-		footer = new Text('headerEditorFooter', PANEL_X + 24, PANEL_Y + PANEL_H - 44, display, '', 'inconsolata');
-		footer.scale = 0.62;
+		footer = new Text('headerEditorFooter', PANEL_X + 24, PANEL_Y + PANEL_H - 42, display, '', 'inconsolata');
+		footer.scale = 0.56;
 		footer.color = 0xB8C8E8FF;
 		footer.outlineColor = 0x000000FF;
 		footer.outlineSize = 1;
@@ -200,9 +196,6 @@ class HeaderEditorPanel {
 			if (!isPositiveNumber(v))
 				return false;
 			doc.speed = v;
-			final speed = Std.parseFloat(v);
-			if (parent != null && parent.field != null && speed > 0)
-				parent.field.scrollSpeed = speed;
 			return true;
 		});
 		addRow("BPM", () -> doc.bpm, (v:String) -> {
@@ -258,20 +251,9 @@ class HeaderEditorPanel {
 	}
 
 	function displayValue(value:String):String {
-		if (value.length <= 42)
+		if (value.length <= 68)
 			return value;
-		return value.substr(0, 39) + "...";
-	}
-
-	function needsEditorReload():Bool {
-		return doc != null && (doc.instrumental != initialInstrumental || doc.voices != initialVoices || doc.mania != initialMania);
-	}
-
-	function maybeRequestReload():Void {
-		if (reloadRequested || parent == null || !needsEditorReload())
-			return;
-		reloadRequested = true;
-		parent.reloadEditorSession();
+		return value.substr(0, 65) + "...";
 	}
 
 	function refresh():Void {
@@ -350,8 +332,6 @@ class HeaderEditorPanel {
 			return false;
 		}
 		editing = false;
-		saveIfDirty();
-		maybeRequestReload();
 		refresh();
 		return true;
 	}
@@ -422,10 +402,6 @@ class HeaderEditorPanel {
 		topRow = 0;
 		editing = false;
 		checkAccumulator = 0.0;
-		initialInstrumental = doc.instrumental;
-		initialVoices = doc.voices;
-		initialMania = doc.mania;
-		reloadRequested = false;
 		buildRows();
 		opened = true;
 		if (!prog.isIn(display))
@@ -451,7 +427,6 @@ class HeaderEditorPanel {
 				editing = false;
 		}
 		saveIfDirty();
-		maybeRequestReload();
 		detachInput();
 		opened = false;
 		try {

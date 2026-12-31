@@ -315,8 +315,7 @@ static bool writeBytes(const std::filesystem::path& p, const void* data, size_t 
 	return ok;
 }
 
-bool ChartBuilder::buildEntries(std::map<std::string, std::vector<uint8_t>>& entries) const {
-	entries.clear();
+bool ChartBuilder::writeDir(const std::string& root) const {
 	std::map<LeafKey, std::vector<std::vector<uint8_t>>> leafSegments;
 	uint32_t laneCount = 0;
 	uint32_t typeCount = 0;
@@ -370,11 +369,33 @@ bool ChartBuilder::buildEntries(std::map<std::string, std::vector<uint8_t>>& ent
 	if (segBytes > (std::numeric_limits<uint64_t>::max)() - dictFileBytes) return false;
 	const uint64_t physicalBytes = dictFileBytes + segBytes;
 
+	std::filesystem::path rootPath(root);
+	std::error_code ec;
+	if (std::filesystem::exists(rootPath, ec)) {
+		if (ec || !std::filesystem::is_directory(rootPath, ec) || ec) return false;
+		std::filesystem::directory_iterator it(rootPath, ec);
+		if (ec) return false;
+		std::vector<std::filesystem::path> old;
+		for (const auto& entry : it) old.push_back(entry.path());
+		for (const auto& p : old) {
+			std::filesystem::remove_all(p, ec);
+			if (ec) return false;
+		}
+	} else {
+		std::filesystem::create_directories(rootPath, ec);
+		if (ec) return false;
+	}
+
 	for (const auto& kv : leafSegments) {
 		const LeafKey& key = kv.first;
-		const std::string prefix = std::to_string(key.lane) + "/" + std::to_string(key.type) + "/" + std::to_string(key.index) + "/";
-		for (size_t i = 0; i < kv.second.size(); ++i)
-			entries[prefix + std::to_string(i) + ".seg"] = kv.second[i];
+		const std::filesystem::path laneDir = rootPath / std::to_string(key.lane);
+		const std::filesystem::path typeDir = laneDir / std::to_string(key.type);
+		const std::filesystem::path indexDir = typeDir / std::to_string(key.index);
+		if (!ensureDir(laneDir) || !ensureDir(typeDir) || !ensureDir(indexDir)) return false;
+		for (size_t i = 0; i < kv.second.size(); ++i) {
+			const std::filesystem::path segPath = indexDir / (std::to_string(i) + ".seg");
+			if (!writeBytes(segPath, kv.second[i].data(), kv.second[i].size())) return false;
+		}
 	}
 
 	std::vector<uint8_t> dict((size_t)kDictionaryHeaderBytes, 0u);
@@ -403,46 +424,8 @@ bool ChartBuilder::buildEntries(std::map<std::string, std::vector<uint8_t>>& ent
 	putU32(dict.data() + kDictOffReserved2, 0u);
 	putU32(dict.data() + kDictOffReserved3, 0u);
 	dict.insert(dict.end(), dictPayload.begin(), dictPayload.end());
-	entries["dictionary.bin"] = std::move(dict);
+	if (!writeBytes(rootPath / "dictionary.bin", dict.data(), dict.size())) return false;
 	return true;
-}
-
-static bool writeDirEntries(const std::filesystem::path& rootPath, const std::map<std::string, std::vector<uint8_t>>& entries) {
-	std::error_code ec;
-	if (std::filesystem::exists(rootPath, ec)) {
-		if (ec || !std::filesystem::is_directory(rootPath, ec) || ec) return false;
-		std::filesystem::directory_iterator it(rootPath, ec);
-		if (ec) return false;
-		std::vector<std::filesystem::path> old;
-		for (const auto& entry : it) old.push_back(entry.path());
-		for (const auto& p : old) {
-			std::filesystem::remove_all(p, ec);
-			if (ec) return false;
-		}
-	} else {
-		std::filesystem::create_directories(rootPath, ec);
-		if (ec) return false;
-	}
-	for (const auto& kv : entries) {
-		std::filesystem::path p = rootPath;
-		size_t start = 0;
-		while (true) {
-			size_t slash = kv.first.find('/', start);
-			if (slash == std::string::npos) break;
-			p /= kv.first.substr(start, slash - start);
-			if (!ensureDir(p)) return false;
-			start = slash + 1;
-		}
-		p /= kv.first.substr(start);
-		if (!writeBytes(p, kv.second.data(), kv.second.size())) return false;
-	}
-	return true;
-}
-
-bool ChartBuilder::writeDir(const std::string& root) const {
-	std::map<std::string, std::vector<uint8_t>> entries;
-	if (!buildEntries(entries)) return false;
-	return writeDirEntries(std::filesystem::path(root), entries);
 }
 
 static bool secToUs(double sec, U128& out) {
@@ -506,299 +489,6 @@ bool appendRunToSegment(std::vector<uint8_t>& segmentBytes, const U128& firstUs,
 	if (!builder.finish(out)) return false;
 	segmentBytes.swap(out);
 	return true;
-}
-
-static void putU32v(std::vector<uint8_t>& out, uint32_t v) {
-	for (int i = 0; i < 4; ++i) out.push_back((uint8_t)((v >> (i * 8)) & 0xFFu));
-}
-
-bool writeZipEntries(const std::map<std::string, std::vector<uint8_t>>& entries, std::vector<uint8_t>& out) {
-	out.clear();
-	if (entries.size() > 0xFFFFu) return false;
-	struct Central {
-		std::string name;
-		uint32_t crc = 0;
-		uint32_t size = 0;
-		uint32_t offset = 0;
-	};
-	std::vector<Central> central;
-	central.reserve(entries.size());
-	for (const auto& kv : entries) {
-		if (kv.first.empty() || kv.first.size() > 0xFFFFu) return false;
-		if (kv.second.size() > 0xFFFFFFFFull) return false;
-		Central c;
-		c.name = kv.first;
-		c.size = (uint32_t)kv.second.size();
-		c.crc = crc32(kv.second.data(), kv.second.size());
-		if (out.size() > 0xFFFFFFFFull) return false;
-		c.offset = (uint32_t)out.size();
-		putU32v(out, 0x04034b50u);
-		putU16(out, 20u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU32v(out, c.crc);
-		putU32v(out, c.size);
-		putU32v(out, c.size);
-		putU16(out, (uint16_t)c.name.size());
-		putU16(out, 0u);
-		out.insert(out.end(), c.name.begin(), c.name.end());
-		out.insert(out.end(), kv.second.begin(), kv.second.end());
-		central.push_back(std::move(c));
-	}
-	if (out.size() > 0xFFFFFFFFull) return false;
-	const uint32_t cdOffset = (uint32_t)out.size();
-	for (const Central& c : central) {
-		putU32v(out, 0x02014b50u);
-		putU16(out, 20u);
-		putU16(out, 20u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU32v(out, c.crc);
-		putU32v(out, c.size);
-		putU32v(out, c.size);
-		putU16(out, (uint16_t)c.name.size());
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU16(out, 0u);
-		putU32v(out, 0u);
-		putU32v(out, c.offset);
-		out.insert(out.end(), c.name.begin(), c.name.end());
-	}
-	if (out.size() > 0xFFFFFFFFull) return false;
-	const uint32_t cdSize = (uint32_t)(out.size() - cdOffset);
-	putU32v(out, 0x06054b50u);
-	putU16(out, 0u);
-	putU16(out, 0u);
-	putU16(out, (uint16_t)central.size());
-	putU16(out, (uint16_t)central.size());
-	putU32v(out, cdSize);
-	putU32v(out, cdOffset);
-	putU16(out, 0u);
-	return true;
-}
-
-static bool appendNotesToBuilder(const std::vector<Note>& notes, ChartBuilder& builder) {
-	std::vector<Note> sorted;
-	sorted.reserve(notes.size());
-	for (Note n : notes) {
-		if (!(n.pos > 0.0) || !std::isfinite(n.pos)) n.pos = 0.0;
-		if (!(n.dur > 0.0) || !std::isfinite(n.dur)) n.dur = 0.0;
-		if (n.idx == 0xFFFFFFFFu) return false;
-		if (n.lane() > kMaxLane || n.type() > kMaxType) return false;
-		sorted.push_back(n);
-	}
-	std::stable_sort(sorted.begin(), sorted.end(), [](const Note& a, const Note& b) {
-		if (a.lane() != b.lane()) return a.lane() < b.lane();
-		if (a.type() != b.type()) return a.type() < b.type();
-		if (a.idx != b.idx) return a.idx < b.idx;
-		return a.pos < b.pos;
-	});
-	for (const Note& n : sorted) {
-		U128 posUs;
-		uint64_t durUs = 0;
-		if (!secToUs(n.pos, posUs) || !durMsToUs(n.dur, durUs)) return false;
-		if (!builder.appendNote(n.lane(), n.type(), n.idx, posUs, durUs)) return false;
-	}
-	return true;
-}
-
-bool encodeChartBytes(const std::vector<Note>& notes, const EncodeOptions& options, std::vector<uint8_t>& out) {
-	ChartBuilder builder(options);
-	if (!appendNotesToBuilder(notes, builder)) return false;
-	std::map<std::string, std::vector<uint8_t>> entries;
-	if (!builder.buildEntries(entries)) return false;
-	return writeZipEntries(entries, out);
-}
-
-bool encodeChartFile(const std::string& path, const std::vector<Note>& notes, const EncodeOptions& options) {
-	std::vector<uint8_t> bytes;
-	if (!encodeChartBytes(notes, options, bytes)) return false;
-	return writeBytes(std::filesystem::path(path), bytes.data(), bytes.size());
-}
-
-bool encodeRunsToFile(const std::string& path, const std::vector<NoteRunSpec>& runs, const EncodeOptions& options) {
-	ChartBuilder builder(options);
-	for (const NoteRunSpec& r : runs)
-		if (!builder.appendRun(r)) return false;
-	std::map<std::string, std::vector<uint8_t>> entries;
-	if (!builder.buildEntries(entries)) return false;
-	std::vector<uint8_t> bytes;
-	if (!writeZipEntries(entries, bytes)) return false;
-	return writeBytes(std::filesystem::path(path), bytes.data(), bytes.size());
-}
-
-static bool readLocalFileBytes(const std::filesystem::path& p, std::vector<uint8_t>& out) {
-	out.clear();
-	std::ifstream in(p, std::ios::binary | std::ios::ate);
-	if (!in) return false;
-	const std::streamoff sz = in.tellg();
-	if (sz < 0) return false;
-	out.resize((size_t)sz);
-	in.seekg(0, std::ios::beg);
-	if (sz > 0) {
-		in.read(reinterpret_cast<char*>(out.data()), sz);
-		if (in.gcount() != sz) return false;
-	}
-	return true;
-}
-
-static bool readDirEntries(const std::filesystem::path& root, std::map<std::string, std::vector<uint8_t>>& entries) {
-	entries.clear();
-	std::error_code ec;
-	if (!std::filesystem::exists(root, ec) || ec || !std::filesystem::is_directory(root, ec) || ec) return false;
-	std::filesystem::recursive_directory_iterator it(root, ec);
-	if (ec) return false;
-	for (const auto& entry : it) {
-		std::error_code ec2;
-		if (entry.is_directory(ec2)) {
-			if (ec2) return false;
-			continue;
-		}
-		if (ec2 || !entry.is_regular_file(ec2) || ec2) return false;
-		std::filesystem::path rel = std::filesystem::relative(entry.path(), root, ec2);
-		if (ec2) return false;
-		std::vector<uint8_t> bytes;
-		if (!readLocalFileBytes(entry.path(), bytes)) return false;
-		entries[rel.generic_string()] = std::move(bytes);
-	}
-	return !ec;
-}
-
-static bool startsWith(const std::string& s, const std::string& prefix) {
-	return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
-}
-
-static bool parseOrdinalStem(const std::string& stem, uint64_t& out) {
-	if (stem.empty() || stem.size() > 20u) return false;
-	if (stem.size() > 1u && stem[0] == '0') return false;
-	uint64_t v = 0;
-	for (char c : stem) {
-		if (c < '0' || c > '9') return false;
-		const uint64_t digit = (uint64_t)(c - '0');
-		if (v > ((std::numeric_limits<uint64_t>::max)() - digit) / 10ull) return false;
-		v = v * 10ull + digit;
-	}
-	if (std::to_string(v) != stem) return false;
-	out = v;
-	return true;
-}
-
-static bool appendRunToEntries(std::map<std::string, std::vector<uint8_t>>& entries, const NoteRunSpec& spec) {
-	if (spec.count == 0ull) return true;
-	if (spec.lane > kMaxLane || spec.type > kMaxType) return false;
-	auto dictIt = entries.find("dictionary.bin");
-	if (dictIt == entries.end()) return false;
-	std::vector<uint8_t> dict = dictIt->second;
-	if (dict.size() < (size_t)kDictionaryHeaderBytes) return false;
-	if (std::memcmp(dict.data(), kDictMagic, 4) != 0) return false;
-	uint16_t ver = 0;
-	std::memcpy(&ver, dict.data() + kDictOffVersion, 2);
-	if (ver != kVersion) return false;
-	uint16_t hb = 0;
-	std::memcpy(&hb, dict.data() + kDictOffHeaderBytes, 2);
-	if (hb != (uint16_t)kDictionaryHeaderBytes) return false;
-	if (dict[kDictOffInnerAlgo] != kInnerAlgo || dict[kDictOffOuterAlgo] != kOuterAlgo) return false;
-	if (dict[kDictOffVarint] != kVarintKind || dict[kDictOffReserved] != 0u) return false;
-	if (getU32(dict.data() + kDictOffInnerRunMax) != kInnerRunMax) return false;
-	if (getU32(dict.data() + kDictOffSegmentRunMax) == 0u) return false;
-	if ((uint64_t)getU32(dict.data() + kDictOffDictBytes) != (uint64_t)dict.size() - (uint64_t)kDictionaryHeaderBytes) return false;
-	const std::string leafPrefix = std::to_string(spec.lane) + "/" + std::to_string(spec.type) + "/" + std::to_string(spec.index) + "/";
-	const std::string lanePrefix = std::to_string(spec.lane) + "/";
-	const std::string typePrefix = std::to_string(spec.lane) + "/" + std::to_string(spec.type) + "/";
-	bool laneExists = false;
-	bool typeExists = false;
-	std::vector<uint64_t> ordinals;
-	for (const auto& kv : entries) {
-		if (kv.first == "dictionary.bin") continue;
-		if (startsWith(kv.first, lanePrefix)) laneExists = true;
-		if (startsWith(kv.first, typePrefix)) typeExists = true;
-		if (startsWith(kv.first, leafPrefix)) {
-			const std::string rest = kv.first.substr(leafPrefix.size());
-			if (rest.size() <= 4u || rest.compare(rest.size() - 4u, 4u, ".seg") != 0) return false;
-			uint64_t ord = 0;
-			if (!parseOrdinalStem(rest.substr(0, rest.size() - 4u), ord)) return false;
-			ordinals.push_back(ord);
-		}
-	}
-	std::sort(ordinals.begin(), ordinals.end());
-	for (size_t i = 0; i < ordinals.size(); ++i)
-		if (ordinals[i] != (uint64_t)i) return false;
-	uint64_t oldSegSize = 0;
-	uint64_t newSegSize = 0;
-	bool createdSegment = false;
-	if (!ordinals.empty()) {
-		const std::string segKey = leafPrefix + std::to_string(ordinals.back()) + ".seg";
-		auto segIt = entries.find(segKey);
-		if (segIt == entries.end()) return false;
-		oldSegSize = (uint64_t)segIt->second.size();
-		std::vector<uint8_t> updated = segIt->second;
-		if (!appendRunToSegment(updated, spec.firstUs, spec.deltaUs, spec.durUs, spec.count)) return false;
-		newSegSize = (uint64_t)updated.size();
-		segIt->second.swap(updated);
-	} else {
-		SegmentBuilder builder;
-		if (!builder.appendRun(spec.firstUs, spec.deltaUs, spec.durUs, spec.count)) return false;
-		std::vector<uint8_t> bytes;
-		if (!builder.finish(bytes)) return false;
-		newSegSize = (uint64_t)bytes.size();
-		entries[leafPrefix + "0.seg"] = std::move(bytes);
-		createdSegment = true;
-	}
-	U128 oldTotal;
-	oldTotal.lo = getU64(dict.data() + kDictOffTotalNotes);
-	oldTotal.hi = getU64(dict.data() + kDictOffTotalNotes + 8);
-	U128 newTotal;
-	if (!u128Add(oldTotal, u128From(spec.count), newTotal)) return false;
-	U128 logicalBytes;
-	if (!u128Mul16(newTotal, logicalBytes)) return false;
-	uint64_t oldPhysical = getU64(dict.data() + kDictOffPhysicalBytes);
-	if (oldPhysical < oldSegSize) return false;
-	const uint64_t newPhysical = oldPhysical - oldSegSize + newSegSize;
-	uint64_t segCount = getU64(dict.data() + kDictOffSegmentCount);
-	if (createdSegment) ++segCount;
-	uint32_t laneCount = getU32(dict.data() + kDictOffLaneCount);
-	uint32_t typeCount = getU32(dict.data() + kDictOffTypeCount);
-	uint32_t indexCount = getU32(dict.data() + kDictOffIndexCount);
-	if (!ordinals.empty()) {
-	} else {
-		if (!laneExists) ++laneCount;
-		if (!typeExists) ++typeCount;
-		++indexCount;
-	}
-	putU64(dict.data() + kDictOffTotalNotes, newTotal.lo);
-	putU64(dict.data() + kDictOffTotalNotes + 8, newTotal.hi);
-	putU64(dict.data() + kDictOffLogicalBytes, logicalBytes.lo);
-	putU64(dict.data() + kDictOffLogicalBytes + 8, logicalBytes.hi);
-	putU64(dict.data() + kDictOffSegmentCount, segCount);
-	putU64(dict.data() + kDictOffPhysicalBytes, newPhysical);
-	putU32(dict.data() + kDictOffLaneCount, laneCount);
-	putU32(dict.data() + kDictOffTypeCount, typeCount);
-	putU32(dict.data() + kDictOffIndexCount, indexCount);
-	entries["dictionary.bin"] = std::move(dict);
-	return true;
-}
-
-bool appendRunToChartDir(const std::string& root, const NoteRunSpec& spec) {
-	std::map<std::string, std::vector<uint8_t>> entries;
-	if (!readDirEntries(std::filesystem::path(root), entries)) return false;
-	if (!appendRunToEntries(entries, spec)) return false;
-	return writeDirEntries(std::filesystem::path(root), entries);
-}
-
-bool appendRunToChartFile(const std::string& path, const NoteRunSpec& spec) {
-	std::vector<uint8_t> fileBytes;
-	if (!readLocalFileBytes(std::filesystem::path(path), fileBytes)) return false;
-	std::map<std::string, std::vector<uint8_t>> entries;
-	if (!readZipEntries(fileBytes.data(), fileBytes.size(), entries)) return false;
-	if (!appendRunToEntries(entries, spec)) return false;
-	std::vector<uint8_t> out;
-	if (!writeZipEntries(entries, out)) return false;
-	return writeBytes(std::filesystem::path(path), out.data(), out.size());
 }
 
 }

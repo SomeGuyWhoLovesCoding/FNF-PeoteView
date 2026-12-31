@@ -319,7 +319,6 @@ public:
 	bool appendRun(const NoteRunSpec& spec);
 	bool appendNote(uint32_t lane, uint32_t type, uint32_t index, const U128& posUs, uint64_t durUs);
 	bool writeDir(const std::string& root) const;
-	bool buildEntries(std::map<std::string, std::vector<uint8_t>>& entries) const;
 	U128 totalNotes() const;
 	uint64_t segmentCount() const;
 
@@ -337,15 +336,6 @@ bool encodeChartDir(const std::string& root, const std::vector<Note>& notes, con
 bool encodeRunsToDir(const std::string& root, const std::vector<NoteRunSpec>& runs, const EncodeOptions& options = EncodeOptions());
 bool inspectChartDir(const std::string& root, ChartInfo& info);
 bool decodeChartDir(const std::string& root, std::vector<Note>& out, uint64_t maxNotes = kMaterializeDefault, ChartInfo* infoOut = nullptr);
-bool encodeChartBytes(const std::vector<Note>& notes, const EncodeOptions& options, std::vector<uint8_t>& out);
-bool encodeChartFile(const std::string& path, const std::vector<Note>& notes, const EncodeOptions& options = EncodeOptions());
-bool encodeRunsToFile(const std::string& path, const std::vector<NoteRunSpec>& runs, const EncodeOptions& options = EncodeOptions());
-bool inspectChartFile(const std::string& path, ChartInfo& info);
-bool decodeChartFile(const std::string& path, std::vector<Note>& out, uint64_t maxNotes = kMaterializeDefault, ChartInfo* infoOut = nullptr);
-bool appendRunToChartDir(const std::string& root, const NoteRunSpec& spec);
-bool appendRunToChartFile(const std::string& path, const NoteRunSpec& spec);
-bool readZipEntries(const uint8_t* data, size_t size, std::map<std::string, std::vector<uint8_t>>& entries);
-bool writeZipEntries(const std::map<std::string, std::vector<uint8_t>>& entries, std::vector<uint8_t>& out);
 
 }
 

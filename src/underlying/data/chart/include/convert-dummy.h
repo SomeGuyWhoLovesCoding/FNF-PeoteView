@@ -1,3 +1,4 @@
+
 	bool ends_with(const std::string& str, const std::string& suffix) {
 		if (suffix.size() > str.size()) return false;
 		return str.compare(str.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -36,18 +37,13 @@
 public:
 	void createNew(const char* path, int64_t initialCapacity = 4096) {
 		(void)initialCapacity;
-		std::vector<uint8_t> bytes;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			store.clear();
 			filename = path;
-			format = ends_with(filename, ".tfvc") ? 1 : 0;
 			dirty = false;
 			loadedFromDisk = true;
-			std::vector<ChartNote> empty;
-			encodeChartNotesToBytes(empty, format, bytes);
 		}
-		std::ofstream file(path, std::ios::binary | std::ios::trunc);
-		if (!bytes.empty())
-			file.write(reinterpret_cast<const char*>(bytes.data()), (std::streamsize)bytes.size());
+		std::vector<tfvc::Note> empty;
+		tfvc::encodeChartDir(filename, empty, tfvc::EncodeOptions());
 	}
