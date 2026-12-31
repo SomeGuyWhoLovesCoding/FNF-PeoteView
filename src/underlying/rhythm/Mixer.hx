@@ -151,8 +151,21 @@ class Mixer {
 	}
 
 	static function init(header:Header):Void {
-		var files:Array<String> = header.voicesDirs;
-		files.unshift(header.instDir);
+		// Copy the voices list: unshifting straight into header.voicesDirs used to
+		// put instDir at the front of the header's own voices array, so the header
+		// editor showed and saved "Inst.ogg, Voices.ogg".
+		var files:Array<String> = [];
+		if (header.instDir != null && header.instDir != "")
+			files.push(header.instDir);
+		if (header.voicesDirs != null) {
+			for (voice in header.voicesDirs) {
+				if (voice == null || voice == "")
+					continue;
+				if (voice == header.instDir)
+					continue;
+				files.push(voice);
+			}
+		}
 		load(files);
 	}
 

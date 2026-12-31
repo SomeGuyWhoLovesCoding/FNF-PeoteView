@@ -505,24 +505,20 @@ class PlayFieldEditorMode {
 		}
 	}
 
-	/** Reloads the song audio with the current header (after inst/voices edits). **/
+	/** Reloads and resets the song audio with the current header (after inst/voices edits). **/
 	function reloadAudio() {
 		if (playing)
 			togglePlayback();
 		Mixer.stopMusic();
+		Mixer.speed = playbackRate;
 		Mixer.init(Chart.header);
-		var pos = field.songPosition;
-		if (pos < 0)
-			pos = 0;
-		if (pos > Mixer.length - 1000)
-			pos = Mixer.length - 1000;
-		if (pos < 0)
-			pos = 0;
-		field.songPosition = pos;
-		smoothPosition = pos;
-		Mixer.setTime(pos, field);
+		// Reset the music back to the start with the new tracks.
+		field.songPosition = 0;
+		smoothPosition = 0;
+		field.songStarted = false;
+		Mixer.setTime(0, field);
 		if (field.noteSystem != null)
-			field.noteSystem.onSongPositionJump(pos);
+			field.noteSystem.onSongPositionJump(0);
 		refreshConductor();
 		updateReadout();
 	}

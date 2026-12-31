@@ -337,11 +337,12 @@ class Tools {
 		var instDir:String = input.readLine().split(": ")[1].trim();
 		var voicesDirs:Array<String> = input.readLine().split(": ")[1].trim().split(", ");
 
-		// Remove empty strings from voicesDirs
+		// Remove empty strings (and an accidental instrumental entry) from voicesDirs
 		var voicesDirsI = 0;
 		while (voicesDirsI < voicesDirs.length) {
 			var dir:String = voicesDirs[voicesDirsI];
-			if (dir.trim() == "") {
+			var trimmed = dir.trim();
+			if (trimmed == "" || trimmed == instDir) {
 				voicesDirs.remove(dir);
 				continue;
 			}
@@ -410,7 +411,17 @@ class Tools {
 			return false;
 		try {
 			var genres = header.genres != null && header.genres.length > 0 ? header.genres.join(", ") : "N/A";
-			var voices = header.voicesDirs != null ? header.voicesDirs.join(", ") : "";
+			var voiceList:Array<String> = [];
+			if (header.voicesDirs != null) {
+				var instDir = header.instDir != null ? header.instDir.trim() : "";
+				for (voice in header.voicesDirs) {
+					var v = voice != null ? voice.trim() : "";
+					if (v == "" || (instDir != "" && v == instDir))
+						continue;
+					voiceList.push(v);
+				}
+			}
+			var voices = voiceList.join(", ");
 			var ts = header.timeSig != null && header.timeSig.length > 1 ? header.timeSig : [4, 4];
 			var lines:Array<String> = [];
 			lines.push('Title: ${header.title}');

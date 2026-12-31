@@ -62,7 +62,18 @@ class EditorHeaderPopup extends EditorFormPopup {
 		setRowValue(ROW_TS_DEN, Std.string(ts != null && ts.length > 1 ? ts[1] : 4));
 		setRowValue(ROW_STAGE, h.stage != null ? h.stage : "");
 		setRowValue(ROW_INST, h.instDir != null ? h.instDir : "");
-		setRowValue(ROW_VOICES, h.voicesDirs != null ? h.voicesDirs.join(", ") : "");
+		var voicesDisplay:Array<String> = [];
+		if (h.voicesDirs != null) {
+			for (voice in h.voicesDirs) {
+				if (voice == null || voice.trim() == "")
+					continue;
+				// Never show the instrumental as a voice track.
+				if (h.instDir != null && voice.trim() == h.instDir.trim())
+					continue;
+				voicesDisplay.push(voice.trim());
+			}
+		}
+		setRowValue(ROW_VOICES, voicesDisplay.join(", "));
 		rowSelected = ROW_SPEED;
 	}
 
@@ -157,10 +168,14 @@ class EditorHeaderPopup extends EditorFormPopup {
 		var result:Array<String> = [];
 		if (text == null)
 			return result;
+		var instDir = Chart.header != null && Chart.header.instDir != null ? Chart.header.instDir.trim() : "";
 		for (part in text.split(",")) {
 			var p = part.trim();
-			if (p != "")
-				result.push(p);
+			if (p == "")
+				continue;
+			if (instDir != "" && p == instDir)
+				continue;
+			result.push(p);
 		}
 		return result;
 	}

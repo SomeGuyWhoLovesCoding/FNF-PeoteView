@@ -10,10 +10,14 @@ import menus.handler.KeyCodeConverter;
 	A draggable, keyboard + mouse driven form window for the chart editor.
 
 	It draws a title bar (the drag handle), a close corner, one selectable row
-	per label (label column + value column) and a small hint line at the bottom.
-	Subclasses supply the row behavior: which rows are text rows, which rows are
-	numeric or cycle rows, and what happens when a value changes or the window
-	closes.
+	per label and a small hint line at the bottom. Subclasses supply the row
+	behavior: which rows are text rows, which rows are numeric or cycle rows,
+	and what happens when a value changes or the window closes.
+
+	All rows are drawn by ONE multiline body Text (plus one title Text) instead
+	of one Text per row: each Text compiles its own shader when its program is
+	added to the display, so 20 separate Texts made opening the window take
+	forever.
 
 	The window does NOT pause the playfield (Main skips update+render while
 	paused). Every editor input path checks `opened` first and routes keys and
@@ -33,16 +37,14 @@ class EditorFormPopup {
 	var editingTextRow:Int = -1;
 	var hintText:String = "";
 
-	// --- Elements (plain colored rects + Text widgets) ---
+	// --- Elements (plain colored rects + 2 Text widgets) ---
 	var backdrop:RepeatSprite;
 	var panel:RepeatSprite;
 	var titleBar:RepeatSprite;
 	var closeButton:RepeatSprite;
 	var rowHighlight:RepeatSprite;
 	var title:Text;
-	var labelTexts:Array<Text> = [];
-	var valueTexts:Array<Text> = [];
-	var hint:Text;
+	var body:Text;
 	var buf:Buffer<RepeatSprite>;
 	var prog:CustomProgram;
 
@@ -54,17 +56,22 @@ class EditorFormPopup {
 	// --- Layout constants ---
 	static final TITLE_H:Int = 38;
 	static final CLOSE_SZ:Int = 24;
-	static final ROW_H:Int = 34;
 	static final PAD_X:Int = 26;
 	static final PAD_TOP:Int = 8;
+	static final PAD_BOTTOM:Int = 14;
 	static final PANEL_W:Int = 760;
-	static final VALUE_X:Int = 330;
-	static final HINT_H:Int = 34;
+	static final VALUE_X:Int = 330; // only used to pick left/right click half
+	static final BODY_SCALE:Float = 0.7;
+
+	var rowH:Int = 30;
 
 	function new(parent:PlayFieldEditorMode, titleText:String, rowLabels:Array<String>) {
 		this.parent = parent;
 		this.rowLabels = rowLabels;
 		var display = parent.field.display;
+
+		for (i in 0...rowLabels.length)
+			rowValues.push("");
 
 		buf = new Buffer<RepeatSprite>(6, 2, true);
 		prog = new CustomProgram(buf);
@@ -73,8 +80,24 @@ class EditorFormPopup {
 		backdrop.c = 0x000000FF;
 		backdrop.c.aF = 0.55;
 
+		title = new Text('formTitle' + titleText, 0, 0, display, titleText);
+		title.scale = 0.75;
+		title.outlineColor = 0x000000FF;
+		title.outlineSize = 1;
+
+		body = new Text('formBody' + titleText, 0, 0, display, "");
+		body.multiline = true;
+		body.scale = BODY_SCALE;
+		body.outlineColor = 0x000000FF;
+		body.outlineSize = 1;
+		body.text = buildBodyString();
+		if (body.lineHeight > 0)
+			rowH = Std.int(Math.max(24, Math.ceil(body.lineHeight)));
+		else
+			rowH = 30;
+
 		var rows = rowLabels.length;
-		var panelH = TITLE_H + PAD_TOP + rows * ROW_H + HINT_H;
+		var panelH = TITLE_H + PAD_TOP + (rows + 3) * rowH + PAD_BOTTOM;
 		var panelX = Std.int((Main.INITIAL_WIDTH - PANEL_W) * 0.5);
 		var panelY = Std.int((Main.INITIAL_HEIGHT - panelH) * 0.5);
 
@@ -88,38 +111,31 @@ class EditorFormPopup {
 		closeButton = new RepeatSprite(panelX + PANEL_W - CLOSE_SZ - 6, panelY + 7, CLOSE_SZ, CLOSE_SZ);
 		closeButton.c = 0x882020FF;
 
-		rowHighlight = new RepeatSprite(panelX + 10, panelY + TITLE_H + PAD_TOP, PANEL_W - 20, ROW_H - 2);
+		rowHighlight = new RepeatSprite(panelX + 10, panelY + TITLE_H + PAD_TOP, PANEL_W - 20, rowH - 2);
 		rowHighlight.c = 0x333366FF;
 		rowHighlight.c.aF = 0.9;
 
-		title = new Text('formTitle' + titleText, 0, 0, display, titleText);
-		title.scale = 0.75;
-		title.outlineColor = 0x000000FF;
-		title.outlineSize = 1;
-
-		for (i in 0...rows) {
-			var label = new Text('formLabel$titleText${i}', 0, 0, display, rowLabels[i]);
-			label.scale = 0.7;
-			label.outlineColor = 0x000000FF;
-			label.outlineSize = 1;
-			labelTexts.push(label);
-
-			var value = new Text('formValue$titleText${i}', 0, 0, display, "");
-			value.scale = 0.7;
-			value.outlineColor = 0x000000FF;
-			value.outlineSize = 1;
-			valueTexts.push(value);
-			rowValues.push("");
-		}
-
-		hint = new Text('formHint' + titleText, 0, 0, display, hintText);
-		hint.scale = 0.5;
-		hint.color = 0xB0B0B0FF;
-		hint.outlineColor = 0x000000FF;
-		hint.outlineSize = 1;
-
 		layout();
 		setSelectedColors();
+	}
+
+	function buildBodyString():String {
+		var lines:Array<String> = [];
+		for (i in 0...rowLabels.length) {
+			var label = rowLabels[i];
+			while (label.length < 24)
+				label += " ";
+			lines.push('$label ${rowValues[i]}');
+		}
+		lines.push("");
+		if (hintText != null && hintText != "")
+			lines.push(hintText);
+		return lines.join("\n");
+	}
+
+	function rebuildBody() {
+		if (body != null)
+			body.text = buildBodyString();
 	}
 
 	// -------------------------------------------------------------------
@@ -181,9 +197,7 @@ class EditorFormPopup {
 		if (value == null)
 			value = "";
 		rowValues[i] = value;
-		var t = valueTexts[i];
-		if (t != null)
-			t.text = value;
+		rebuildBody();
 	}
 
 	// -------------------------------------------------------------------
@@ -196,8 +210,7 @@ class EditorFormPopup {
 		opened = true;
 		editingTextRow = -1;
 		onOpen();
-		if (hint != null)
-			hint.text = hintText;
+		rebuildBody();
 		var display = parent.field.display;
 		if (!prog.isIn(display))
 			display.addProgram(prog);
@@ -207,11 +220,7 @@ class EditorFormPopup {
 		buf.addElement(rowHighlight);
 		buf.addElement(closeButton);
 		title.addProgram();
-		for (t in labelTexts)
-			t.addProgram();
-		for (t in valueTexts)
-			t.addProgram();
-		hint.addProgram();
+		body.addProgram();
 		layout();
 		setSelectedColors();
 		flush();
@@ -231,11 +240,7 @@ class EditorFormPopup {
 			buf.removeElement(closeButton);
 		} catch (e:Dynamic) {}
 		title.removeProgram();
-		for (t in labelTexts)
-			t.removeProgram();
-		for (t in valueTexts)
-			t.removeProgram();
-		hint.removeProgram();
+		body.removeProgram();
 		var display = parent.field.display;
 		if (prog.isIn(display))
 			display.removeProgram(prog);
@@ -269,16 +274,9 @@ class EditorFormPopup {
 	}
 
 	function setSelectedColors() {
-		var highlightOn = rowHighlight != null;
-		if (rowHighlight != null) {
-			rowHighlight.w = highlightOn ? PANEL_W - 20 : 0;
-		}
-		for (i in 0...labelTexts.length) {
-			var selected = i == rowSelected;
-			labelTexts[i].color = selected ? 0xFFFFFFFF : 0xC0C0C0FF;
-			if (i < valueTexts.length)
-				valueTexts[i].color = selected ? 0xFFFFA0FF : 0xE0E0E0FF;
-		}
+		// Body text uses color spans? keep plain; the row highlight shows the selection.
+		if (rowHighlight != null)
+			rowHighlight.w = PANEL_W - 20;
 	}
 
 	function handleKey(code:KeyCode, mod:KeyModifier) {
@@ -331,13 +329,11 @@ class EditorFormPopup {
 		if (code == KeyCode.BACKSPACE) {
 			if (!isTextRow(rowSelected) || editingTextRow != rowSelected)
 				return;
-			{
-				var current = getRowValue(rowSelected);
-				if (current.length > 0) {
-					current = current.substring(0, current.length - 1);
-					setRowValue(rowSelected, current);
-					onRowTextChanged(rowSelected, current);
-				}
+			var current = getRowValue(rowSelected);
+			if (current.length > 0) {
+				current = current.substring(0, current.length - 1);
+				setRowValue(rowSelected, current);
+				onRowTextChanged(rowSelected, current);
 			}
 			return;
 		}
@@ -404,7 +400,7 @@ class EditorFormPopup {
 	}
 
 	function rowY(i:Int):Int {
-		return panel.y + TITLE_H + PAD_TOP + i * ROW_H;
+		return panel.y + TITLE_H + PAD_TOP + i * rowH;
 	}
 
 	function click(x:Float, y:Float) {
@@ -432,10 +428,10 @@ class EditorFormPopup {
 		// Rows.
 		for (i in 0...rowLabels.length) {
 			var ry = rowY(i);
-			if (ly >= ry && ly < ry + ROW_H) {
+			if (ly >= ry && ly < ry + rowH) {
 				selectRow(i);
 				if (isTextRow(i)) {
-					// A click opens the text row for typing (click again keeps it open).
+					// A click opens the text row for typing.
 					editingTextRow = i;
 					rowSelected = i;
 					setSelectedColors();
@@ -519,19 +515,12 @@ class EditorFormPopup {
 		closeButton.y = py + 7;
 		title.x = px + PAD_X;
 		title.y = py + 9;
-		for (i in 0...labelTexts.length) {
-			var ry = rowY(i);
-			labelTexts[i].x = px + PAD_X;
-			labelTexts[i].y = ry + 6;
-			valueTexts[i].x = px + VALUE_X;
-			valueTexts[i].y = ry + 6;
-		}
-		hint.x = px + PAD_X;
-		hint.y = rowY(rowLabels.length) + 6;
+		body.x = px + PAD_X;
+		body.y = py + TITLE_H + PAD_TOP;
 		rowHighlight.x = px + 10;
 		rowHighlight.y = rowY(rowSelected);
 		rowHighlight.w = PANEL_W - 20;
-		rowHighlight.h = ROW_H - 2;
+		rowHighlight.h = rowH - 2;
 	}
 
 	function flush() {
@@ -551,18 +540,10 @@ class EditorFormPopup {
 		close();
 		if (title != null)
 			title.dispose();
-		for (t in labelTexts)
-			if (t != null)
-				t.dispose();
-		for (t in valueTexts)
-			if (t != null)
-				t.dispose();
-		if (hint != null)
-			hint.dispose();
+		if (body != null)
+			body.dispose();
 		title = null;
-		labelTexts = [];
-		valueTexts = [];
-		hint = null;
+		body = null;
 		try
 			buf.clear()
 		catch (e:Dynamic) {}
