@@ -146,6 +146,9 @@ class InputSystem {
 		var returnValue = false;
 		if (parent == null || parent.disposed || parent.field == null)
 			return true;
+		// Block reset/pause/back actions while an editor popup is open.
+		if (parent.editorMode != null && parent.editorMode.anyPopupOpen())
+			return true;
 		var game = SaveData.state.controls.game;
 
 		var field = parent.field;

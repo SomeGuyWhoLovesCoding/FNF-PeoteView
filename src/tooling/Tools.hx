@@ -389,36 +389,38 @@ class Tools {
 			var genres = header.genres != null && header.genres.length > 0 ? header.genres.join(", ") : "N/A";
 			var voices = header.voicesDirs != null ? header.voicesDirs.join(", ") : "";
 			var ts = header.timeSig != null && header.timeSig.length > 1 ? header.timeSig : [4, 4];
-			var sb = new StringBuf();
-			sb.add('Title: ${header.title}\n');
-			sb.add('Artist: ${header.artist}\n');
-			sb.add('Genre: $genres\n');
-			sb.add('Speed: ${header.speed}\n');
-			sb.add('BPM: ${header.bpm}\n');
-			sb.add('Time Signature: ${ts[0]}/${ts[1]}\n');
-			sb.add('Stage: ${header.stage}\n');
-			sb.add('Instrumental: ${header.instDir}\n');
-			sb.add('Voices: $voices\n');
-			sb.add('Mania: ${header.mania}\n');
+			var lines:Array<String> = [];
+			lines.push('Title: ${header.title}');
+			lines.push('Artist: ${header.artist}');
+			lines.push('Genre: $genres');
+			lines.push('Speed: ${header.speed}');
+			lines.push('BPM: ${header.bpm}');
+			lines.push('Time Signature: ${ts[0]}/${ts[1]}');
+			lines.push('Stage: ${header.stage}');
+			lines.push('Instrumental: ${header.instDir}');
+			lines.push('Voices: $voices');
+			lines.push('Mania: ${header.mania}');
 			var diffInt:Int = cast header.difficulty;
-			sb.add('Difficulty: #${diffInt + 1}\n');
-			sb.add('Game Over:\n');
+			lines.push('Difficulty: #${diffInt + 1}');
+			lines.push('Game Over:');
 			var theme = header.gameOver != null && header.gameOver.theme != null ? header.gameOver.theme : "vanilla";
 			var gameOverBpm = header.gameOver != null ? header.gameOver.bpm : header.bpm;
-			sb.add('Theme: $theme\n');
-			sb.add('BPM: $gameOverBpm\n');
-			sb.add('Characters:\n');
+			lines.push('Theme: $theme');
+			lines.push('BPM: $gameOverBpm');
+			lines.push('Characters:');
 			if (header.actors != null) {
 				for (actor in header.actors) {
 					var role = actor.player ? "player" : "enemy";
-					sb.add('${actor.name}, $role${actor.copy ? ", true" : ""}\n');
+					lines.push('${actor.name}, $role${actor.copy ? ", true" : ""}');
 					var pos = actor.position != null && actor.position.length > 1 ? actor.position : [0, 0];
 					var cam = actor.camOffset != null && actor.camOffset.length > 1 ? actor.camOffset : [0, 0];
-					sb.add('pos ${pos[0]} ${pos[1]}\n');
-					sb.add('cam ${cam[0]} ${cam[1]}\n');
+					lines.push('pos ${pos[0]} ${pos[1]}');
+					lines.push('cam ${cam[0]} ${cam[1]}');
 				}
 			}
-			File.saveContent('$path/header.txt', sb.toString());
+			// No trailing newline: parseHeader loops `while (!input.eof())` over
+			// actors and a trailing newline makes the next readLine throw Eof.
+			File.saveContent('$path/header.txt', lines.join("\n"));
 			return true;
 		} catch (e:Dynamic) {
 			return false;

@@ -1057,6 +1057,8 @@ class PlayField {
 	function debugKeyDown(code:lime.ui.KeyCode, mod:lime.ui.KeyModifier) {
 		if (disposed)
 			return;
+		if (editorMode != null && editorMode.anyPopupOpen())
+			return;
 		if (code != SaveData.state.controls.game.debug)
 			return;
 

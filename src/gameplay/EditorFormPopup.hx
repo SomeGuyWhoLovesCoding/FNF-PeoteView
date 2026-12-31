@@ -29,6 +29,8 @@ class EditorFormPopup {
 	var rowLabels:Array<String> = [];
 	var rowValues:Array<String> = [];
 	var rowSelected:Int = 0;
+	/** Row currently open for typing, or -1. A text row only types after a mouse click on it. */
+	var editingTextRow:Int = -1;
 	var hintText:String = "";
 
 	// --- Elements (plain colored rects + Text widgets) ---
@@ -192,6 +194,7 @@ class EditorFormPopup {
 		if (opened)
 			return;
 		opened = true;
+		editingTextRow = -1;
 		onOpen();
 		if (hint != null)
 			hint.text = hintText;
@@ -256,6 +259,7 @@ class EditorFormPopup {
 		while (index < 0)
 			index += count;
 		index %= count;
+		editingTextRow = -1;
 		if (index == rowSelected)
 			return;
 		rowSelected = index;
@@ -281,10 +285,14 @@ class EditorFormPopup {
 		if (!opened)
 			return;
 		var controls = SaveData.state.controls;
-		if (code == KeyCode.ESCAPE || code == controls.ui.back) {
+		if (code == KeyCode.ESCAPE) {
 			close();
 			return;
 		}
+		// Block the back keybind while a popup is open (BACKSPACE still deletes
+		// text when a text row is open for typing).
+		if (code == controls.ui.back && code != KeyCode.BACKSPACE)
+			return;
 		if (code == KeyCode.RETURN || code == KeyCode.NUMPAD_ENTER || code == controls.ui.accept) {
 			if (onConfirm())
 				close();
@@ -321,7 +329,9 @@ class EditorFormPopup {
 			return;
 		}
 		if (code == KeyCode.BACKSPACE) {
-			if (isTextRow(rowSelected)) {
+			if (!isTextRow(rowSelected) || editingTextRow != rowSelected)
+				return;
+			{
 				var current = getRowValue(rowSelected);
 				if (current.length > 0) {
 					current = current.substring(0, current.length - 1);
@@ -331,7 +341,7 @@ class EditorFormPopup {
 			}
 			return;
 		}
-		if (isTextRow(rowSelected)) {
+		if (isTextRow(rowSelected) && editingTextRow == rowSelected) {
 			var ch = keyToChar(code, mod);
 			if (ch != null) {
 				var current = getRowValue(rowSelected);
@@ -424,6 +434,16 @@ class EditorFormPopup {
 			var ry = rowY(i);
 			if (ly >= ry && ly < ry + ROW_H) {
 				selectRow(i);
+				if (isTextRow(i)) {
+					// A click opens the text row for typing (click again keeps it open).
+					editingTextRow = i;
+					rowSelected = i;
+					setSelectedColors();
+					layout();
+					flush();
+					return;
+				}
+				editingTextRow = -1;
 				if (isActionRow(i)) {
 					if (onRowActivated(i))
 						close();
