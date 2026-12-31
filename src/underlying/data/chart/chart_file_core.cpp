@@ -380,6 +380,7 @@ public:
 		int64_t outId = -1;
 		int64_t skipLo = -1;
 		int64_t skipHi = -1;
+		bool skipGroupsPending = false;
 	};
 	struct SkipGroup {
 		uint32_t lane = 0;
@@ -828,7 +829,7 @@ public:
 		uint64_t sig = 0;
 		uint64_t packed = 0; // noteIdx << 4 | track
 	};
-	static constexpr size_t kSpamMapSets = 32768;
+	static constexpr size_t kSpamMapSets = 16384;
 	static inline bool spamTrackInfo(const Unit& u, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (!u.spam || u.spamTracks.empty()) return false;
 		if (local >= unitSpamLocalCount(u)) return false;
@@ -2881,17 +2882,6 @@ public:
 		}
 		return have;
 	}
-	void addFlatSpamSkipGroups(const Unit& u, double p, double skipGap) {
-		for (uint32_t ti = 0; ti < (uint32_t)u.spamTracks.size(); ++ti) {
-			const auto& tr = u.spamTracks[ti];
-			const uint64_t first = spamLowerBoundLocal(tr, p, true);
-			if (first >= tr.count) continue;
-			const uint64_t end = spamSkipLowerBound(tr, first, p, skipGap);
-			if (end <= first) continue;
-			addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
-				(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), end - first);
-		}
-	}
 	static bool spamNonAlignedLanding(const Unit& u, double p, double skipGap,
 			uint32_t& outTrack, uint64_t& outIdx, double& outPos) {
 		bool have = false;
@@ -3036,6 +3026,7 @@ public:
 	bool timeNext() {
 		tc.skipLo = -1;
 		skipGroups.clear();
+		tc.skipGroupsPending = false;
 		tc.skipHi = -1;
 		if (!tc.active) return false;
 		while (tc.ui < units.size() && tc.local >= units[tc.ui].noteCount) {
@@ -3096,8 +3087,6 @@ public:
 					// head and the first event past the skip gap (the landing).
 					// This replaces the old next/landing/local/groups passes,
 					// which repeated the same per-track searches four times.
-					uint64_t lbArr[16];
-					uint64_t landArr[16];
 					bool haveNext = false;
 					bool haveLand = false;
 					bool samePos = false;
@@ -3124,13 +3113,11 @@ public:
 								}
 							}
 						}
-						lbArr[ti] = lb;
 						uint64_t land = lb;
 						if (tc.skipGap > 0.0 && lb < tr.count) {
 							land = spamSkipLowerBound(tr, lb, p, tc.skipGap);
 							if (land > lb) anySkip = true;
 						}
-						landArr[ti] = land;
 						if (land < tr.count) {
 							const double q = fvc8::spamTrackPos(tr.basePos, tr.step, land);
 							if (!haveLand || q < landPos || (q == landPos && ti < landT)) {
@@ -3156,13 +3143,7 @@ public:
 						if (hi >= firstSkipped) {
 							tc.skipLo = firstSkipped;
 							tc.skipHi = hi;
-							for (uint32_t ti = 0; ti < (uint32_t)k; ++ti) {
-								const uint64_t cnt = landArr[ti] - lbArr[ti];
-								if (cnt == 0ull) continue;
-								const auto& tr = u.spamTracks[ti];
-								addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
-									(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), cnt);
-							}
+							tc.skipGroupsPending = true;
 						}
 						tc.local = nl;
 						tc.headTrack = landT;
@@ -3175,13 +3156,7 @@ public:
 						if (hi >= firstSkipped) {
 							tc.skipLo = firstSkipped;
 							tc.skipHi = hi;
-							for (uint32_t ti = 0; ti < (uint32_t)k; ++ti) {
-								const uint64_t cnt = landArr[ti] - lbArr[ti];
-								if (cnt == 0ull) continue;
-								const auto& tr = u.spamTracks[ti];
-								addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
-									(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), cnt);
-							}
+							tc.skipGroupsPending = true;
 						}
 						tc.ui = tc.ui + 1;
 						tc.local = 0;
@@ -3204,7 +3179,7 @@ public:
 								if (hi >= firstSkipped) {
 									tc.skipLo = firstSkipped;
 									tc.skipHi = hi;
-									addFlatSpamSkipGroups(u, p, tc.skipGap);
+									tc.skipGroupsPending = true;
 								}
 								tc.local = nl;
 								tc.headTrack = lt;
@@ -3217,7 +3192,7 @@ public:
 							if (hi >= firstSkipped) {
 								tc.skipLo = firstSkipped;
 								tc.skipHi = hi;
-								addFlatSpamSkipGroups(u, p, tc.skipGap);
+								tc.skipGroupsPending = true;
 							}
 							tc.ui = tc.ui + 1;
 							tc.local = 0;
@@ -3257,7 +3232,7 @@ public:
 						if (hi >= firstSkipped) {
 							tc.skipLo = firstSkipped;
 							tc.skipHi = hi;
-							collectSkipGroups(firstSkipped, hi);
+							tc.skipGroupsPending = true;
 						}
 						return true;
 					}
@@ -3304,7 +3279,7 @@ public:
 				if (hi >= firstSkipped) {
 					tc.skipLo = firstSkipped;
 					tc.skipHi = hi;
-					collectSkipGroups(firstSkipped, hi);
+					tc.skipGroupsPending = true;
 				}
 			} else {
 				tc.ui = nUi;
@@ -3417,6 +3392,12 @@ public:
 			id = b + 1;
 			++ui;
 		}
+	}
+	void ensureSkipGroups() {
+		if (!tc.skipGroupsPending) return;
+		tc.skipGroupsPending = false;
+		if (tc.skipLo >= 0 && tc.skipHi >= tc.skipLo) collectSkipGroups(tc.skipLo, tc.skipHi);
+		else skipGroups.clear();
 	}
 	int timeSkipGroupCount() const { return (int)skipGroups.size(); }
 	uint32_t timeSkipGroupLane(int at) const {
@@ -3917,23 +3898,28 @@ public:
 		return store.timeSkipHi();
 	}
 	int timeSkipGroupCount() {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
 		return store.timeSkipGroupCount();
 	}
 	int timeSkipGroupLane(int at) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
 		return (int)store.timeSkipGroupLane(at);
 	}
 	int timeSkipGroupIndex(int at) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
 		return (int)store.timeSkipGroupIndex(at);
 	}
 	int timeSkipGroupType(int at) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
 		return (int)store.timeSkipGroupType(at);
 	}
 	int64_t timeSkipGroupNotes(int at) {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
 		return (int64_t)store.timeSkipGroupNotes(at);
 	}
 	uint64_t timeGuidHi() {
@@ -4370,6 +4356,7 @@ static ChartFileReader* gReader = nullptr;
 static bool gEditorMode = false;
 
 void core_loadChart(const char* path) {
+	gTimeSnap = TimeSnapshot();
 	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
@@ -4378,6 +4365,7 @@ void core_loadChart(const char* path) {
 }
 
 void core_createChart(const char* path) {
+	gTimeSnap = TimeSnapshot();
 	ChartSaver::drain();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	gReader = new ChartFileReader();
@@ -4386,6 +4374,7 @@ void core_createChart(const char* path) {
 }
 
 void core_destroyChart() {
+	gTimeSnap = TimeSnapshot();
 	if (gReader) { delete gReader; gReader = nullptr; }
 	ChartSaver::drain();
 }
