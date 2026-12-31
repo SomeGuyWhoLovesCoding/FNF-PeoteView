@@ -3,17 +3,14 @@ private:
 		std::ifstream in(path, std::ios::binary | std::ios::ate);
 		if (!in) return false;
 		const std::streamsize fileSize = in.tellg();
-		if (fileSize < 4) return false;
+		if (fileSize < (std::streamsize)fvc8::kHeaderBytes) return false;
 		in.seekg(0, std::ios::beg);
 		std::vector<uint8_t> bytes((size_t)fileSize);
 		in.read(reinterpret_cast<char*>(bytes.data()), fileSize);
 		if (in.gcount() != fileSize) return false;
 		in.close();
-
-		if (std::memcmp(bytes.data(), "FVC8", 4) != 0) return false;
 		std::vector<fvc8::Note> decoded;
-		std::vector<fvc8::SpamTrack> tracks;
-		if (!fvc8::decodeFileCompact(bytes.data(), bytes.size(), decoded, tracks)) return false;
+		if (!fvc8::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
 		std::vector<ChartNote> notes;
 		notes.reserve(decoded.size());
 		for (const fvc8::Note& n : decoded) {
@@ -21,22 +18,17 @@ private:
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (!editorMode) {
-			return store.adoptChart(std::move(notes), tracks);
-		}
+		return store.adoptDecoded(std::move(notes));
+	}
 
-		std::vector<fvc8::SpamTrack> none;
-		if (!store.adoptChart(std::move(notes), none)) return false;
-		editorMarkers.clear();
-		nextEditorMarkerId = 1;
-		for (const fvc8::SpamTrack& t : tracks) {
-			EditorMarker m;
-			m.id = nextEditorMarkerId++;
-			m.track = t;
-			editorMarkers.push_back(m);
-		}
-		edMarkerSort(editorMarkers);
-		return true;
+	static bool fileIsCurrent(const std::string& path) {
+		std::ifstream in(path, std::ios::binary);
+		char head[8] = { 0 };
+		if (!in.read(head, 8) || in.gcount() != 8) return false;
+		if (std::memcmp(head, fvc8::kMagic, 4) != 0) return false;
+		uint32_t ver = 0;
+		std::memcpy(&ver, head + 4, 4);
+		return ver == fvc8::kVersion;
 	}
 
 public:
@@ -74,27 +66,7 @@ public:
 			bool fvcExists = fvcTest.good();
 			fvcTest.close();
 			if (fvcExists) {
-				bool fvcIsCurrent = false;
-				{
-					std::ifstream fvcHead(fvcPath, std::ios::binary);
-					char head[18] = { 0 };
-					if (fvcHead.read(head, 18) && fvcHead.gcount() == 18) {
-						const unsigned char ver16lo = (unsigned char)head[16];
-						const unsigned char ver16hi = (unsigned char)head[17];
-						const unsigned char ver4lo = (unsigned char)head[4];
-						const unsigned char ver4hi = (unsigned char)head[5];
-						if (std::memcmp(head, fvc8::kMagic, 16) == 0) {
-							fvcIsCurrent = (ver16lo == (unsigned char)(fvc8::kVersion & 0xFF)
-								&& ver16hi == (unsigned char)((fvc8::kVersion >> 8) & 0xFF));
-						} else if (std::memcmp(head, "FVC8-SOA-SHARD12", 16) == 0) {
-							fvcIsCurrent = (ver16lo == 12 && ver16hi == 0);
-						} else if (std::memcmp(head, "FVC8", 4) == 0) {
-							fvcIsCurrent = (ver4lo == 11 && ver4hi == 0);
-						}
-					}
-					fvcHead.close();
-				}
-				if (fvcIsCurrent) {
+				if (fileIsCurrent(fvcPath)) {
 					filename = fvcPath;
 				}
 				else {

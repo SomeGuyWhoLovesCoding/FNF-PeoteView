@@ -101,8 +101,6 @@
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		int64_t reAdded = 0;
 		for (const UndoNote& un : snap) {
-			if (editorMode && edNoteInsideMarker(un.position,
-					(uint32_t)(un.kind >> 32), (uint32_t)(un.kind & 0xFFu))) continue;
 			const ChartNote cn = packNote(un.position, un.duration,
 				(uint32_t)(un.kind >> 32), (uint32_t)((un.kind >> 8) & 0xFFFFFFu),
 				(uint32_t)(un.kind & 0xFFu));

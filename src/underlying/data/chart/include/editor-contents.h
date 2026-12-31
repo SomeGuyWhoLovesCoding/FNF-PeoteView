@@ -83,22 +83,6 @@
 		std::stable_sort(stagedNotes.begin(), stagedNotes.end(),
 		    [](const StagedNote& a, const StagedNote& b) { return a.position < b.position; });
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (editorMode) {
-			for (const StagedNote& sn : stagedNotes) {
-				if (edNoteInsideMarker(sn.position, sn.index, sn.lane)) {
-					stagedNotes.clear();
-					return 0;
-				}
-			}
-		}
-		if (store.hasSpamUnits()) {
-			for (const StagedNote& sn : stagedNotes) {
-				if (store.spamColumnConflictAt(sn.position, sn.index, sn.lane)) {
-					stagedNotes.clear();
-					return 0;
-				}
-			}
-		}
 		dirty = true;
 		struct Group { size_t begin, count; double position; };
 		std::vector<Group> groups;
@@ -118,7 +102,7 @@
 		std::vector<Plan> plan;
 		plan.reserve(groups.size());
 		std::vector<size_t> pendingInShard;
-		bool fallback = store.hasSpamUnits();
+		bool fallback = false;
 		for (size_t gi = 0; gi < groups.size() && !fallback; ++gi) {
 			const Group& g = groups[gi];
 			const size_t ui = store.routeOf(g.position);
@@ -218,29 +202,6 @@
 		return n;
 	}
 
-	bool edTransformHitsMarker(const std::vector<StagedRange>& ranges, bool mirror,
-			uint32_t sum, uint32_t di, uint32_t dl, uint32_t m, uint32_t s) {
-		if (!editorMode || editorMarkers.empty()) return false;
-		const int64_t len = store.size();
-		for (const StagedRange& r : ranges) {
-			const int64_t lo = r.lo < 0 ? 0 : r.lo;
-			const int64_t hi = r.hi >= len ? len - 1 : r.hi;
-			for (int64_t id = lo; id <= hi; ++id) {
-				double pos = 0.0, dur = 0.0;
-				uint64_t kind = 0;
-				if (!store.getNoteFields(id, pos, dur, kind)) continue;
-				const uint32_t oldIdx = (uint32_t)(kind >> 32);
-				const uint32_t oldLane = (uint32_t)(kind & 0xFFu);
-				const uint32_t newIdx = mirror ? (uint32_t)(sum - oldIdx)
-					: (uint32_t)(((uint64_t)oldIdx + di) % m);
-				const uint32_t newLane = mirror ? oldLane
-					: (uint32_t)(((uint64_t)oldLane + dl) % s);
-				if (edNoteInsideMarker(pos, newIdx, newLane)) return true;
-			}
-		}
-		return false;
-	}
-
 	int64_t mirrorNotes(int32_t indexLo, int32_t indexHi) {
 		if (stagedMirrorRanges.empty()) return 0;
 		uint32_t lo = (uint32_t)indexLo, hi = (uint32_t)indexHi;
@@ -249,7 +210,6 @@
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedMirrorRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (edTransformHitsMarker(ranges, true, sum, 0, 0, 1, 1)) return 0;
 		int64_t flipped = 0;
 		for (const StagedRange& sr : ranges)
 			flipped += store.mirrorIndexRange(sr.lo, sr.hi, sum);
@@ -274,7 +234,6 @@
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (edTransformHitsMarker(ranges, false, 0, di, dl, m, s)) return 0;
 		int64_t shifted = 0;
 		for (const StagedRange& sr : ranges)
 			shifted += store.shiftRange(sr.lo, sr.hi, dIndex, dLane, m, s);

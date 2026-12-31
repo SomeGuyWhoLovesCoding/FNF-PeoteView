@@ -1,4 +1,3 @@
-
 	static fvc8::Note fvc8FromChartNote(const ChartNote& cn) {
 		fvc8::Note n;
 		n.pos = cn.pos;
@@ -18,26 +17,12 @@
 	bool encodeStoreContents(std::vector<uint8_t>& out) {
 		out.clear();
 		std::vector<fvc8::Note> all;
-		std::vector<fvc8::SpamTrack> tracks;
-		if (editorMode) {
-			size_t total = 0;
-			for (const auto& u : store.units) total += u.notes.size();
-			all.reserve(total);
-			for (const auto& u : store.units)
-				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
-			for (const EditorMarker& m : editorMarkers) tracks.push_back(m.track);
-		} else {
-			size_t total = 0;
-			for (const auto& u : store.units) total += u.notes.size();
-			all.reserve(total);
-			for (const auto& u : store.units) {
-				for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
-				if (u.spam) {
-					for (const auto& t : u.spamTracks) tracks.push_back(t);
-				}
-			}
-		}
-		return fvc8::encodeFileWithTracks(all, tracks, out);
+		size_t total = 0;
+		for (const auto& u : store.units) total += u.notes.size();
+		all.reserve(total);
+		for (const auto& u : store.units)
+			for (const ChartNote& cn : u.notes) all.push_back(fvc8FromChartNote(cn));
+		return fvc8::encodeFile(all, out);
 	}
 
 	bool save() {
