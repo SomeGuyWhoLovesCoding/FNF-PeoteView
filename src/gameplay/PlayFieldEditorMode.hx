@@ -37,12 +37,11 @@ class PlayFieldEditorMode {
 	var headerEditor:HeaderEditorPanel;
 
 	var jackMode:Bool = false;
-	var jackDensity:Int128 = Int128.ofInt(8);
+	var jackDensity:Int = 8;
 	var jackDurationMs:Float = 0;
 	var jHeld:Bool = false;
 	var jackDensityArmed:Bool = false;
 	var jackDurationArmed:Bool = false;
-	var jackMultiplyArmed:Bool = false;
 	var reloadScheduled:Bool = false;
 
 	function anyPopupOpen():Bool {
@@ -213,36 +212,23 @@ class PlayFieldEditorMode {
 			return;
 
 		if (code == KeyCode.J && jackMode) {
-			final ctrl = (mod & KeyModifier.CTRL) != 0;
-			final shift = (mod & KeyModifier.SHIFT) != 0;
-			if (ctrl && shift) {
-				jackMultiplyArmed = true;
-				return;
-			}
-			if (ctrl) {
+			if ((mod & KeyModifier.CTRL) != 0) {
 				jackDensityArmed = true;
 				return;
 			}
-			if (shift) {
+			if ((mod & KeyModifier.SHIFT) != 0) {
 				jackDurationArmed = true;
 				return;
 			}
 		}
 		if (jackMode && (code == KeyCode.UP || code == KeyCode.DOWN)) {
 			final dir = code == KeyCode.UP ? 1 : -1;
-			final ctrl = (mod & KeyModifier.CTRL) != 0;
-			final shift = (mod & KeyModifier.SHIFT) != 0;
-			if (jackMultiplyArmed || (jHeld && ctrl && shift)) {
-				jackMultiplyArmed = false;
-				multiplyJackDensity(dir > 0);
-				return;
-			}
-			if (jackDensityArmed || (jHeld && ctrl)) {
+			if (jackDensityArmed || (jHeld && (mod & KeyModifier.CTRL) != 0)) {
 				jackDensityArmed = false;
 				adjustJackDensity(dir);
 				return;
 			}
-			if (jackDurationArmed || (jHeld && shift)) {
+			if (jackDurationArmed || (jHeld && (mod & KeyModifier.SHIFT) != 0)) {
 				jackDurationArmed = false;
 				adjustJackDuration(dir);
 				return;
@@ -587,16 +573,10 @@ class PlayFieldEditorMode {
 	}
 
 
-	static inline function int128Cmp(a:Int128, b:Int128):Int {
-		return Int64.compare(Int128.compare(a, b), Int64.ofInt(0));
-	}
-
 	function toggleJackMode() {
 		jackMode = !jackMode;
-		jHeld = false;
 		jackDensityArmed = false;
 		jackDurationArmed = false;
-		jackMultiplyArmed = false;
 		if (jackMode && jackDurationMs <= 0) {
 			final step = snapMs > 0 ? snapMs : 1.0;
 			jackDurationMs = step * 4;
@@ -606,27 +586,7 @@ class PlayFieldEditorMode {
 	}
 
 	function adjustJackDensity(dir:Int) {
-		final one = Int128.ofInt(1);
-		final maxCount = Int128.make(Int64.ofInt(0), Int64.ofInt(-1));
-		jackDensity = Int128.add(jackDensity, Int128.ofInt(dir));
-		if (int128Cmp(jackDensity, one) < 0) jackDensity = one;
-		if (int128Cmp(jackDensity, maxCount) > 0) jackDensity = maxCount;
-		Main.current.playScrollSound();
-		updateReadout();
-	}
-
-	function multiplyJackDensity(up:Bool) {
-		final one = Int128.ofInt(1);
-		final two = Int128.ofInt(2);
-		final maxCount = Int128.make(Int64.ofInt(0), Int64.ofInt(-1));
-		if (up) {
-			final half = Int128.div(maxCount, two);
-			if (int128Cmp(jackDensity, half) >= 0) jackDensity = maxCount;
-			else jackDensity = Int128.mul(jackDensity, two);
-		} else {
-			jackDensity = Int128.div(jackDensity, two);
-			if (int128Cmp(jackDensity, one) < 0) jackDensity = one;
-		}
+		jackDensity = Std.int(Math.max(1, Math.min(1024, jackDensity + dir)));
 		Main.current.playScrollSound();
 		updateReadout();
 	}
@@ -639,19 +599,11 @@ class PlayFieldEditorMode {
 	}
 
 	function placeJack(lane:Int, strumlineIdx:Int, startMs:Float):Bool {
-		if (edits == null || int128Cmp(jackDensity, Int128.ofInt(1)) < 0)
+		if (edits == null || jackDensity <= 0)
 			return false;
-		if (File.getChartFormat() == 0 && int128Cmp(jackDensity, Int128.ofInt(1024)) > 0) {
-			if (!File.convertChartFormat(1))
-				return false;
-			dirtyChart = false;
-		}
 		final first = MetaNote.floatToMetaNotePosition(startMs);
 		final last = MetaNote.floatToMetaNotePosition(startMs + Math.max(0, jackDurationMs));
-		final ok = edits.addJack(first, last, 0, Int128.toStr(jackDensity), lane, notetype, strumlineIdx);
-		if (ok)
-			updateReadout();
-		return ok;
+		return edits.addJack(first, last, 0, jackDensity, lane, notetype, strumlineIdx);
 	}
 
 	function toggleChartFormat() {
@@ -698,7 +650,7 @@ class PlayFieldEditorMode {
 		if (edits != null && edits.hasSelection())
 			selStr = ' | sel: ${Int128.toStr(edits.selectionSize())}' ;
 		final fmtStr = ' | fmt: ${File.getChartFormat() == 1 ? "tfvc" : "fvc"}';
-		final jackStr = jackMode ? ' | JACK: ${Int128.toStr(jackDensity)} notes ${Std.int(jackDurationMs)}ms' : '';
+		final jackStr = jackMode ? ' | JACK: ${jackDensity} notes ${Std.int(jackDurationMs)}ms' : '';
 		scoreTxt.text = 'rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr$fmtStr$jackStr';
 
 		var healthBar = field.hud.healthBar;

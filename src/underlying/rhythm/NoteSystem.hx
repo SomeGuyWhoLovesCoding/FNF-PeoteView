@@ -767,11 +767,6 @@ class NoteSystem {
 				noteMovement.run(this, editorNote, null, receptor, index, enote.type, false);
 			}
 
-			if (extraVisualCount > 0) {
-				editorNote.addedAlpha += tooling.Tools.int64ToFloat(extraVisualCount);
-				editorNote.notesInOne = Int64.add(editorNote.notesInOne, extraVisualCount);
-			}
-
 			virtualNoteBuffer.addNote(editorNote);
 			return editorNote;
 		}

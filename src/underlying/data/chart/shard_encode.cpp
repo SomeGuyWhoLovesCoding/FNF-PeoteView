@@ -582,51 +582,34 @@ bool writeZipEntries(const std::map<std::string, std::vector<uint8_t>>& entries,
 	return true;
 }
 
-bool encodeChartBytes(const std::vector<Note>& notes, const EncodeOptions& options, std::vector<uint8_t>& out) {
-	std::vector<CountedNote> counted;
-	counted.reserve(notes.size());
-	for (const Note& n : notes) {
-		CountedNote cn;
-		cn.note = n;
-		counted.push_back(cn);
-	}
-	return encodeChartBytesCounted(counted, options, out);
-}
-
-bool encodeChartBytesCounted(const std::vector<CountedNote>& notes, const EncodeOptions& options, std::vector<uint8_t>& out) {
-	out.clear();
-	std::vector<CountedNote> sorted;
+static bool appendNotesToBuilder(const std::vector<Note>& notes, ChartBuilder& builder) {
+	std::vector<Note> sorted;
 	sorted.reserve(notes.size());
-	for (CountedNote cn : notes) {
-		Note& n = cn.note;
+	for (Note n : notes) {
 		if (!(n.pos > 0.0) || !std::isfinite(n.pos)) n.pos = 0.0;
 		if (!(n.dur > 0.0) || !std::isfinite(n.dur)) n.dur = 0.0;
 		if (n.idx == 0xFFFFFFFFu) return false;
 		if (n.lane() > kMaxLane || n.type() > kMaxType) return false;
-		if (cn.extra == (std::numeric_limits<uint64_t>::max)()) return false;
-		sorted.push_back(cn);
+		sorted.push_back(n);
 	}
-	std::stable_sort(sorted.begin(), sorted.end(), [](const CountedNote& a, const CountedNote& b) {
-		if (a.note.lane() != b.note.lane()) return a.note.lane() < b.note.lane();
-		if (a.note.type() != b.note.type()) return a.note.type() < b.note.type();
-		if (a.note.idx != b.note.idx) return a.note.idx < b.note.idx;
-		return a.note.pos < b.note.pos;
+	std::stable_sort(sorted.begin(), sorted.end(), [](const Note& a, const Note& b) {
+		if (a.lane() != b.lane()) return a.lane() < b.lane();
+		if (a.type() != b.type()) return a.type() < b.type();
+		if (a.idx != b.idx) return a.idx < b.idx;
+		return a.pos < b.pos;
 	});
-	ChartBuilder builder(options);
-	for (const CountedNote& cn : sorted) {
+	for (const Note& n : sorted) {
 		U128 posUs;
 		uint64_t durUs = 0;
-		if (!secToUs(cn.note.pos, posUs) || !durMsToUs(cn.note.dur, durUs)) return false;
-		NoteRunSpec spec;
-		spec.lane = cn.note.lane();
-		spec.type = cn.note.type();
-		spec.index = cn.note.idx;
-		spec.firstUs = posUs;
-		spec.deltaUs = 0;
-		spec.durUs = durUs;
-		spec.count = cn.extra + 1ull;
-		if (!builder.appendRun(spec)) return false;
+		if (!secToUs(n.pos, posUs) || !durMsToUs(n.dur, durUs)) return false;
+		if (!builder.appendNote(n.lane(), n.type(), n.idx, posUs, durUs)) return false;
 	}
+	return true;
+}
+
+bool encodeChartBytes(const std::vector<Note>& notes, const EncodeOptions& options, std::vector<uint8_t>& out) {
+	ChartBuilder builder(options);
+	if (!appendNotesToBuilder(notes, builder)) return false;
 	std::map<std::string, std::vector<uint8_t>> entries;
 	if (!builder.buildEntries(entries)) return false;
 	return writeZipEntries(entries, out);

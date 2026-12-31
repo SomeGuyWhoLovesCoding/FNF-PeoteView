@@ -318,7 +318,6 @@ public:
 		double lastPos = 0.0;
 		int64_t baseId = 0;
 		std::vector<ChartNote> notes;
-		std::vector<uint64_t> extras;
 		bool bitsInit = false;
 		FlagBits judge;
 		FlagBits hit;
@@ -335,7 +334,6 @@ public:
 		size_t local = 0;
 		ChartNote out{};
 		int64_t outId = -1;
-		uint64_t outExtra = 0;
 		int64_t skipLo = -1;
 		int64_t skipHi = -1;
 		bool skipGroupsPending = false;
@@ -443,37 +441,23 @@ public:
 		tc = TimeCursor();
 	}
 
-	bool adoptDecoded(std::vector<ChartNote>&& all, std::vector<uint64_t>&& extraIn = std::vector<uint64_t>()) {
+	bool adoptDecoded(std::vector<ChartNote>&& all) {
 		clear();
-		struct Pair { ChartNote n; uint64_t e; };
-		std::vector<Pair> pairs;
-		pairs.reserve(all.size());
-		const bool haveExtras = extraIn.size() == all.size();
-		for (size_t i = 0; i < all.size(); ++i) {
-			Pair p;
-			p.n = all[i];
-			p.e = haveExtras ? extraIn[i] : 0ull;
-			pairs.push_back(p);
-		}
+		std::vector<ChartNote> notes = std::move(all);
 		bool sorted = true;
-		for (size_t i = 1; i < pairs.size(); ++i)
-			if (pairs[i].n.pos < pairs[i - 1].n.pos) { sorted = false; break; }
+		for (size_t i = 1; i < notes.size(); ++i)
+			if (notes[i].pos < notes[i - 1].pos) { sorted = false; break; }
 		if (!sorted) {
-			std::stable_sort(pairs.begin(), pairs.end(), [](const Pair& a, const Pair& b) { return a.n.pos < b.n.pos; });
+			std::stable_sort(notes.begin(), notes.end(), [](const ChartNote& a, const ChartNote& b) { return a.pos < b.pos; });
 		}
 		size_t i = 0;
-		while (i < pairs.size()) {
-			const int64_t sec = secondOf(pairs[i].n.pos);
+		while (i < notes.size()) {
+			const int64_t sec = secondOf(notes[i].pos);
 			size_t j = i + 1;
-			while (j < pairs.size() && secondOf(pairs[j].n.pos) == sec) ++j;
+			while (j < notes.size() && secondOf(notes[j].pos) == sec) ++j;
 			Unit u;
 			u.sec = sec;
-			u.notes.reserve(j - i);
-			u.extras.reserve(j - i);
-			for (size_t k = i; k < j; ++k) {
-				u.notes.push_back(pairs[k].n);
-				u.extras.push_back(pairs[k].e);
-			}
+			u.notes.assign(notes.begin() + (long)i, notes.begin() + (long)j);
 			u.noteCount = u.notes.size();
 			u.firstPos = u.notes.front().pos;
 			u.lastPos = u.notes.back().pos;
@@ -482,41 +466,6 @@ public:
 		}
 		rebuildTotals();
 		return true;
-	}
-
-	uint64_t getNoteExtra(int64_t id) const {
-		if (id < 0 || id >= totalNotes) return 0ull;
-		const size_t ui = unitById(id);
-		if (ui >= units.size()) return 0ull;
-		const Unit& u = units[ui];
-		const size_t local = (size_t)(id - u.baseId);
-		if (local >= u.extras.size()) return 0ull;
-		return u.extras[local];
-	}
-
-	void setNoteExtra(int64_t id, uint64_t extra) {
-		if (id < 0 || id >= totalNotes) return;
-		const size_t ui = unitById(id);
-		if (ui >= units.size()) return;
-		Unit& u = units[ui];
-		const size_t local = (size_t)(id - u.baseId);
-		if (local >= u.extras.size()) return;
-		u.extras[local] = extra;
-	}
-
-	void collectAll(std::vector<ChartNote>& notes, std::vector<uint64_t>& extras) const {
-		notes.clear();
-		extras.clear();
-		size_t total = 0;
-		for (const auto& u : units) total += u.notes.size();
-		notes.reserve(total);
-		extras.reserve(total);
-		for (const auto& u : units) {
-			for (size_t i = 0; i < u.notes.size(); ++i) {
-				notes.push_back(u.notes[i]);
-				extras.push_back(i < u.extras.size() ? u.extras[i] : 0ull);
-			}
-		}
 	}
 
 	bool getNoteFields(int64_t id, double& pos, double& dur, uint64_t& kind) {
@@ -613,8 +562,6 @@ public:
 		const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), cn.pos, [](double v, const ChartNote& n) { return v < n.pos; });
 		const size_t slot = (size_t)(it - u.notes.begin());
 		u.notes.insert(it, cn);
-		if (u.extras.size() < u.notes.size() - 1) u.extras.resize(u.notes.size() - 1, 0ull);
-		u.extras.insert(u.extras.begin() + (long)slot, 0ull);
 		if (u.bitsInit) { u.judge.insertBlock(slot, 1); u.hit.insertBlock(slot, 1); }
 		u.noteCount = u.notes.size();
 		rebuildTotals();
@@ -631,8 +578,6 @@ public:
 		size_t slot = (size_t)(id - u.baseId);
 		if (slot > u.notes.size()) slot = u.notes.size();
 		u.notes.insert(u.notes.begin() + (long)slot, cn);
-		if (u.extras.size() < u.notes.size() - 1) u.extras.resize(u.notes.size() - 1, 0ull);
-		u.extras.insert(u.extras.begin() + (long)slot, 0ull);
 		if (u.bitsInit) { u.judge.insertBlock(slot, 1); u.hit.insertBlock(slot, 1); }
 		u.noteCount = u.notes.size();
 		rebuildTotals();
@@ -644,8 +589,6 @@ public:
 		Unit& u = units[ui];
 		if (slot > u.notes.size()) slot = u.notes.size();
 		u.notes.insert(u.notes.begin() + (long)slot, cns, cns + m);
-		if (u.extras.size() < u.notes.size() - m) u.extras.resize(u.notes.size() - m, 0ull);
-		u.extras.insert(u.extras.begin() + (long)slot, m, 0ull);
 		if (u.bitsInit) { u.judge.insertBlock(slot, m); u.hit.insertBlock(slot, m); }
 		u.noteCount = u.notes.size();
 	}
@@ -823,7 +766,6 @@ public:
 			const size_t local = (size_t)(id - u.baseId);
 			if (local >= u.notes.size()) return;
 			u.notes.erase(u.notes.begin() + (long)local);
-			if (local < u.extras.size()) u.extras.erase(u.extras.begin() + (long)local);
 			if (u.bitsInit) { u.judge.eraseBlock(local, 1); u.hit.eraseBlock(local, 1); }
 			u.noteCount = u.notes.size();
 		}
@@ -839,25 +781,19 @@ public:
 		Unit& u = units[ui];
 		const size_t local = (size_t)(id - u.baseId);
 		if (local >= u.notes.size()) return -1;
-		const uint64_t oldExtra = local < u.extras.size() ? u.extras[local] : 0ull;
 		if (secondOf(cn.pos) != u.sec) {
 			remove(id);
-			const int64_t got = add(cn);
-			if (got >= 0 && oldExtra > 0ull) setNoteExtra(got, oldExtra);
-			return got;
+			return add(cn);
 		}
 		size_t slot = local;
 		if (cn.pos == u.notes[local].pos) {
 			u.notes[local] = cn;
 		} else {
 			u.notes.erase(u.notes.begin() + (long)local);
-			if (local < u.extras.size()) u.extras.erase(u.extras.begin() + (long)local);
 			const auto it = std::upper_bound(u.notes.begin(), u.notes.end(), cn.pos,
 				[](double v, const ChartNote& n) { return v < n.pos; });
 			slot = (size_t)(it - u.notes.begin());
 			u.notes.insert(it, cn);
-			if (u.extras.size() < u.notes.size() - 1) u.extras.resize(u.notes.size() - 1, 0ull);
-			u.extras.insert(u.extras.begin() + (long)slot, oldExtra);
 			if (u.bitsInit) {
 				u.judge.eraseBlock(local, 1); u.hit.eraseBlock(local, 1);
 				u.judge.insertBlock(slot, 1); u.hit.insertBlock(slot, 1);
@@ -1027,7 +963,6 @@ public:
 		}
 		tc.out = n;
 		tc.outId = u.baseId + (int64_t)tc.local;
-		tc.outExtra = tc.local < u.extras.size() ? u.extras[tc.local] : 0ull;
 		const int64_t emittedId = tc.outId;
 		size_t nUi = tc.ui;
 		size_t nLocal = tc.local + 1;
@@ -1070,7 +1005,6 @@ public:
 
 	double timePos() const { return tc.out.pos; }
 	double timeDur() const { return tc.out.dur; }
-	uint64_t timeExtra() const { return tc.outExtra; }
 	uint64_t timeKind() const { return chart_kindOf(tc.out); }
 	int64_t timeId() const { return tc.outId; }
 	int64_t timeSkipLo() const { return tc.skipLo; }
@@ -1364,13 +1298,16 @@ public:
 	bool convertFormat(int target) {
 		if (target != 0 && target != 1) return false;
 		std::vector<ChartNote> notes;
-		std::vector<uint64_t> extras;
 		std::string oldPath;
 		{
 			std::unique_lock<std::shared_mutex> lk(dataMutex);
 			if (filename.empty()) return false;
 			oldPath = filename;
-			store.collectAll(notes, extras);
+			size_t total = 0;
+			for (const auto& u : store.units) total += u.notes.size();
+			notes.reserve(total);
+			for (const auto& u : store.units)
+				for (const ChartNote& cn : u.notes) notes.push_back(cn);
 		}
 		std::filesystem::path src(oldPath);
 		std::string stem = src.stem().string();
@@ -1379,7 +1316,7 @@ public:
 			? std::filesystem::path(stem + (target == 1 ? ".tfvc" : ".fvc"))
 			: (src.parent_path() / (stem + (target == 1 ? ".tfvc" : ".fvc")));
 		std::vector<uint8_t> bytes;
-		if (!encodeChartNotesCountedToBytes(notes, extras, target, bytes)) return false;
+		if (!encodeChartNotesToBytes(notes, target, bytes)) return false;
 		ChartSaver::queue(targetPath.string(), std::move(bytes));
 		ChartSaver::drain();
 		if (!ChartSaver::lastWriteOk()) return false;
@@ -1521,11 +1458,6 @@ public:
 	int64_t timeId() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
 		return store.timeId();
-	}
-	int64_t timeExtra() {
-		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		const uint64_t e = store.timeExtra();
-		return e > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)e;
 	}
 	int64_t timeSkipLo() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
@@ -1896,7 +1828,6 @@ double core_timePos() { return gReader ? gReader->timePos() : 0.0; }
 double core_timeDur() { return gReader ? gReader->timeDur() : 0.0; }
 int64_t core_timeKind() { return gReader ? (int64_t)gReader->timeKind() : 0; }
 int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
-int64_t core_timeExtra() { return gReader ? gReader->timeExtra() : 0; }
 int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
 int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
 int core_timeSkipGroupCount() { return gReader ? gReader->timeSkipGroupCount() : 0; }
@@ -2104,22 +2035,8 @@ int64_t core_editorAdd(double position, double duration, int32_t index, int32_t 
 	if (!gReader) return -1;
 	return gReader->edAdd(position, duration, index, type, lane);
 }
-static bool parseU64Text(const char* text, uint64_t& out) {
-	if (!text || !*text) return false;
-	uint64_t v = 0ull;
-	for (const char* p = text; *p; ++p) {
-		if (*p < '0' || *p > '9') return false;
-		const uint64_t digit = (uint64_t)(*p - '0');
-		if (v > ((std::numeric_limits<uint64_t>::max)() - digit) / 10ull) return false;
-		v = v * 10ull + digit;
-	}
-	out = v;
-	return true;
-}
-int64_t core_editorAddJack(double firstPos, double lastPos, double duration, const char* countText, int32_t index, int32_t type, int32_t lane) {
+int64_t core_editorAddJack(double firstPos, double lastPos, double duration, int32_t count, int32_t index, int32_t type, int32_t lane) {
 	if (!gReader) return 0;
-	uint64_t count = 0ull;
-	if (!parseU64Text(countText, count)) return 0;
 	return gReader->edAddJack(firstPos, lastPos, duration, count, index, type, lane);
 }
 bool core_editorRemove(int64_t id) { return gReader && gReader->edRemove(id); }
