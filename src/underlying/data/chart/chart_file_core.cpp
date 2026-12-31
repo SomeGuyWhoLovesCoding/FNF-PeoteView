@@ -321,6 +321,8 @@ public:
 	}
 };
 
+static std::atomic<uint64_t> gSpamMapEpoch{1};
+
 class ShardedNoteStore {
 public:
 	// A spam marker judges every note independently, keyed by its unique
@@ -353,6 +355,7 @@ public:
 		// one track. Local ids are interleaved by note index, then track.
 		std::vector<fvc8::SpamTrack> spamTracks;
 		bool spamAligned = true;
+		uint64_t spamMapSig = 0;
 		std::vector<std::vector<SpamBlock>> spamBlocks;
 		bool bitsInit = false;
 		FlagBits judge;
@@ -492,24 +495,33 @@ public:
 			const double p = fvc8::spamTrackPos(t.basePos, t.step, idx);
 			return strictGreater ? (p > target) : (p >= target);
 		};
-		uint64_t lo = 0, hi = count;
-		// Fast path: estimate the index from the linear position formula,
-		// then bracket a tiny window around it with exact comparisons. The
-		// estimate is normally within one index. Non-aligned overlapping
-		// markers query this for every track on every note, so avoiding the
-		// full binary search here matters. Fall back when not bracketed.
+		// Fast path: estimate the index from the linear position formula.
+		// Double rounding moves the exact index by less than one in
+		// practice, so a tiny exact walk settles it without a binary search.
+		// Non-aligned overlapping markers query this for every track on
+		// every note, so this is the hottest lookup in the chart reader.
 		if (t.step > 0.0) {
 			const double q = (target - t.basePos) / t.step;
 			if (q > 4.0 && count > 8ull && q < (double)(count - 4ull)) {
-				const uint64_t est = (uint64_t)q;
-				const uint64_t a = est - 4ull;
-				const uint64_t b = est + 4ull;
-				if (!atOrPast(a) && atOrPast(b)) {
-					lo = a;
-					hi = b;
+				uint64_t idx = (uint64_t)q;
+				bool good = true;
+				if (atOrPast(idx - 1ull)) {
+					int steps = 0;
+					while (idx > 0ull && atOrPast(idx - 1ull)) {
+						--idx;
+						if (++steps > 8) { good = false; break; }
+					}
+				} else {
+					int steps = 0;
+					while (idx < count && !atOrPast(idx)) {
+						++idx;
+						if (++steps > 8) { good = false; break; }
+					}
 				}
+				if (good) return idx;
 			}
 		}
+		uint64_t lo = 0, hi = count;
 		while (lo < hi) {
 			const uint64_t mid = lo + (hi - lo) / 2;
 			if (atOrPast(mid)) hi = mid; else lo = mid + 1;
@@ -614,6 +626,113 @@ public:
 		noteIdxOut = n;
 		return true;
 	}
+	// Fast inverse lookup for non-aligned units whose tracks use different
+	// steps. The merged density of a marker is piecewise constant, so a few
+	// Newton steps from a linear estimate land within a few notes of the
+	// requested local index. Pick the exact note there and verify it with
+	// spamLocalOfTrack; any failure falls back to the exact search below.
+	// Without this, every lookup binary-searched the whole double bit range
+	// (about 6 us), and gameplay looked up every head several times.
+	static bool spamTrackAtLocalEstimated(const std::vector<fvc8::SpamTrack>& tracks,
+			uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
+		const size_t k = tracks.size();
+		if (k == 0 || k > 16) return false;
+		double minPos = 0.0, maxPos = 0.0;
+		double trackLast[16];
+		uint64_t total = 0;
+		bool havePos = false;
+		for (size_t i = 0; i < k; ++i) {
+			const auto& t = tracks[i];
+			if (t.count == 0ull) return false;
+			const double first = t.basePos;
+			const double last = fvc8::spamTrackLastPos(t);
+			trackLast[i] = last;
+			if (!havePos) {
+				minPos = first; maxPos = last; havePos = true;
+			} else {
+				if (first < minPos) minPos = first;
+				if (last > maxPos) maxPos = last;
+			}
+			total += t.count;
+		}
+		if (!havePos || local >= total || !(maxPos > minPos)) return false;
+		double p = minPos + (maxPos - minPos) * ((double)local / (double)total);
+		for (int iter = 0; iter < 8; ++iter) {
+			uint64_t before = 0;
+			double dens = 0.0;
+			for (size_t i = 0; i < k; ++i) {
+				const auto& t = tracks[i];
+				before += spamLowerBoundLocal(t, p, false);
+				if (p >= t.basePos && p <= trackLast[i] && t.step > 0.0) {
+					const double inv = 1.0 / t.step;
+					if (inv > 0.0 && inv < 1e300) dens += inv;
+				}
+			}
+			const double diff = (double)local - (double)before;
+			if (diff > -2.0 && diff < 2.0) break;
+			if (!(dens > 0.0)) break;
+			const double delta = diff / dens;
+			if (!(delta == delta)) return false;
+			double np = p + delta;
+			if (!(np > minPos)) np = minPos;
+			if (np > maxPos) np = maxPos;
+			if (np == p) break;
+			p = np;
+		}
+		uint64_t before = 0;
+		for (const auto& t : tracks) before += spamLowerBoundLocal(t, p, false);
+		uint64_t idx[16];
+		uint32_t chosenTrack = 0;
+		uint64_t chosenIdx = 0;
+		if (local >= before) {
+			const uint64_t off = local - before;
+			if (off > 64ull) return false;
+			for (size_t i = 0; i < k; ++i) idx[i] = spamLowerBoundLocal(tracks[i], p, false);
+			for (uint64_t step = 0; step <= off; ++step) {
+				bool found = false;
+				double bestPos = 0.0;
+				uint32_t bestT = 0;
+				uint64_t bestIdx = 0;
+				for (size_t i = 0; i < k; ++i) {
+					if (idx[i] >= tracks[i].count) continue;
+					const double q = fvc8::spamTrackPos(tracks[i].basePos, tracks[i].step, idx[i]);
+					if (!found || q < bestPos || (q == bestPos && (uint32_t)i < bestT)) {
+						found = true; bestPos = q; bestT = (uint32_t)i; bestIdx = idx[i];
+					}
+				}
+				if (!found) return false;
+				chosenTrack = bestT;
+				chosenIdx = bestIdx;
+				++idx[bestT];
+			}
+		} else {
+			const uint64_t off = before - local;
+			if (off > 64ull) return false;
+			for (size_t i = 0; i < k; ++i) idx[i] = spamLowerBoundLocal(tracks[i], p, false);
+			for (uint64_t step = 0; step < off; ++step) {
+				bool found = false;
+				double bestPos = 0.0;
+				uint32_t bestT = 0;
+				uint64_t bestIdx = 0;
+				for (size_t i = 0; i < k; ++i) {
+					if (idx[i] == 0ull) continue;
+					const uint64_t n = idx[i] - 1ull;
+					const double q = fvc8::spamTrackPos(tracks[i].basePos, tracks[i].step, n);
+					if (!found || q > bestPos || (q == bestPos && (uint32_t)i > bestT)) {
+						found = true; bestPos = q; bestT = (uint32_t)i; bestIdx = n;
+					}
+				}
+				if (!found) return false;
+				chosenTrack = bestT;
+				chosenIdx = bestIdx;
+				idx[bestT] = bestIdx;
+			}
+		}
+		if (spamLocalOfTrack(tracks, chosenTrack, chosenIdx) != local) return false;
+		trackOut = chosenTrack;
+		noteIdxOut = chosenIdx;
+		return true;
+	}
 	static bool spamTrackAtLocal(const std::vector<fvc8::SpamTrack>& tracks,
 			bool aligned, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (tracks.empty()) return false;
@@ -629,6 +748,7 @@ public:
 			return noteIdxOut < tracks[(size_t)trackOut].count;
 		}
 		if (spamTrackAtLocalSameStep(tracks, local, trackOut, noteIdxOut)) return true;
+		if (spamTrackAtLocalEstimated(tracks, local, trackOut, noteIdxOut)) return true;
 		bool havePos = false;
 		double minPos = 0.0, maxPos = 0.0;
 		for (const auto& t : tracks) {
@@ -696,10 +816,59 @@ public:
 		}
 		return false;
 	}
+	// Per-thread decode cache for non-aligned overlapping markers. Gameplay
+	// looks up the same head from judge, draw, hold-threshold and field paths,
+	// and redraws every visible head for ~25 consecutive frames; without the
+	// cache each lookup ran the multi-track inverse search again. Entries
+	// carry the structural epoch and unit signature, so any chart edit
+	// invalidates them without cross-thread locking.
+	struct SpamMapCacheEntry {
+		uint64_t epoch = 0;
+		uint64_t id = ~0ull;
+		uint64_t sig = 0;
+		uint64_t packed = 0; // noteIdx << 4 | track
+	};
+	static constexpr size_t kSpamMapSets = 32768;
 	static inline bool spamTrackInfo(const Unit& u, uint64_t local, uint32_t& trackOut, uint64_t& noteIdxOut) {
 		if (!u.spam || u.spamTracks.empty()) return false;
 		if (local >= unitSpamLocalCount(u)) return false;
-		return spamTrackAtLocal(u.spamTracks, spamUnitAligned(u), local, trackOut, noteIdxOut);
+		const bool aligned = spamUnitAligned(u);
+		const size_t k = u.spamTracks.size();
+		if (aligned || k <= 1u || k > 16u)
+			return spamTrackAtLocal(u.spamTracks, aligned, local, trackOut, noteIdxOut);
+		static thread_local std::unique_ptr<SpamMapCacheEntry[]> cache;
+		static thread_local std::unique_ptr<uint8_t[]> fifo;
+		if (!cache) {
+			cache.reset(new SpamMapCacheEntry[kSpamMapSets * 4u]());
+			fifo.reset(new uint8_t[kSpamMapSets]());
+		}
+		const uint64_t ep = gSpamMapEpoch.load(std::memory_order_relaxed);
+		const uint64_t id = (uint64_t)(u.baseId + (int64_t)local);
+		uint64_t h = id;
+		h ^= h >> 33; h *= 0xff51afd7ed558ccdull; h ^= h >> 33;
+		const size_t set = (size_t)(h & (kSpamMapSets - 1u)) * 4u;
+		for (size_t i = 0; i < 4u; ++i) {
+			const auto& e = cache[set + i];
+			if (e.epoch == ep && e.id == id && e.sig == u.spamMapSig) {
+				const uint32_t tr = (uint32_t)(e.packed & 15ull);
+				const uint64_t ni = e.packed >> 4;
+				if (tr < k && ni < u.spamTracks[tr].count) {
+					trackOut = tr;
+					noteIdxOut = ni;
+					return true;
+				}
+			}
+		}
+		if (!spamTrackAtLocal(u.spamTracks, false, local, trackOut, noteIdxOut)) return false;
+		if (trackOut < 16u && (noteIdxOut >> 40) == 0ull) {
+			const size_t slot = set + (size_t)(fifo[set >> 2]++ & 3u);
+			SpamMapCacheEntry& e = cache[slot];
+			e.epoch = ep;
+			e.id = id;
+			e.sig = u.spamMapSig;
+			e.packed = (noteIdxOut << 4) | (uint64_t)trackOut;
+		}
+		return true;
 	}
 	static uint64_t spamFirstLocalAtOrAfter(const Unit& u, double target, bool strictGreater) {
 		uint64_t best = ~0ull;
@@ -1084,6 +1253,7 @@ public:
 	}
 
 	void rebuildTotals() {
+		gSpamMapEpoch.fetch_add(1ull, std::memory_order_relaxed);
 		emittedIds.clear();
 		passActive = false;
 		skipPassFirstId = 0;
@@ -1107,6 +1277,25 @@ public:
 				}
 			}
 			u.baseId = base;
+			if (u.spam) {
+				uint64_t h = 1469598103934665603ull;
+				auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+				mix((uint64_t)u.baseId);
+				mix(u.noteCount);
+				mix((uint64_t)u.spamTracks.size());
+				for (const auto& t : u.spamTracks) {
+					mix(fvc8::dblBits(t.basePos));
+					mix(fvc8::dblBits(t.step));
+					mix(fvc8::dblBits(t.dur));
+					mix(t.count);
+					mix(t.countHi);
+					mix((uint64_t)t.idx);
+					mix((uint64_t)t.kindLo);
+				}
+				u.spamMapSig = h ? h : 1ull;
+			} else {
+				u.spamMapSig = 0ull;
+			}
 			base += (int64_t)u.noteCount;
 		}
 		totalNotes = base;
@@ -1114,6 +1303,7 @@ public:
 
 	void materializeSpam(Unit& u) {
 		if (!u.spam) return;
+		gSpamMapEpoch.fetch_add(1ull, std::memory_order_relaxed);
 		const uint64_t n = unitLocalCount(u);
 		const bool aligned = spamUnitAligned(u);
 		const bool mixed = unitMixed(u);
@@ -1293,6 +1483,7 @@ public:
 	size_t shardCount() const { return units.size(); }
 
 	void clear() {
+		gSpamMapEpoch.fetch_add(1ull, std::memory_order_relaxed);
 		units.clear();
 		totalNotes = 0;
 		skipGroups.clear();
@@ -2624,11 +2815,47 @@ public:
 	static uint64_t spamSkipLowerBound(const fvc8::SpamTrack& t, uint64_t begin,
 			double last, double skipGap) {
 		if (begin >= t.count) return t.count;
+		auto past = [&](uint64_t idx) -> bool {
+			const double p = fvc8::spamTrackPos(t.basePos, t.step, idx);
+			return !((p - last) < skipGap);
+		};
+		// Tracks that have not started yet or already ended (or whose
+		// begin note is already past the gap) answer without a search.
+		if (past(begin)) return begin;
+		if (!past(t.count - 1ull)) return t.count;
+		// Estimate the landing index from the linear position formula and walk
+		// the last few indices with exact comparisons. A full binary search
+		// over a marker of billions of notes ran on every emitted head of
+		// non-aligned multi-track markers, which made those markers cost
+		// 10x-15x more than aligned ones. Fall back to the exact range when
+		// the estimate does not settle in a few steps.
+		if (t.step > 0.0 && t.count > 8ull) {
+			const double q = ((last + skipGap) - t.basePos) / t.step;
+			if (q > (double)begin + 4.0 && q < (double)(t.count - 4ull)) {
+				uint64_t idx = (uint64_t)q;
+				if (idx <= begin) idx = begin + 1ull;
+				bool good = true;
+				if (past(idx)) {
+					int steps = 0;
+					while (idx > begin && past(idx - 1ull)) {
+						--idx;
+						if (++steps > 8) { good = false; break; }
+					}
+					if (idx > begin && past(idx - 1ull)) good = false;
+				} else {
+					int steps = 0;
+					while (idx < t.count && !past(idx)) {
+						++idx;
+						if (++steps > 9) { good = false; break; }
+					}
+				}
+				if (good) return idx < t.count ? idx : t.count;
+			}
+		}
 		uint64_t lo = begin, hi = t.count;
 		while (lo < hi) {
 			const uint64_t mid = lo + (hi - lo) / 2;
-			const double p = fvc8::spamTrackPos(t.basePos, t.step, mid);
-			if ((p - last) < skipGap) lo = mid + 1; else hi = mid;
+			if (past(mid)) hi = mid; else lo = mid + 1;
 		}
 		return lo;
 	}
@@ -2863,47 +3090,147 @@ public:
 		}
 		if (fastSpam) {
 			if (nUi == tc.ui) {
-				uint32_t nt = 0;
-				uint64_t ni = 0;
-				double np = 0.0;
-				if (spamNonAlignedNextAfter(u, tc.headTrack, p, nt, ni, np)) {
-					if (tc.skipGap > 0.0 && np > p && (np - p) < tc.skipGap) {
-						uint32_t lt = 0;
-						uint64_t li = 0;
-						double lp = 0.0;
-						if (spamNonAlignedLanding(u, p, tc.skipGap, lt, li, lp)) {
-							const uint64_t nl = spamLocalOfTrack(u.spamTracks, lt, li);
-							const int64_t firstSkipped = emittedId + 1;
-							const int64_t hi = u.baseId + (int64_t)nl - 1;
-							if (hi >= firstSkipped) {
-								tc.skipLo = firstSkipped;
-								tc.skipHi = hi;
-								addFlatSpamSkipGroups(u, p, tc.skipGap);
+				const size_t k = u.spamTracks.size();
+				if (k <= 16u) {
+					// One pass per track finds the first event after the current
+					// head and the first event past the skip gap (the landing).
+					// This replaces the old next/landing/local/groups passes,
+					// which repeated the same per-track searches four times.
+					uint64_t lbArr[16];
+					uint64_t landArr[16];
+					bool haveNext = false;
+					bool haveLand = false;
+					bool samePos = false;
+					bool anySkip = false;
+					uint32_t nextT = 0, landT = 0;
+					uint64_t nextI = 0, landI = 0;
+					double nextPos = 0.0, landPos = 0.0;
+					for (uint32_t ti = 0; ti < (uint32_t)k; ++ti) {
+						const auto& tr = u.spamTracks[ti];
+						uint64_t lb = spamLowerBoundLocal(tr, p, false);
+						if (lb < tr.count) {
+							double lp = fvc8::spamTrackPos(tr.basePos, tr.step, lb);
+							if (lp == p && ti <= tc.headTrack) {
+								++lb;
+								if (lb < tr.count) lp = fvc8::spamTrackPos(tr.basePos, tr.step, lb);
 							}
-							tc.local = nl;
-							tc.headTrack = lt;
-							tc.headIdx = li;
+							if (lb < tr.count) {
+								if (lp == p) samePos = true;
+								if (!haveNext || lp < nextPos || (lp == nextPos && ti < nextT)) {
+									haveNext = true;
+									nextPos = lp;
+									nextT = ti;
+									nextI = lb;
+								}
+							}
+						}
+						lbArr[ti] = lb;
+						uint64_t land = lb;
+						if (tc.skipGap > 0.0 && lb < tr.count) {
+							land = spamSkipLowerBound(tr, lb, p, tc.skipGap);
+							if (land > lb) anySkip = true;
+						}
+						landArr[ti] = land;
+						if (land < tr.count) {
+							const double q = fvc8::spamTrackPos(tr.basePos, tr.step, land);
+							if (!haveLand || q < landPos || (q == landPos && ti < landT)) {
+								haveLand = true;
+								landPos = q;
+								landT = ti;
+								landI = land;
+							}
+						}
+					}
+					if (samePos || tc.skipGap <= 0.0 || !anySkip) {
+						if (haveNext) {
+							tc.local = tc.local + 1ull;
+							tc.headTrack = nextT;
+							tc.headIdx = nextI;
 							tc.haveHead = true;
 							return true;
 						}
+					} else if (haveLand) {
+						const uint64_t nl = spamLocalOfTrack(u.spamTracks, landT, landI);
+						const int64_t firstSkipped = emittedId + 1;
+						const int64_t hi = u.baseId + (int64_t)nl - 1;
+						if (hi >= firstSkipped) {
+							tc.skipLo = firstSkipped;
+							tc.skipHi = hi;
+							for (uint32_t ti = 0; ti < (uint32_t)k; ++ti) {
+								const uint64_t cnt = landArr[ti] - lbArr[ti];
+								if (cnt == 0ull) continue;
+								const auto& tr = u.spamTracks[ti];
+								addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
+									(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), cnt);
+							}
+						}
+						tc.local = nl;
+						tc.headTrack = landT;
+						tc.headIdx = landI;
+						tc.haveHead = true;
+						return true;
+					} else {
 						const int64_t firstSkipped = emittedId + 1;
 						const int64_t hi = u.baseId + (int64_t)u.noteCount - 1;
 						if (hi >= firstSkipped) {
 							tc.skipLo = firstSkipped;
 							tc.skipHi = hi;
-							addFlatSpamSkipGroups(u, p, tc.skipGap);
+							for (uint32_t ti = 0; ti < (uint32_t)k; ++ti) {
+								const uint64_t cnt = landArr[ti] - lbArr[ti];
+								if (cnt == 0ull) continue;
+								const auto& tr = u.spamTracks[ti];
+								addSkipGroup((uint32_t)(tr.kindLo & 0xFFu), tr.idx,
+									(uint32_t)((tr.kindLo >> 8) & 0xFFFFFFu), cnt);
+							}
 						}
 						tc.ui = tc.ui + 1;
 						tc.local = 0;
 						tc.haveHead = false;
 						return true;
 					}
-					const uint64_t nl = spamLocalOfTrack(u.spamTracks, nt, ni);
-					tc.local = nl;
-					tc.headTrack = nt;
-					tc.headIdx = ni;
-					tc.haveHead = true;
-					return true;
+				} else {
+					uint32_t nt = 0;
+					uint64_t ni = 0;
+					double np = 0.0;
+					if (spamNonAlignedNextAfter(u, tc.headTrack, p, nt, ni, np)) {
+						if (tc.skipGap > 0.0 && np > p && (np - p) < tc.skipGap) {
+							uint32_t lt = 0;
+							uint64_t li = 0;
+							double lp = 0.0;
+							if (spamNonAlignedLanding(u, p, tc.skipGap, lt, li, lp)) {
+								const uint64_t nl = spamLocalOfTrack(u.spamTracks, lt, li);
+								const int64_t firstSkipped = emittedId + 1;
+								const int64_t hi = u.baseId + (int64_t)nl - 1;
+								if (hi >= firstSkipped) {
+									tc.skipLo = firstSkipped;
+									tc.skipHi = hi;
+									addFlatSpamSkipGroups(u, p, tc.skipGap);
+								}
+								tc.local = nl;
+								tc.headTrack = lt;
+								tc.headIdx = li;
+								tc.haveHead = true;
+								return true;
+							}
+							const int64_t firstSkipped = emittedId + 1;
+							const int64_t hi = u.baseId + (int64_t)u.noteCount - 1;
+							if (hi >= firstSkipped) {
+								tc.skipLo = firstSkipped;
+								tc.skipHi = hi;
+								addFlatSpamSkipGroups(u, p, tc.skipGap);
+							}
+							tc.ui = tc.ui + 1;
+							tc.local = 0;
+							tc.haveHead = false;
+							return true;
+						}
+						const uint64_t nl = spamLocalOfTrack(u.spamTracks, nt, ni);
+						tc.local = nl;
+						tc.headTrack = nt;
+						tc.headIdx = ni;
+						tc.haveHead = true;
+						return true;
+					}
 				}
 			}
 			tc.ui = nUi;
@@ -3397,6 +3724,16 @@ private:
 	std::atomic<bool> lastWriteSucceeded{ true };
 };
 
+struct TimeSnapshot {
+	double pos = 0.0;
+	double dur = 0.0;
+	uint64_t kind = 0;
+	int64_t id = -1;
+	int64_t skipLo = -1;
+	int64_t skipHi = -1;
+};
+static thread_local TimeSnapshot gTimeSnap;
+
 class ChartFileReader {
 private:
 	struct EditorMarker {
@@ -3544,7 +3881,16 @@ public:
 	}
 	bool timeNext() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
-		return store.timeNext();
+		const bool ok = store.timeNext();
+		// Snapshot the emitted item under the same lock so the hot Haxe loop
+		// can read its fields without taking six more shared locks per note.
+		gTimeSnap.pos = store.timePos();
+		gTimeSnap.dur = store.timeDur();
+		gTimeSnap.kind = store.timeKind();
+		gTimeSnap.id = store.timeId();
+		gTimeSnap.skipLo = store.timeSkipLo();
+		gTimeSnap.skipHi = store.timeSkipHi();
+		return ok;
 	}
 	double timePos() {
 		std::shared_lock<std::shared_mutex> lk(dataMutex);
@@ -4172,6 +4518,7 @@ void core_setJudgeState(int64_t globalIndex, int state) {
 }
 
 int64_t core_timePrepare(double fromSec, double toSec, double skipGapSec) {
+	gTimeSnap = TimeSnapshot();
 	if (!gReader) return 0;
 	return gReader->timePrepare(fromSec, toSec, skipGapSec);
 }
@@ -4179,12 +4526,12 @@ bool core_timeNext() {
 	if (!gReader) return false;
 	return gReader->timeNext();
 }
-double core_timePos() { return gReader ? gReader->timePos() : 0.0; }
-double core_timeDur() { return gReader ? gReader->timeDur() : 0.0; }
-int64_t core_timeKind() { return gReader ? (int64_t)gReader->timeKind() : 0; }
-int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
-int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
-int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
+double core_timePos() { return gTimeSnap.pos; }
+double core_timeDur() { return gTimeSnap.dur; }
+int64_t core_timeKind() { return (int64_t)gTimeSnap.kind; }
+int64_t core_timeId() { return gTimeSnap.id; }
+int64_t core_timeSkipLo() { return gTimeSnap.skipLo; }
+int64_t core_timeSkipHi() { return gTimeSnap.skipHi; }
 int core_timeSkipGroupCount() { return gReader ? gReader->timeSkipGroupCount() : 0; }
 int core_timeSkipGroupLane(int at) { return gReader ? gReader->timeSkipGroupLane(at) : 0; }
 int core_timeSkipGroupIndex(int at) { return gReader ? gReader->timeSkipGroupIndex(at) : 0; }

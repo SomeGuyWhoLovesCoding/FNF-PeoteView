@@ -166,6 +166,13 @@ class NoteSpawner {
 	// back to one visible note, so no skipped count is dropped.
 	function distributeSkipped(count:Int, skipLo:Int64, skipHi:Int64) {
 		var remaining = Int64.add(Int64.sub(skipHi, skipLo), Int64.ofInt(1));
+		// With one pending note every skipped count must end up on it anyway,
+		// so skip the per-group native queries and the fallback state scan.
+		if (count == 1) {
+			var one = pending[0];
+			one.extra = Int64.add(one.extra, remaining);
+			return;
+		}
 		var lanes = parent.strumlines.length;
 		var groups = File.timeSkipGroupCount();
 		var g = 0;
