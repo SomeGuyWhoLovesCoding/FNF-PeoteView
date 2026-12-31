@@ -63,6 +63,12 @@ class EditorFormPopup {
 	static final BODY_SCALE:Float = 0.7;
 
 	var rowH:Int = 30;
+	/** First visible row when there are more rows than fit on screen. */
+	var scrollRow:Int = 0;
+	/** Number of rows that fit on screen at once. */
+	var visibleRows:Int = 0;
+	/** Floating windows have no dim backdrop and do not close on an outside click. */
+	var floating:Bool = false;
 
 	function new(parent:PlayFieldEditorMode, titleText:String, rowLabels:Array<String>) {
 		this.parent = parent;
@@ -99,8 +105,15 @@ class EditorFormPopup {
 			rowH = 24;
 
 		var rows = rowLabels.length;
+		// Cap the visible rows to what fits on screen; extra rows scroll into view.
+		var maxFit = Std.int(Math.floor(((Main.INITIAL_HEIGHT - 24 - TITLE_H - PAD_TOP - PAD_BOTTOM) / rowH - 2) / 2));
+		if (maxFit < 1)
+			maxFit = 1;
+		visibleRows = rows < maxFit ? rows : maxFit;
+		if (visibleRows < 1)
+			visibleRows = 1;
 		// Every row takes two lines (row text + a blank style line).
-		var panelH = TITLE_H + PAD_TOP + (rows * 2 + 2) * rowH + PAD_BOTTOM;
+		var panelH = TITLE_H + PAD_TOP + (visibleRows * 2 + 2) * rowH + PAD_BOTTOM;
 		var panelX = Std.int((Main.INITIAL_WIDTH - PANEL_W) * 0.5);
 		var panelY = Std.int((Main.INITIAL_HEIGHT - panelH) * 0.5);
 
@@ -120,7 +133,10 @@ class EditorFormPopup {
 
 	function buildBodyString():String {
 		var lines:Array<String> = [];
-		for (i in 0...rowLabels.length) {
+		var end = scrollRow + visibleRows;
+		if (end > rowLabels.length || visibleRows <= 0)
+			end = rowLabels.length;
+		for (i in scrollRow...end) {
 			var label = rowLabels[i];
 			while (label.length < 24)
 				label += " ";
@@ -212,12 +228,15 @@ class EditorFormPopup {
 			return;
 		opened = true;
 		editingTextRow = -1;
+		scrollRow = 0;
 		onOpen();
+		ensureVisible(rowSelected);
 		rebuildBody();
 		var display = parent.field.display;
 		if (!prog.isIn(display))
 			display.addProgram(prog);
-		buf.addElement(backdrop);
+		if (!floating)
+			buf.addElement(backdrop);
 		buf.addElement(panel);
 		buf.addElement(titleBar);
 		buf.addElement(closeButton);
@@ -235,7 +254,8 @@ class EditorFormPopup {
 		dragging = false;
 		onClose();
 		try {
-			buf.removeElement(backdrop);
+			if (!floating)
+				buf.removeElement(backdrop);
 			buf.removeElement(panel);
 			buf.removeElement(titleBar);
 			buf.removeElement(closeButton);
@@ -266,12 +286,35 @@ class EditorFormPopup {
 			index += count;
 		index %= count;
 		editingTextRow = -1;
-		if (index == rowSelected)
+		var oldScroll = scrollRow;
+		ensureVisible(index);
+		if (index == rowSelected && oldScroll == scrollRow)
 			return;
 		rowSelected = index;
 		rebuildBody();
 		setSelectedColors();
 		flush();
+	}
+
+	/** Scrolls the row list so that `index` is inside the visible window. */
+	function ensureVisible(index:Int) {
+		if (rowLabels.length == 0) {
+			scrollRow = 0;
+			return;
+		}
+		if (visibleRows <= 0 || visibleRows >= rowLabels.length) {
+			scrollRow = 0;
+			return;
+		}
+		if (index < scrollRow)
+			scrollRow = index;
+		if (index >= scrollRow + visibleRows)
+			scrollRow = index - visibleRows + 1;
+		if (scrollRow < 0)
+			scrollRow = 0;
+		var maxScroll = rowLabels.length - visibleRows;
+		if (scrollRow > maxScroll)
+			scrollRow = maxScroll;
 	}
 
 	function setSelectedColors() {
@@ -401,7 +444,7 @@ class EditorFormPopup {
 	}
 
 	function rowY(i:Int):Int {
-		return panel.y + TITLE_H + PAD_TOP + i * rowH * 2;
+		return panel.y + TITLE_H + PAD_TOP + (i - scrollRow) * rowH * 2;
 	}
 
 	function click(x:Float, y:Float) {
@@ -426,8 +469,11 @@ class EditorFormPopup {
 			dragOffY = Std.int(ly) - panel.y;
 			return;
 		}
-		// Rows.
-		for (i in 0...rowLabels.length) {
+		// Rows (visible window only).
+		var rowEnd = scrollRow + visibleRows;
+		if (rowEnd > rowLabels.length || visibleRows <= 0)
+			rowEnd = rowLabels.length;
+		for (i in scrollRow...rowEnd) {
 			var ry = rowY(i);
 			if (ly >= ry && ly < ry + rowH * 2) {
 				selectRow(i);
@@ -462,7 +508,9 @@ class EditorFormPopup {
 		// Inside the panel otherwise: keep open.
 		if (hitPanel(lx, ly))
 			return;
-		// Outside: dismiss.
+		// Outside: dismiss, unless this is a floating window.
+		if (floating)
+			return;
 		close();
 	}
 
@@ -497,6 +545,17 @@ class EditorFormPopup {
 			cycleRow(rowSelected, dir);
 		else if (isNumericRow(rowSelected))
 			adjustRow(rowSelected, dir, false);
+		else if (visibleRows < rowLabels.length) {
+			if (dir > 0 && scrollRow + visibleRows < rowLabels.length)
+				ensureVisible(scrollRow + visibleRows);
+			else if (dir < 0 && scrollRow > 0)
+				ensureVisible(scrollRow - 1);
+			if (scrollRow >= 0) {
+				rebuildBody();
+				setSelectedColors();
+				flush();
+			}
+		}
 	}
 
 	// -------------------------------------------------------------------

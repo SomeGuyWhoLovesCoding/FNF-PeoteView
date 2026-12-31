@@ -71,17 +71,52 @@ class StrumlineNoteInteraction {
 	var eventMarkerBuf:Buffer<RepeatSprite>;
 	var eventMarkerProg:CustomProgram;
 	var eventMarkers:Array<RepeatSprite> = [];
+	var eventMarkerTimes:Array<Float> = [];
+	static inline var EVENT_GAP_PX:Float = 30.0;
+	static inline var EVENT_MAX_MARKERS:Int = 256;
 
-	function eventLaneX():Float {
+	/** Full width of all strumlines together: {left, right} in display pixels. */
+	function strumlineSpan():Null<{left:Float, right:Float}> {
 		var noteSystem = parent.noteSystem;
 		if (noteSystem == null || noteSystem.strumlines.length == 0)
-			return 0;
+			return null;
+		var left = Math.POSITIVE_INFINITY;
+		var right = Math.NEGATIVE_INFINITY;
+		for (strumline in noteSystem.strumlines) {
+			if (strumline == null || strumline.length == 0)
+				continue;
+			for (receptor in strumline.receptors) {
+				if (receptor == null || receptor.note == null)
+					continue;
+				var nx = receptor.note.x;
+				var nw = receptor.note.w * strumline.scale;
+				if (nx < left) left = nx;
+				if (nx + nw > right) right = nx + nw;
+			}
+		}
+		if (left == Math.POSITIVE_INFINITY)
+			return null;
+		return {left: left, right: right};
+	}
+
+	/** Size of one event object (square). */
+	function eventObjectSize():Int {
+		var noteSystem = parent.noteSystem;
+		if (noteSystem == null || noteSystem.strumlines.length == 0)
+			return SQUARE_SIZE;
 		var strumline = noteSystem.strumlines[0];
-		if (strumline.length == 0 || strumline.receptors[0] == null)
+		var scale = strumline != null ? strumline.scale : 1.0;
+		var size = Std.int(SQUARE_SIZE * 0.5 * scale);
+		return size < 1 ? 1 : size;
+	}
+
+	/** Centre X of the event lane: the event object sits 30px left of the total strumline left. */
+	function eventLaneX():Float {
+		var span = strumlineSpan();
+		if (span == null)
 			return 0;
-		var note = strumline.receptors[0].note;
-		var cx = note.x + note.w * strumline.scale * 0.5;
-		return cx - note.w * strumline.scale * 1.5;
+		var size = eventObjectSize();
+		return span.left - EVENT_GAP_PX - size * 0.5;
 	}
 	var square:RepeatSprite;
 	var holdTail:RepeatSprite;
@@ -133,7 +168,7 @@ class StrumlineNoteInteraction {
 		eventGhost.c = 0x8000FFFF;
 		eventGhost.c.aF = 0.35;
 		eventGhost.r = 45;
-		eventMarkerBuf = new Buffer<RepeatSprite>(32, 2, true);
+		eventMarkerBuf = new Buffer<RepeatSprite>(EVENT_MAX_MARKERS, 2, true);
 		eventMarkerProg = new CustomProgram(eventMarkerBuf);
 		gridBuf = new Buffer<RepeatSprite>(GRID_MAX_ROWS * 2, 2, true);
 		gridProg = new CustomProgram(gridBuf);
@@ -684,8 +719,7 @@ class StrumlineNoteInteraction {
 		var strumline = noteSystem.strumlines[0];
 		if (strumline.length == 0 || strumline.receptors[0] == null)
 			return false;
-		var note = strumline.receptors[0].note;
-		var laneW = note.w * strumline.scale;
+		var laneW = eventObjectSize() + 8;
 		var cx = eventLaneX();
 		if (x < cx - laneW * 0.5 || x > cx + laneW * 0.5)
 			return false;
@@ -794,35 +828,80 @@ class StrumlineNoteInteraction {
 			catch (e) {}
 		}
 		eventMarkers = [];
+		eventMarkerTimes = [];
 
+		editorEvents.sort(function(a, b) {
+			if (a.time < b.time)
+				return -1;
+			if (a.time > b.time)
+				return 1;
+			return 0;
+		});
 		var noteSystem = parent.noteSystem;
 		if (noteSystem == null || noteSystem.strumlines.length == 0)
 			return;
 		var strumline = noteSystem.strumlines[0];
 		if (strumline.length == 0 || strumline.receptors[0] == null)
 			return;
-		var anchor = strumline.receptors[0].note;
+		var span = strumlineSpan();
+		if (span == null)
+			return;
 		var cx = eventLaneX();
-		var scale = strumline.scale;
-		var size = Std.int(SQUARE_SIZE * 0.5 * scale);
-		var capacity = eventMarkerBuf.length;
+		var size = eventObjectSize();
 
 		for (ev in editorEvents) {
-			if (eventMarkers.length >= capacity)
+			if (eventMarkers.length >= EVENT_MAX_MARKERS)
 				break;
-			var y = timeToY(ev.time, anchor.y);
-			if (y < -100 || y > Main.INITIAL_HEIGHT + 100)
-				continue;
 			var m = new RepeatSprite(0, 0, size, size);
 			m.x = Std.int(cx - size * 0.5);
-			m.y = Std.int(y - size * 0.5);
+			m.y = -1000;
 			m.c = 0xFFE600FF;
 			m.c.aF = 0.6;
 			m.r = 45;
 			eventMarkers.push(m);
+			eventMarkerTimes.push(ev.time);
 			try
 				eventMarkerBuf.addElement(m)
 			catch (e) {}
+		}
+		updateEventMarkers();
+	}
+
+	/** Moves the event objects to their time positions every frame (same curve as notes). */
+	function updateEventMarkers() {
+		if (eventMarkerBuf == null || eventMarkers.length == 0)
+			return;
+		var noteSystem = parent.noteSystem;
+		if (noteSystem == null || noteSystem.strumlines.length == 0)
+			return;
+		var strumline = noteSystem.strumlines[0];
+		if (strumline == null || strumline.length == 0 || strumline.receptors[0] == null)
+			return;
+		var anchor = strumline.receptors[0].note;
+		var lut = (noteSystem.movementLUTs != null && noteSystem.movementLUTs.length > 0 && noteSystem.movementLUTs[0].length > 0) ? noteSystem.movementLUTs[0][0] : null;
+		var renderPos = playheadMs();
+		var scrollSpeed = scrollSpeedClamped();
+		var size = eventObjectSize();
+		var cx = eventLaneX();
+		var span = strumlineSpan();
+			if (span == null)
+				return;
+
+		for (i in 0...eventMarkers.length) {
+			var m = eventMarkers[i];
+			var timeMs = eventMarkerTimes[i];
+			var d = -(timeMs - renderPos) * scrollSpeed;
+			if (parent.downScroll)
+				d = -d;
+			var y = anchor.y + (lut != null ? lut.lookupY(Std.int(d)) : Std.int(d));
+			if (y < -100 || y > Main.INITIAL_HEIGHT + 100) {
+				m.y = -1000;
+				continue;
+			}
+			m.w = size;
+			m.h = size;
+			m.x = Std.int(cx - size * 0.5);
+			m.y = Std.int(y - size * 0.5);
 		}
 		try
 			eventMarkerBuf.update()
@@ -1387,11 +1466,10 @@ class StrumlineNoteInteraction {
 
 		updatePanFling(deltaTime);
 
-		var renderPos = parent.playfieldEditorMode && parent.editorMode != null ? parent.editorMode.smoothPosition : parent.songPosition;
-		if (Math.abs(renderPos - lastMarkerRebuildPos) > parent.editorMode.snapMs) {
-			lastMarkerRebuildPos = renderPos;
+		if (!eventsLoaded)
 			rebuildEventMarkers();
-		}
+		else
+			updateEventMarkers();
 
 		updateGridVisual();
 

@@ -34,6 +34,8 @@ class EditorEventPopup extends EditorFormPopup {
 			"Remove Events at Playhead"
 		]);
 		hintText = HINTS;
+		// Floating: no dim backdrop, stays open when you click elsewhere.
+		floating = true;
 	}
 
 	override function onOpen() {
