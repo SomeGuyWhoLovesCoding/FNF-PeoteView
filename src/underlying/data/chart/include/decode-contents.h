@@ -23,11 +23,11 @@ private:
 
 	static bool fileIsCurrent(const std::string& path) {
 		std::ifstream in(path, std::ios::binary);
-		char head[8] = { 0 };
-		if (!in.read(head, 8) || in.gcount() != 8) return false;
-		if (std::memcmp(head, fvc8::kMagic, 4) != 0) return false;
-		uint32_t ver = 0;
-		std::memcpy(&ver, head + 4, 4);
+		char head[18] = { 0 };
+		if (!in.read(head, 18) || in.gcount() != 18) return false;
+		if (std::memcmp(head, fvc8::kMagic, 16) != 0) return false;
+		uint16_t ver = 0;
+		std::memcpy(&ver, head + 16, 2);
 		return ver == fvc8::kVersion;
 	}
 

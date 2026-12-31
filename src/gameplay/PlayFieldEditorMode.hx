@@ -67,86 +67,6 @@ class PlayFieldEditorMode {
 
 	var keybindPlaceMode:Bool = false;
 
-	// Spam marker mode: markers are placed, sized, and densified on the grid.
-	var spamMarkerMode:Bool = false;
-
-	// Index into SPAM_DENSITIES (2^20 notes/s by default).
-	static inline var SPAM_DENSITY_DEFAULT_LEVEL:Int = 18;
-	var spamMarkerDensityLevel:Int = SPAM_DENSITY_DEFAULT_LEVEL;
-
-	// Levels run from 2^2 to 2^127 notes/s.
-	static var SPAM_DENSITIES:Array<Float> = [for (i in 2...128) Math.pow(2, i)];
-
-	static function formatGroupedNumber(v:Float):String {
-		var n = Math.ffloor(v + 0.5);
-		if (!(n >= 1.0))
-			return "0";
-		if (!(n < Math.POSITIVE_INFINITY))
-			return "infinity";
-		var digits = "";
-		if (n < 9007199254740992.0) { // exact integer below 2^53
-			while (n >= 1.0) {
-				var digit = n - Math.ffloor(n / 10.0) * 10.0;
-				digits = String.fromCharCode(48 + Std.int(digit)) + digits;
-				n = Math.ffloor(n / 10.0);
-			}
-		} else {
-			// Above 2^53 doubles stop storing every decimal digit. Spam
-			// densities are powers of two, so double the decimal digits
-			// directly to print 2^127 exactly.
-			var e = Math.round(Math.log(n) / 0.6931471805599453);
-			if (e >= 0 && Math.pow(2.0, e) == n) {
-				var d:Array<Int> = [1]; // least significant digit first
-				var k = 0;
-				while (k < e) {
-					var carry = 0;
-					var j = 0;
-					while (j < d.length) {
-						var x = d[j] * 2 + carry;
-						if (x >= 10) {
-							d[j] = x - 10;
-							carry = 1;
-						} else {
-							d[j] = x;
-							carry = 0;
-						}
-						j++;
-					}
-					if (carry != 0)
-						d.push(carry);
-					k++;
-				}
-				var q = d.length - 1;
-				while (q >= 0) {
-					digits += String.fromCharCode(48 + d[q]);
-					q--;
-				}
-			} else {
-				return Std.string(n);
-			}
-		}
-		var out = "";
-		var count = 0;
-		var i = digits.length - 1;
-		while (i >= 0) {
-			out = digits.charAt(i) + out;
-			count++;
-			if (count % 3 == 0 && i > 0)
-				out = "," + out;
-			i--;
-		}
-		return out;
-	}
-
-	function currentSpamDensity():Float {
-		var level = spamMarkerDensityLevel;
-		if (level < 0)
-			level = 0;
-		if (level >= SPAM_DENSITIES.length)
-			level = SPAM_DENSITIES.length - 1;
-		return SPAM_DENSITIES[level];
-	}
-
 	var keysActive:Bool = false;
 
 	function new(field:PlayField) {
@@ -235,12 +155,6 @@ class PlayFieldEditorMode {
 			return;
 		}
 
-		if ((code == SaveData.state.controls.ui.back || code == KeyCode.ESCAPE) && strumlineInput != null && strumlineInput.hasSelectedMarker()) {
-			strumlineInput.clearSelectedMarkers();
-			updateReadout();
-			return;
-		}
-
 		if (code == SaveData.state.controls.ui.back || code == KeyCode.ESCAPE) {
 			if (exitPopup != null) {
 				exitPopup.open();
@@ -273,8 +187,6 @@ class PlayFieldEditorMode {
 					return;
 				case KeyCode.A:
 					if (edits != null) {
-						if (strumlineInput != null)
-							strumlineInput.clearSelectedMarkers();
 						edits.selectAll();
 						updateReadout();
 					}
@@ -307,17 +219,6 @@ class PlayFieldEditorMode {
 
 		if (code == KeyCode.F2) {
 			keybindPlaceMode = !keybindPlaceMode;
-			if (keybindPlaceMode)
-				spamMarkerMode = false;
-			Main.current.playScrollSound();
-			updateReadout();
-			return;
-		}
-
-		if (code == KeyCode.F3) {
-			spamMarkerMode = !spamMarkerMode;
-			if (spamMarkerMode)
-				keybindPlaceMode = false;
 			Main.current.playScrollSound();
 			updateReadout();
 			return;
@@ -390,9 +291,7 @@ class PlayFieldEditorMode {
 			case KeyCode.RIGHT_BRACKET:
 				snapMultiplier = Math.min(snapMultiplier * 2, 64);
 			case KeyCode.DELETE, KeyCode.BACKSPACE:
-				if (strumlineInput != null && strumlineInput.hasSelectedMarker())
-					strumlineInput.deleteSelectedMarkers();
-				else if (edits != null)
+				if (edits != null)
 					edits.deleteSelection();
 			case KeyCode.M:
 				if ((mod & KeyModifier.ALT) != 0 && edits != null) {
@@ -631,26 +530,12 @@ class PlayFieldEditorMode {
 		var selStr = '';
 		if (edits != null && edits.hasSelection())
 			selStr = ' | sel: ${Int128.toStr(edits.selectionSize())}' ;
-		var markerStr = ' | marker: ${spamMarkerMode ? "ON" : "OFF"}';
-		if (strumlineInput != null && strumlineInput.markerHolding && strumlineInput.heldMarkerId >= 0) {
-			markerStr += ' | marker density: ${formatGroupedNumber(strumlineInput.heldMarkerDensity)}/s'
-				+ ' | notes: ${formatGroupedNumber(strumlineInput.heldMarkerCount)}'
-				+ ' | dur: ${formatGroupedNumber(strumlineInput.heldMarkerDurationMs)}ms';
-		} else if (strumlineInput != null && strumlineInput.hoverMarkerId >= 0) {
-			markerStr += ' | marker density: ${formatGroupedNumber(strumlineInput.hoverMarkerDensity)}/s'
-				+ ' | notes: ${formatGroupedNumber(strumlineInput.hoverMarkerCount)}'
-				+ ' | dur: ${formatGroupedNumber(strumlineInput.hoverMarkerDurationMs)}ms';
-		} else if (spamMarkerMode) {
-			markerStr += ' | marker density: ${formatGroupedNumber(currentSpamDensity())}/s';
-		}
-		if (strumlineInput != null && strumlineInput.markerBlocked)
-			markerStr += ' | marker blocked';
 		if (field.noteSystem != null && field.noteSystem.noteSpawner != null) {
 			var spawner = field.noteSystem.noteSpawner;
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$markerStr$laneStr$selStr'
+			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr'
 				+ ' | bottomTime: ${spawner.bottomTime} | topTime: ${spawner.topTime}';
 		} else {
-			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$markerStr$laneStr$selStr | bottomTime: - | topTime: -';
+			scoreTxt.text = 'pos: ${field.songPosition} | rate: x$rateStr | $typeStr$latStr | kbd: ${keybindPlaceMode ? "ON" : "OFF"}$laneStr$selStr | bottomTime: - | topTime: -';
 		}
 
 		var healthBar = field.hud.healthBar;

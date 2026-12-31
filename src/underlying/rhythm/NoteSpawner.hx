@@ -28,10 +28,6 @@ class NoteSpawner {
 	var spawnDist:Float = 1300;
 	var despawnDist:Float = 300;
 
-	// Active sustains: a hold is pushed once, when its head crosses the
-	// playhead, and stays until its tail despawns. A backward playhead step
-	// clears the list and rebuilds it from the emitted window, so tracking
-	// needs no id lookup.
 	var holdHeads:Array<Float> = [];
 	var holdEnds:Array<Float> = [];
 	var lastHoldPos:Float = -1e18;
@@ -56,10 +52,6 @@ class NoteSpawner {
 	var ghostHeadType:Array<Int> = [];
 	var ghostHeadDur:Array<Float> = [];
 
-	// Notes at one song position wait here until the whole position is read,
-	// so a skip range on the last note can add skipped-note alpha to every
-	// lane's note in the chord. Slots are reused, so steady play allocates
-	// nothing.
 	var pending:Array<PendingNote> = [];
 	var pendingCount:Int = 0;
 
@@ -161,13 +153,8 @@ class NoteSpawner {
 		pendingCount = 0;
 	}
 
-	// Spread the counts of skipped raw notes across the notes drawn at this
-	// position by (lane, index, type). Notes that match no pending note fall
-	// back to one visible note, so no skipped count is dropped.
 	function distributeSkipped(count:Int, skipLo:Int64, skipHi:Int64) {
 		var remaining = Int64.add(Int64.sub(skipHi, skipLo), Int64.ofInt(1));
-		// With one pending note every skipped count must end up on it anyway,
-		// so skip the per-group native queries and the fallback state scan.
 		if (count == 1) {
 			var one = pending[0];
 			one.extra = Int64.add(one.extra, remaining);
@@ -206,7 +193,6 @@ class NoteSpawner {
 		}
 		if (!(remaining > 0))
 			return;
-		// Prefer a note that is not already hit, so the alpha stays visible.
 		var fallback = count - 1;
 		var i = 0;
 		while (i < count) {
@@ -244,8 +230,6 @@ class NoteSpawner {
 		if (!(toMs > fromMs))
 			return;
 		if (pos < lastHoldPos) {
-			// Playhead moved backward (seek/scrub): rebuild the active hold
-			// list from every hold in the emitted window.
 			clearHolds();
 		}
 		var holdCrossLo = lastHoldPos;

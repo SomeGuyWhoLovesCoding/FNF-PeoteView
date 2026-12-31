@@ -18,7 +18,6 @@ int64_t addNote(double position, double duration, int index, int type, int lane)
 int64_t insertNoteAtId(int64_t id, double position, double duration, int index, int type, int lane);
 void removeNote(int64_t id);
 bool saveChart(void);
-int64_t getTimeCorrectionForIndex(int64_t index);
 bool getJudgement(int64_t globalIndex);
 void setJudgement(int64_t globalIndex, bool value);
 bool getHitFlag(int64_t globalIndex);
@@ -83,8 +82,6 @@ int timeSkipGroupLane(int at);
 int timeSkipGroupIndex(int at);
 int timeSkipGroupType(int at);
 int64_t timeSkipGroupNotes(int at);
-uint64_t timeGuidHi(void);
-uint64_t timeGuidLo(void);
 
 int judgePrepare(double fromSec, double skipGapSec);
 bool judgeNext(void);
@@ -92,18 +89,11 @@ double judgePos(void);
 double judgeDur(void);
 int64_t judgeKind(void);
 int64_t judgeId(void);
-int64_t judgeFollowers(void);
-int64_t judgeGroupSize(void);
-uint64_t judgeGuidHi(void);
-uint64_t judgeGuidLo(void);
 int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state);
 int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
     int32_t strumlineCount);
 
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
-int64_t noteSystemSpamMarkerEndId(int64_t id);
-uint64_t noteGuidHi(int64_t id);
-uint64_t noteGuidLo(int64_t id);
 
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor);
@@ -144,7 +134,6 @@ int64_t editorRemoveStagedRanges(void);
 int64_t editorReplace(int64_t oldId, double position, double duration, int32_t index, int32_t type, int32_t lane);
 bool editorCopy(void);
 void editorCopyBegin(void);
-bool editorCopyAddMarker(int64_t id);
 bool editorCopyFinish(void);
 bool editorCut(void);
 bool editorPaste(double anchorPos, int32_t originIndex, int32_t originLane, int32_t mania, int32_t strumlineCount);
@@ -157,20 +146,8 @@ bool editorCanUndo(void);
 bool editorCanRedo(void);
 int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs);
 int64_t editorRetypeHeld(int64_t id, int32_t penType);
-int64_t editorSpamAdd(double basePos, double step, double dur, double count,
     int32_t index, int32_t type, int32_t lane);
-bool editorSpamUpdate(int64_t id, double basePos, double step, double dur, double count,
     int32_t index, int32_t type, int32_t lane);
-bool editorSpamRemove(int64_t id);
-int32_t editorSpamCount(void);
-int64_t editorSpamIdAt(int32_t at);
-double editorSpamBasePosAt(int32_t at);
-double editorSpamStepAt(int32_t at);
-double editorSpamDurAt(int32_t at);
-double editorSpamCountAt(int32_t at);
-int32_t editorSpamIndexAt(int32_t at);
-int32_t editorSpamTypeAt(int32_t at);
-int32_t editorSpamLaneAt(int32_t at);
 int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane);
 bool noteFieldsEqual(double posA, double durA, int64_t kindA, double posB, double durB, int64_t kindB);
 #endif

@@ -3,7 +3,6 @@
 #include "chart_file_core.cpp"
 #include <hl.h>
 
-
 HL_PRIM void HL_NAME(loadChart)(vstring* inFile) {
     const char* path = hl_to_utf8(inFile->bytes);
     core_loadChart(path);
@@ -79,11 +78,9 @@ HL_PRIM void HL_NAME(setEditorMode)(bool value) {
     core_setEditorMode(value);
 }
 
-
 HL_PRIM void HL_NAME(clearJudgements)(_NO_ARG) {
     core_clearJudgements();
 }
-
 
 HL_PRIM int64_t HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int index,
     int64_t fromIndex, int64_t toIndex) {
@@ -93,7 +90,6 @@ HL_PRIM int64_t HL_NAME(getNotesFromRange)(int strumlineCount, int lane, int ind
 HL_PRIM int64_t HL_NAME(getRangeNoteAt)(int at) {
     return core_getRangeNoteAt(at);
 }
-
 
 HL_PRIM void HL_NAME(stageNote)(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
@@ -127,7 +123,6 @@ HL_PRIM int64_t HL_NAME(getAddedRangeHi)(int at) {
     return core_getAddedRangeHi(at);
 }
 
-
 HL_PRIM void HL_NAME(stageMirrorRange)(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
 }
@@ -135,7 +130,6 @@ HL_PRIM void HL_NAME(stageMirrorRange)(int64_t lo, int64_t hi) {
 HL_PRIM int64_t HL_NAME(mirrorNotesFromSelectionRanges)(int indexLo, int indexHi) {
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
-
 
 HL_PRIM void HL_NAME(stageShiftRange)(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
@@ -145,7 +139,6 @@ HL_PRIM int64_t HL_NAME(shiftNotesFromSelectionRanges)(int dIndex, int dLane,
     int mania, int strumlineCount) {
     return core_shiftNotesFromSelectionRanges(dIndex, dLane, mania, strumlineCount);
 }
-
 
 HL_PRIM int64_t HL_NAME(lowerBoundPos)(double position) {
     return core_lowerBoundPos(position);
@@ -198,12 +191,6 @@ HL_PRIM int64_t HL_NAME(timeSkipGroupNotes)(int at) {
 HL_PRIM int64_t HL_NAME(timeSkipHi)(_NO_ARG) {
     return core_timeSkipHi();
 }
-HL_PRIM int64_t HL_NAME(timeGuidHi)(_NO_ARG) {
-    return (int64_t)core_timeGuidHi();
-}
-HL_PRIM int64_t HL_NAME(timeGuidLo)(_NO_ARG) {
-    return (int64_t)core_timeGuidLo();
-}
 HL_PRIM int HL_NAME(judgePrepare)(double fromSec, double skipGapSec) {
     return core_judgePrepare(fromSec, skipGapSec);
 }
@@ -222,18 +209,6 @@ HL_PRIM int64_t HL_NAME(judgeKind)(_NO_ARG) {
 HL_PRIM int64_t HL_NAME(judgeId)(_NO_ARG) {
     return core_judgeId();
 }
-HL_PRIM int64_t HL_NAME(judgeFollowers)(_NO_ARG) {
-    return (int64_t)core_judgeFollowers();
-}
-HL_PRIM int64_t HL_NAME(judgeGroupSize)(_NO_ARG) {
-    return (int64_t)core_judgeGroupSize();
-}
-HL_PRIM int64_t HL_NAME(judgeGuidHi)(_NO_ARG) {
-    return (int64_t)core_judgeGuidHi();
-}
-HL_PRIM int64_t HL_NAME(judgeGuidLo)(_NO_ARG) {
-    return (int64_t)core_judgeGuidLo();
-}
 HL_PRIM int64_t HL_NAME(judgeResolveFollowers)(int64_t headId, double skipGapSec, int state) {
     return core_judgeResolveFollowers(headId, skipGapSec, state);
 }
@@ -251,15 +226,6 @@ HL_PRIM int64_t HL_NAME(findPlayerHitNote)(int lane, int index, double posMs, do
 }
 HL_PRIM int64_t HL_NAME(resolveSkipFollowers)(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
-}
-HL_PRIM int64_t HL_NAME(spamMarkerEndId)(int64_t id) {
-    return core_spamMarkerEndId(id);
-}
-HL_PRIM int64_t HL_NAME(noteGuidHi)(int64_t id) {
-    return (int64_t)core_noteGuidHi(id);
-}
-HL_PRIM int64_t HL_NAME(noteGuidLo)(int64_t id) {
-    return (int64_t)core_noteGuidLo(id);
 }
 
 DEFINE_PRIM(_VOID, loadChart, _STRING)
@@ -300,24 +266,6 @@ HL_PRIM int64_t HL_NAME(editorReplaceNote)(int64_t oldId, double position, doubl
     return core_editorReplaceNote(oldId, position, duration, index, type, lane);
 }
 HL_PRIM int HL_NAME(editorNoteType)(int64_t id) { return core_editorNoteType(id); }
-HL_PRIM int64_t HL_NAME(editorSpamAdd)(double basePos, double step, double dur, double count,
-    int index, int type, int lane) {
-    return core_editorSpamAdd(basePos, step, dur, count, index, type, lane);
-}
-HL_PRIM bool HL_NAME(editorSpamUpdate)(int64_t id, double basePos, double step, double dur,
-    double count, int index, int type, int lane) {
-    return core_editorSpamUpdate(id, basePos, step, dur, count, index, type, lane);
-}
-HL_PRIM bool HL_NAME(editorSpamRemove)(int64_t id) { return core_editorSpamRemove(id); }
-HL_PRIM int HL_NAME(editorSpamCount)(_NO_ARG) { return core_editorSpamCount(); }
-HL_PRIM int64_t HL_NAME(editorSpamIdAt)(int at) { return core_editorSpamIdAt(at); }
-HL_PRIM double HL_NAME(editorSpamBasePosAt)(int at) { return core_editorSpamBasePosAt(at); }
-HL_PRIM double HL_NAME(editorSpamStepAt)(int at) { return core_editorSpamStepAt(at); }
-HL_PRIM double HL_NAME(editorSpamDurAt)(int at) { return core_editorSpamDurAt(at); }
-HL_PRIM double HL_NAME(editorSpamCountAt)(int at) { return core_editorSpamCountAt(at); }
-HL_PRIM int HL_NAME(editorSpamIndexAt)(int at) { return core_editorSpamIndexAt(at); }
-HL_PRIM int HL_NAME(editorSpamTypeAt)(int at) { return core_editorSpamTypeAt(at); }
-HL_PRIM int HL_NAME(editorSpamLaneAt)(int at) { return core_editorSpamLaneAt(at); }
 
 DEFINE_PRIM(_BOOL, saveChart, _NO_ARG)
 DEFINE_PRIM(_I64,  getLength, _NO_ARG)
@@ -357,25 +305,16 @@ DEFINE_PRIM(_I32,  timeSkipGroupIndex, _I32)
 DEFINE_PRIM(_I32,  timeSkipGroupType, _I32)
 DEFINE_PRIM(_I64,  timeSkipGroupNotes, _I32)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
-DEFINE_PRIM(_I64,  timeGuidHi, _NO_ARG)
-DEFINE_PRIM(_I64,  timeGuidLo, _NO_ARG)
 DEFINE_PRIM(_I32,  judgePrepare, _F64 _F64)
 DEFINE_PRIM(_BOOL, judgeNext, _NO_ARG)
 DEFINE_PRIM(_F64,  judgePos, _NO_ARG)
 DEFINE_PRIM(_F64,  judgeDur, _NO_ARG)
 DEFINE_PRIM(_I64,  judgeKind, _NO_ARG)
 DEFINE_PRIM(_I64,  judgeId, _NO_ARG)
-DEFINE_PRIM(_I64,  judgeFollowers, _NO_ARG)
-DEFINE_PRIM(_I64,  judgeGroupSize, _NO_ARG)
-DEFINE_PRIM(_I64,  judgeGuidHi, _NO_ARG)
-DEFINE_PRIM(_I64,  judgeGuidLo, _NO_ARG)
 DEFINE_PRIM(_I64,  judgeResolveFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  judgeFindPlayerHit, _I32 _I32 _F64 _F64 _I32)
 DEFINE_PRIM(_F64,  holdThreshold, _I64 _F64 _F64 _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  findPlayerHitNote, _I32 _I32 _F64 _F64 _F64 _F64 _I32)
-DEFINE_PRIM(_I64,  spamMarkerEndId, _I64)
-DEFINE_PRIM(_I64,  noteGuidHi, _I64)
-DEFINE_PRIM(_I64,  noteGuidLo, _I64)
 DEFINE_PRIM(_I64,  resolveSkipFollowers, _I64 _F64 _I32)
 DEFINE_PRIM(_I64,  packNoteKind, _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  kindIndex, _I64)
@@ -391,18 +330,6 @@ DEFINE_PRIM(_F64,  editorClampHoldDurationMs, _F64 _F64)
 DEFINE_PRIM(_F64,  editorHoldDurationFromCursorMs, _F64 _F64 _F64)
 DEFINE_PRIM(_I64,  editorReplaceNote, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_I32,  editorNoteType, _I64)
-DEFINE_PRIM(_I64,  editorSpamAdd, _F64 _F64 _F64 _F64 _I32 _I32 _I32)
-DEFINE_PRIM(_BOOL, editorSpamUpdate, _I64 _F64 _F64 _F64 _F64 _I32 _I32 _I32)
-DEFINE_PRIM(_BOOL, editorSpamRemove, _I64)
-DEFINE_PRIM(_I32,  editorSpamCount, _NO_ARG)
-DEFINE_PRIM(_I64,  editorSpamIdAt, _I32)
-DEFINE_PRIM(_F64,  editorSpamBasePosAt, _I32)
-DEFINE_PRIM(_F64,  editorSpamStepAt, _I32)
-DEFINE_PRIM(_F64,  editorSpamDurAt, _I32)
-DEFINE_PRIM(_F64,  editorSpamCountAt, _I32)
-DEFINE_PRIM(_I32,  editorSpamIndexAt, _I32)
-DEFINE_PRIM(_I32,  editorSpamTypeAt, _I32)
-DEFINE_PRIM(_I32,  editorSpamLaneAt, _I32)
 HL_PRIM void HL_NAME(editorClearSelection)(_NO_ARG) { core_editorClearSelection(); }
 HL_PRIM bool HL_NAME(editorHasSelection)(_NO_ARG) { return core_editorHasSelection(); }
 HL_PRIM int64_t HL_NAME(editorSelectionSize)(_NO_ARG) { return core_editorSelectionSize(); }
@@ -426,7 +353,6 @@ HL_PRIM int64_t HL_NAME(editorReplace)(int64_t oldId, double position, double du
 }
 HL_PRIM bool HL_NAME(editorCopy)(_NO_ARG) { return core_editorCopy(); }
 HL_PRIM void HL_NAME(editorCopyBegin)(_NO_ARG) { core_editorCopyBegin(); }
-HL_PRIM bool HL_NAME(editorCopyAddMarker)(int64_t id) { return core_editorCopyAddMarker(id); }
 HL_PRIM bool HL_NAME(editorCopyFinish)(_NO_ARG) { return core_editorCopyFinish(); }
 HL_PRIM bool HL_NAME(editorCut)(_NO_ARG) { return core_editorCut(); }
 HL_PRIM bool HL_NAME(editorPaste)(double anchorPos, int originIndex, int originLane, int mania, int strumlineCount) {
@@ -465,7 +391,6 @@ DEFINE_PRIM(_I64,  editorRemoveStagedRanges, _NO_ARG)
 DEFINE_PRIM(_I64,  editorReplace, _I64 _F64 _F64 _I32 _I32 _I32)
 DEFINE_PRIM(_BOOL, editorCopy, _NO_ARG)
 DEFINE_PRIM(_VOID, editorCopyBegin, _NO_ARG)
-DEFINE_PRIM(_BOOL, editorCopyAddMarker, _I64)
 DEFINE_PRIM(_BOOL, editorCopyFinish, _NO_ARG)
 DEFINE_PRIM(_BOOL, editorCut, _NO_ARG)
 DEFINE_PRIM(_BOOL, editorPaste, _F64 _I32 _I32 _I32 _I32)

@@ -38,7 +38,6 @@ class NoteSystem {
 	static var NOTE_HOLD_RESET_BUFFER = 5;
 	static var NOTE_HOLD_TIME_FAR_FACTOR = 4.0;
 
-
 	static function clampLane(lane:Int, strumlineCount:Int):Int {
 		if (lane < 0)
 			return 0;
@@ -481,8 +480,6 @@ class NoteSystem {
 			_judgeSeq = 0;
 			return;
 		}
-		// Re-preparing the judge cursor must not cancel pending completions
-		// of holds that are already hit.
 		var i = 0;
 		while (i < _judgeSustainHead) {
 			releaseJudgeEvent(_judgeSustainQueue[i++]);
@@ -514,7 +511,6 @@ class NoteSystem {
 			return;
 		var noteMs = MetaNote.metaNotePositionToSongTime(note.position);
 		var ev = acquireJudgeEvent(id, noteMs + dur - (SUSTAIN_TAIL + SUSTAIN_TAIL_END), _judgeSeq++, lane, index);
-		// Keep the sustain queue sorted by (time, seq); active sustains are few.
 		var at = _judgeSustainQueue.length;
 		while (at > _judgeSustainHead) {
 			var prev = _judgeSustainQueue[at - 1];
@@ -548,7 +544,6 @@ class NoteSystem {
 			File.judgePrepare(atMs / 1000.0 - 0.25, NoteSpawner.SKIP_GAP_SECONDS);
 		}
 
-		// Consume canonical judgement heads in fixed order up to the clock.
 		while (peekJudgeHead() && _judgePeekPosMs <= atMs) {
 			var id = _judgePeekId;
 			var posMs = _judgePeekPosMs;
@@ -565,12 +560,6 @@ class NoteSystem {
 				_judgeMissQueue.push(ev);
 		}
 
-		// Merge auto hits, real-player miss deadlines, and sustain completions
-		// by event time so combo/score order is independent of frame timing.
-		// Every event kind uses the same strict deadline (< atMs). Events at
-		// exactly atMs wait for the next update, so equal-time events always
-		// resolve together in (time, kind, seq) order. A press exactly at
-		// pos + 160 ms still hits because its miss deadline is not due yet.
 		while (true) {
 			var haveAuto = _judgeAutoHead < _judgeAutoQueue.length
 				&& _judgeAutoQueue[_judgeAutoHead].timeMs < atMs;
@@ -798,9 +787,6 @@ class NoteSystem {
 		var isMissed:Bool = judged && (judgeState & 2) != 0;
 		var isResolved:Bool = receptor.sustainResolved;
 
-		// Tap notes with the same lane, index, type, duration and pixel row
-		// share one note-pool slot. Judgement still runs for every emitted
-		// 0.05 ms skip group id; only the note-pool allocation is shared.
 		var noteSpr:VirtualNote = null;
 		var visualRep:VirtualNote = null;
 		var coalesced = false;
@@ -875,8 +861,6 @@ class NoteSystem {
 
 		var playable = strumline.playable && !(parent.botplay || RenderingMode.enabled);
 
-		// Judgement is handled by the deterministic judge stream. Draw code
-		// only mirrors judge state for visuals and selects the next-hit sprite.
 		if (isMissed && visualRep != null)
 			visualRep.initialAlpha = Note.defaultMissAlpha;
 		if (playable && !isHit && !isMissed && judgeDiff < _cachedHitbox) {
@@ -919,7 +903,6 @@ class NoteSystem {
 						sustainSpr.w = 0;
 				}
 
-				// Long-sustain completion is dispatched by processJudgeSustain.
 			}
 
 			if (diff + sustainLength - SUSTAIN_TAIL_END < 0)
@@ -942,10 +925,6 @@ class NoteSystem {
 	var _cachedScrollSpeed:Float = 0;
 	var _cachedHitbox:Float = 160;
 
-	// Per-frame visual overlap map: last pool representative drawn for each
-	// (strumline, receptor). Notes that land on the same pixel row with the
-	// same lane, index, type and duration reuse it instead of taking a new
-	// note-pool slot.
 	var lastVisNote:Array<Array<VirtualNote>> = [];
 	var lastVisRow:Array<Array<Float>> = [];
 	var lastVisType:Array<Array<Int>> = [];

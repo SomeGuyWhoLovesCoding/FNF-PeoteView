@@ -300,7 +300,7 @@ static void testSparseShardReplace() {
 		CHECK(decoded[3].pos == 3.5 && decoded[3].dur == 0.5);
 	}
 	uint32_t shardCount = 0;
-	fvc8::U128 totalNotes;
+	uint64_t totalNotes = 0;
 	CHECK(fvc8::parseFile(saved.data(), saved.size(), shardCount, totalNotes));
 	CHECK(shardCount == 4 && totalNotes == 4);
 	core_destroyChart();

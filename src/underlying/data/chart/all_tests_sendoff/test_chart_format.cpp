@@ -99,11 +99,10 @@ static double posMsAt(const std::vector<uint8_t>& d, uint64_t shardOff, uint64_t
 
 static void testConstants() {
 	CHECK(sizeof(fvc8::kMagic) == 16);
-	CHECK(std::memcmp(fvc8::kMagic, "FVC8", 4) == 0);
+	CHECK(std::memcmp(fvc8::kMagic, "FVC8-SOA-SHARD13", 16) == 0);
 	CHECK(fvc8::kVersion == 13);
 	CHECK(fvc8::kHeaderBytes == 96);
 	CHECK(fvc8::kShardHeaderBytes == 32);
-	CHECK(fvc8::kSpamTrackStructBytes == 40);
 	CHECK(fvc8::leafIdBytesForCount(0) == 1u);
 	CHECK(fvc8::leafIdBytesForCount(256) == 1u);
 	CHECK(fvc8::leafIdBytesForCount(257) == 2u);
@@ -171,6 +170,9 @@ static void testLayoutAndShardContents() {
 	CHECK(leafIdOfRaw(d, 0, 1, 0) == 3u);
 	CHECK(leafIdOfRaw(d, 1, 0, 1) == 4u);
 	CHECK(findIndexEntryRaw(d, 0, 0, 3) == 0);
+	const uint64_t i0 = findIndexEntryRaw(d, 0, 0, 0);
+	const uint64_t i1 = findIndexEntryRaw(d, 0, 0, 1);
+	CHECK(i0 != 0 && i1 != 0 && fvc8::getU32(d.data() + i1) == 1u);
 
 	uint64_t off = 0, bytes = 0;
 	CHECK(shardAtRaw(d, 0, off, bytes));
@@ -179,7 +181,7 @@ static void testLayoutAndShardContents() {
 	CHECK(fvc8::getU64(d.data() + off + 8) == 6ull);
 	CHECK(fvc8::getU64(d.data() + off + 16) == 1ull);
 	CHECK(fvc8::getU64(d.data() + off + 24) == 1ull);
-	const uint64_t sec0Off = off, sec0Bytes = bytes;
+	const uint64_t sec0Off = off;
 	CHECK(d[(size_t)(off + 32)] == 4u);
 	CHECK(d[(size_t)(off + 33)] == 1u);
 	CHECK(d[(size_t)(off + 34)] == 2u);
@@ -220,39 +222,17 @@ static void testLayoutAndShardContents() {
 	CHECK(posMsAt(d, off, 1, 1, 0) == 2500.0);
 
 	uint32_t shardCount = 0;
-	fvc8::U128 total;
+	uint64_t total = 0;
 	CHECK(fvc8::parseFile(d.data(), d.size(), shardCount, total));
 	CHECK(shardCount == 3u && total == (uint64_t)notes.size());
-	fvc8::DirEntry e;
-	CHECK(fvc8::dirEntryAt(d.data(), d.size(), 0, e));
-	CHECK(e.sec == 0 && e.noteCount == 6ull && e.lane == 0u && e.type == 0u && e.index == 0u);
-	CHECK(e.firstPosMs == 125.0 && e.lastPosMs == 750.0);
-	CHECK(e.payloadOffset == sec0Off && e.payloadBytes == sec0Bytes);
-	fvc8::ShardStats st;
-	CHECK(fvc8::parseShardHeader(d.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
-	CHECK(st.sec == 0 && st.noteCount == 6ull && st.hasDurations && st.durationCount == 3ull);
-	CHECK(st.leafIdBytes == 1u);
-	CHECK(e.payloadBytes == fvc8::shardPayloadBytes(st.noteCount, st.durationCount, st.hasDurations, st.leafIdBytes));
-	CHECK(fvc8::dirEntryAt(d.data(), d.size(), 1, e));
-	CHECK(e.sec == 1 && e.noteCount == 2ull && e.firstPosMs == 1000.0 && e.lastPosMs == 1250.0);
-	CHECK(fvc8::dirEntryAt(d.data(), d.size(), 2, e));
-	CHECK(e.sec == 2 && e.noteCount == 1ull);
-	CHECK(!fvc8::dirEntryAt(d.data(), d.size(), 3, e));
-	CHECK(!fvc8::parseShardHeader(d.data() + sec0Off, 12, st));
 
 	const std::vector<fvc8::Note> want = sortedNotes(notes);
 	std::vector<fvc8::Note> out;
 	CHECK(fvc8::decodeFile(d.data(), d.size(), out));
 	CHECK(notesEq(out, want));
-	std::vector<fvc8::Note> compact;
-	std::vector<fvc8::SpamTrack> tracks;
-	CHECK(fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
-	CHECK(tracks.empty());
-	CHECK(notesEq(compact, want));
 	CHECK(want[1].pos == 0.25 && want[1].idx == 1 && want[2].pos == 0.25 && want[2].idx == 2);
 	CHECK(want[3].pos == 0.5 && want[3].idx == 1 && want[4].pos == 0.5 && want[4].type() == 1);
-	std::vector<fvc8::SpamTrack> spam;
-	CHECK(fvc8::parseFileSpamTracks(d.data(), d.size(), spam) && spam.empty());
+	CHECK(!fvc8::parseFile(d.data(), (size_t)sec0Off, shardCount, total));
 }
 
 static void testOneSecondBoundaries() {
@@ -267,7 +247,7 @@ static void testOneSecondBoundaries() {
 	std::vector<uint8_t> d;
 	CHECK(fvc8::encodeFile(notes, d));
 	uint32_t sc = 0;
-	fvc8::U128 total;
+	uint64_t total = 0;
 	CHECK(fvc8::parseFile(d.data(), d.size(), sc, total));
 	CHECK(sc == 3u && total == 6ull);
 	uint64_t off = 0, bytes = 0;
@@ -297,147 +277,48 @@ static void testOneSecondBoundaries() {
 	CHECK(notesEq(out, sortedNotes(notes)));
 }
 
-static void testEmptyAndSpamOnly() {
+static void testEmptyAndNormalize() {
 	std::vector<uint8_t> d;
 	CHECK(fvc8::encodeFile(std::vector<fvc8::Note>(), d));
 	CHECK(d.size() == fvc8::kHeaderBytes);
 	uint32_t sc = 123;
-	fvc8::U128 total(9, 9);
+	uint64_t total = 99;
 	CHECK(fvc8::parseFile(d.data(), d.size(), sc, total));
 	CHECK(sc == 0u && total == 0ull);
 	CHECK(fvc8::getU64(d.data() + fvc8::kHeaderLaneRootOffset) == 0ull);
 	CHECK(fvc8::getU64(d.data() + fvc8::kHeaderShardTableOffset) == 0ull);
 	CHECK(fvc8::getU64(d.data() + fvc8::kHeaderSpamOffset) == 0ull);
+	CHECK(fvc8::getU64(d.data() + fvc8::kHeaderSpamCountOffset) == 0ull);
 	std::vector<fvc8::Note> notes;
-	std::vector<fvc8::SpamTrack> tracks;
 	CHECK(fvc8::decodeFile(d.data(), d.size(), notes) && notes.empty());
-	CHECK(fvc8::decodeFileCompact(d.data(), d.size(), notes, tracks) && notes.empty() && tracks.empty());
-	CHECK(fvc8::parseFileSpamTracks(d.data(), d.size(), tracks) && tracks.empty());
 
-	fvc8::SpamTrack t;
-	t.basePos = 2.0; t.step = 0.00001; t.dur = 0.125; t.count = 32; t.idx = 5; t.setKind(3, 1);
-	std::vector<uint8_t> f;
-	CHECK(fvc8::encodeFileWithTracks({}, std::vector<fvc8::SpamTrack>{ t }, f));
-	CHECK(f.size() == fvc8::kHeaderBytes + fvc8::kSpamTrackStructBytes);
-	CHECK(fvc8::parseFile(f.data(), f.size(), sc, total));
-	CHECK(sc == 0u && total == 32ull);
-	CHECK(fvc8::getU64(f.data() + fvc8::kHeaderLaneRootOffset) == 0ull);
-	CHECK(fvc8::getU64(f.data() + fvc8::kHeaderShardTableOffset) == 0ull);
-	CHECK(fvc8::getU64(f.data() + fvc8::kHeaderSpamOffset) == fvc8::kHeaderBytes);
-	CHECK(fvc8::getU64(f.data() + fvc8::kHeaderSpamCountOffset) == 1ull);
-	CHECK(fvc8::parseFileSpamTracks(f.data(), f.size(), tracks));
-	CHECK(tracks.size() == 1u && tracks[0].count == 32u && tracks[0].idx == 5u
-		&& tracks[0].type() == 3u && tracks[0].lane() == 1u);
-	CHECK(fvc8::decodeFileCompact(f.data(), f.size(), notes, tracks));
-	CHECK(notes.empty() && tracks.size() == 1u && tracks[0].count == 32u);
-	std::vector<fvc8::Note> full;
-	CHECK(fvc8::decodeFile(f.data(), f.size(), full));
-	CHECK(full.size() == 32u);
-	for (size_t i = 0; i < full.size(); ++i) {
-		CHECK(fvc8::dblBits(full[i].pos) == fvc8::dblBits(fvc8::spamTrackPos(2.0, 0.00001, i)));
-		CHECK(full[i].dur == 0.125 && full[i].idx == 5u && full[i].type() == 3u && full[i].lane() == 1u);
-	}
-}
-
-static void testSpamAutoDetectAndExplicit() {
-	const uint64_t M = 20000ull;
-	const double step = std::ldexp(1.0, -16);
-	std::vector<fvc8::Note> all;
-	all.push_back(mk(0.25, 0.0, 0, 0, 0));
-	for (uint64_t i = 0; i < M; ++i)
-		all.push_back(mk(fvc8::spamTrackPos(4.0, step, i), 0.25, 2, 1, 1));
-	all.push_back(mk(6.0, 0.5, 3, 0, 2));
-	std::vector<uint8_t> f;
-	CHECK(fvc8::encodeFile(all, f));
-	CHECK(f.size() < 2048u);
-	uint32_t sc = 0;
-	fvc8::U128 total;
-	CHECK(fvc8::parseFile(f.data(), f.size(), sc, total));
-	CHECK(total == (uint64_t)all.size());
-	CHECK(sc == 2u);
-	std::vector<fvc8::SpamTrack> tracks;
-	CHECK(fvc8::parseFileSpamTracks(f.data(), f.size(), tracks));
-	CHECK(tracks.size() == 1u && tracks[0].count == M);
-	std::vector<fvc8::Note> compact, full;
-	CHECK(fvc8::decodeFileCompact(f.data(), f.size(), compact, tracks));
-	CHECK(compact.size() == 2u && tracks.size() == 1u && tracks[0].count == M);
-	CHECK(compact[0].pos == 0.25 && compact[1].pos == 6.0);
-	CHECK(fvc8::decodeFile(f.data(), f.size(), full));
-	CHECK(notesEq(full, sortedNotes(all)));
-
-	fvc8::SpamTrack tr;
-	tr.basePos = 2.0; tr.step = 0.0001; tr.dur = 0.25; tr.count = 100; tr.idx = 4; tr.setKind(2, 1);
 	std::vector<fvc8::Note> mixed = {
-		mk(1.0, 0.0, 1, 0, 0),
-		mk(2.0, 0.0, 4, 2, 1),
-		mk(2.0 + 50.0 * tr.step, 0.0, 3, 2, 1),
-		mk(fvc8::spamTrackLastPos(tr), 0.0, 4, 2, 1),
-		mk(5.0, 0.5, 2, 1, 0)
+		mk(-1.0, -2.0, 1, 0, 0),
+		mk(std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity(), 2, 0, 0),
+		mk(1.0, std::numeric_limits<double>::quiet_NaN(), 3, 0, 0)
 	};
-	std::vector<uint8_t> mf;
-	CHECK(fvc8::encodeFileWithTracks(mixed, std::vector<fvc8::SpamTrack>{ tr }, mf));
-	CHECK(fvc8::parseFile(mf.data(), mf.size(), sc, total));
-	CHECK(sc == 3u);
-	std::vector<fvc8::Note> mcompact, mfull;
-	std::vector<fvc8::SpamTrack> mtracks;
-	CHECK(fvc8::decodeFileCompact(mf.data(), mf.size(), mcompact, mtracks));
-	CHECK(mcompact.size() == mixed.size() && mtracks.size() == 1u && mtracks[0].count == 100u);
-	for (size_t i = 1; i < mcompact.size(); ++i)
-		CHECK(mcompact[i - 1].pos <= mcompact[i].pos);
-	CHECK(fvc8::decodeFile(mf.data(), mf.size(), mfull));
-	std::vector<fvc8::Note> want = mixed;
-	for (uint64_t i = 0; i < tr.count; ++i)
-		want.push_back(mk(fvc8::spamTrackPos(tr.basePos, tr.step, i), tr.dur, tr.idx, tr.type(), tr.lane()));
-	CHECK(notesEq(mfull, sortedNotes(want)));
+	std::vector<uint8_t> norm;
+	CHECK(fvc8::encodeFile(mixed, norm));
+	std::vector<fvc8::Note> out;
+	CHECK(fvc8::decodeFile(norm.data(), norm.size(), out));
+	CHECK(out.size() == 3u);
+	for (const fvc8::Note& n : out) {
+		CHECK(n.dur == 0.0);
+		if (n.idx == 3u) CHECK(n.pos == 1.0);
+		else CHECK(n.pos == 0.0 && (n.idx == 1u || n.idx == 2u));
+	}
 
-	std::vector<fvc8::Note> badSame = {
-		mk(2.0 + 50.0 * tr.step, 0.0, 4, 2, 1)
-	};
-	std::vector<uint8_t> bad;
-	CHECK(!fvc8::encodeFileWithTracks(badSame, std::vector<fvc8::SpamTrack>{ tr }, bad));
-
-	fvc8::SpamTrack sameCol = tr;
-	sameCol.idx = 4; sameCol.basePos = 2.0 + 10.0 * tr.step; sameCol.count = 20;
-	CHECK(!fvc8::encodeFileWithTracks({}, std::vector<fvc8::SpamTrack>{ tr, sameCol }, bad));
-	fvc8::SpamTrack otherCol = tr;
-	otherCol.idx = 5; otherCol.basePos = 2.0 + 10.0 * tr.step; otherCol.count = 20;
-	CHECK(fvc8::encodeFileWithTracks({}, std::vector<fvc8::SpamTrack>{ tr, otherCol }, bad));
-	std::vector<fvc8::SpamTrack> two;
-	CHECK(fvc8::parseFileSpamTracks(bad.data(), bad.size(), two) && two.size() == 2u);
+	std::vector<fvc8::Note> badIdx = { mk(0.5, 0.0, 0xFFFFFFFFu, 0, 0) };
+	CHECK(!fvc8::encodeFile(badIdx, d));
 }
 
-static void testMixedDecodeRejectsInterior() {
-	fvc8::SpamTrack tr;
-	tr.basePos = 2.0; tr.step = 0.001; tr.dur = 0.25; tr.count = 20; tr.idx = 4; tr.setKind(2, 1);
-	std::vector<fvc8::Note> notes = {
-		mk(2.0 + 10.0 * tr.step, 0.0, 3, 2, 1)
-	};
-	std::vector<uint8_t> d;
-	CHECK(fvc8::encodeFileWithTracks(notes, std::vector<fvc8::SpamTrack>{ tr }, d));
+static bool rejects(const std::vector<uint8_t>& b) {
 	std::vector<fvc8::Note> out;
-	CHECK(fvc8::decodeFile(d.data(), d.size(), out));
-	std::vector<fvc8::Note> compact;
-	std::vector<fvc8::SpamTrack> tracks;
-	CHECK(fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
-
-	const uint64_t idxEntry = findIndexEntryRaw(d, 1, 2, 3);
-	CHECK(idxEntry != 0 && fvc8::getU32(d.data() + idxEntry) == 3u);
-	writeU32Bytes(d, (size_t)idxEntry, 4u);
-	CHECK(!fvc8::decodeFile(d.data(), d.size(), out));
-	CHECK(!fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
-
-	std::vector<fvc8::Note> twoIdx = {
-		mk(2.0 + 10.0 * tr.step, 0.0, 3, 2, 1),
-		mk(2.0 + 4.0 * tr.step, 0.5, 5, 2, 1)
-	};
-	std::vector<uint8_t> d2;
-	CHECK(fvc8::encodeFileWithTracks(twoIdx, std::vector<fvc8::SpamTrack>{ tr }, d2));
-	CHECK(fvc8::decodeFile(d2.data(), d2.size(), out));
-	const uint64_t e2 = findIndexEntryRaw(d2, 1, 2, 3);
-	CHECK(e2 != 0 && fvc8::getU32(d2.data() + e2) == 3u);
-	writeU32Bytes(d2, (size_t)e2, 4u);
-	CHECK(!fvc8::decodeFile(d2.data(), d2.size(), out));
-	CHECK(!fvc8::decodeFileCompact(d2.data(), d2.size(), compact, tracks));
+	uint32_t sc = 0;
+	uint64_t total = 0;
+	if (fvc8::parseFile(b.data(), b.size(), sc, total)) return false;
+	if (fvc8::decodeFile(b.data(), b.size(), out)) return false;
+	return true;
 }
 
 static void testLeafWidths() {
@@ -446,42 +327,26 @@ static void testLeafWidths() {
 		notes.push_back(mk((double)i / 1024.0, (i % 7u == 0u) ? 0.125 : 0.0, i, 0, 0));
 	std::vector<uint8_t> d;
 	CHECK(fvc8::encodeFile(notes, d));
-	std::vector<fvc8::Note> compact;
-	std::vector<fvc8::SpamTrack> tracks;
-	CHECK(fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
-	CHECK(notesEq(compact, sortedNotes(notes)));
+	std::vector<fvc8::Note> out;
+	CHECK(fvc8::decodeFile(d.data(), d.size(), out));
+	CHECK(notesEq(out, sortedNotes(notes)));
 	uint64_t off = 0, bytes = 0;
 	CHECK(shardAtRaw(d, 0, off, bytes));
 	CHECK(fvc8::getU64(d.data() + off + 24) == 2ull);
 	CHECK(bytes == fvc8::shardPayloadBytes(257, 37, true, 2));
-	fvc8::ShardStats st;
-	CHECK(fvc8::parseShardHeader(d.data() + off, (size_t)bytes, st));
-	CHECK(st.leafIdBytes == 2u && st.noteCount == 257ull && st.durationCount == 37ull);
 	std::vector<uint8_t> bad = d;
-
 	writeU64Bytes(bad, (size_t)(off + 24), 3ull);
-	CHECK(!fvc8::decodeFile(bad.data(), bad.size(), compact));
-
+	CHECK(!fvc8::decodeFile(bad.data(), bad.size(), out));
 	bad = d;
 	const uint16_t badId = 999u;
 	std::memcpy(bad.data() + off + fvc8::kShardHeaderBytes, &badId, 2);
-	CHECK(!fvc8::decodeFile(bad.data(), bad.size(), compact));
+	CHECK(!fvc8::decodeFile(bad.data(), bad.size(), out));
 }
 
 static void testCorruptionRejected() {
 	const std::vector<fvc8::Note> notes = layoutNotes();
 	std::vector<uint8_t> good;
 	CHECK(fvc8::encodeFile(notes, good));
-	auto rejects = [](const std::vector<uint8_t>& b) -> bool {
-		std::vector<fvc8::Note> out;
-		std::vector<fvc8::SpamTrack> tr;
-		std::vector<fvc8::Note> compact;
-		uint32_t sc = 0; fvc8::U128 total;
-		if (fvc8::parseFile(b.data(), b.size(), sc, total)) return false;
-		if (fvc8::decodeFile(b.data(), b.size(), out)) return false;
-		if (fvc8::decodeFileCompact(b.data(), b.size(), compact, tr)) return false;
-		return true;
-	};
 	CHECK(rejects(std::vector<uint8_t>()));
 	CHECK(rejects(std::vector<uint8_t>(good.begin(), good.begin() + 10)));
 	CHECK(rejects(std::vector<uint8_t>(good.begin(), good.begin() + (long)(good.size() / 2))));
@@ -507,14 +372,32 @@ static void testCorruptionRejected() {
 	}
 	{
 		std::vector<uint8_t> b = good;
-		const uint64_t v = fvc8::getU64(b.data() + fvc8::kHeaderTotalBytesOffset) - 1;
-		writeU64Bytes(b, fvc8::kHeaderTotalBytesOffset, v);
+		writeU64Bytes(b, fvc8::kHeaderTotalBytesOffset, fvc8::getU64(b.data() + fvc8::kHeaderTotalBytesOffset) - 1);
 		CHECK(rejects(b));
 	}
 	{
 		std::vector<uint8_t> b = good;
-		const uint64_t v = fvc8::getU64(b.data() + fvc8::kHeaderTotalNotesLoOffset) + 1;
-		writeU64Bytes(b, fvc8::kHeaderTotalNotesLoOffset, v);
+		writeU64Bytes(b, fvc8::kHeaderTotalNotesLoOffset, fvc8::getU64(b.data() + fvc8::kHeaderTotalNotesLoOffset) + 1);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, fvc8::kHeaderTotalNotesHiOffset, 1ull);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, fvc8::kHeaderSpamOffset, fvc8::kHeaderBytes);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, fvc8::kHeaderSpamCountOffset, 1ull);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, fvc8::kHeaderRegularNotesOffset, notes.size() - 1);
 		CHECK(rejects(b));
 	}
 	{
@@ -525,6 +408,19 @@ static void testCorruptionRejected() {
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, fvc8::kHeaderShardTableOffset, 1ull);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> empty;
+		CHECK(fvc8::encodeFile({}, empty));
+		std::vector<uint8_t> b = empty;
+		writeU64Bytes(b, fvc8::kHeaderShardCountOffset, 1ull);
+		CHECK(rejects(b));
+		b = empty;
+		writeU64Bytes(b, fvc8::kHeaderLaneRootOffset, fvc8::kHeaderBytes);
+		CHECK(rejects(b));
+		b = empty;
+		writeU64Bytes(b, fvc8::kHeaderShardTableOffset, fvc8::kHeaderBytes);
 		CHECK(rejects(b));
 	}
 
@@ -587,12 +483,21 @@ static void testCorruptionRejected() {
 		writeU64Bytes(b, (size_t)dur0, 0x7FF0000000000000ull);
 		CHECK(rejects(b));
 	}
-
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, (size_t)(off + 0), 5ull);
+		CHECK(rejects(b));
+	}
 	uint64_t off2 = 0, bytes2 = 0;
 	CHECK(shardAtRaw(good, 2, off2, bytes2));
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, (size_t)(off2 + 16), 1ull);
+		CHECK(rejects(b));
+	}
+	{
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, (size_t)(off2 + 8), bytes2 - 1);
 		CHECK(rejects(b));
 	}
 
@@ -610,7 +515,6 @@ static void testCorruptionRejected() {
 		b[(size_t)(noff + nbytes - 1)] |= 0x04u;
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		b[(size_t)(off + bytes - 1)] |= 0x80u;
@@ -622,15 +526,6 @@ static void testHierarchyTableCorruption() {
 	const std::vector<fvc8::Note> notes = layoutNotes();
 	std::vector<uint8_t> good;
 	CHECK(fvc8::encodeFile(notes, good));
-	auto rejects = [](const std::vector<uint8_t>& b) -> bool {
-		std::vector<fvc8::Note> out, compact;
-		std::vector<fvc8::SpamTrack> tr;
-		uint32_t sc = 0; fvc8::U128 total;
-		if (fvc8::parseFile(b.data(), b.size(), sc, total)) return false;
-		if (fvc8::decodeFile(b.data(), b.size(), out)) return false;
-		if (fvc8::decodeFileCompact(b.data(), b.size(), compact, tr)) return false;
-		return true;
-	};
 	const uint64_t lr = fvc8::getU64(good.data() + fvc8::kHeaderLaneRootOffset);
 	const uint64_t lane0 = lr + fvc8::kTableHeaderBytes;
 	const uint64_t lane1 = lane0 + fvc8::kLaneEntryBytes;
@@ -645,6 +540,13 @@ static void testHierarchyTableCorruption() {
 	const uint64_t shardTable = fvc8::getU64(good.data() + fvc8::kHeaderShardTableOffset);
 	CHECK(shardTable != 0);
 
+	{
+		std::vector<uint8_t> b = good;
+		const uint64_t i0 = findIndexEntryRaw(b, 0, 0, 0);
+		CHECK(i0 != 0);
+		writeU32Bytes(b, (size_t)i0, 3u);
+		CHECK(rejects(b));
+	}
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, (size_t)lr, 0ull);
@@ -670,7 +572,6 @@ static void testHierarchyTableCorruption() {
 		writeU32Bytes(b, (size_t)lane1, 0u);
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, (size_t)typeTable0, 0ull);
@@ -691,7 +592,6 @@ static void testHierarchyTableCorruption() {
 		writeU32Bytes(b, (size_t)type1, 0u);
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		writeU32Bytes(b, (size_t)idx1, 0u);
@@ -727,7 +627,6 @@ static void testHierarchyTableCorruption() {
 		writeU64Bytes(b, (size_t)(type1 + 8), 0ull);
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, fvc8::kHeaderShardTableOffset, 0ull);
@@ -755,42 +654,25 @@ static void testHierarchyTableCorruption() {
 			fvc8::getU64(b.data() + shardTable));
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, (size_t)(lane1 + 8), typeTable0);
 		CHECK(rejects(b));
 	}
-
 	{
 		std::vector<uint8_t> b = good;
 		writeU64Bytes(b, (size_t)(lane1 + 8), typeTable1);
 		writeU64Bytes(b, (size_t)typeTable1, shardTable);
 		CHECK(rejects(b));
 	}
-
-	fvc8::SpamTrack tr;
-	tr.basePos = 2.0; tr.step = 0.0001; tr.dur = 0.25; tr.count = 100; tr.idx = 4; tr.setKind(2, 1);
-	fvc8::SpamTrack other = tr;
-	other.idx = 5; other.basePos = 2.0 + 10.0 * tr.step; other.count = 20;
-	std::vector<uint8_t> sf;
-	CHECK(fvc8::encodeFileWithTracks({}, std::vector<fvc8::SpamTrack>{ tr, other }, sf));
-	const uint64_t spamOff = fvc8::getU64(sf.data() + fvc8::kHeaderSpamOffset);
-	CHECK(spamOff != 0 && fvc8::getU64(sf.data() + fvc8::kHeaderSpamCountOffset) == 2ull);
 	{
-		std::vector<uint8_t> b = sf;
-		const uint64_t at = (size_t)spamOff + fvc8::kSpamTrackStructBytes + 32;
-		const uint64_t word = fvc8::getU64(b.data() + at);
-		const uint64_t sameIdxWord = ((uint64_t)4u << 32) | (word & 0xFFFFFFFFull);
-		writeU64Bytes(b, (size_t)at, sameIdxWord);
+		std::vector<uint8_t> b = good;
+		writeU64Bytes(b, (size_t)(shardTable + 2 * fvc8::kShardEntryBytes + 8), 0ull);
 		CHECK(rejects(b));
 	}
 	{
-		std::vector<uint8_t> b = sf;
-		const size_t at = (size_t)spamOff + fvc8::kSpamTrackStructBytes;
-		const double badBase = 1.0;
-		writeF64Bytes(b, at, badBase);
-		CHECK(rejects(b));
+		const std::vector<uint8_t> j = {'F', 'V', 'C', '8'};
+		CHECK(rejects(j));
 	}
 }
 
@@ -814,14 +696,11 @@ static void testFuzzRoundTrip() {
 		std::vector<uint8_t> d;
 		CHECK(fvc8::encodeFile(notes, d));
 		const std::vector<fvc8::Note> want = sortedNotes(notes);
-		std::vector<fvc8::Note> full, compact;
-		std::vector<fvc8::SpamTrack> tracks;
-		CHECK(fvc8::decodeFile(d.data(), d.size(), full));
-		CHECK(notesEq(full, want));
-		CHECK(fvc8::decodeFileCompact(d.data(), d.size(), compact, tracks));
-		CHECK(tracks.empty());
-		CHECK(notesEq(compact, want));
-		uint32_t sc = 0; fvc8::U128 total;
+		std::vector<fvc8::Note> out;
+		CHECK(fvc8::decodeFile(d.data(), d.size(), out));
+		CHECK(notesEq(out, want));
+		uint32_t sc = 0;
+		uint64_t total = 0;
 		CHECK(fvc8::parseFile(d.data(), d.size(), sc, total));
 		CHECK(total == (uint64_t)notes.size());
 
@@ -833,174 +712,15 @@ static void testFuzzRoundTrip() {
 	}
 }
 
-static std::vector<uint8_t> makeLegacy12Fixture() {
-	std::vector<uint8_t> b(273, 0);
-	std::memcpy(b.data(), "FVC8-SOA-SHARD12", 16);
-	b[16] = 12; b[17] = 0;
-	b[18] = 96; b[19] = 0;
-	const uint64_t totalBytes = (uint64_t)b.size();
-	const uint64_t totalNotes = 6ull;
-	const uint64_t regularNotes = 2ull;
-	const uint64_t shardCount = 1ull;
-	const uint64_t laneRoot = 96ull;
-	const uint64_t spamOff = 233ull;
-	const uint64_t spamCount = 1ull;
-	writeU64Bytes(b, fvc8::kHeaderTotalBytesOffset, totalBytes);
-	writeU64Bytes(b, fvc8::kHeaderTotalNotesLoOffset, totalNotes);
-	writeU64Bytes(b, fvc8::kHeaderTotalNotesHiOffset, 0ull);
-	writeU64Bytes(b, fvc8::kHeaderRegularNotesOffset, regularNotes);
-	writeU64Bytes(b, fvc8::kHeaderShardCountOffset, shardCount);
-	writeU64Bytes(b, fvc8::kHeaderLaneRootOffset, laneRoot);
-	writeU64Bytes(b, fvc8::kHeaderSpamOffset, spamOff);
-	writeU64Bytes(b, fvc8::kHeaderSpamCountOffset, spamCount);
-
-	writeU64Bytes(b, 88, 0ull);
-
-	writeU64Bytes(b, 96, 1ull);
-	writeU32Bytes(b, 104, 0u);
-	writeU32Bytes(b, 108, 0u);
-	writeU64Bytes(b, 112, 120ull);
-
-	writeU64Bytes(b, 120, 1ull);
-	writeU32Bytes(b, 128, 0u);
-	writeU32Bytes(b, 132, 0u);
-	writeU64Bytes(b, 136, 144ull);
-
-	writeU64Bytes(b, 144, 1ull);
-	writeU32Bytes(b, 152, 0u);
-	writeU32Bytes(b, 156, 1u);
-	writeU64Bytes(b, 160, 168ull);
-
-	writeU64Bytes(b, 168, 184ull);
-	writeU64Bytes(b, 176, 49ull);
-
-	writeU64Bytes(b, 184, 0ull);
-	writeU64Bytes(b, 192, 2ull);
-	writeU64Bytes(b, 200, 1ull);
-	writeF64Bytes(b, 208, 250.0);
-	writeF64Bytes(b, 216, 750.0);
-	writeF64Bytes(b, 224, 0.125);
-	b[232] = 0x02;
-
-	const uint64_t trackKind = ((uint64_t)3u << 32) | ((uint64_t)((2u << 8) | 1u));
-	writeF64Bytes(b, 233, 2.0);
-	writeF64Bytes(b, 241, 0.01);
-	writeF64Bytes(b, 249, 0.25);
-	writeU64Bytes(b, 257, 4ull);
-	writeU64Bytes(b, 265, trackKind);
-	return b;
-}
-
-static const uint8_t kV11Fixture[] = {
-	0x46,0x56,0x43,0x38,0x0b,0x00,0x38,0x00,0x00,0x00,0x00,0x00,0x02,0x00,0x00,0x00,
-	0x38,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x0b,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xa8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0xd8,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x03,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0xa8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xd0,0x3f,0x00,0x00,0x00,0x00,0x00,0x00,0xf4,0x3f,
-	0x02,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x60,0x01,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x78,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x40,
-	0x8f,0xc2,0xf5,0x28,0x5c,0x8f,0x00,0x40,0x12,0x00,0x00,0x00,0x03,0x00,0x00,0x00,
-	0x02,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x03,0x00,0x00,0x00,0x04,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xd0,0x3f,0x00,0x00,0x00,0x00,0x00,0x00,0xf4,0x3f,
-	0x01,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xf4,0x3f,0x00,0x00,0xf0,0x7f,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xd0,0x3f,
-	0x00,0x00,0xf0,0x7f,0x00,0x00,0xf0,0x7f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0xf0,0x7f,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xe8,0x3f,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0xff,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xe0,0x3f,
-	0x0a,0x00,0x00,0x00,0x08,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x03,0x00,0x00,0x00,
-	0x04,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x40,
-	0x8f,0xc2,0xf5,0x28,0x5c,0x8f,0x00,0x40,0x01,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x40,0x7b,0x14,0xae,0x47,0xe1,0x7a,0x84,0x3f,
-	0x00,0x00,0x00,0x00,0x00,0x00,0xd0,0x3f,0x08,0x00,0x00,0x00,0x00,0x00,0x00,0x00,
-	0x01,0x02,0x00,0x00,0x03,0x00,0x00,0x00,
-};
-
-static void testLegacyCompatibility() {
-
-	{
-		const std::vector<uint8_t> v = makeLegacy12Fixture();
-		uint32_t sc = 0;
-		fvc8::U128 total;
-		CHECK(fvc8::parseFile(v.data(), v.size(), sc, total));
-		CHECK(sc == 1u && total == 6ull);
-		fvc8::DirEntry e;
-		CHECK(fvc8::dirEntryAt(v.data(), v.size(), 0, e));
-		CHECK(e.sec == 0 && e.noteCount == 2ull && e.lane == 0u && e.type == 0u && e.index == 0u);
-		fvc8::ShardStats st;
-		CHECK(fvc8::parseShardHeader(v.data() + e.payloadOffset, (size_t)e.payloadBytes, st));
-		CHECK(st.sec == 0 && st.noteCount == 2ull && st.hasDurations && st.durationCount == 1ull);
-		std::vector<fvc8::SpamTrack> tracks;
-		CHECK(fvc8::parseFileSpamTracks(v.data(), v.size(), tracks));
-		CHECK(tracks.size() == 1u && tracks[0].count == 4ull && tracks[0].idx == 3u
-			&& tracks[0].type() == 2u && tracks[0].lane() == 1u);
-		std::vector<fvc8::Note> compact;
-		std::vector<fvc8::SpamTrack> ctracks;
-		CHECK(fvc8::decodeFileCompact(v.data(), v.size(), compact, ctracks));
-		CHECK(compact.size() == 2u && ctracks.size() == 1u && ctracks[0].count == 4ull);
-		CHECK(noteEq(compact[0], mk(0.25, 0.0, 0, 0, 0)));
-		CHECK(noteEq(compact[1], mk(0.75, 0.125, 0, 0, 0)));
-		std::vector<fvc8::Note> full;
-		CHECK(fvc8::decodeFile(v.data(), v.size(), full));
-		std::vector<fvc8::Note> want = { mk(0.25, 0.0, 0, 0, 0), mk(0.75, 0.125, 0, 0, 0) };
-		for (uint64_t i = 0; i < 4; ++i)
-			want.push_back(mk(fvc8::spamTrackPos(2.0, 0.01, i), 0.25, 3, 2, 1));
-		CHECK(notesEq(full, sortedNotes(want)));
-	}
-
-	{
-		const std::vector<uint8_t> v(kV11Fixture, kV11Fixture + sizeof(kV11Fixture));
-		uint32_t sc = 0;
-		fvc8::U128 total;
-		CHECK(fvc8::parseFile(v.data(), v.size(), sc, total));
-		CHECK(sc == 2u && total == 11ull);
-		std::vector<fvc8::SpamTrack> tracks;
-		CHECK(fvc8::parseFileSpamTracks(v.data(), v.size(), tracks));
-		CHECK(tracks.size() == 1u && tracks[0].count == 8ull && tracks[0].idx == 3u
-			&& tracks[0].type() == 2u && tracks[0].lane() == 1u);
-		std::vector<fvc8::Note> compact;
-		std::vector<fvc8::SpamTrack> ctracks;
-		CHECK(fvc8::decodeFileCompact(v.data(), v.size(), compact, ctracks));
-		CHECK(compact.size() == 3u && ctracks.size() == 1u && ctracks[0].count == 8ull);
-		std::vector<fvc8::Note> wantCompact = {
-			mk(0.25, 0.0, 1, 0, 0),
-			mk(0.75, 0.5, 2, 1, 1),
-			mk(1.25, 0.0, 0, 0, 0)
-		};
-		CHECK(notesEq(sortedNotes(compact), sortedNotes(wantCompact)));
-		std::vector<fvc8::Note> full;
-		CHECK(fvc8::decodeFile(v.data(), v.size(), full));
-		std::vector<fvc8::Note> want = wantCompact;
-		for (uint64_t i = 0; i < 8; ++i)
-			want.push_back(mk(fvc8::spamTrackPos(2.0, 0.01, i), 0.25, 3, 2, 1));
-		CHECK(notesEq(full, sortedNotes(want)));
-	}
-
-	std::vector<uint8_t> bad(64, 0);
-	std::vector<fvc8::Note> badOut;
-	CHECK(!fvc8::decodeFile(bad.data(), bad.size(), badOut));
-}
-
 int main() {
 	testConstants();
 	testLayoutAndShardContents();
 	testOneSecondBoundaries();
-	testEmptyAndSpamOnly();
-	testSpamAutoDetectAndExplicit();
-	testMixedDecodeRejectsInterior();
+	testEmptyAndNormalize();
 	testLeafWidths();
 	testCorruptionRejected();
 	testHierarchyTableCorruption();
 	testFuzzRoundTrip();
-	testLegacyCompatibility();
 	std::printf("test_chart_format: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

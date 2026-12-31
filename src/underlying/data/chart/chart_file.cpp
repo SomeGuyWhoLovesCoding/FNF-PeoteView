@@ -1,4 +1,4 @@
-#include "chart_file_core.cpp" 
+#include "chart_file_core.cpp"
 
 void loadChart(const char* path) {
     core_loadChart(path);
@@ -54,7 +54,6 @@ int64_t getLength() {
     return core_getLength();
 }
 
-
 bool getJudgement(int64_t globalIndex) {
     return core_getJudgement(globalIndex);
 }
@@ -75,11 +74,9 @@ void setEditorMode(bool value) {
     core_setEditorMode(value);
 }
 
-
 void clearJudgements(void) {
     core_clearJudgements();
 }
-
 
 int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
     int64_t fromIndex, int64_t toIndex) {
@@ -89,7 +86,6 @@ int64_t getNotesFromRange(int32_t strumlineCount, int32_t lane, int32_t index,
 int64_t getRangeNoteAt(int32_t at) {
     return core_getRangeNoteAt(at);
 }
-
 
 void stageNote(double position, double duration, int index, int type, int lane) {
     core_stageNote(position, duration, index, type, lane);
@@ -107,7 +103,6 @@ int64_t removeNotesFromRangeArray(void) {
     return core_removeNotesFromRangeArray();
 }
 
-
 void stageMirrorRange(int64_t lo, int64_t hi) {
     core_stageMirrorRange(lo, hi);
 }
@@ -115,7 +110,6 @@ void stageMirrorRange(int64_t lo, int64_t hi) {
 int64_t mirrorNotesFromSelectionRanges(int32_t indexLo, int32_t indexHi) {
     return core_mirrorNotesFromSelectionRanges(indexLo, indexHi);
 }
-
 
 void stageShiftRange(int64_t lo, int64_t hi) {
     core_stageShiftRange(lo, hi);
@@ -142,7 +136,6 @@ int64_t getAddedRangeHi(int32_t at) {
     return core_getAddedRangeHi(at);
 }
 
-
 void stageClipboardRange(int64_t lo, int64_t hi) {
     core_stageClipboardRange(lo, hi);
 }
@@ -168,7 +161,6 @@ void clipboardClear(void) {
     core_clipboardClear();
 }
 
-
 int32_t captureRemovalSnapshot(void) {
     return core_captureRemovalSnapshot();
 }
@@ -180,7 +172,6 @@ int64_t replayRemovalSnapshot(int32_t id) {
 void dropRemovalSnapshot(int32_t id) {
     core_dropRemovalSnapshot(id);
 }
-
 
 int64_t editorFindNoteAt(int32_t index, int32_t lane, double position, int32_t strumlineCount) {
     return core_findNoteAt(index, lane, position, strumlineCount);
@@ -323,14 +314,6 @@ int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }
 
-uint64_t timeGuidHi(void) {
-    return core_timeGuidHi();
-}
-
-uint64_t timeGuidLo(void) {
-    return core_timeGuidLo();
-}
-
 int judgePrepare(double fromSec, double skipGapSec) {
     return core_judgePrepare(fromSec, skipGapSec);
 }
@@ -349,18 +332,6 @@ int64_t judgeKind(void) {
 int64_t judgeId(void) {
     return core_judgeId();
 }
-int64_t judgeFollowers(void) {
-    return (int64_t)core_judgeFollowers();
-}
-int64_t judgeGroupSize(void) {
-    return (int64_t)core_judgeGroupSize();
-}
-uint64_t judgeGuidHi(void) {
-    return core_judgeGuidHi();
-}
-uint64_t judgeGuidLo(void) {
-    return core_judgeGuidLo();
-}
 int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state) {
     return core_judgeResolveFollowers(headId, skipGapSec, state);
 }
@@ -371,18 +342,6 @@ int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hit
 
 int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state) {
     return core_resolveSkipFollowers(headIndex, skipGapSec, state);
-}
-
-int64_t noteSystemSpamMarkerEndId(int64_t id) {
-    return core_spamMarkerEndId(id);
-}
-
-uint64_t noteGuidHi(int64_t id) {
-    return core_noteGuidHi(id);
-}
-
-uint64_t noteGuidLo(int64_t id) {
-    return core_noteGuidLo(id);
 }
 
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
@@ -417,7 +376,6 @@ int64_t editorReplace(int64_t oldId, double position, double duration, int32_t i
 }
 bool editorCopy(void) { return core_editorCopy(); }
 void editorCopyBegin(void) { core_editorCopyBegin(); }
-bool editorCopyAddMarker(int64_t id) { return core_editorCopyAddMarker(id); }
 bool editorCopyFinish(void) { return core_editorCopyFinish(); }
 bool editorCut(void) { return core_editorCut(); }
 bool editorPaste(double anchorPos, int32_t originIndex, int32_t originLane, int32_t mania, int32_t strumlineCount) {
@@ -438,25 +396,6 @@ int64_t editorSetHoldDurationMs(int64_t id, double durMs, double stepMs) {
 int64_t editorRetypeHeld(int64_t id, int32_t penType) {
     return core_editorRetypeHeld(id, penType);
 }
-
-int64_t editorSpamAdd(double basePos, double step, double dur, double count,
-        int32_t index, int32_t type, int32_t lane) {
-    return core_editorSpamAdd(basePos, step, dur, count, index, type, lane);
-}
-bool editorSpamUpdate(int64_t id, double basePos, double step, double dur, double count,
-        int32_t index, int32_t type, int32_t lane) {
-    return core_editorSpamUpdate(id, basePos, step, dur, count, index, type, lane);
-}
-bool editorSpamRemove(int64_t id) { return core_editorSpamRemove(id); }
-int32_t editorSpamCount(void) { return core_editorSpamCount(); }
-int64_t editorSpamIdAt(int32_t at) { return core_editorSpamIdAt(at); }
-double editorSpamBasePosAt(int32_t at) { return core_editorSpamBasePosAt(at); }
-double editorSpamStepAt(int32_t at) { return core_editorSpamStepAt(at); }
-double editorSpamDurAt(int32_t at) { return core_editorSpamDurAt(at); }
-double editorSpamCountAt(int32_t at) { return core_editorSpamCountAt(at); }
-int32_t editorSpamIndexAt(int32_t at) { return core_editorSpamIndexAt(at); }
-int32_t editorSpamTypeAt(int32_t at) { return core_editorSpamTypeAt(at); }
-int32_t editorSpamLaneAt(int32_t at) { return core_editorSpamLaneAt(at); }
 
 int64_t editorFindNoteByData(double position, double duration, int32_t index, int32_t type, int32_t lane) {
     return core_editorFindNoteByData(position, duration, index, type, lane);

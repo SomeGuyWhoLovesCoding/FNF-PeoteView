@@ -68,7 +68,6 @@ extern class File {
 	@:native("editorReplace") static function editorReplace(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("editorCopy") static function editorCopy():Bool;
 	@:native("editorCopyBegin") static function editorCopyBegin():Void;
-	@:native("editorCopyAddMarker") static function editorCopyAddMarker(markerId:Int64):Bool;
 	@:native("editorCopyFinish") static function editorCopyFinish():Bool;
 	@:native("editorCut") static function editorCut():Bool;
 	@:native("editorPaste") static function editorPaste(anchorPos:Float, originIndex:Int, originLane:Int, mania:Int, strumlineCount:Int):Bool;
@@ -81,18 +80,6 @@ extern class File {
 	@:native("editorCanRedo") static function editorCanRedo():Bool;
 	@:native("editorSetHoldDurationMs") static function editorSetHoldDurationMs(id:Int64, durMs:Float, stepMs:Float):Int64;
 	@:native("editorRetypeHeld") static function editorRetypeHeld(id:Int64, penType:Int):Int64;
-	@:native("editorSpamAdd") static function editorSpamAdd(basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Int64;
-	@:native("editorSpamUpdate") static function editorSpamUpdate(id:Int64, basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Bool;
-	@:native("editorSpamRemove") static function editorSpamRemove(id:Int64):Bool;
-	@:native("editorSpamCount") static function editorSpamCount():Int;
-	@:native("editorSpamIdAt") static function editorSpamIdAt(at:Int):Int64;
-	@:native("editorSpamBasePosAt") static function editorSpamBasePosAt(at:Int):Float;
-	@:native("editorSpamStepAt") static function editorSpamStepAt(at:Int):Float;
-	@:native("editorSpamDurAt") static function editorSpamDurAt(at:Int):Float;
-	@:native("editorSpamCountAt") static function editorSpamCountAt(at:Int):Float;
-	@:native("editorSpamIndexAt") static function editorSpamIndexAt(at:Int):Int;
-	@:native("editorSpamTypeAt") static function editorSpamTypeAt(at:Int):Int;
-	@:native("editorSpamLaneAt") static function editorSpamLaneAt(at:Int):Int;
 	@:native("editorFindNoteByData") static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
 	@:native("noteFieldsEqual") static function noteFieldsEqual(posA:Float, durA:Float, kindA:Int64, posB:Float, durB:Float, kindB:Int64):Bool;
 	@:native("insertNoteAtId") static function insertNoteAtId(id:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64;
@@ -129,26 +116,17 @@ extern class File {
 	@:native("timeSkipGroupIndex") static function timeSkipGroupIndex(at:Int):Int;
 	@:native("timeSkipGroupType") static function timeSkipGroupType(at:Int):Int;
 	@:native("timeSkipGroupNotes") static function timeSkipGroupNotes(at:Int):Int64;
-	@:native("timeGuidHi") static function timeGuidHi():Int64;
-	@:native("timeGuidLo") static function timeGuidLo():Int64;
 	@:native("judgePrepare") static function judgePrepare(fromSec:Float, skipGapSec:Float):Int;
 	@:native("judgeNext") static function judgeNext():Bool;
 	@:native("judgePos") static function judgePos():Float;
 	@:native("judgeDur") static function judgeDur():Float;
 	@:native("judgeKind") static function judgeKind():Int64;
 	@:native("judgeId") static function judgeId():Int64;
-	@:native("judgeFollowers") static function judgeFollowers():Int64;
-	@:native("judgeGroupSize") static function judgeGroupSize():Int64;
-	@:native("judgeGuidHi") static function judgeGuidHi():Int64;
-	@:native("judgeGuidLo") static function judgeGuidLo():Int64;
 	@:native("judgeResolveFollowers") static function judgeResolveFollowers(headId:Int64, skipGapSec:Float, state:Int):Int64;
 	@:native("judgeFindPlayerHit") static function judgeFindPlayerHit(lane:Int, index:Int, posMs:Float, hitboxMs:Float, strumlineCount:Int):Int64;
 
 	@:native("noteSystemHoldThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
 	@:native("noteSystemFindPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
-	@:native("noteSystemSpamMarkerEndId") static function spamMarkerEndId(id:Int64):Int64;
-	@:native("noteGuidHi") static function noteGuidHi(id:Int64):Int64;
-	@:native("noteGuidLo") static function noteGuidLo(id:Int64):Int64;
 
 	@:native("clearJudgements") static function clearJudgements():Void;
 
@@ -357,8 +335,6 @@ class File {
 	public static function editorCopy():Bool { return false; }
 	@:hlNative("chart_file", "editorCopyBegin")
 	public static function editorCopyBegin():Void {}
-	@:hlNative("chart_file", "editorCopyAddMarker")
-	public static function editorCopyAddMarker(markerId:hl.I64):Bool { return false; }
 	@:hlNative("chart_file", "editorCopyFinish")
 	public static function editorCopyFinish():Bool { return false; }
 	@:hlNative("chart_file", "editorCut")
@@ -383,30 +359,6 @@ class File {
 	public static function editorSetHoldDurationMs(id:hl.I64, durMs:Float, stepMs:Float):hl.I64 { return -1; }
 	@:hlNative("chart_file", "editorRetypeHeld")
 	public static function editorRetypeHeld(id:hl.I64, penType:Int):hl.I64 { return -1; }
-	@:hlNative("chart_file", "editorSpamAdd")
-	public static function editorSpamAdd(basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
-	@:hlNative("chart_file", "editorSpamUpdate")
-	public static function editorSpamUpdate(id:hl.I64, basePos:Float, step:Float, dur:Float, count:Float, index:Int, type:Int, lane:Int):Bool { return false; }
-	@:hlNative("chart_file", "editorSpamRemove")
-	public static function editorSpamRemove(id:hl.I64):Bool { return false; }
-	@:hlNative("chart_file", "editorSpamCount")
-	public static function editorSpamCount():Int { return 0; }
-	@:hlNative("chart_file", "editorSpamIdAt")
-	public static function editorSpamIdAt(at:Int):hl.I64 { return -1; }
-	@:hlNative("chart_file", "editorSpamBasePosAt")
-	public static function editorSpamBasePosAt(at:Int):Float { return 0.0; }
-	@:hlNative("chart_file", "editorSpamStepAt")
-	public static function editorSpamStepAt(at:Int):Float { return 0.0; }
-	@:hlNative("chart_file", "editorSpamDurAt")
-	public static function editorSpamDurAt(at:Int):Float { return 0.0; }
-	@:hlNative("chart_file", "editorSpamCountAt")
-	public static function editorSpamCountAt(at:Int):Float { return 0.0; }
-	@:hlNative("chart_file", "editorSpamIndexAt")
-	public static function editorSpamIndexAt(at:Int):Int { return -1; }
-	@:hlNative("chart_file", "editorSpamTypeAt")
-	public static function editorSpamTypeAt(at:Int):Int { return -1; }
-	@:hlNative("chart_file", "editorSpamLaneAt")
-	public static function editorSpamLaneAt(at:Int):Int { return -1; }
 	@:hlNative("chart_file", "editorFindNoteByData")
 	public static function editorFindNoteByData(position:Float, duration:Float, index:Int, type:Int, lane:Int):hl.I64 { return -1; }
 	@:hlNative("chart_file", "noteFieldsEqual")
@@ -559,15 +511,7 @@ class File {
 		return -1;
 	}
 
-	@:hlNative("chart_file", "timeGuidHi")
-	public static function timeGuidHi():hl.I64 {
-		return 0;
-	}
 
-	@:hlNative("chart_file", "timeGuidLo")
-	public static function timeGuidLo():hl.I64 {
-		return 0;
-	}
 
 	@:hlNative("chart_file", "judgePrepare")
 	public static function judgePrepare(fromSec:Float, skipGapSec:Float):Int {
@@ -599,25 +543,9 @@ class File {
 		return -1;
 	}
 
-	@:hlNative("chart_file", "judgeFollowers")
-	public static function judgeFollowers():hl.I64 {
-		return 0;
-	}
 
-	@:hlNative("chart_file", "judgeGroupSize")
-	public static function judgeGroupSize():hl.I64 {
-		return 1;
-	}
 
-	@:hlNative("chart_file", "judgeGuidHi")
-	public static function judgeGuidHi():hl.I64 {
-		return 0;
-	}
 
-	@:hlNative("chart_file", "judgeGuidLo")
-	public static function judgeGuidLo():hl.I64 {
-		return 0;
-	}
 
 	@:hlNative("chart_file", "judgeResolveFollowers")
 	public static function judgeResolveFollowers(headId:hl.I64, skipGapSec:Float, state:Int):hl.I64 {
@@ -639,20 +567,8 @@ class File {
 		return -1;
 	}
 
-	@:hlNative("chart_file", "spamMarkerEndId")
-	public static function spamMarkerEndId(id:hl.I64):hl.I64 {
-		return -1;
-	}
 
-	@:hlNative("chart_file", "noteGuidHi")
-	public static function noteGuidHi(id:hl.I64):hl.I64 {
-		return 0;
-	}
 
-	@:hlNative("chart_file", "noteGuidLo")
-	public static function noteGuidLo(id:hl.I64):hl.I64 {
-		return 0;
-	}
 
 
 	@:hlNative("chart_file", "clearJudgements")

@@ -7,9 +7,6 @@ import lime.ui.MouseCursor;
 import lime.ui.MouseWheelMode;
 import sprites.text.Text;
 
-
-
-
 @:publicFields
 class StrumlineNoteInteraction {
 	static inline var CLICK_SLOP:Float = 8.0;
@@ -43,42 +40,6 @@ class StrumlineNoteInteraction {
 
 	var holdEditing:Bool = false;
 	var holdDurationMs:Float = 0;
-
-	// Spam marker editing (marker mode). Duration is the marker's time span,
-	// density is notes per second (step = 1 / density).
-	static inline var MARKER_MIN_NOTES:Float = 8.0;
-	static inline var MARKER_MAX_NOTES:Float = 1.7014118346046923e38;
-	static inline var SPAM_MARKER_SPRITES:Int = 128;
-	static inline var SPAM_MARKER_MAX_VISIBLE:Int = 64;
-
-	var markerHolding:Bool = false;
-	var markerBlocked:Bool = false;
-	var heldMarkerId:Int64 = -1;
-	var heldMarkerBasePos:Float = 0;
-	var heldMarkerDurationMs:Float = 0;
-	var heldMarkerStep:Float = 0;
-	var heldMarkerDensity:Float = 0;
-	var heldMarkerDensityLevel:Int = 0;
-	var heldMarkerPreviewLevel:Int = -1;
-	var heldMarkerCount:Float = 0;
-	var heldMarkerIndex:Int = 0;
-	var heldMarkerLane:Int = 0;
-	var heldMarkerStrumline:Int = -1;
-	var heldMarkerType:Int = 0;
-	var heldMarkerNoteDur:Float = 0;
-
-	var selectedMarkerIds:Array<Int64> = [];
-	var hoverMarkerId:Int64 = -1;
-	var hoverMarkerBasePos:Float = 0;
-	var hoverMarkerDurationMs:Float = 0;
-	var hoverMarkerStep:Float = 0;
-	var hoverMarkerDensity:Float = 0;
-	var hoverMarkerCount:Float = 0;
-	var hoverMarkerIndex:Int = 0;
-	var hoverMarkerLane:Int = 0;
-	var hoverMarkerStrumline:Int = -1;
-	var hoverMarkerType:Int = 0;
-	var hoverMarkerNoteDur:Float = 0;
 
 	var hoverX:Float = 0;
 	var hoverY:Float = 0;
@@ -126,11 +87,6 @@ class StrumlineNoteInteraction {
 	var holdTail:RepeatSprite;
 	var squareBuf:Buffer<RepeatSprite>;
 	var squareProg:CustomProgram;
-	var spamMarkerBuf:Buffer<RepeatSprite>;
-	var spamMarkerProg:CustomProgram;
-	var spamMarkerSprites:Array<RepeatSprite> = [];
-	var markerDensityText:Text;
-
 	var gridLines:Array<RepeatSprite> = [];
 	var gridBuf:Buffer<RepeatSprite>;
 	var gridProg:CustomProgram;
@@ -163,14 +119,6 @@ class StrumlineNoteInteraction {
 
 		squareBuf = new Buffer<RepeatSprite>(4, 2, true);
 		squareProg = new CustomProgram(squareBuf);
-		spamMarkerBuf = new Buffer<RepeatSprite>(SPAM_MARKER_SPRITES, 2, true);
-		spamMarkerProg = new CustomProgram(spamMarkerBuf);
-		markerDensityText = new Text('spamMarkerDensity', 0, 0, display, "", "vcr");
-		markerDensityText.scale = 0.55;
-		markerDensityText.color = 0xFFE600FF;
-		markerDensityText.outlineColor = 0x000000FF;
-		markerDensityText.outlineSize = 1;
-		markerDensityText.alpha = 0;
 		square = new RepeatSprite(0, 0, SQUARE_SIZE, SQUARE_SIZE);
 		square.c = 0x00FF00FF;
 		square.c.aF = 0.35;
@@ -237,7 +185,6 @@ class StrumlineNoteInteraction {
 		if ((mod & KeyModifier.SHIFT) == 0)
 			shiftPressed = false;
 	}
-
 
 	inline function toLocal(x:Float, y:Float):{x:Float, y:Float} {
 		var peoteView = Main.current.peoteView;
@@ -392,7 +339,6 @@ class StrumlineNoteInteraction {
 		return ids;
 	}
 
-
 	function recomputeMarqueeSelection() {
 		var em = parent.editorMode;
 		var noteSystem = parent.noteSystem;
@@ -485,37 +431,6 @@ class StrumlineNoteInteraction {
 			i++;
 		}
 
-		if (ids.length > 0) {
-			clearSelectedMarkers();
-		} else {
-			if (!marqueeAdditive)
-				clearSelectedMarkers();
-			var markerCount = File.editorSpamCount();
-			for (mi in 0...markerCount) {
-				var basePos = File.editorSpamBasePosAt(mi);
-				var step = File.editorSpamStepAt(mi);
-				var cnt = File.editorSpamCountAt(mi);
-				var index = File.editorSpamIndexAt(mi);
-				var lane = File.editorSpamLaneAt(mi);
-				var id = File.editorSpamIdAt(mi);
-				var head = spamMarkerRect(basePos, index, lane);
-				if (head == null)
-					continue;
-				var spanSec = markerSpans(step, cnt) / 1000.0;
-				var tail = spamMarkerRect(basePos + spanSec, index, lane);
-				var tailY = tail != null ? tail.cy : head.cy;
-				var mMinX = head.x;
-				var mMaxX = head.x + head.w;
-				var mMinY = Math.min(head.cy, tailY);
-				var mMaxY = Math.max(head.cy, tailY);
-				if (mMaxX >= minX && mMinX <= maxX && mMaxY >= minY && mMinY <= maxY) {
-					if (marqueeAdditive)
-						toggleMarker(id);
-					else if (!isMarkerSelected(id))
-						selectedMarkerIds.push(id);
-				}
-			}
-		}
 		if (marqueeAdditive)
 			em.edits.addIdsToSelection(ids);
 		else
@@ -653,7 +568,6 @@ class StrumlineNoteInteraction {
 		catch (e:Dynamic) {}
 	}
 
-
 	function mouseMove(x:Float, y:Float) {
 		if (parent.disposed || parent.paused)
 			return;
@@ -686,19 +600,6 @@ class StrumlineNoteInteraction {
 			return;
 		}
 
-		if (markerHolding && heldMarkerId >= 0) {
-			if (!holdDragArmed) {
-				var dx = local.x - downX;
-				var dy = local.y - downY;
-				if (dx * dx + dy * dy >= HOLD_DRAG_THRESHOLD_PX * HOLD_DRAG_THRESHOLD_PX)
-					holdDragArmed = true;
-			}
-			if (holdDragArmed)
-				updateMarkerDurationFromCursor(local.y);
-			updateSquareVisual();
-			return;
-		}
-
 		if (holdEditing && downNoteId >= 0) {
 			if (!holdDragArmed) {
 				var dx = local.x - downX;
@@ -712,18 +613,10 @@ class StrumlineNoteInteraction {
 		}
 
 		detectEventLane(local.x, local.y);
-		if (!hoverEventLane) {
+		if (!hoverEventLane)
 			detectHitbox(local.x, local.y);
-			if (parent.editorMode != null)
-				detectMarkerAt(local.x, local.y);
-			else
-				hoverMarkerId = -1;
-		} else {
-			hoverMarkerId = -1;
-		}
 		updateSquareVisual();
 	}
-
 
 	function updatePanFromCursor(y:Float) {
 		haltPlaybackForScroll();
@@ -773,7 +666,6 @@ class StrumlineNoteInteraction {
 		if (Math.abs(panFlingMs) < 0.5)
 			panFlingMs = 0;
 	}
-
 
 	function detectEventLane(x:Float, y:Float):Bool {
 		hoverEventLane = false;
@@ -957,11 +849,6 @@ class StrumlineNoteInteraction {
 	}
 
 	function nudgeHoldDuration(steps:Int) {
-		if (markerHolding && heldMarkerId >= 0) {
-			setMarkerDuration(heldMarkerDurationMs + steps * parent.editorMode.snapMs);
-			updateSquareVisual();
-			return;
-		}
 		if (!holdEditing || downNoteId < 0)
 			return;
 		setHoldDuration(holdDurationMs + steps * parent.editorMode.snapMs);
@@ -981,418 +868,6 @@ class StrumlineNoteInteraction {
 		Main.current.playScrollSound();
 		parent.editorMode.onChartEdited();
 		return penType;
-	}
-
-	static function markerSpans(step:Float, count:Float):Float {
-		return count > 1.0 ? (count - 1.0) * step * 1000.0 : 0.0;
-	}
-
-	static function markerCountForDuration(durMs:Float, density:Float):Float {
-		if (!(density > 0.0))
-			return MARKER_MIN_NOTES;
-		var c = Math.ffloor((durMs / 1000.0) * density + 0.5);
-		if (c < MARKER_MIN_NOTES)
-			c = MARKER_MIN_NOTES;
-		if (c > MARKER_MAX_NOTES)
-			c = MARKER_MAX_NOTES;
-		return c;
-	}
-
-	static function markerDensityLevelForStep(step:Float):Int {
-		var levels = PlayFieldEditorMode.SPAM_DENSITIES;
-		if (!(step > 0.0))
-			return PlayFieldEditorMode.SPAM_DENSITY_DEFAULT_LEVEL;
-		var density = 1.0 / step;
-		var best = levels.length - 1;
-		var bestDiff = Math.POSITIVE_INFINITY;
-		for (i in 0...levels.length) {
-			var diff = Math.abs(levels[i] - density);
-			if (diff < bestDiff) {
-				bestDiff = diff;
-				best = i;
-			}
-		}
-		return best;
-	}
-
-	function spamMarkerRect(basePos:Float, index:Int, lane:Int):{x:Float, y:Float, w:Float, h:Float, cx:Float, cy:Float} {
-		var noteSystem = parent.noteSystem;
-		if (noteSystem == null || noteSystem.strumlines.length == 0)
-			return null;
-		var strumlines = noteSystem.strumlines;
-		var si = NoteSystem.clampLane(lane, strumlines.length);
-		if (si < 0 || si >= strumlines.length)
-			return null;
-		var strumline = strumlines[si];
-		if (index < 0 || index >= strumline.length || strumline.receptors[index] == null || strumline.receptors[index].note == null)
-			return null;
-		var note = strumline.receptors[index].note;
-		var luts = noteSystem.movementLUTs;
-		var lut = luts != null && si < luts.length && index < luts[si].length ? luts[si][index] : null;
-		var scrollSpeed = parent.scrollSpeed;
-		if (scrollSpeed <= 0)
-			scrollSpeed = 1;
-		var timeMs = basePos * 1000.0;
-		var d = -(timeMs - playheadMs()) * scrollSpeed;
-		if (parent.downScroll)
-			d = -d;
-		var diff = Std.int(d);
-		var drawX = note.x + (lut != null ? lut.lookupX(diff) : 0);
-		var drawY = note.y + (lut != null ? lut.lookupY(diff) : diff);
-		var drawScale = lut != null && lut.hasExtendedLUT ? lut.lookupScale(diff, note.scale) * note.scale : note.scale;
-		var w = note.w * drawScale;
-		var h = note.h * drawScale;
-		return {x: drawX, y: drawY, w: w, h: h, cx: drawX + w * 0.5, cy: drawY + h * 0.5};
-	}
-
-	function detectMarkerAt(x:Float, y:Float):Bool {
-		hoverMarkerId = -1;
-		var em = parent.editorMode;
-		var noteSystem = parent.noteSystem;
-		if (em == null || noteSystem == null || hoverStrumline < 0 || hoverLane < 0)
-			return false;
-		var strumlines = noteSystem.strumlines;
-		if (hoverStrumline >= strumlines.length)
-			return false;
-		var strumline = strumlines[hoverStrumline];
-		if (strumline.length == 0 || strumline.receptors[0] == null || strumline.receptors[0].note == null)
-			return false;
-		var anchor = strumline.receptors[0].note;
-		var rawMs = yToTimeMs(y, anchor.y);
-		var tol = em.snapMs * 0.5;
-		var scrollSpeed = parent.scrollSpeed > 0 ? parent.scrollSpeed : 1.0;
-		// Allow the visible head square to be clicked even when the snap
-		// tolerance is smaller than the head's time height.
-		var cullMs = Math.max(tol * 2.0, (SQUARE_SIZE * 3.0) / Math.max(scrollSpeed, 0.05));
-		var count = File.editorSpamCount();
-		for (i in 0...count) {
-			if (File.editorSpamIndexAt(i) != hoverLane)
-				continue;
-			var lane = File.editorSpamLaneAt(i);
-			if (NoteSystem.clampLane(lane, strumlines.length) != hoverStrumline)
-				continue;
-			var baseMs = File.editorSpamBasePosAt(i) * 1000.0;
-			var step = File.editorSpamStepAt(i);
-			var cnt = File.editorSpamCountAt(i);
-			var spanMs = markerSpans(step, cnt);
-			if (rawMs < baseMs - cullMs || rawMs > baseMs + spanMs + cullMs)
-				continue;
-			var hit = rawMs >= baseMs - tol && rawMs <= baseMs + spanMs + tol;
-			if (!hit) {
-				var head = spamMarkerRect(baseMs / 1000.0, File.editorSpamIndexAt(i), lane);
-				if (head == null)
-					continue;
-				var pad = 8.0;
-				if (x < head.x - pad || x > head.x + head.w + pad || y < head.y - pad || y > head.y + head.h + pad)
-					continue;
-			}
-			hoverMarkerId = File.editorSpamIdAt(i);
-			hoverMarkerBasePos = baseMs / 1000.0;
-			hoverMarkerStep = step;
-			hoverMarkerDensity = step > 0 ? 1.0 / step : 0;
-			hoverMarkerCount = cnt;
-			hoverMarkerDurationMs = spanMs;
-			hoverMarkerIndex = File.editorSpamIndexAt(i);
-			hoverMarkerLane = lane;
-			hoverMarkerStrumline = hoverStrumline;
-			hoverMarkerType = File.editorSpamTypeAt(i);
-			hoverMarkerNoteDur = File.editorSpamDurAt(i);
-			return true;
-		}
-		return false;
-	}
-
-	function hasSelectedMarker():Bool {
-		return selectedMarkerIds.length > 0;
-	}
-
-	function isMarkerSelected(id:Int64):Bool {
-		if (id < 0)
-			return false;
-		for (i in 0...selectedMarkerIds.length) {
-			if (selectedMarkerIds[i] == id)
-				return true;
-		}
-		return false;
-	}
-
-	function clearSelectedMarkers():Void {
-		if (selectedMarkerIds.length > 0)
-			selectedMarkerIds.resize(0);
-	}
-
-	function selectMarker(id:Int64):Void {
-		clearSelectedMarkers();
-		if (id >= 0)
-			selectedMarkerIds.push(id);
-	}
-
-	function toggleMarker(id:Int64):Void {
-		if (id < 0)
-			return;
-		for (i in 0...selectedMarkerIds.length) {
-			if (selectedMarkerIds[i] == id) {
-				selectedMarkerIds.splice(i, 1);
-				return;
-			}
-		}
-		selectedMarkerIds.push(id);
-	}
-
-	function deselectMarker(id:Int64):Void {
-		for (i in 0...selectedMarkerIds.length) {
-			if (selectedMarkerIds[i] == id) {
-				selectedMarkerIds.splice(i, 1);
-				return;
-			}
-		}
-	}
-
-	function validateSelectedMarker() {
-		if (selectedMarkerIds.length == 0)
-			return;
-		if (parent.editorMode == null) {
-			clearSelectedMarkers();
-			return;
-		}
-		var count = File.editorSpamCount();
-		var kept:Array<Int64> = [];
-		for (id in selectedMarkerIds) {
-			for (i in 0...count) {
-				if (File.editorSpamIdAt(i) == id) {
-					kept.push(id);
-					break;
-				}
-			}
-		}
-		selectedMarkerIds = kept;
-	}
-
-	function deleteSelectedMarkers():Bool {
-		if (selectedMarkerIds.length == 0)
-			return false;
-		var em = parent.editorMode;
-		if (em == null) {
-			clearSelectedMarkers();
-			return false;
-		}
-		var ids = selectedMarkerIds.copy();
-		clearSelectedMarkers();
-		if (markerHolding && heldMarkerId >= 0) {
-			for (id in ids) {
-				if (id == heldMarkerId) {
-					markerHolding = false;
-					heldMarkerId = -1;
-					holdDragArmed = false;
-					break;
-				}
-			}
-		}
-		var removedAny = false;
-		for (id in ids) {
-			if (File.editorSpamRemove(id))
-				removedAny = true;
-		}
-		if (!removedAny) {
-			em.updateReadout();
-			return false;
-		}
-		hoverMarkerId = -1;
-		Main.current.playScrollSound();
-		em.onChartEdited();
-		em.updateReadout();
-		return true;
-	}
-
-	function beginHoldMarker(id:Int64, basePos:Float, index:Int, lane:Int, type:Int,
-			step:Float, density:Float, count:Float, durationMs:Float, strumlineIdx:Int, noteDur:Float = 0.0) {
-		markerHolding = true;
-		markerBlocked = false;
-		heldMarkerPreviewLevel = -1;
-		heldMarkerId = id;
-		heldMarkerBasePos = basePos;
-		heldMarkerIndex = index;
-		heldMarkerLane = lane;
-		heldMarkerStrumline = strumlineIdx;
-		heldMarkerType = type;
-		heldMarkerNoteDur = noteDur;
-		heldMarkerStep = step;
-		heldMarkerDensity = density;
-		heldMarkerDensityLevel = markerDensityLevelForStep(step);
-		heldMarkerCount = count;
-		heldMarkerDurationMs = durationMs;
-		holdDragArmed = false;
-		holdEditing = false;
-		downNoteId = -1;
-		downLane = index;
-		downStrumline = strumlineIdx;
-		downTimeMs = basePos * 1000.0;
-		downOnGrid = true;
-	}
-
-	function setMarkerDuration(durMs:Float) {
-		if (!markerHolding || heldMarkerId < 0)
-			return;
-		var em = parent.editorMode;
-		if (em == null)
-			return;
-		durMs = File.editorClampHoldDurationMs(durMs, em.snapMs);
-		var count = markerCountForDuration(durMs, heldMarkerDensity);
-		if (count == heldMarkerCount)
-			return;
-		if (!File.editorSpamUpdate(heldMarkerId, heldMarkerBasePos, heldMarkerStep, heldMarkerNoteDur, count,
-				heldMarkerIndex, heldMarkerType, heldMarkerLane)) {
-			if (!markerBlocked) {
-				markerBlocked = true;
-				em.updateReadout();
-			}
-			return;
-		}
-		markerBlocked = false;
-		heldMarkerPreviewLevel = -1;
-		heldMarkerCount = count;
-		heldMarkerDurationMs = markerSpans(heldMarkerStep, count);
-		em.onChartEdited();
-	}
-
-	function updateMarkerDurationFromCursor(y:Float) {
-		var noteSystem = parent.noteSystem;
-		if (noteSystem == null || heldMarkerStrumline < 0 || heldMarkerStrumline >= noteSystem.strumlines.length)
-			return;
-		var strumline = noteSystem.strumlines[heldMarkerStrumline];
-		if (strumline.length == 0 || strumline.receptors[0] == null || strumline.receptors[0].note == null)
-			return;
-		var anchor = strumline.receptors[0].note;
-		var cursorMs = yToTimeMs(y, anchor.y);
-		setMarkerDuration(File.editorHoldDurationFromCursorMs(cursorMs, downTimeMs, parent.editorMode.snapMs));
-	}
-
-	function adjustHeldMarkerDensity(notches:Int) {
-		if (!markerHolding || heldMarkerId < 0 || notches == 0)
-			return;
-		var em = parent.editorMode;
-		if (em == null)
-			return;
-		var levels = PlayFieldEditorMode.SPAM_DENSITIES;
-		var baseLevel = markerBlocked && heldMarkerPreviewLevel >= 0 ? heldMarkerPreviewLevel : heldMarkerDensityLevel;
-		var level = baseLevel + notches;
-		if (level < 0)
-			level = 0;
-		if (level >= levels.length)
-			level = levels.length - 1;
-		if (level == baseLevel)
-			return;
-		var density = levels[level];
-		var step = 1.0 / density;
-		var count = markerCountForDuration(heldMarkerDurationMs, density);
-		if (!File.editorSpamUpdate(heldMarkerId, heldMarkerBasePos, step, heldMarkerNoteDur, count,
-				heldMarkerIndex, heldMarkerType, heldMarkerLane)) {
-			// Preview the rejected level so the wheel can pass through it,
-			// without changing the marker or the placement density.
-			heldMarkerPreviewLevel = level;
-			markerBlocked = true;
-			em.updateReadout();
-			return;
-		}
-		markerBlocked = false;
-		heldMarkerPreviewLevel = -1;
-		heldMarkerDensityLevel = level;
-		heldMarkerDensity = density;
-		heldMarkerStep = step;
-		heldMarkerCount = count;
-		heldMarkerDurationMs = markerSpans(step, count);
-		em.spamMarkerDensityLevel = level;
-		Main.current.playScrollSound();
-		em.onChartEdited();
-		em.updateReadout();
-	}
-
-	function placeMarker(baseTimeMs:Float, index:Int, lane:Int, type:Int):Int64 {
-		var em = parent.editorMode;
-		if (em == null || parent.noteSystem == null)
-			return -1;
-		var density = em.currentSpamDensity();
-		var step = 1.0 / density;
-		var durMs = em.snapMs * 4.0;
-		var count = markerCountForDuration(durMs, density);
-		var placeBaseSec = baseTimeMs / 1000.0;
-		var placeStep = step;
-		var placeDensity = density;
-		var placeCount = count;
-		var placeDur = 0.0;
-		var id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
-		if (id < 0) {
-			durMs = em.snapMs;
-			placeCount = markerCountForDuration(durMs, density);
-			id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
-		}
-		if (id < 0) {
-			placeCount = MARKER_MIN_NOTES;
-			id = File.editorSpamAdd(placeBaseSec, placeStep, placeDur, placeCount, index, type, lane);
-		}
-		if (id < 0) {
-			markerBlocked = true;
-			em.updateReadout();
-			return -1;
-		}
-		markerBlocked = false;
-		var strumlineIdx = NoteSystem.clampLane(lane, parent.noteSystem.strumlines.length);
-		beginHoldMarker(id, placeBaseSec, index, lane, type, placeStep, placeDensity, placeCount,
-			markerSpans(placeStep, placeCount), strumlineIdx, placeDur);
-		Main.current.playScrollSound();
-		em.onChartEdited();
-		em.updateReadout();
-		return id;
-	}
-
-	function mouseDownMarker(local:{x:Float, y:Float}) {
-		var em = parent.editorMode;
-		markerBlocked = false;
-		isDown = true;
-		moved = false;
-		downX = local.x;
-		downY = local.y;
-		panning = false;
-		downOnGrid = detectHitbox(local.x, local.y);
-		downLane = hoverLane;
-		downStrumline = hoverStrumline;
-		downTimeMs = hoverTimeMs;
-		if (downOnGrid && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
-			if (shiftPressed) {
-				toggleMarker(hoverMarkerId);
-				if (em != null && em.edits != null) em.edits.clearSelection();
-				holdEditing = false;
-				downNoteId = -1;
-				updateSquareVisual();
-				return;
-			}
-			selectMarker(hoverMarkerId);
-			if (em != null && em.edits != null) em.edits.clearSelection();
-			beginHoldMarker(hoverMarkerId, hoverMarkerBasePos, hoverMarkerIndex, hoverMarkerLane,
-				hoverMarkerType, hoverMarkerStep, hoverMarkerDensity, hoverMarkerCount,
-				hoverMarkerDurationMs, hoverMarkerStrumline, hoverMarkerNoteDur);
-			updateSquareVisual();
-			return;
-		}
-		if (downOnGrid && em != null) {
-			var placed = placeMarker(downTimeMs, downLane, downStrumline, em.notetype);
-			if (placed >= 0) {
-				selectMarker(placed);
-				if (em.edits != null) em.edits.clearSelection();
-			}
-			updateSquareVisual();
-			return;
-		}
-		downOnGrid = false;
-		haltPlaybackForScroll();
-		panning = true;
-		panFlingMs = 0;
-		panVelocityMs = 0;
-		panLastTimeMs = 0;
-		panLastDms = 0;
-		panStartPos = em.smoothPosition;
-		panStartY = local.y;
-		updateSquareVisual();
 	}
 
 	function mouseDown(x:Float, y:Float, button:MouseButton) {
@@ -1459,16 +934,9 @@ class StrumlineNoteInteraction {
 			marqueeY0 = local.y;
 			marqueeX1 = local.x;
 			marqueeY1 = local.y;
-			if (!marqueeAdditive) {
+			if (!marqueeAdditive)
 				em.edits.clearSelection();
-				clearSelectedMarkers();
-			}
 			haltPlaybackForScroll();
-			return;
-		}
-
-		if (button == MouseButton.LEFT && em != null && em.spamMarkerMode) {
-			mouseDownMarker(local);
 			return;
 		}
 
@@ -1482,18 +950,6 @@ class StrumlineNoteInteraction {
 			downLane = hoverLane;
 			downStrumline = hoverStrumline;
 			downTimeMs = hoverTimeMs;
-			if (downOnGrid && em != null && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
-				if (shiftPressed)
-					toggleMarker(hoverMarkerId);
-				else
-					selectMarker(hoverMarkerId);
-				if (em.edits != null) em.edits.clearSelection();
-				holdEditing = false;
-				downNoteId = -1;
-				updateSquareVisual();
-				return;
-			}
-			clearSelectedMarkers();
 			if (shiftPressed && downOnGrid && em != null && em.edits != null) {
 				var id = findNoteNear(downLane, downStrumline, downTimeMs);
 				if (id >= 0) {
@@ -1555,40 +1011,13 @@ class StrumlineNoteInteraction {
 			if (marqueeing) {
 				marqueeing = false;
 				if (parent.editorMode != null && parent.editorMode.edits != null) {
-					if (!moved) {
+					if (!moved)
 						parent.editorMode.edits.clearSelection();
-						clearSelectedMarkers();
-					}
 					parent.editorMode.updateReadout();
 				}
 				var localM = toLocal(x, y);
 				detectHitbox(localM.x, localM.y);
 				updateSquareVisual();
-				return;
-			}
-
-			if (markerHolding) {
-				markerHolding = false;
-				markerBlocked = false;
-				heldMarkerPreviewLevel = -1;
-				heldMarkerId = -1;
-				holdDragArmed = false;
-				downOnGrid = false;
-				downLane = -1;
-				downStrumline = -1;
-				downNoteId = -1;
-				holdEditing = false;
-				panning = false;
-				var localMkr = toLocal(x, y);
-				detectEventLane(localMkr.x, localMkr.y);
-				if (!hoverEventLane) {
-					detectHitbox(localMkr.x, localMkr.y);
-					if (parent.editorMode != null)
-						detectMarkerAt(localMkr.x, localMkr.y);
-				}
-				updateSquareVisual();
-				if (parent.editorMode != null)
-					parent.editorMode.updateReadout();
 				return;
 			}
 
@@ -1626,20 +1055,6 @@ class StrumlineNoteInteraction {
 			if (detectEventLane(local.x, local.y)) {
 				acted = removeEventNear(hoverEventTimeMs);
 			}
-			if (!acted && parent.editorMode != null) {
-				if (detectHitbox(local.x, local.y) && detectMarkerAt(local.x, local.y) && hoverMarkerId >= 0) {
-					var removedId = hoverMarkerId;
-					if (File.editorSpamRemove(removedId)) {
-						deselectMarker(removedId);
-						Main.current.playScrollSound();
-						parent.editorMode.onChartEdited();
-					}
-					hoverMarkerId = -1;
-					updateSquareVisual();
-					parent.editorMode.updateReadout();
-					return;
-				}
-			}
 			if (!acted && detectHitbox(local.x, local.y) && hoverLane >= 0) {
 				var ids = findNotesNear(hoverLane, hoverStrumline, hoverTimeMs);
 				if (ids.length > 0 && parent.editorMode.edits.removeNotesByIds(ids) > 0) {
@@ -1670,15 +1085,8 @@ class StrumlineNoteInteraction {
 		haltPlaybackForScroll();
 
 		var notches = -Math.floor(deltaY);
-		if (markerHolding && notches == 0 && deltaY != 0)
-			notches = deltaY < 0 ? 1 : -1;
 		if (notches == 0)
 			return;
-
-		if (markerHolding && heldMarkerId >= 0) {
-			adjustHeldMarkerDensity(notches);
-			return;
-		}
 
 		if (holdEditing && downNoteId >= 0) {
 			setHoldDuration(holdDurationMs + notches * parent.editorMode.snapMs);
@@ -1698,26 +1106,17 @@ class StrumlineNoteInteraction {
 			em.togglePlayback();
 	}
 
-
 	function updateSquareVisual() {
 		if (square == null || parent.noteSystem == null)
 			return;
 
 		var editorMode = parent.editorMode;
-		var markerMode = editorMode != null && editorMode.spamMarkerMode;
-		var showHeld = isDown && downOnGrid && downLane >= 0 && !markerHolding;
+		var showHeld = isDown && downOnGrid && downLane >= 0;
 		var lane = showHeld ? downLane : hoverLane;
 		var strumlineIdx = showHeld ? downStrumline : hoverStrumline;
 		var timeMs = showHeld ? downTimeMs : hoverTimeMs;
 
-		if (markerHolding) {
-			square.w = 0;
-			square.h = 0;
-			holdTail.w = 0;
-			holdTail.h = 0;
-			if (eventGhost != null)
-				eventGhost.w = 0;
-		} else if (lane < 0 || strumlineIdx < 0) {
+		if (lane < 0 || strumlineIdx < 0) {
 			square.w = 0;
 			square.h = 0;
 			holdTail.w = 0;
@@ -1778,24 +1177,16 @@ class StrumlineNoteInteraction {
 				square.y = Std.int(cy - size * 0.5);
 				square.r = 45;
 
-				if (!showHeld && hoverMarkerId >= 0) {
-					square.w = 0;
-					square.h = 0;
-				} else if (markerMode) {
-					square.c = 0xFF8000FF;
-					square.c.aF = showHeld ? 0.18 : 0.35;
+				var hasClip = editorMode != null && editorMode.edits != null && editorMode.edits.hasClipboard();
+				var occupied = showHeld ? findNoteNear(lane, strumlineIdx, timeMs) >= 0 : hoverOccupied;
+				if (occupied) {
+					square.c = 0xFF0000FF;
+				} else if (hasClip) {
+					square.c = 0x1B1B8CFF;
 				} else {
-					var hasClip = editorMode != null && editorMode.edits != null && editorMode.edits.hasClipboard();
-					var occupied = showHeld ? findNoteNear(lane, strumlineIdx, timeMs) >= 0 : hoverOccupied;
-					if (occupied) {
-						square.c = 0xFF0000FF;
-					} else if (hasClip) {
-						square.c = 0x1B1B8CFF;
-					} else {
-						square.c = 0x00FF00FF;
-					}
-					square.c.aF = showHeld ? 0.18 : 0.35;
+					square.c = 0x00FF00FF;
 				}
+				square.c.aF = showHeld ? 0.18 : 0.35;
 			}
 		}
 
@@ -1825,168 +1216,7 @@ class StrumlineNoteInteraction {
 				}
 			}
 		}
-		updateSpamMarkerLabel();
 	}
-
-	function ensureSpamMarkerSprite(index:Int):RepeatSprite {
-		while (spamMarkerSprites.length <= index) {
-			if (spamMarkerSprites.length >= SPAM_MARKER_SPRITES)
-				return null;
-			var spr = new RepeatSprite(0, 0, 0, 0);
-			spr.c = 0xFF00FFFF;
-			spr.c.aF = 0.7;
-			try {
-				spamMarkerBuf.addElement(spr);
-			} catch (e:Dynamic) {
-				return null;
-			}
-			spamMarkerSprites.push(spr);
-		}
-		return spamMarkerSprites[index];
-	}
-
-	// Draw compact placeholder markers in the editor: a head at basePos and a
-	// tail for the marker's time span. The editor note stream never expands
-	// the marker's notes, so drawing this never costs notes.Count allocations.
-	function rebuildSpamMarkers() {
-		if (spamMarkerBuf == null)
-			return;
-		var used = 0;
-		var editorMode = parent.editorMode;
-		var noteSystem = parent.noteSystem;
-		if (editorMode != null && noteSystem != null && noteSystem.strumlines.length > 0) {
-			var markerMode = editorMode.spamMarkerMode;
-			var markerCount = File.editorSpamCount();
-			var drawn = 0;
-			for (i in 0...markerCount) {
-				if (drawn >= SPAM_MARKER_MAX_VISIBLE)
-					break;
-				var basePos = File.editorSpamBasePosAt(i);
-				var step = File.editorSpamStepAt(i);
-				var cnt = File.editorSpamCountAt(i);
-				var index = File.editorSpamIndexAt(i);
-				var lane = File.editorSpamLaneAt(i);
-				var id = File.editorSpamIdAt(i);
-				var spanSec = markerSpans(step, cnt) / 1000.0;
-				var head = spamMarkerRect(basePos, index, lane);
-				if (head == null)
-					continue;
-				var end = spamMarkerRect(basePos + spanSec, index, lane);
-				var endY = end != null ? end.cy : head.cy;
-				if (Math.max(head.cy, endY) < -120 || Math.min(head.cy, endY) > Main.INITIAL_HEIGHT + 120)
-					continue;
-				var selected = isMarkerSelected(id) || (markerHolding && heldMarkerId == id);
-				var hovered = hoverMarkerId == id;
-				var si = NoteSystem.clampLane(lane, noteSystem.strumlines.length);
-				var noteScale = si >= 0 && si < noteSystem.strumlines.length ? noteSystem.strumlines[si].scale : 1.0;
-				var headSize = Std.int(Math.max(SQUARE_SIZE * noteScale * 0.85, 10));
-				var tailW = Std.int(Math.max(head.w * 0.44, 4));
-				var y0 = Std.int(Math.min(head.cy, endY));
-				var y1 = Std.int(Math.max(head.cy, endY));
-				var alpha = markerMode ? 1.0 : 0.55;
-				var tail = ensureSpamMarkerSprite(used++);
-				if (tail == null)
-					break;
-				tail.x = Std.int(head.cx - tailW * 0.5);
-				tail.y = y0;
-				tail.w = tailW;
-				tail.h = Std.int(Math.max(y1 - y0, 0));
-				tail.r = 0;
-				tail.c = selected ? 0xFFFFFFFF : (hovered ? 0xFFE600FF : 0xFF00FFFF);
-				tail.c.aF = 0.3 * alpha;
-				var spr = ensureSpamMarkerSprite(used++);
-				if (spr == null)
-					break;
-				spr.x = Std.int(head.cx - headSize * 0.5);
-				spr.y = Std.int(head.cy - headSize * 0.5);
-				spr.w = headSize;
-				spr.h = headSize;
-				spr.r = 45;
-				spr.c = selected ? 0xFFFFFFFF : (hovered ? 0xFFE600FF : 0xFF00FFFF);
-				spr.c.aF = 0.8 * alpha;
-				drawn++;
-			}
-		}
-		for (k in used...spamMarkerSprites.length) {
-			var spr = spamMarkerSprites[k];
-			spr.w = 0;
-			spr.h = 0;
-		}
-		try {
-			for (spr in spamMarkerSprites)
-				spamMarkerBuf.updateElement(spr);
-			spamMarkerBuf.update();
-		} catch (e:Dynamic) {}
-	}
-
-	function updateSpamMarkerLabel() {
-		if (markerDensityText == null)
-			return;
-		var em = parent.editorMode;
-		if (em == null || !em.spamMarkerMode) {
-			if (markerDensityText.text != "")
-				markerDensityText.text = "";
-			markerDensityText.alpha = 0;
-			return;
-		}
-		var density = em.currentSpamDensity();
-		var count = 0.0;
-		var anchorPos = -1.0;
-		var anchorIndex = -1;
-		var anchorLane = -1;
-		if (markerHolding && heldMarkerId >= 0) {
-			if (markerBlocked && heldMarkerPreviewLevel >= 0) {
-				var levels = PlayFieldEditorMode.SPAM_DENSITIES;
-				var lv = heldMarkerPreviewLevel;
-				if (lv < 0)
-					lv = 0;
-				if (lv >= levels.length)
-					lv = levels.length - 1;
-				density = levels[lv];
-			} else {
-				density = heldMarkerDensity;
-			}
-			count = heldMarkerCount;
-			anchorPos = heldMarkerBasePos;
-			anchorIndex = heldMarkerIndex;
-			anchorLane = heldMarkerLane;
-		} else if (hoverMarkerId >= 0) {
-			density = hoverMarkerDensity;
-			count = hoverMarkerCount;
-			anchorPos = hoverMarkerBasePos;
-			anchorIndex = hoverMarkerIndex;
-			anchorLane = hoverMarkerLane;
-		}
-		var durationMs = 0.0;
-		if (markerHolding && heldMarkerId >= 0)
-			durationMs = heldMarkerDurationMs;
-		else if (hoverMarkerId >= 0)
-			durationMs = hoverMarkerDurationMs;
-		var label = 'density: ${PlayFieldEditorMode.formatGroupedNumber(density)}/s';
-		if (count > 0)
-			label += ' | notes: ${PlayFieldEditorMode.formatGroupedNumber(count)}';
-		if (durationMs > 0)
-			label += ' | dur: ${PlayFieldEditorMode.formatGroupedNumber(durationMs)}ms';
-		if (markerBlocked)
-			label += ' | blocked';
-		markerDensityText.text = label;
-		markerDensityText.alpha = 1;
-		var rect = anchorPos >= 0 ? spamMarkerRect(anchorPos, anchorIndex, anchorLane) : null;
-		if (rect != null) {
-			markerDensityText.x = rect.x + rect.w + 8;
-			markerDensityText.y = rect.y;
-			if (markerDensityText.x + markerDensityText.width > Main.INITIAL_WIDTH - 8)
-				markerDensityText.x = Math.max(8, rect.x - markerDensityText.width - 8);
-		} else {
-			markerDensityText.x = Math.max(8, Math.min(hoverX + 16, Main.INITIAL_WIDTH - markerDensityText.width - 8));
-			markerDensityText.y = Math.max(8, Math.min(hoverY + 16, Main.INITIAL_HEIGHT - markerDensityText.height - 8));
-		}
-		if (markerDensityText.y < 8)
-			markerDensityText.y = 8;
-		if (markerDensityText.y + markerDensityText.height > Main.INITIAL_HEIGHT - 8)
-			markerDensityText.y = Main.INITIAL_HEIGHT - markerDensityText.height - 8;
-	}
-
 
 	function updateGridVisual() {
 		var em = parent.editorMode;
@@ -2104,7 +1334,6 @@ class StrumlineNoteInteraction {
 		catch (e) {}
 	}
 
-
 	var lastMarkerRebuildPos:Float = -1e9;
 
 	function update(deltaTime:Float = 16.6) {
@@ -2123,25 +1352,12 @@ class StrumlineNoteInteraction {
 
 		updateSelectionVisual();
 
-		if (markerHolding) {
-			rebuildSpamMarkers();
-			updateSquareVisual();
-			return;
-		}
 		if (holdEditing) {
 			updateSquareVisual();
 			return;
 		}
 		if (hoverLane >= 0 || hoverEventLane || (isDown && downOnGrid))
 			detectHitbox(hoverX, hoverY);
-		if (parent.editorMode != null) {
-			if (hoverLane >= 0 && !hoverEventLane)
-				detectMarkerAt(hoverX, hoverY);
-			else
-				hoverMarkerId = -1;
-		}
-		validateSelectedMarker();
-		rebuildSpamMarkers();
 		updateSquareVisual();
 	}
 
@@ -2154,9 +1370,6 @@ class StrumlineNoteInteraction {
 			display.addProgram(squareProg);
 		if (!eventMarkerProg.isIn(display))
 			display.addProgram(eventMarkerProg);
-		if (!spamMarkerProg.isIn(display))
-			display.addProgram(spamMarkerProg);
-		markerDensityText.addProgram();
 		square.w = 0;
 		square.h = 0;
 		holdTail.w = 0;
@@ -2187,9 +1400,6 @@ class StrumlineNoteInteraction {
 		removeEvents();
 		hideGrid();
 		hideSelQuads();
-		markerDensityText.removeProgram();
-		for (m in spamMarkerSprites)
-			try spamMarkerBuf.removeElement(m) catch (e:Dynamic) {}
 		try {
 			squareBuf.removeElement(square);
 			squareBuf.removeElement(holdTail);
@@ -2207,8 +1417,6 @@ class StrumlineNoteInteraction {
 			display.removeProgram(squareProg);
 		if (eventMarkerProg.isIn(display))
 			display.removeProgram(eventMarkerProg);
-		if (spamMarkerProg.isIn(display))
-			display.removeProgram(spamMarkerProg);
 		if (selProg.isIn(display))
 			display.removeProgram(selProg);
 		if (gridProg.isIn(display))
@@ -2234,16 +1442,6 @@ class StrumlineNoteInteraction {
 			catch (e) {}
 			eventMarkerBuf = null;
 		}
-		if (spamMarkerBuf != null) {
-			try
-				spamMarkerBuf.clear()
-			catch (e) {}
-			spamMarkerBuf = null;
-		}
-		if (markerDensityText != null) {
-			markerDensityText.dispose();
-			markerDensityText = null;
-		}
 		if (gridBuf != null) {
 			try
 				gridBuf.clear()
@@ -2258,7 +1456,6 @@ class StrumlineNoteInteraction {
 		}
 		squareProg = null;
 		eventMarkerProg = null;
-		spamMarkerProg = null;
 		gridProg = null;
 		selProg = null;
 	}

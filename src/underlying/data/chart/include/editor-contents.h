@@ -124,7 +124,6 @@
 				size_t j = i + 1;
 				while (j < stagedNotes.size()
 				    && stagedNotes[j].position == stagedNotes[i].position) ++j;
-				const size_t m = j - i;
 				int64_t firstId = -1;
 				int64_t got = 0;
 				for (size_t k = i; k < j; ++k) {
@@ -229,8 +228,6 @@
 			const int64_t r = v % (int64_t)mod;
 			return (uint32_t)(r < 0 ? r + mod : r);
 		};
-		const uint32_t di = wrapMod(dIndex, m);
-		const uint32_t dl = wrapMod(dLane, s);
 		std::vector<StagedRange> ranges;
 		ranges.swap(stagedShiftRanges);
 		std::unique_lock<std::shared_mutex> lk(dataMutex);

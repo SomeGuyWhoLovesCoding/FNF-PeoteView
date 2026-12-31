@@ -9,12 +9,6 @@ class NotePool {
 	var inactiveVirtualNotes(default, null):Stack<VirtualNote>;
 	var inactiveVirtualSusses(default, null):Stack<VirtualSustain>;
 
-	// Slots currently shown in the note window. Every field of a virtual note
-	// is rebuilt from the chart on each update, and spam skip emission is
-	// anchored at the window start, so the emitted ids change every frame.
-	// Keying slots by id would allocate a new hash entry per visible note
-	// every frame. Instead, all slots are returned to the inactive stacks at
-	// the start of the next note update and reused without allocation.
 	var activeVirtualNotes:Array<VirtualNote>;
 	var activeVirtualSusses:Array<VirtualSustain>;
 
