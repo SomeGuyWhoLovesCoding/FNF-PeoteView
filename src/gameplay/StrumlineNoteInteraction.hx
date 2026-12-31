@@ -96,6 +96,8 @@ class StrumlineNoteInteraction {
 	var gridLastPos:Float = Math.NaN;
 	var gridLastSpeed:Float = 0;
 	var gridLastAlpha:Float = -1;
+	var gridLastStep:Float = -1;
+	var gridLastMeasure:Float = -1;
 	static inline var GRID_MAX_ROWS:Int = 64;
 
 	var marqueeing:Bool = false;
@@ -572,9 +574,13 @@ class StrumlineNoteInteraction {
 		if (parent.disposed || parent.paused)
 			return;
 		if (parent.editorMode != null && parent.editorMode.anyPopupOpen()) {
-			if (parent.editorMode.instructionsPopup != null
-				&& parent.editorMode.instructionsPopup.opened)
-				parent.editorMode.instructionsPopup.drag(x, y);
+			var em = parent.editorMode;
+			if (em.instructionsPopup != null && em.instructionsPopup.opened)
+				em.instructionsPopup.drag(x, y);
+			else if (em.headerPopup != null && em.headerPopup.opened)
+				em.headerPopup.drag(x, y);
+			else if (em.eventPopup != null && em.eventPopup.opened)
+				em.eventPopup.drag(x, y);
 			return;
 		}
 
@@ -731,8 +737,12 @@ class StrumlineNoteInteraction {
 	}
 
 	function addEventAt(timeMs:Float) {
+		addEventWith("Placeholder", "", "", timeMs);
+	}
+
+	function addEventWith(name:String, value1:String, value2:String, timeMs:Float) {
 		loadEvents();
-		editorEvents.push({name: "Placeholder", value1: "", value2: "", time: timeMs});
+		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs});
 		editorEvents.sort(function(a, b) {
 			if (a.time < b.time)
 				return -1;
@@ -742,6 +752,14 @@ class StrumlineNoteInteraction {
 		});
 		saveEvents();
 		Main.current.playScrollSound();
+		rebuildEventMarkers();
+	}
+
+	/** Drops the cached event list and re-reads eventList.json. **/
+	function reloadEvents() {
+		eventsLoaded = false;
+		editorEvents = [];
+		loadEvents();
 		rebuildEventMarkers();
 	}
 
@@ -912,6 +930,18 @@ class StrumlineNoteInteraction {
 			tripleClicks = 0;
 			return;
 		}
+		if (em != null && em.headerPopup != null && em.headerPopup.opened) {
+			if (button == MouseButton.LEFT)
+				em.headerPopup.click(x, y);
+			tripleClicks = 0;
+			return;
+		}
+		if (em != null && em.eventPopup != null && em.eventPopup.opened) {
+			if (button == MouseButton.LEFT)
+				em.eventPopup.click(x, y);
+			tripleClicks = 0;
+			return;
+		}
 
 		var local = toLocal(x, y);
 
@@ -997,9 +1027,13 @@ class StrumlineNoteInteraction {
 		if (parent.disposed || parent.paused)
 			return;
 		if (parent.editorMode != null && parent.editorMode.anyPopupOpen()) {
-			if (parent.editorMode.instructionsPopup != null
-				&& parent.editorMode.instructionsPopup.opened)
-				parent.editorMode.instructionsPopup.release(x, y);
+			var em = parent.editorMode;
+			if (em.instructionsPopup != null && em.instructionsPopup.opened)
+				em.instructionsPopup.release(x, y);
+			else if (em.headerPopup != null && em.headerPopup.opened)
+				em.headerPopup.release(x, y);
+			else if (em.eventPopup != null && em.eventPopup.opened)
+				em.eventPopup.release(x, y);
 			return;
 		}
 
@@ -1079,8 +1113,14 @@ class StrumlineNoteInteraction {
 	function mouseWheel(deltaX:Float, deltaY:Float, mode:MouseWheelMode) {
 		if (parent.disposed || parent.paused)
 			return;
-		if (parent.editorMode != null && parent.editorMode.anyPopupOpen())
+		if (parent.editorMode != null && parent.editorMode.anyPopupOpen()) {
+			var em = parent.editorMode;
+			if (em.headerPopup != null && em.headerPopup.opened)
+				em.headerPopup.wheel(deltaY);
+			else if (em.eventPopup != null && em.eventPopup.opened)
+				em.eventPopup.wheel(deltaY);
 			return;
+		}
 
 		haltPlaybackForScroll();
 
@@ -1258,11 +1298,16 @@ class StrumlineNoteInteraction {
 		if (s1 - s0 > GRID_MAX_ROWS)
 			s1 = s0 + GRID_MAX_ROWS;
 
-		if (gridActive && renderPos == gridLastPos && scrollSpeed == gridLastSpeed && alpha == gridLastAlpha)
+		var stepCrochet = conductor.stepCrochet;
+		var measureCrochet = conductor.measureCrochet;
+		if (gridActive && renderPos == gridLastPos && scrollSpeed == gridLastSpeed && alpha == gridLastAlpha
+			&& stepCrochet == gridLastStep && measureCrochet == gridLastMeasure)
 			return;
 		gridLastPos = renderPos;
 		gridLastSpeed = scrollSpeed;
 		gridLastAlpha = alpha;
+		gridLastStep = stepCrochet;
+		gridLastMeasure = measureCrochet;
 
 		for (si in 0...noteSystem.strumlines.length) {
 			var strumline = noteSystem.strumlines[si];

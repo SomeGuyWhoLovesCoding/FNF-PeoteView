@@ -114,6 +114,58 @@ class Conductor
 		denominator = newDenominator;
 	}
 
+	/**
+		Resets the conductor to a clean base tempo and time signature.
+		Used before replaying BPM / time signature events on a seek or edit.
+	**/
+	function resetToBase(baseBpm:Float, baseNumerator:Float, baseDenominator:Float):Void
+	{
+		if (baseBpm <= 0)
+			baseBpm = 100;
+		if (baseNumerator <= 0)
+			baseNumerator = 4;
+		if (baseDenominator <= 0)
+			baseDenominator = 4;
+		stepOffset = beatOffset = measureOffset = offsetTime = 0.0;
+		bpm = baseBpm;
+		stepCrochet = 15000 / bpm;
+		numerator = baseNumerator;
+		denominator = baseDenominator;
+		crochet = stepCrochet * numerator;
+		measureCrochet = crochet * denominator;
+		recomputeTrackers();
+	}
+
+	/** Changes only the BPM from `position` on, keeping the time signature. **/
+	function bpmChangeAt(position:Float, newBpm:Float):Void
+	{
+		if (newBpm <= 0)
+			return;
+		changeBpmAt(position, newBpm, numerator, denominator);
+	}
+
+	/** Changes only the time signature from `position` on, keeping the BPM. **/
+	function timeSigChangeAt(position:Float, newNumerator:Float, newDenominator:Float):Void
+	{
+		if (newNumerator <= 0 || newDenominator <= 0)
+			return;
+		changeBpmAt(position, 0, newNumerator, newDenominator);
+	}
+
+	function recomputeTrackers():Void
+	{
+		var calc = (time + offset) - offsetTime;
+		var calcUnoffsetted = time - offsetTime;
+		_stepTracker = Math.ffloor(stepOffset + calc / stepCrochet);
+		_beatTracker = Math.ffloor(beatOffset + calc / crochet);
+		_beatTrackerUnoffsetted = Math.ffloor(beatOffset + calcUnoffsetted / crochet);
+		_measureTracker = Math.ffloor(measureOffset + calc / measureCrochet);
+		curStep = _stepTracker;
+		curBeat = _beatTracker;
+		curBeatUnoffsetted = _beatTrackerUnoffsetted;
+		curMeasure = _measureTracker;
+	}
+
 	inline function stepAt(songTime:Float):Float
 	{
 		var calc = (songTime + offset) - offsetTime;

@@ -106,6 +106,8 @@ class EditorInstructionsPopup {
 		"",
 		"MODES",
 		"F2 - keybind placement: player keys toggle notes at the playhead",
+		"F3 - chart header: scroll speed, BPM, time signature, audio",
+		"F4 - events: add BPM change / time signature at the playhead",
 		"ESC - exit popup   |   7 (debug) - toggle editor / gameplay",
 		"F1 or triple-click - open / close this help",
 		"Drag the title bar to move this window"

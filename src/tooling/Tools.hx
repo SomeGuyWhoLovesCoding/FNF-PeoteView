@@ -378,6 +378,53 @@ class Tools {
 		return result;
 	}
 
+	/**
+		Writes a header back to `header.txt` in the same layout `parseHeader`
+		reads. Returns true on success.
+	**/
+	static function saveHeader(path:String, header:Header):Bool {
+		if (path == null || path == "" || header == null)
+			return false;
+		try {
+			var genres = header.genres != null && header.genres.length > 0 ? header.genres.join(", ") : "N/A";
+			var voices = header.voicesDirs != null ? header.voicesDirs.join(", ") : "";
+			var ts = header.timeSig != null && header.timeSig.length > 1 ? header.timeSig : [4, 4];
+			var sb = new StringBuf();
+			sb.add('Title: ${header.title}\n');
+			sb.add('Artist: ${header.artist}\n');
+			sb.add('Genre: $genres\n');
+			sb.add('Speed: ${header.speed}\n');
+			sb.add('BPM: ${header.bpm}\n');
+			sb.add('Time Signature: ${ts[0]}/${ts[1]}\n');
+			sb.add('Stage: ${header.stage}\n');
+			sb.add('Instrumental: ${header.instDir}\n');
+			sb.add('Voices: $voices\n');
+			sb.add('Mania: ${header.mania}\n');
+			var diffInt:Int = cast header.difficulty;
+			sb.add('Difficulty: #${diffInt + 1}\n');
+			sb.add('Game Over:\n');
+			var theme = header.gameOver != null && header.gameOver.theme != null ? header.gameOver.theme : "vanilla";
+			var gameOverBpm = header.gameOver != null ? header.gameOver.bpm : header.bpm;
+			sb.add('Theme: $theme\n');
+			sb.add('BPM: $gameOverBpm\n');
+			sb.add('Characters:\n');
+			if (header.actors != null) {
+				for (actor in header.actors) {
+					var role = actor.player ? "player" : "enemy";
+					sb.add('${actor.name}, $role${actor.copy ? ", true" : ""}\n');
+					var pos = actor.position != null && actor.position.length > 1 ? actor.position : [0, 0];
+					var cam = actor.camOffset != null && actor.camOffset.length > 1 ? actor.camOffset : [0, 0];
+					sb.add('pos ${pos[0]} ${pos[1]}\n');
+					sb.add('cam ${cam[0]} ${cam[1]}\n');
+				}
+			}
+			File.saveContent('$path/header.txt', sb.toString());
+			return true;
+		} catch (e:Dynamic) {
+			return false;
+		}
+	}
+
 	static function convertToSixColors(col:Array<Null<Int>>) {
 		if (col == null)
 			return [for (i in 0...6) 0];

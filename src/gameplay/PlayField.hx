@@ -408,8 +408,7 @@ class PlayField {
 
 		Mixer.init(Chart.header);
 
-		if (!playfieldEditorMode)
-			eventSystem = new EventSystem(this);
+		eventSystem = new EventSystem(this);
 
 		if (!playfieldEditorMode) {
 			PauseScreen.init(roof);
@@ -475,6 +474,13 @@ class PlayField {
 		}
 	}
 
+	/** Re-reads eventList.json and re-applies conductor events at the editor playhead. **/
+	function reloadEventSystem() {
+		eventSystem = new EventSystem(this);
+		if (eventSystem != null && editorMode != null)
+			eventSystem.resetConductorAt(editorMode.smoothPosition);
+	}
+
 	function scanForEventFile(e:EventSystem) {
 		var eventsPath = '$chartPath/eventList.json';
 		if (!sys.FileSystem.exists(eventsPath)) {
@@ -532,6 +538,8 @@ class PlayField {
 				hud.update(deltaTime);
 
 			var renderPos = editorMode != null ? editorMode.advanceSmoothScroll(deltaTime) : songPosition;
+			if (eventSystem != null)
+				eventSystem.update(deltaTime, renderPos);
 			var pos = renderPos;
 			if (noteSystem != null)
 				noteSystem.update(pos);
@@ -550,6 +558,12 @@ class PlayField {
 
 			if (editorMode != null && editorMode.instructionsPopup != null)
 				editorMode.instructionsPopup.update(deltaTime);
+
+			if (editorMode != null && editorMode.headerPopup != null)
+				editorMode.headerPopup.update(deltaTime);
+
+			if (editorMode != null && editorMode.eventPopup != null)
+				editorMode.eventPopup.update(deltaTime);
 			return;
 		}
 

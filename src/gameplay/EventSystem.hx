@@ -20,6 +20,11 @@ class EventSystem {
 
 	var eventTimers(default, null):Array<EventTimer>;
 
+	// --- Conductor events (BPM / time signature changes) ---
+	var conductorEventIndex:Int = 0;
+	var lastConductorTime:Float = -1e12;
+	var hasConductorState:Bool = false;
+
 	function new(parent:PlayField) {
 		this.parent = parent;
 		parsedObjects = [];
@@ -61,6 +66,11 @@ class EventSystem {
 	}
 
 	function update(deltaTime:Float, songTime:Float) {
+		syncConductor(songTime);
+		// The editor only needs the conductor (BPM / time signature) events:
+		// visual events would fight with editing and are skipped there.
+		if (parent.playfieldEditorMode)
+			return;
 		if (songTime >= nextEventTime) {
 			var cutoffIndex = binarySearchNext(songTime);
 
@@ -97,6 +107,105 @@ class EventSystem {
 		} else {
 			nextEventTime = Math.POSITIVE_INFINITY;
 		}
+		resetConductorAt(time);
+	}
+
+	// ===================================================================
+	// Conductor events (BPM / time signature)
+	// ===================================================================
+
+	/** Resets the conductor to the header base and replays events up to `songTimeMs`. **/
+	function resetConductorAt(songTimeMs:Float) {
+		var conductor = Main.conductor;
+		if (conductor != null && Chart.header != null) {
+			var header = Chart.header;
+			var ts = header.timeSig != null && header.timeSig.length > 1 ? header.timeSig : [4, 4];
+			conductor.resetToBase(header.bpm, ts[0], ts[1]);
+		}
+		conductorEventIndex = 0;
+		lastConductorTime = songTimeMs;
+		hasConductorState = true;
+		replayConductorUpTo(songTimeMs);
+	}
+
+	function syncConductor(songTimeMs:Float) {
+		if (!hasConductorState) {
+			resetConductorAt(songTimeMs);
+			return;
+		}
+		if (songTimeMs < lastConductorTime - 0.001 || Math.abs(songTimeMs - lastConductorTime) > 2500) {
+			resetConductorAt(songTimeMs);
+			return;
+		}
+		if (songTimeMs > lastConductorTime)
+			replayConductorUpTo(songTimeMs);
+		lastConductorTime = songTimeMs;
+	}
+
+	function replayConductorUpTo(songTimeMs:Float) {
+		while (conductorEventIndex < parsedObjects.length && parsedObjects[conductorEventIndex].evTime <= songTimeMs) {
+			applyConductorEvent(parsedObjects[conductorEventIndex]);
+			conductorEventIndex++;
+		}
+	}
+
+	function applyConductorEvent(ev:EventObject) {
+		var conductor = Main.conductor;
+		if (conductor == null)
+			return;
+		var name = ev.evName != null ? ev.evName.trim().toLowerCase() : "";
+		if (isBpmEventName(name)) {
+			var bpmVal = parseFirstFloat(ev.value1);
+			if (bpmVal != null && bpmVal > 0)
+				conductor.bpmChangeAt(ev.evTime, bpmVal);
+		} else if (isTimeSigEventName(name)) {
+			var sig = parseTimeSig(ev.value1, ev.value2);
+			if (sig != null)
+				conductor.timeSigChangeAt(ev.evTime, sig[0], sig[1]);
+		}
+	}
+
+	static function isBpmEventName(name:String):Bool {
+		return name == "bpm change" || name == "change bpm" || name == "bpm" || name == "bpm change event" || name == "bpmevent";
+	}
+
+	static function isTimeSigEventName(name:String):Bool {
+		return name == "time signature" || name == "time signature change" || name == "change time signature" || name == "sig" || name == "timesig" || name == "timesignature";
+	}
+
+	static function parseFirstFloat(value:String):Null<Float> {
+		if (value == null)
+			return null;
+		var trimmed = value.trim();
+		if (trimmed == "")
+			return null;
+		var token = trimmed.split(" ")[0].split(",")[0];
+		var v = Std.parseFloat(token);
+		if (Math.isNaN(v))
+			return null;
+		return v;
+	}
+
+	static function parseTimeSig(value1:String, value2:String):Null<Array<Float>> {
+		if (value1 != null) {
+			var trimmed = value1.trim();
+			var slash = trimmed.indexOf("/");
+			if (slash > 0) {
+				var token = trimmed.split(" ")[0];
+				slash = token.indexOf("/");
+				if (slash > 0) {
+					var n = Std.parseFloat(token.substring(0, slash));
+					var d = Std.parseFloat(token.substring(slash + 1));
+					if (!Math.isNaN(n) && !Math.isNaN(d) && n > 0 && d > 0)
+						return [n, d];
+				}
+			}
+			var nOnly = parseFirstFloat(value1);
+			var dOnly = parseFirstFloat(value2);
+			if (nOnly != null && dOnly != null && nOnly > 0 && dOnly > 0)
+				return [nOnly, dOnly];
+		}
+		return null;
 	}
 
 	var persistentShake:Vec2;

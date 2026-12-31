@@ -35,8 +35,15 @@ class PlayFieldEditorMode {
 
 	var instructionsPopup:EditorInstructionsPopup;
 
+	var headerPopup:EditorHeaderPopup;
+
+	var eventPopup:EditorEventPopup;
+
 	function anyPopupOpen():Bool {
-		return (exitPopup != null && exitPopup.opened) || (instructionsPopup != null && instructionsPopup.opened);
+		return (exitPopup != null && exitPopup.opened)
+			|| (instructionsPopup != null && instructionsPopup.opened)
+			|| (headerPopup != null && headerPopup.opened)
+			|| (eventPopup != null && eventPopup.opened);
 	}
 
 	var dirtyChart:Bool = false;
@@ -109,6 +116,8 @@ class PlayFieldEditorMode {
 		#end
 		exitPopup = new EditorExitPopup(this);
 		instructionsPopup = new EditorInstructionsPopup(this);
+		headerPopup = new EditorHeaderPopup(this);
+		eventPopup = new EditorEventPopup(this);
 	}
 
 
@@ -140,6 +149,25 @@ class PlayFieldEditorMode {
 		}
 		if (instructionsPopup != null && instructionsPopup.opened) {
 			instructionsPopup.handleKey(code, mod);
+			return;
+		}
+		if (headerPopup != null && headerPopup.opened) {
+			headerPopup.handleKey(code, mod);
+			return;
+		}
+		if (eventPopup != null && eventPopup.opened) {
+			eventPopup.handleKey(code, mod);
+			return;
+		}
+
+		if (code == KeyCode.F3) {
+			if (headerPopup != null)
+				headerPopup.open();
+			return;
+		}
+		if (code == KeyCode.F4) {
+			if (eventPopup != null)
+				eventPopup.open();
 			return;
 		}
 
@@ -451,6 +479,54 @@ class PlayFieldEditorMode {
 	}
 
 
+	/** Applies Chart.header.speed to the editor playfield right away. **/
+	function applyEditorScrollSpeed() {
+		var h = Chart.header;
+		if (h == null)
+			return;
+		if (h.speed < 0.01)
+			h.speed = 0.01;
+		field.scrollSpeed = h.speed;
+		if (field.noteSystem != null)
+			field.noteSystem.onSongPositionJump(smoothPosition);
+	}
+
+	/** Rebuilds the conductor from the header base + events at the playhead. **/
+	function refreshConductor() {
+		if (field.eventSystem != null) {
+			field.eventSystem.resetConductorAt(smoothPosition);
+			return;
+		}
+		var conductor = Main.conductor;
+		var h = Chart.header;
+		if (conductor != null && h != null) {
+			var ts = h.timeSig != null && h.timeSig.length > 1 ? h.timeSig : [4, 4];
+			conductor.resetToBase(h.bpm, ts[0], ts[1]);
+		}
+	}
+
+	/** Reloads the song audio with the current header (after inst/voices edits). **/
+	function reloadAudio() {
+		if (playing)
+			togglePlayback();
+		Mixer.stopMusic();
+		Mixer.init(Chart.header);
+		var pos = field.songPosition;
+		if (pos < 0)
+			pos = 0;
+		if (pos > Mixer.length - 1000)
+			pos = Mixer.length - 1000;
+		if (pos < 0)
+			pos = 0;
+		field.songPosition = pos;
+		smoothPosition = pos;
+		Mixer.setTime(pos, field);
+		if (field.noteSystem != null)
+			field.noteSystem.onSongPositionJump(pos);
+		refreshConductor();
+		updateReadout();
+	}
+
 	function onChartEdited() {
 		dirtyChart = true;
 
@@ -552,6 +628,14 @@ class PlayFieldEditorMode {
 		if (instructionsPopup != null) {
 			instructionsPopup.dispose();
 			instructionsPopup = null;
+		}
+		if (headerPopup != null) {
+			headerPopup.dispose();
+			headerPopup = null;
+		}
+		if (eventPopup != null) {
+			eventPopup.dispose();
+			eventPopup = null;
 		}
 		if (strumlineInput != null) {
 			strumlineInput.dispose();
