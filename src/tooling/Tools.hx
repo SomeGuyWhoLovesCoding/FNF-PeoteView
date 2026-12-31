@@ -47,10 +47,33 @@ class Tools {
 		if (path == null || path == "")
 			return false;
 
-		if (!FileSystem.exists('$path/chart.json') && !FileSystem.exists('$path/chart.fvc'))
+		var hasChartJson = FileSystem.exists('$path/chart.json');
+		if (!hasChartJson && !FileSystem.exists('$path/chart.fvc'))
 			return false;
-		if (!FileSystem.exists('$path/header.txt'))
+		if (!FileSystem.exists('$path/header.txt')) {
+			// A chart.json-only song (no header.txt / eventList.json yet) is valid:
+			// the chart loader generates header.txt and eventList.json from the
+			// chart.json the first time the song is opened. Accept it here so the
+			// freeplay list does not gray it out.
+			if (!hasChartJson)
+				return false;
+			try {
+				var parsed:Dynamic = haxe.Json.parse(File.getContent('$path/chart.json'));
+				if (parsed == null || (parsed.song == null && parsed.chart == null))
+					return false;
+			} catch (e:Dynamic) {
+				return false;
+			}
+			// Require at least one audio file next to the chart.
+			try {
+				for (name in FileSystem.readDirectory(path)) {
+					var lower = name.toLowerCase();
+					if (lower.endsWith(".ogg") || lower.endsWith(".mp3") || lower.endsWith(".wav") || lower.endsWith(".flac"))
+						return true;
+				}
+			} catch (e:Dynamic) {}
 			return false;
+		}
 
 		try {
 			var header = parseHeader(path);
