@@ -804,10 +804,6 @@ bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std
 	if (infoOut) *infoOut = info;
 	U128 total;
 	uint64_t materialized = 0;
-	bool haveCompact = false;
-	LeafKey compactKey;
-	double compactPos = 0.0;
-	double compactDur = 0.0;
 	for (const auto& kv : leaves) {
 		for (const std::vector<uint8_t>* sb : kv.second) {
 			const LeafKey key = kv.first;
@@ -824,27 +820,16 @@ bool decodeChartFileCounted(const std::string& path, std::vector<Note>& out, std
 					n.dur = (double)sr.durUs / 1000.0;
 					n.idx = key.index;
 					n.setKind(key.type, key.lane);
-					if (haveCompact && compactKey.index == key.index && compactKey.type == key.type
-							&& compactKey.lane == key.lane && compactPos == n.pos && compactDur == n.dur) {
-						U128 merged;
-						if (u128Add(u128From(extras.back() + 1ull), sr.notes, merged) && merged.hi == 0ull && merged.lo >= 1ull) {
-							extras.back() = merged.lo - 1ull;
-							return true;
-						}
-					}
 					out.push_back(n);
 					extras.push_back(sr.notes.lo - 1ull);
-					haveCompact = true;
-					compactKey = key;
-					compactPos = n.pos;
-					compactDur = n.dur;
 					return true;
 				}
-				haveCompact = false;
 				if (sr.notes.hi != 0ull || sr.notes.lo > maxMaterialize - materialized) return false;
 				const uint64_t nCount = sr.notes.lo;
 				if (nCount > (uint64_t)((std::numeric_limits<size_t>::max)() - out.size())) return false;
 				U128 pos = sr.firstPosUs;
+				out.reserve(out.size() + (size_t)nCount);
+				extras.reserve(extras.size() + (size_t)nCount);
 				for (uint64_t i = 0; i < nCount; ++i) {
 					Note n;
 					n.pos = u128ToSeconds(pos);

@@ -639,14 +639,13 @@ public:
 		return units[ui].baseId + (int64_t)slot;
 	}
 
-	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m, const uint64_t* exts = nullptr) {
+	void insertPlanned(size_t ui, size_t slot, const ChartNote* cns, size_t m) {
 		if (ui >= units.size() || m == 0) return;
 		Unit& u = units[ui];
 		if (slot > u.notes.size()) slot = u.notes.size();
 		u.notes.insert(u.notes.begin() + (long)slot, cns, cns + m);
 		if (u.extras.size() < u.notes.size() - m) u.extras.resize(u.notes.size() - m, 0ull);
-		if (exts) u.extras.insert(u.extras.begin() + (long)slot, exts, exts + m);
-		else u.extras.insert(u.extras.begin() + (long)slot, m, 0ull);
+		u.extras.insert(u.extras.begin() + (long)slot, m, 0ull);
 		if (u.bitsInit) { u.judge.insertBlock(slot, m); u.hit.insertBlock(slot, m); }
 		u.noteCount = u.notes.size();
 	}

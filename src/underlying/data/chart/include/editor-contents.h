@@ -4,7 +4,6 @@
 		double position;
 		double duration;
 		uint32_t index, type, lane;
-		uint64_t extra = 0ull;
 	};
 	std::vector<StagedNote> stagedNotes;
 	struct StagedRange { int64_t lo, hi; };
@@ -14,14 +13,13 @@
 	int32_t addedRangeCount = 0;
 
 	void stageNote(double position, double duration, uint32_t index,
-	    uint32_t type, uint32_t lane, uint64_t extra = 0ull) {
+	    uint32_t type, uint32_t lane) {
 		StagedNote sn;
 		sn.position = position;
 		sn.duration = duration;
 		sn.index = index;
 		sn.type = type;
 		sn.lane = lane;
-		sn.extra = extra;
 		stagedNotes.push_back(sn);
 	}
 
@@ -133,7 +131,6 @@
 					const int64_t id = store.add(packNote(sn.position, sn.duration,
 					    sn.index, sn.type, sn.lane));
 					if (id < 0) continue;
-					if (sn.extra > 0ull) store.setNoteExtra(id, sn.extra);
 					if (firstId < 0) firstId = id;
 					++got;
 					++added;
@@ -163,15 +160,12 @@
 				const Plan& p = plan[which];
 				const Group& g = groups[p.groupIndex];
 				std::vector<ChartNote> cns;
-				std::vector<uint64_t> exts;
 				cns.reserve(g.count);
-				exts.reserve(g.count);
 				for (size_t k = g.begin; k < g.begin + g.count; ++k) {
 					const StagedNote& sn = stagedNotes[k];
 					cns.push_back(packNote(sn.position, sn.duration, sn.index, sn.type, sn.lane));
-					exts.push_back(sn.extra);
 				}
-				store.insertPlanned(p.shard, p.slot, cns.data(), g.count, exts.data());
+				store.insertPlanned(p.shard, p.slot, cns.data(), g.count);
 			}
 		};
 		if (!shardShared && plan.size() >= 2) {
@@ -304,7 +298,7 @@
 		if (datas.empty()) return out;
 		clearStaged();
 		for (const EdNote& d : datas)
-			stageNote(d.pos, d.dur, (uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane, d.extra);
+			stageNote(d.pos, d.dur, (uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane);
 		if (addNotes() <= 0) return out;
 		return edReadAddedRanges();
 	}
@@ -338,7 +332,6 @@
 		const int64_t newId = replaceNoteAtId(oldId, d.pos, d.dur,
 			(uint32_t)d.idx, (uint32_t)d.type, (uint32_t)d.lane);
 		if (newId < 0) return -1;
-		if (d.extra > 0ull) store.setNoteExtra(newId, d.extra);
 		if (newId != oldId) {
 			edRemapForRemove(oldId);
 			edRemapForInsert(newId);
@@ -410,7 +403,7 @@
 			const double d = (double)(lastUs - firstUs) / (double)(count - 1ull);
 			deltaUs = (uint64_t)std::llround(d);
 		}
-		if (count > tfvc::kCompactStackThreshold && (deltaUs == 0ull || count > materializeMax)) {
+		if (deltaUs == 0ull && count > tfvc::kCompactStackThreshold) {
 			if (format != 1) return 0;
 			EdNote d;
 			d.pos = firstPos;

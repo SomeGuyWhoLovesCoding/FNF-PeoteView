@@ -400,7 +400,7 @@ class NoteskinHandle {
 				if (tex.a == 0.0) return tex;
 				// The overlap illusion: color.alpha is the base and each
 				// extra folded note adds one more base layer.
-				float newA = clamp(tex.a * colorAlpha * (1.0 + min(addedAlpha, 255.0)), 0.0, 1.0);
+				float newA = clamp(tex.a * colorAlpha * (1.0 + addedAlpha), 0.0, 1.0);
 				return vec4(tex.rgb * (newA / tex.a), newA);
 			}
 		');
