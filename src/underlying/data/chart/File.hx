@@ -97,10 +97,6 @@ extern class File {
 	@:native("setHitFlag") static function setHitFlag(globalIndex:Int64, value:Bool):Void;
 	@:native("getJudgeState") static function getJudgeState(globalIndex:Int64):Int;
 	@:native("setJudgeState") static function setJudgeState(globalIndex:Int64, state:Int):Void;
-	@:native("noteSystemResolveSkipFollowers") static function resolveSkipFollowersInt64(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64;
-	@:runtime inline static function resolveSkipFollowers(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int128 {
-		return Int128.ofInt64(resolveSkipFollowersInt64(globalIndex, skipGapSeconds, state));
-	}
 	@:native("setEditorMode") static function setEditorMode(value:Bool):Void;
 
 	@:native("timePrepare") static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):Int64;
@@ -122,11 +118,9 @@ extern class File {
 	@:native("judgeDur") static function judgeDur():Float;
 	@:native("judgeKind") static function judgeKind():Int64;
 	@:native("judgeId") static function judgeId():Int64;
-	@:native("judgeResolveFollowers") static function judgeResolveFollowers(headId:Int64, skipGapSec:Float, state:Int):Int64;
 	@:native("judgeFindPlayerHit") static function judgeFindPlayerHit(lane:Int, index:Int, posMs:Float, hitboxMs:Float, strumlineCount:Int):Int64;
 
 	@:native("noteSystemHoldThreshold") static function holdThreshold(id:Int64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float;
-	@:native("noteSystemFindPlayerHitNote") static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):Int64;
 
 	@:native("clearJudgements") static function clearJudgements():Void;
 
@@ -435,17 +429,6 @@ class File {
 	@:hlNative("chart_file", "setJudgeState")
 	public static function setJudgeState(globalIndex:hl.I64, state:Int):Void {}
 
-	@:hlNative("chart_file", "resolveSkipFollowers")
-	static function _resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):hl.I64 {
-		return 0;
-	}
-	public static function resolveSkipFollowersInt64(globalIndex:Int64, skipGapSeconds:Float, state:Int):Int64 {
-		return cast _resolveSkipFollowers(cast globalIndex, skipGapSeconds, state);
-	}
-	public static function resolveSkipFollowers(globalIndex:hl.I64, skipGapSeconds:Float, state:Int):Int128 {
-		return Int128.ofInt64(cast _resolveSkipFollowers(globalIndex, skipGapSeconds, state));
-	}
-
 	@:hlNative("chart_file", "timePrepare")
 	public static function timePrepare(fromSec:Float, toSec:Float, skipGap:Float):hl.I64 {
 		return 0;
@@ -547,11 +530,6 @@ class File {
 
 
 
-	@:hlNative("chart_file", "judgeResolveFollowers")
-	public static function judgeResolveFollowers(headId:hl.I64, skipGapSec:Float, state:Int):hl.I64 {
-		return 0;
-	}
-
 	@:hlNative("chart_file", "judgeFindPlayerHit")
 	public static function judgeFindPlayerHit(lane:Int, index:Int, posMs:Float, hitboxMs:Float, strumlineCount:Int):hl.I64 {
 		return -1;
@@ -560,11 +538,6 @@ class File {
 	@:hlNative("chart_file", "holdThreshold")
 	public static function holdThreshold(id:hl.I64, baseThreshold:Float, sustainDuration:Float, minThreshold:Float, resetBuffer:Float, farFactor:Float):Float {
 		return baseThreshold;
-	}
-
-	@:hlNative("chart_file", "findPlayerHitNote")
-	public static function findPlayerHitNote(lane:Int, index:Int, posMs:Float, hitboxMs:Float, winLoMs:Float, winHiMs:Float, strumlineCount:Int):hl.I64 {
-		return -1;
 	}
 
 

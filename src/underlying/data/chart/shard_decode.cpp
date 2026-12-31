@@ -1,6 +1,7 @@
 #include "include/chart_format.h"
 
 #include <cstddef>
+#include <utility>
 
 namespace fvc8 {
 
@@ -24,6 +25,12 @@ static inline uint16_t getU16(const uint8_t* p) {
 	uint16_t v = 0;
 	std::memcpy(&v, p, 2);
 	return v;
+}
+
+static inline uint32_t readLeafId(const uint8_t* p, uint32_t bytes) {
+	if (bytes == 1u) return (uint32_t)p[0];
+	if (bytes == 2u) return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
 struct ParsedLeaf {
@@ -109,9 +116,7 @@ static bool parseShard(const uint8_t* data, size_t size, const ParsedFile& pf,
 	}
 	const uint8_t* const leafPtr = p + kShardHeaderBytes;
 	for (uint64_t i = 0; i < noteCount; ++i) {
-		uint32_t leafId = 0;
-		for (uint32_t b = 0; b < leafBytes; ++b)
-			leafId |= (uint32_t)leafPtr[i * leafBytes + b] << (8u * b);
+		const uint32_t leafId = readLeafId(leafPtr + i * leafBytes, leafBytes);
 		if ((uint64_t)leafId >= (uint64_t)pf.leaves.size()) return false;
 	}
 	const uint8_t* const posPtr = p + posStart;
@@ -165,14 +170,24 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	if (shardCount == 0ull || shardCount > 0xFFFFFFFFull) return false;
 	if (laneRoot == 0ull || shardTableOff == 0ull) return false;
 
+	std::vector<std::pair<uint64_t, uint64_t>> ranges;
+	ranges.reserve(64);
+	ranges.push_back({ 0ull, (uint64_t)kHeaderBytes });
+	auto addRange = [&](uint64_t off, uint64_t len) -> bool {
+		if (off < (uint64_t)kHeaderBytes || off > (uint64_t)size) return false;
+		if (len > (uint64_t)size - off) return false;
+		ranges.push_back({ off, off + len });
+		return true;
+	};
+
 	uint64_t laneCount = 0;
 	if (!parseTable(data, size, laneRoot, kLaneEntryBytes, laneCount)) return false;
+	if (!addRange(laneRoot, (uint64_t)kTableHeaderBytes + laneCount * (uint64_t)kLaneEntryBytes)) return false;
 	if (laneCount > (uint64_t)kMaxLane + 1ull) return false;
 	uint32_t prevLane = 0;
 	uint64_t expectedLeaf = 0;
 	for (uint64_t li = 0; li < laneCount; ++li) {
 		const size_t at = (size_t)laneRoot + kTableHeaderBytes + (size_t)li * kLaneEntryBytes;
-		if (at + kLaneEntryBytes > size) return false;
 		const uint32_t lane = getU32(data + at);
 		if (getU32(data + at + 4) != 0u) return false;
 		const uint64_t typeOff = getU64(data + at + 8);
@@ -181,11 +196,11 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 		prevLane = lane;
 		uint64_t typeCount = 0;
 		if (!parseTable(data, size, typeOff, kTypeEntryBytes, typeCount)) return false;
+		if (!addRange(typeOff, (uint64_t)kTableHeaderBytes + typeCount * (uint64_t)kTypeEntryBytes)) return false;
 		if (typeCount > (uint64_t)kMaxType + 1ull) return false;
 		uint32_t prevType = 0;
 		for (uint64_t ti = 0; ti < typeCount; ++ti) {
 			const size_t tat = (size_t)typeOff + kTableHeaderBytes + (size_t)ti * kTypeEntryBytes;
-			if (tat + kTypeEntryBytes > size) return false;
 			const uint32_t type = getU32(data + tat);
 			if (getU32(data + tat + 4) != 0u) return false;
 			const uint64_t indexOff = getU64(data + tat + 8);
@@ -194,10 +209,10 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 			prevType = type;
 			uint64_t indexCount = 0;
 			if (!parseTable(data, size, indexOff, kIndexEntryBytes, indexCount)) return false;
+			if (!addRange(indexOff, (uint64_t)kTableHeaderBytes + indexCount * (uint64_t)kIndexEntryBytes)) return false;
 			uint32_t prevIdx = 0;
 			for (uint64_t ii = 0; ii < indexCount; ++ii) {
 				const size_t iat = (size_t)indexOff + kTableHeaderBytes + (size_t)ii * kIndexEntryBytes;
-				if (iat + kIndexEntryBytes > size) return false;
 				const uint32_t idx = getU32(data + iat);
 				const uint32_t leafId = getU32(data + iat + 4);
 				if (getU64(data + iat + 8) != 0ull) return false;
@@ -221,6 +236,7 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 	const uint64_t tableBytes = shardCount * (uint64_t)kShardEntryBytes;
 	if (tableBytes / kShardEntryBytes != shardCount) return false;
 	if (tableBytes > (uint64_t)size - shardTableOff) return false;
+	if (!addRange(shardTableOff, tableBytes)) return false;
 	uint64_t sum = 0;
 	int64_t prevSec = 0;
 	bool havePrev = false;
@@ -228,6 +244,7 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 		const size_t at = (size_t)shardTableOff + (size_t)si * kShardEntryBytes;
 		ParsedShard ps;
 		if (!parseShard(data, size, pf, data + at, ps)) return false;
+		if (!addRange(ps.offset, ps.bytes)) return false;
 		if (havePrev && ps.sec <= prevSec) return false;
 		prevSec = ps.sec;
 		havePrev = true;
@@ -236,6 +253,13 @@ static bool parseFileInternal(const uint8_t* data, size_t size, ParsedFile& pf) 
 		pf.shards.push_back(ps);
 	}
 	if (sum != regularNotes) return false;
+	std::sort(ranges.begin(), ranges.end());
+	uint64_t expect = 0;
+	for (const auto& r : ranges) {
+		if (r.first != expect) return false;
+		expect = r.second;
+	}
+	if (expect != (uint64_t)size) return false;
 	pf.noteCount = regularNotes;
 	return true;
 }
@@ -257,9 +281,7 @@ bool decodeFile(const uint8_t* data, size_t size, std::vector<Note>& out) {
 		const uint8_t* const bits = ps.hasDurations ? p + ps.bytes - bitBytes : nullptr;
 		uint64_t durAt = 0;
 		for (uint64_t i = 0; i < n; ++i) {
-			uint32_t leafId = 0;
-			for (uint32_t b = 0; b < leafBytes; ++b)
-				leafId |= (uint32_t)leafPtr[i * leafBytes + b] << (8u * b);
+			const uint32_t leafId = readLeafId(leafPtr + i * leafBytes, leafBytes);
 			const ParsedLeaf& leaf = pf.leaves[leafId];
 			Note note;
 			note.pos = getF64(posPtr + i * 8ull) / 1000.0;

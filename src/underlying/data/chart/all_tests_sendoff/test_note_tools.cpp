@@ -1687,6 +1687,142 @@ static void testEditorRandomModel() {
 	fs::remove(tmpPath, ec);
 }
 
+static void testGameplayCoreApis() {
+	namespace fs = std::filesystem;
+	const fs::path tmpPath = fs::temp_directory_path() / "fvc8_sendoff_gameplay_core.fvc";
+	const std::string path = tmpPath.string();
+	std::error_code ec;
+	fs::remove(tmpPath, ec);
+
+	const double tiny = 1.0 / 65536.0;
+	const double base = 0.125;
+	std::vector<fvc8::Note> seed = {
+		mk(base, 0.0, 0, 0, 0),
+		mk(base + tiny, 0.0, 0, 0, 0),
+		mk(base + tiny * 2.0, 0.0, 0, 0, 0),
+		mk(base + 1.0 / 1024.0, 0.5, 1, 1, 1),
+		mk(0.25, 0.0, 2, 0, 0),
+		mk(0.5, 0.0, 7, 0, 3),
+		mk(1.5, 0.0, 1, 0, 0)
+	};
+	loadSeedChart(path, seed);
+	CHECK(core_getLength() == 7);
+
+	CHECK(core_timePrepare(0.0, 2.0, 0.00005) == 1);
+	CHECK(core_timeNext());
+	CHECK(core_timeId() == 0);
+	CHECK(core_timePos() == base);
+	CHECK(core_timeDur() == 0.0);
+	CHECK(core_kindIndex((int64_t)core_timeKind()) == 0);
+	CHECK(core_timeSkipLo() == 1);
+	CHECK(core_timeSkipHi() == 2);
+	CHECK(core_timeSkipGroupCount() == 1);
+	CHECK(core_timeSkipGroupLane(0) == 0);
+	CHECK(core_timeSkipGroupIndex(0) == 0);
+	CHECK(core_timeSkipGroupType(0) == 0);
+	CHECK(core_timeSkipGroupNotes(0) == 2);
+	CHECK(core_timeNext());
+	CHECK(core_timeId() == 3);
+	CHECK(core_timePos() == base + 1.0 / 1024.0);
+	CHECK(core_timeDur() == 0.5);
+	CHECK(core_timeSkipLo() == -1);
+	CHECK(core_timeSkipHi() == -1);
+	CHECK(core_timeNext());
+	CHECK(core_timeId() == 4 && core_timePos() == 0.25);
+	CHECK(core_timeNext());
+	CHECK(core_timeId() == 5 && core_timePos() == 0.5);
+	CHECK(core_kindIndex((int64_t)core_timeKind()) == 7);
+	CHECK(core_kindLane((int64_t)core_timeKind()) == 3);
+	CHECK(core_timeNext());
+	CHECK(core_timeId() == 6 && core_timePos() == 1.5);
+	CHECK(!core_timeNext());
+	CHECK(core_timeSkipLo() == -1);
+
+	CHECK(core_timePrepare(0.0, 0.2, 0.0) == 1);
+	int64_t prevId = -1;
+	int64_t emitted = 0;
+	while (core_timeNext()) {
+		CHECK(core_timeId() > prevId);
+		prevId = core_timeId();
+		CHECK(core_timeSkipLo() == -1);
+		++emitted;
+	}
+	CHECK(emitted == 4);
+	CHECK(core_timePrepare(0.5, 0.5, 0.0) == 0);
+	CHECK(core_timePrepare(2.0, 2.0, 0.0) == 0);
+	CHECK(!core_timeNext());
+
+	CHECK(core_judgePrepare(0.25, 0.00005) == 1);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 4);
+	CHECK(core_judgePos() == 0.25);
+	CHECK(core_judgeDur() == 0.0);
+	CHECK(core_kindIndex((int64_t)core_judgeKind()) == 2);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 5);
+	CHECK(core_judgePos() == 0.5);
+	CHECK(core_kindLane((int64_t)core_judgeKind()) == 3);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 6);
+	CHECK(!core_judgeNext());
+	CHECK(!core_judgeNext());
+	CHECK(core_judgePrepare(5.0, 0.0) == 0);
+
+	CHECK(core_judgePrepare(0.0, 0.00005) == 1);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 0);
+	CHECK(core_judgePos() == base);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 1);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 2);
+	CHECK(core_judgeNext());
+	CHECK(core_judgeId() == 3);
+	CHECK(core_judgeDur() == 0.5);
+	CHECK(core_kindType((int64_t)core_judgeKind()) == 1);
+	CHECK(core_kindLane((int64_t)core_judgeKind()) == 1);
+	core_clearJudgements();
+
+	CHECK(core_judgeFindPlayerHit(0, 0, 125.0, 160.0, 2) == 0);
+	core_setJudgeState(0, 1);
+	CHECK(core_getJudgeState(0) == 1);
+	CHECK(core_judgeFindPlayerHit(0, 0, 125.0, 160.0, 2) == 1);
+	core_setJudgeState(1, 1);
+	CHECK(core_judgeFindPlayerHit(0, 0, 125.0, 160.0, 2) == 2);
+	core_setJudgeState(2, 1);
+	CHECK(core_judgeFindPlayerHit(0, 0, 125.0, 160.0, 2) == -1);
+	CHECK(core_judgeFindPlayerHit(1, 1, 250.0, 160.0, 2) == 3);
+	CHECK(core_judgeFindPlayerHit(1, 7, 500.0, 160.0, 2) == 5);
+	CHECK(core_judgeFindPlayerHit(0, 7, 500.0, 160.0, 1) == 5);
+	CHECK(core_judgeFindPlayerHit(2, 7, 500.0, 160.0, 2) == -1);
+	CHECK(core_judgeFindPlayerHit(2, 7, 500.0, 160.0, 3) == 5);
+	CHECK(core_judgeFindPlayerHit(0, 99, 125.0, 160.0, 2) == -1);
+	CHECK(core_judgeFindPlayerHit(0, 0, 0.0, -1.0, 2) == -1);
+	core_clearJudgements();
+	CHECK(core_getJudgeState(0) == 0);
+
+	std::vector<fvc8::Note> holdSeed = {
+		mk(1.0, 0.0, 0, 0, 0),
+		mk(1.01, 0.0, 0, 0, 0),
+		mk(1.1, 0.0, 1, 0, 0),
+		mk(2.0, 0.0, 2, 0, 0)
+	};
+	loadSeedChart(path, holdSeed);
+	CHECK(core_getLength() == 4);
+	CHECK(core_holdThreshold(-1, 17.0, 0.0, 4.0, 5.0, 4.0) == 17.0);
+	CHECK(core_holdThreshold(3, 17.0, 0.0, 4.0, 5.0, 4.0) == 17.0);
+	CHECK(core_holdThreshold(1, 17.0, 0.0, 4.0, 5.0, 4.0) == 17.0);
+	CHECK(core_holdThreshold(2, 17.0, 0.0, 4.0, 5.0, 4.0) == 17.0);
+	CHECK(std::fabs(core_holdThreshold(0, 17.0, 0.0, 4.0, 5.0, 4.0) - 5.0) < 1e-9);
+	CHECK(core_holdThreshold(0, 18.0, 10.0, 4.0, 5.0, 4.0) == 4.0);
+	CHECK(core_holdThreshold(0, 18.0, 1000.0, 4.0, 5.0, 4.0) == 4.0);
+	CHECK(core_holdThreshold(1, 18.0, 1000.0, 4.0, 5.0, 4.0) == 4.0);
+	CHECK(std::fabs(core_holdThreshold(1, 18.0, 50.0, 4.0, 5.0, 4.0) - 14.888888888888897) < 1e-6);
+
+	core_destroyChart();
+	fs::remove(tmpPath, ec);
+}
+
 int main() {
 	setvbuf(stdout, nullptr, _IONBF, 0);
 	testKindPacking();
@@ -1702,6 +1838,7 @@ int main() {
 	testRangeKernelsDeep();
 	testMirrorTwiceAndSelectionStable();
 	testEditorRandomModel();
+	testGameplayCoreApis();
 	std::printf("test_note_tools: %d checks, %d failures\n", gChecks, gFailures);
 	return gFailures == 0 ? 0 : 1;
 }

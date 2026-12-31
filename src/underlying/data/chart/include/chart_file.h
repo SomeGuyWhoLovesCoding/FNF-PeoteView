@@ -89,16 +89,11 @@ double judgePos(void);
 double judgeDur(void);
 int64_t judgeKind(void);
 int64_t judgeId(void);
-int64_t judgeResolveFollowers(int64_t headId, double skipGapSec, int state);
 int64_t judgeFindPlayerHit(int32_t lane, int32_t index, double posMs, double hitboxMs,
     int32_t strumlineCount);
 
-int64_t noteSystemResolveSkipFollowers(int64_t headIndex, double skipGapSec, int state);
-
 double noteSystemHoldThreshold(int64_t id, double baseThreshold, double sustainDuration,
     double minThreshold, double resetBuffer, double farFactor);
-int64_t noteSystemFindPlayerHitNote(int32_t lane, int32_t index, double posMs, double hitboxMs,
-    double winLoMs, double winHiMs, int32_t strumlineCount);
 int64_t packNoteKind(int index, int type, int lane);
 int kindIndex(int64_t kind);
 int kindType(int64_t kind);
