@@ -115,7 +115,6 @@ extern class File {
 	@:native("timeExtra") static function timeExtra():Int64;
 	@:native("timeSkipLo") static function timeSkipLo():Int64;
 	@:native("timeSkipHi") static function timeSkipHi():Int64;
-	@:native("timeSkipTotal") static function timeSkipTotal():Int64;
 	@:native("timeSkipGroupCount") static function timeSkipGroupCount():Int;
 	@:native("timeSkipGroupLane") static function timeSkipGroupLane(at:Int):Int;
 	@:native("timeSkipGroupIndex") static function timeSkipGroupIndex(at:Int):Int;
@@ -515,11 +514,6 @@ class File {
 	@:hlNative("chart_file", "timeSkipHi")
 	public static function timeSkipHi():hl.I64 {
 		return -1;
-	}
-
-	@:hlNative("chart_file", "timeSkipTotal")
-	public static function timeSkipTotal():hl.I64 {
-		return 0;
 	}
 
 

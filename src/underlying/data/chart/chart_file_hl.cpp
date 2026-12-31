@@ -202,9 +202,6 @@ HL_PRIM int64_t HL_NAME(timeSkipGroupNotes)(int at) {
 HL_PRIM int64_t HL_NAME(timeSkipHi)(_NO_ARG) {
     return core_timeSkipHi();
 }
-HL_PRIM int64_t HL_NAME(timeSkipTotal)(_NO_ARG) {
-    return core_timeSkipTotal();
-}
 HL_PRIM int HL_NAME(judgePrepare)(double fromSec, double skipGapSec) {
     return core_judgePrepare(fromSec, skipGapSec);
 }
@@ -316,7 +313,6 @@ DEFINE_PRIM(_I32,  timeSkipGroupIndex, _I32)
 DEFINE_PRIM(_I32,  timeSkipGroupType, _I32)
 DEFINE_PRIM(_I64,  timeSkipGroupNotes, _I32)
 DEFINE_PRIM(_I64,  timeSkipHi, _NO_ARG)
-DEFINE_PRIM(_I64,  timeSkipTotal, _NO_ARG)
 DEFINE_PRIM(_I32,  judgePrepare, _F64 _F64)
 DEFINE_PRIM(_BOOL, judgeNext, _NO_ARG)
 DEFINE_PRIM(_F64,  judgePos, _NO_ARG)

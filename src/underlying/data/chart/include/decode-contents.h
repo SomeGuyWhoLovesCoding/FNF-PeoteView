@@ -31,22 +31,13 @@ private:
 		std::vector<fvc8::Note> decoded;
 		if (!fvc8::decodeFile(bytes.data(), bytes.size(), decoded)) return false;
 		std::vector<ChartNote> notes;
-		std::vector<uint64_t> extras;
 		notes.reserve(decoded.size());
-		extras.reserve(decoded.size());
 		for (const fvc8::Note& n : decoded) {
-			const ChartNote cn = packNote(n.pos, n.dur, n.idx, n.type(), n.lane());
-			if (!notes.empty() && notes.back().pos == cn.pos && notes.back().dur == cn.dur
-					&& notes.back().idx == cn.idx && notes.back().kindLo == cn.kindLo) {
-				++extras.back();
-				continue;
-			}
-			notes.push_back(cn);
-			extras.push_back(0ull);
+			notes.push_back(packNote(n.pos, n.dur, n.idx, n.type(), n.lane()));
 		}
 		chart_router_reset();
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
-		if (!store.adoptDecoded(std::move(notes), std::move(extras))) return false;
+		if (!store.adoptDecoded(std::move(notes))) return false;
 		format = 0;
 		return true;
 	}

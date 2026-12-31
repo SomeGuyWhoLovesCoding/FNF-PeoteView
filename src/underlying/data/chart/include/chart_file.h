@@ -80,7 +80,6 @@ int64_t timeId(void);
 int64_t timeExtra(void);
 int64_t timeSkipLo(void);
 int64_t timeSkipHi(void);
-int64_t timeSkipTotal(void);
 int timeSkipGroupCount(void);
 int timeSkipGroupLane(int at);
 int timeSkipGroupIndex(int at);
