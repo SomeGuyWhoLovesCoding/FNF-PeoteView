@@ -349,6 +349,7 @@ public:
 		uint64_t count = 0;
 	};
 	std::vector<SkipGroup> skipGroups;
+	uint64_t skipTotal = 0ull;
 
 	struct JudgeCursor {
 		bool active = false;
@@ -1081,7 +1082,8 @@ public:
 		if (count == 0ull) return;
 		for (auto& g : skipGroups) {
 			if (g.lane == lane && g.idx == idx && g.type == type) {
-				g.count += count;
+				const uint64_t room = (std::numeric_limits<uint64_t>::max)() - g.count;
+				g.count += count < room ? count : room;
 				return;
 			}
 		}
@@ -1095,12 +1097,18 @@ public:
 
 	void collectSkipGroups(int64_t lo, int64_t hi) {
 		skipGroups.clear();
+		skipTotal = 0ull;
 		if (lo < 0) lo = 0;
 		if (hi >= totalNotes) hi = totalNotes - 1;
 		for (int64_t id = lo; id <= hi; ++id) {
 			const uint64_t k = getNote_kind(id);
+			const uint64_t e = getNoteExtra(id);
+			const uint64_t maxV = (std::numeric_limits<uint64_t>::max)();
+			const uint64_t count = e >= maxV ? maxV : e + 1ull;
 			addSkipGroup((uint32_t)(k & 0xFFu), (uint32_t)(k >> 32),
-				(uint32_t)((k >> 8) & 0xFFFFFFu), 1ull);
+				(uint32_t)((k >> 8) & 0xFFFFFFu), count);
+			const uint64_t room = maxV - skipTotal;
+			skipTotal += count < room ? count : room;
 		}
 	}
 
@@ -1108,8 +1116,10 @@ public:
 		if (!tc.skipGroupsPending) return;
 		tc.skipGroupsPending = false;
 		if (tc.skipLo >= 0 && tc.skipHi >= tc.skipLo) collectSkipGroups(tc.skipLo, tc.skipHi);
-		else skipGroups.clear();
+		else { skipGroups.clear(); skipTotal = 0ull; }
 	}
+
+	uint64_t timeSkipTotal() const { return skipTotal; }
 
 	int timeSkipGroupCount() const { return (int)skipGroups.size(); }
 	uint32_t timeSkipGroupLane(int at) const {
@@ -1559,7 +1569,14 @@ public:
 	int64_t timeSkipGroupNotes(int at) {
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
 		store.ensureSkipGroups();
-		return (int64_t)store.timeSkipGroupNotes(at);
+		const uint64_t n = store.timeSkipGroupNotes(at);
+		return n > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)n;
+	}
+	int64_t timeSkipTotal() {
+		std::unique_lock<std::shared_mutex> lk(dataMutex);
+		store.ensureSkipGroups();
+		const uint64_t n = store.timeSkipTotal();
+		return n > (uint64_t)INT64_MAX ? INT64_MAX : (int64_t)n;
 	}
 	int judgePrepare(double fromSec, double skipGapSec) {
 		std::unique_lock<std::shared_mutex> lk(dataMutex);
@@ -1900,6 +1917,7 @@ int64_t core_timeId() { return gReader ? gReader->timeId() : -1; }
 int64_t core_timeExtra() { return gReader ? gReader->timeExtra() : 0; }
 int64_t core_timeSkipLo() { return gReader ? gReader->timeSkipLo() : -1; }
 int64_t core_timeSkipHi() { return gReader ? gReader->timeSkipHi() : -1; }
+int64_t core_timeSkipTotal() { return gReader ? gReader->timeSkipTotal() : 0; }
 int core_timeSkipGroupCount() { return gReader ? gReader->timeSkipGroupCount() : 0; }
 int core_timeSkipGroupLane(int at) { return gReader ? gReader->timeSkipGroupLane(at) : 0; }
 int core_timeSkipGroupIndex(int at) { return gReader ? gReader->timeSkipGroupIndex(at) : 0; }

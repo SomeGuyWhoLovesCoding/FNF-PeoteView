@@ -153,11 +153,23 @@ class NoteSpawner {
 		pendingCount = 0;
 	}
 
+	static inline function addNoteCounts(a:Int64, b:Int64):Int64 {
+		if (Int64.compare(b, Int64.ofInt(0)) <= 0)
+			return a;
+		final maxCount = Int64.make(0x7FFFFFFF, -1);
+		final room = Int64.sub(maxCount, a);
+		if (Int64.compare(b, room) >= 0)
+			return maxCount;
+		return Int64.add(a, b);
+	}
+
 	function distributeSkipped(count:Int, skipLo:Int64, skipHi:Int64) {
-		var remaining = Int64.add(Int64.sub(skipHi, skipLo), Int64.ofInt(1));
+		var remaining = File.timeSkipTotal();
+		if (!(remaining > 0))
+			remaining = Int64.add(Int64.sub(skipHi, skipLo), Int64.ofInt(1));
 		if (count == 1) {
 			var one = pending[0];
-			one.extra = Int64.add(one.extra, remaining);
+			one.extra = addNoteCounts(one.extra, remaining);
 			return;
 		}
 		var lanes = parent.strumlines.length;
@@ -187,7 +199,7 @@ class NoteSpawner {
 			}
 			if (matched >= 0) {
 				var me = pending[matched];
-				me.extra = Int64.add(me.extra, n);
+				me.extra = addNoteCounts(me.extra, n);
 				remaining = Int64.sub(remaining, n);
 			}
 		}
@@ -203,7 +215,7 @@ class NoteSpawner {
 			}
 			++i;
 		}
-		pending[fallback].extra = Int64.add(pending[fallback].extra, remaining);
+		pending[fallback].extra = addNoteCounts(pending[fallback].extra, remaining);
 	}
 
 	function processNotes(pos:Float) {

@@ -27,6 +27,7 @@ static constexpr uint32_t kMaxLane = 0xFFu;
 static constexpr uint32_t kMaxType = 0xFFFFFFu;
 static constexpr uint64_t kMaterializeDefault = 50000000ull;
 static constexpr uint64_t kCompactStackThreshold = 1024ull;
+static constexpr uint64_t kCompactStackMaxDeltaUs = 50ull;
 
 static constexpr uint32_t kDictOffVersion = 4;
 static constexpr uint32_t kDictOffHeaderBytes = 6;

@@ -397,21 +397,10 @@
 
 	int64_t edAddJack(double firstPos, double lastPos, double duration, uint64_t count, int32_t index, int32_t type, int32_t lane) {
 		if (count == 0ull) return 0;
-		const uint64_t materializeMax = 200000ull;
-		uint64_t firstUs = 0ull, lastUs = 0ull;
-		const double firstScaled = firstPos * 1000000.0;
-		const double lastScaled = lastPos * 1000000.0;
-		if (std::isfinite(firstScaled) && firstScaled > 0.0)
-			firstUs = (uint64_t)std::llround(firstScaled);
-		if (std::isfinite(lastScaled) && lastScaled > 0.0)
-			lastUs = (uint64_t)std::llround(lastScaled);
-		uint64_t deltaUs = 0ull;
-		if (count > 1ull && lastUs > firstUs) {
-			const double d = (double)(lastUs - firstUs) / (double)(count - 1ull);
-			deltaUs = (uint64_t)std::llround(d);
-		}
-		if (count > tfvc::kCompactStackThreshold && (deltaUs == 0ull || count > materializeMax)) {
-			if (format != 1) return 0;
+		if (count > tfvc::kCompactStackThreshold) {
+			if (format != 1) {
+				if (!convertFormat(1)) return 0;
+			}
 			EdNote d;
 			d.pos = firstPos;
 			d.dur = duration > 0.0 ? duration : 0.0;
@@ -440,7 +429,6 @@
 			edPushCmd(std::move(cmd));
 			return 1;
 		}
-		if (count > materializeMax) return 0;
 		std::vector<EdNote> datas;
 		datas.reserve((size_t)count);
 		for (uint64_t i = 0; i < count; ++i) {

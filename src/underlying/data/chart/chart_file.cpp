@@ -330,6 +330,10 @@ int64_t timeSkipHi(void) {
     return core_timeSkipHi();
 }
 
+int64_t timeSkipTotal(void) {
+    return core_timeSkipTotal();
+}
+
 int judgePrepare(double fromSec, double skipGapSec) {
     return core_judgePrepare(fromSec, skipGapSec);
 }
