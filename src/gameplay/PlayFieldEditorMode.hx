@@ -161,17 +161,23 @@ class PlayFieldEditorMode {
 		}
 
 		if (code == KeyCode.F3) {
+			if (strumlineInput != null)
+				strumlineInput.cancelEventDrag();
 			if (headerPopup != null)
 				headerPopup.open();
 			return;
 		}
 		if (code == KeyCode.F4) {
+			if (strumlineInput != null)
+				strumlineInput.cancelEventDrag();
 			if (eventPopup != null)
 				eventPopup.open();
 			return;
 		}
 
 		if (code == KeyCode.F1) {
+			if (strumlineInput != null)
+				strumlineInput.cancelEventDrag();
 			if (instructionsPopup != null)
 				instructionsPopup.open();
 			return;
@@ -184,6 +190,8 @@ class PlayFieldEditorMode {
 		}
 
 		if (code == SaveData.state.controls.ui.back || code == KeyCode.ESCAPE) {
+			if (strumlineInput != null)
+				strumlineInput.cancelEventDrag();
 			if (exitPopup != null) {
 				exitPopup.open();
 				return;
@@ -556,6 +564,8 @@ class PlayFieldEditorMode {
 			return;
 		if (strumlineInput != null) {
 			if (strumlineInput.isDown || strumlineInput.holdEditing)
+				return;
+			if (strumlineInput.eventPressActive || strumlineInput.eventDragging)
 				return;
 			if (strumlineInput.panning || Math.abs(strumlineInput.panFlingMs) >= 0.5)
 				return;

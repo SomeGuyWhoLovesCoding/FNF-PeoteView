@@ -234,7 +234,7 @@ class EditorEventPopup extends EditorFormPopup {
 	}
 
 	/** Writes the current row values back to the event object being edited. */
-	function applySelectedEventChanges() {
+	function applySelectedEventChanges(coalesceText:Bool = false) {
 		if (editingEventId < 0)
 			return;
 		var si = parent.strumlineInput;
@@ -243,7 +243,8 @@ class EditorEventPopup extends EditorFormPopup {
 		var resolved = resolveRowEvent();
 		if (resolved == null)
 			return;
-		if (si.updateEventById(editingEventId, resolved.name, resolved.v1, resolved.v2))
+		var coalesceKey = coalesceText ? 'event:$editingEventId' : "";
+		if (si.updateEventById(editingEventId, resolved.name, resolved.v1, resolved.v2, coalesceKey))
 			parent.field.reloadEventSystem();
 		refreshChain();
 	}
@@ -259,7 +260,7 @@ class EditorEventPopup extends EditorFormPopup {
 			updateChainRow();
 			return;
 		}
-		applySelectedEventChanges();
+		applySelectedEventChanges(true);
 	}
 
 	override function isTextRow(i:Int):Bool {

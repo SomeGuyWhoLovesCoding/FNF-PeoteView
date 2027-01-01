@@ -17,6 +17,11 @@ typedef EditorEvent = {
 	id:Int
 };
 
+typedef EditorEventSnapshot = {
+	var events:Array<EditorEvent>;
+	var nextId:Int;
+}
+
 @:publicFields
 class StrumlineNoteInteraction {
 	static inline var CLICK_SLOP:Float = 8.0;
@@ -84,6 +89,11 @@ class StrumlineNoteInteraction {
 	var eventPressId:Int = -1;
 	var eventPressDownX:Float = 0;
 	var eventPressDownY:Float = 0;
+	var eventDragIds:Array<Int> = [];
+	var eventDragOffsets:Array<Float> = [];
+	var eventDragBefore:EditorEventSnapshot = null;
+	var eventDragChanged:Bool = false;
+	var eventDragCursorY:Float = 0;
 	var eventsLoaded:Bool = false;
 	var chartPath:String = "";
 
@@ -259,7 +269,7 @@ class StrumlineNoteInteraction {
 		return !parent.startedCountdown ? parent.songPosition : parent.noteTime;
 	}
 
-	function yToTimeMs(y:Float, receptorY:Float):Float {
+	function yToTimeMs(y:Float, receptorY:Float, includeNoteCenter:Bool = true):Float {
 		var scrollSpeed = parent.scrollSpeed;
 		if (scrollSpeed <= 0)
 			scrollSpeed = 1;
@@ -272,7 +282,8 @@ class StrumlineNoteInteraction {
 
 		function centerYAtDiff(q:Int):Float {
 			var scale = lutCtx.hasExtendedLUT ? lutCtx.lookupScale(q, lutCtxScale) * lutCtxScale : lutCtxScale;
-			return lutCtxNoteY + lutCtx.lookupY(q) + (lutCtxNoteH * scale) * 0.5;
+			var centerOffset = includeNoteCenter ? (lutCtxNoteH * scale) * 0.5 : 0.0;
+			return lutCtxNoteY + lutCtx.lookupY(q) + centerOffset;
 		}
 
 		var lo = lutCtx.minDiff;
@@ -650,14 +661,16 @@ class StrumlineNoteInteraction {
 		}
 
 		if (eventPressActive) {
+			eventDragCursorY = local.y;
 			var edx = local.x - eventPressDownX;
 			var edy = local.y - eventPressDownY;
 			if (!eventDragging && edx * edx + edy * edy >= CLICK_SLOP * CLICK_SLOP) {
 				eventDragging = true;
 				haltPlaybackForScroll();
+				beginEventDrag();
 			}
 			if (eventDragging)
-				updateEventDragFromCursor(local.y);
+				updateEventDragFromCursor(eventDragCursorY);
 			return;
 		}
 
@@ -791,7 +804,7 @@ class StrumlineNoteInteraction {
 			return false;
 
 		var anchor = strumline.receptors[0].note;
-		hoverEventTimeMs = snapTime(yToTimeMs(y, anchor.y));
+		hoverEventTimeMs = snapTime(yToTimeMs(y, anchor.y, false));
 		hoverEventLane = true;
 		return true;
 	}
@@ -844,6 +857,33 @@ class StrumlineNoteInteraction {
 			sys.io.File.saveContent('${chartPath}/eventList.json', haxe.Json.stringify(out, "\t"));
 		} catch (e:Dynamic) {
 		}
+	}
+
+	/** Deep copy of the current event list (with ids) for undo / redo. **/
+	function captureEventSnapshot():EditorEventSnapshot {
+		loadEvents();
+		return {
+			events: [for (ev in editorEvents) {name: ev.name, value1: ev.value1, value2: ev.value2, time: ev.time, id: ev.id}],
+			nextId: nextEventId
+		};
+	}
+
+	/** Restores an event snapshot, writes eventList.json and rebuilds the markers. **/
+	function restoreEventSnapshot(snap:EditorEventSnapshot) {
+		if (snap == null)
+			return;
+		eventsLoaded = true;
+		editorEvents = [for (ev in snap.events) {name: ev.name, value1: ev.value1, value2: ev.value2, time: ev.time, id: ev.id}];
+		nextEventId = snap.nextId;
+		sortEditorEvents();
+		saveEvents();
+		rebuildEventMarkers();
+	}
+
+	function recordEventMutation(before:EditorEventSnapshot, coalesceKey:String = "") {
+		var em = parent.editorMode;
+		if (em != null && em.edits != null)
+			em.edits.pushEventHistory(before, captureEventSnapshot(), coalesceKey);
 	}
 
 	function addEventAt(timeMs:Float) {
@@ -913,10 +953,12 @@ class StrumlineNoteInteraction {
 
 	function addEventWith(name:String, value1:String, value2:String, timeMs:Float):Int {
 		loadEvents();
+		var before = captureEventSnapshot();
 		var id = nextEventId++;
 		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs, id: id});
 		sortEditorEvents();
 		saveEvents();
+		recordEventMutation(before);
 		Main.current.playScrollSound();
 		rebuildEventMarkers();
 		return id;
@@ -964,8 +1006,10 @@ class StrumlineNoteInteraction {
 		loadEvents();
 		for (i in 0...editorEvents.length) {
 			if (editorEvents[i].id == id) {
+				var before = captureEventSnapshot();
 				editorEvents.splice(i, 1);
 				saveEvents();
+				recordEventMutation(before);
 				Main.current.playScrollSound();
 				rebuildEventMarkers();
 				return true;
@@ -975,17 +1019,19 @@ class StrumlineNoteInteraction {
 	}
 
 	/** Updates the stored event object with this id and saves it. Returns true on change. **/
-	function updateEventById(id:Int, name:String, value1:String, value2:String):Bool {
+	function updateEventById(id:Int, name:String, value1:String, value2:String, coalesceKey:String = ""):Bool {
 		loadEvents();
 		for (ev in editorEvents) {
 			if (ev.id != id)
 				continue;
 			if (ev.name == name && ev.value1 == value1 && ev.value2 == value2)
 				return false;
+			var before = captureEventSnapshot();
 			ev.name = name;
 			ev.value1 = value1;
 			ev.value2 = value2;
 			saveEvents();
+			recordEventMutation(before, coalesceKey);
 			rebuildEventMarkers();
 			return true;
 		}
@@ -1002,6 +1048,7 @@ class StrumlineNoteInteraction {
 
 	function removeEventNear(timeMs:Float):Bool {
 		loadEvents();
+		var before = captureEventSnapshot();
 		var halfStep = parent.editorMode.snapMs * 0.5;
 		var found = false;
 		var i = editorEvents.length - 1;
@@ -1014,6 +1061,7 @@ class StrumlineNoteInteraction {
 		}
 		if (found) {
 			saveEvents();
+			recordEventMutation(before);
 			Main.current.playScrollSound();
 			rebuildEventMarkers();
 		}
@@ -1034,6 +1082,10 @@ class StrumlineNoteInteraction {
 		eventMarkerTimes = [];
 		eventMarkerLabels = [];
 		eventMarkerIds = [];
+		hoverEventLane = false;
+		hoverEventTimeMs = 0;
+		hoverEventMarker = -1;
+		hoverEventMarkerTimeMs = 0;
 		hideEventLabels();
 
 		sortEditorEvents();
@@ -1081,9 +1133,26 @@ class StrumlineNoteInteraction {
 		updateEventMarkers();
 	}
 
-	/** Moves the pressed event object (all chained events) to the snapped cursor time. */
+	/** Captures the dragged event chain once so crossing other events never merges them. */
+	function beginEventDrag() {
+		eventDragIds = [];
+		eventDragOffsets = [];
+		eventDragChanged = false;
+		eventDragBefore = null;
+		var anchorEv = eventPressId >= 0 ? getEventById(eventPressId) : null;
+		if (anchorEv == null)
+			return;
+		eventDragBefore = captureEventSnapshot();
+		var chain = getEventChain(eventPressId);
+		for (ev in chain) {
+			eventDragIds.push(ev.id);
+			eventDragOffsets.push(ev.time - anchorEv.time);
+		}
+	}
+
+	/** Moves the fixed pressed event chain to the snapped cursor time. */
 	function updateEventDragFromCursor(y:Float) {
-		if (!eventPressActive || eventPressId < 0)
+		if (!eventPressActive || !eventDragging || eventDragIds.length == 0)
 			return;
 		var noteSystem = parent.noteSystem;
 		if (noteSystem == null || noteSystem.strumlines.length == 0)
@@ -1101,29 +1170,71 @@ class StrumlineNoteInteraction {
 		} else {
 			lutCtx = null;
 		}
-		var timeMs = snapTime(yToTimeMs(y, anchor.y));
+		// Markers are drawn at the receptor Y with no half-height offset.
+		var timeMs = snapTime(yToTimeMs(y, anchor.y, false));
 		if (timeMs < 0)
 			timeMs = 0;
-		var anchorEv = getEventById(eventPressId);
-		if (anchorEv == null || Math.abs(anchorEv.time - timeMs) < 0.0001)
-			return;
-		var chain = getEventChain(eventPressId);
-		var chainTime = anchorEv.time;
-		var delta = timeMs - chainTime;
-		for (ev in chain)
-			ev.time += delta;
+		for (i in 0...eventDragIds.length) {
+			var ev = getEventById(eventDragIds[i]);
+			if (ev == null)
+				continue;
+			var newTime = timeMs + eventDragOffsets[i];
+			if (newTime < 0)
+				newTime = 0;
+			if (Math.abs(ev.time - newTime) > 0.000001)
+				eventDragChanged = true;
+			ev.time = newTime;
+		}
 		if (eventPressMarker >= 0 && eventPressMarker < eventMarkerTimes.length)
 			eventMarkerTimes[eventPressMarker] = timeMs;
 		hoverEventMarkerTimeMs = timeMs;
 		updateEventMarkers();
 	}
 
-	/** Saves the dragged event chain time and re-syncs the event system. */
+	/** Aborts an event press or drag and restores the event times before the drag. */
+	function cancelEventDrag() {
+		if (!eventPressActive && !eventDragging)
+			return;
+		var before = eventDragBefore;
+		eventPressActive = false;
+		eventDragging = false;
+		eventPressMarker = -1;
+		eventPressId = -1;
+		eventDragBefore = null;
+		eventDragIds = [];
+		eventDragOffsets = [];
+		eventDragChanged = false;
+		if (before != null) {
+			restoreEventSnapshot(before);
+			syncEventsToConductor();
+		} else {
+			rebuildEventMarkers();
+		}
+	}
+
+	/** Saves the dragged event chain time and records one undo entry. */
 	function finishEventDrag() {
-		loadEvents();
+		var before = eventDragBefore;
+		var changed = eventDragChanged;
+		eventDragBefore = null;
+		eventDragIds = [];
+		eventDragOffsets = [];
+		eventDragChanged = false;
+		if (!changed || before == null) {
+			rebuildEventMarkers();
+			return;
+		}
+		var afterPreview = captureEventSnapshot();
+		var em = parent.editorMode;
+		if (em != null && em.edits != null && EditorEditSystem.eventSnapshotsEqual(before, afterPreview)) {
+			rebuildEventMarkers();
+			return;
+		}
 		saveEvents();
 		rebuildEventMarkers();
 		syncEventsToConductor();
+		if (em != null && em.edits != null)
+			em.edits.pushEventHistory(before, captureEventSnapshot());
 		Main.current.playScrollSound();
 	}
 
@@ -1325,6 +1436,11 @@ class StrumlineNoteInteraction {
 					eventPressId = evId;
 					eventPressDownX = local.x;
 					eventPressDownY = local.y;
+					eventDragCursorY = local.y;
+					eventDragIds = [];
+					eventDragOffsets = [];
+					eventDragBefore = null;
+					eventDragChanged = false;
 				} else {
 					addEventAt(hoverEventTimeMs);
 				}
@@ -1778,6 +1894,9 @@ class StrumlineNoteInteraction {
 
 		updatePanFling(deltaTime);
 
+		if (eventPressActive && eventDragging)
+			updateEventDragFromCursor(eventDragCursorY);
+
 		if (!eventsLoaded)
 			rebuildEventMarkers();
 		else
@@ -1849,6 +1968,10 @@ class StrumlineNoteInteraction {
 		eventDragging = false;
 		eventPressMarker = -1;
 		eventPressId = -1;
+		eventDragIds = [];
+		eventDragOffsets = [];
+		eventDragBefore = null;
+		eventDragChanged = false;
 		releaseEventLabels();
 		if (squareProg.isIn(display))
 			display.removeProgram(squareProg);

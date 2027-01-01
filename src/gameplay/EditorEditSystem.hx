@@ -1,6 +1,14 @@
 package gameplay;
 
 import haxe.Int64;
+import gameplay.StrumlineNoteInteraction.EditorEventSnapshot;
+
+typedef EditorHistoryEntry = {
+	var isEvent:Bool;
+	var before:EditorEventSnapshot;
+	var after:EditorEventSnapshot;
+	var coalesceKey:String;
+}
 
 /**
 	The editor's edit state, fronted by the native chart-editor note tool
@@ -23,8 +31,66 @@ import haxe.Int64;
 class EditorEditSystem {
 	var parent(default, null):PlayFieldEditorMode;
 
+	// One shared chronological history for note edits (native stack) and event edits.
+	var history:Array<EditorHistoryEntry> = [];
+	var historyIndex:Int = 0;
+	static inline var HISTORY_LIMIT:Int = 256;
+
 	function new(parent:PlayFieldEditorMode) {
 		this.parent = parent;
+	}
+
+	function truncateHistoryRedo() {
+		if (historyIndex < history.length)
+			history.resize(historyIndex);
+	}
+
+	function pushNoteHistory() {
+		truncateHistoryRedo();
+		history.push({isEvent: false, before: null, after: null, coalesceKey: ""});
+		if (history.length > HISTORY_LIMIT)
+			history.shift();
+		historyIndex = history.length;
+	}
+
+	public static function eventSnapshotsEqual(a:EditorEventSnapshot, b:EditorEventSnapshot):Bool {
+		if (a == null || b == null)
+			return a == b;
+		if (a.events.length != b.events.length || a.nextId != b.nextId)
+			return false;
+		for (ea in a.events) {
+			var matched = false;
+			for (eb in b.events) {
+				if (ea.id != eb.id)
+					continue;
+				if (ea.name != eb.name || ea.value1 != eb.value1 || ea.value2 != eb.value2
+					|| Math.abs(ea.time - eb.time) > 0.000001)
+					return false;
+				matched = true;
+				break;
+			}
+			if (!matched)
+				return false;
+		}
+		return true;
+	}
+
+	/** Records one event edit; matching consecutive text edits merge into one undo step. */
+	function pushEventHistory(before:EditorEventSnapshot, after:EditorEventSnapshot, coalesceKey:String = "") {
+		if (before == null || after == null || eventSnapshotsEqual(before, after))
+			return;
+		if (coalesceKey != "" && historyIndex > 0 && historyIndex == history.length) {
+			var last = history[historyIndex - 1];
+			if (last.isEvent && last.coalesceKey == coalesceKey) {
+				last.after = after;
+				return;
+			}
+		}
+		truncateHistoryRedo();
+		history.push({isEvent: true, before: before, after: after, coalesceKey: coalesceKey});
+		if (history.length > HISTORY_LIMIT)
+			history.shift();
+		historyIndex = history.length;
 	}
 
 	// ===================================================================
@@ -89,11 +155,19 @@ class EditorEditSystem {
 	// (same name as the File.editor* extern makes the hxcpp output call itself:
 	// MSVC C4717, stack overflow at runtime) and not addNote / removeNote
 	// (those are different File externs: the plain, unrecorded note ops).
-	function recordAddNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64
-		return File.editorAdd(position, duration, index, type, lane);
+	function recordAddNote(position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64 {
+		var id = File.editorAdd(position, duration, index, type, lane);
+		if (id >= 0)
+			pushNoteHistory();
+		return id;
+	}
 
-	function recordRemoveNote(id:Int64):Bool
-		return File.editorRemove(id);
+	function recordRemoveNote(id:Int64):Bool {
+		var ok = File.editorRemove(id);
+		if (ok)
+			pushNoteHistory();
+		return ok;
+	}
 
 	/** Removes every id in the set as ONE recorded command; returns the count removed. */
 	function removeNotesByIds(ids:Array<Int64>):Int128 {
@@ -102,20 +176,35 @@ class EditorEditSystem {
 		File.editorClearSelectionStage();
 		for (id in ids)
 			File.editorStageSelectionRange(id, id);
-		return File.editorRemoveStagedRanges();
+		var removed = File.editorRemoveStagedRanges();
+		if (removed > 0)
+			pushNoteHistory();
+		return removed;
 	}
 
 	/** Hold-duration / retype replace: one recorded undo entry, same id. */
-	function replaceNote(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64
-		return File.editorReplace(oldId, position, duration, index, type, lane);
+	function replaceNote(oldId:Int64, position:Float, duration:Float, index:Int, type:Int, lane:Int):Int64 {
+		var id = File.editorReplace(oldId, position, duration, index, type, lane);
+		if (id >= 0)
+			pushNoteHistory();
+		return id;
+	}
 
 	/** Hold-duration note tool in ms: clamps and replaces at the same id natively. */
-	function setHoldDurationMs(id:Int64, durMs:Float, stepMs:Float):Int64
-		return File.editorSetHoldDurationMs(id, durMs, stepMs);
+	function setHoldDurationMs(id:Int64, durMs:Float, stepMs:Float):Int64 {
+		var newId = File.editorSetHoldDurationMs(id, durMs, stepMs);
+		if (newId >= 0)
+			pushNoteHistory();
+		return newId;
+	}
 
 	/** Retype note tool: changes only the type at the same id natively. */
-	function retypeHeld(id:Int64, penType:Int):Int64
-		return File.editorRetypeHeld(id, penType);
+	function retypeHeld(id:Int64, penType:Int):Int64 {
+		var newId = File.editorRetypeHeld(id, penType);
+		if (newId >= 0)
+			pushNoteHistory();
+		return newId;
+	}
 
 	// ===================================================================
 	// Clipboard / bulk gestures (native state + clipboard)
@@ -139,6 +228,7 @@ class EditorEditSystem {
 			return false;
 		if (!File.editorDeleteSelection())
 			return false;
+		pushNoteHistory();
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
@@ -175,6 +265,7 @@ class EditorEditSystem {
 		final target = MetaNote.floatToMetaNotePosition(targetMs);
 		if (!File.editorPaste(target, originIndex, originLane, mania, strumlineCount))
 			return false;
+		pushNoteHistory();
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
@@ -190,6 +281,7 @@ class EditorEditSystem {
 			return false;
 		if (!File.editorMirrorSelection())
 			return false;
+		pushNoteHistory();
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
@@ -204,6 +296,7 @@ class EditorEditSystem {
 			mania = 1;
 		if (!File.editorShiftSelection(dIndex, dLane, mania, Main.STRUMLINE_COUNT))
 			return false;
+		pushNoteHistory();
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
@@ -215,33 +308,54 @@ class EditorEditSystem {
 			return false;
 		if (!File.editorDeleteSelection())
 			return false;
+		pushNoteHistory();
 		Main.current.playScrollSound();
 		parent.onChartEdited();
 		return true;
 	}
 
 	// ===================================================================
-	// Undo / redo (native history)
+	// Undo / redo (shared note + event history)
 	// ===================================================================
 
-	/** CTRL+Z — inverse-applies the newest recorded edit. */
+	/** CTRL+Z — inverse-applies the newest recorded note or event edit. */
 	function undo() {
-		if (editingActive())
+		if (editingActive() || historyIndex <= 0)
 			return;
-		if (!File.editorUndo())
+		var entry = history[historyIndex - 1];
+		if (entry.isEvent) {
+			var si = parent.strumlineInput;
+			if (si == null)
+				return;
+			si.restoreEventSnapshot(entry.before);
+			parent.field.reloadEventSystem();
+		} else if (!File.editorUndo()) {
 			return;
+		} else {
+			parent.onChartEdited();
+		}
+		historyIndex--;
 		Main.current.playScrollSound();
-		parent.onChartEdited();
 	}
 
-	/** CTRL+Y — re-applies the newest undone edit. */
+	/** CTRL+Y — re-applies the newest undone note or event edit. */
 	function redo() {
-		if (editingActive())
+		if (editingActive() || historyIndex >= history.length)
 			return;
-		if (!File.editorRedo())
+		var entry = history[historyIndex];
+		if (entry.isEvent) {
+			var si = parent.strumlineInput;
+			if (si == null)
+				return;
+			si.restoreEventSnapshot(entry.after);
+			parent.field.reloadEventSystem();
+		} else if (!File.editorRedo()) {
 			return;
+		} else {
+			parent.onChartEdited();
+		}
+		historyIndex++;
 		Main.current.playScrollSound();
-		parent.onChartEdited();
 	}
 
 	// ===================================================================
@@ -251,6 +365,6 @@ class EditorEditSystem {
 	/** True while a mouse hold-edit is in flight — history must not move its note. */
 	function editingActive():Bool {
 		final si = parent.strumlineInput;
-		return si != null && (si.isDown || si.holdEditing);
+		return si != null && (si.isDown || si.holdEditing || si.eventPressActive || si.eventDragging);
 	}
 }
