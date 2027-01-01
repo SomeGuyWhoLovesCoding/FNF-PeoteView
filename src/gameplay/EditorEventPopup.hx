@@ -31,6 +31,12 @@ class EditorEventPopup extends EditorFormPopup {
 	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | click row to add/remove | ESC close";
 
 	var eventTypeIndex:Int = 0;
+	/** Event object being edited when the window was opened by clicking it, or -1. */
+	var editingEventId:Int = -1;
+	/** Event id to load on the next open (set by openForEvent). */
+	var pendingEventId:Int = -1;
+	/** True after the first open filled the default values. */
+	var initialized:Bool = false;
 
 	function new(parent:PlayFieldEditorMode) {
 		super(parent, "CHART EVENTS", [
@@ -47,8 +53,78 @@ class EditorEventPopup extends EditorFormPopup {
 
 	override function onOpen() {
 		rowSelected = ROW_TYPE;
+		if (pendingEventId >= 0) {
+			var id = pendingEventId;
+			pendingEventId = -1;
+			loadEventIntoRows(id);
+			return;
+		}
+		editingEventId = -1;
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
-		fillDefaultValues();
+		if (!initialized) {
+			initialized = true;
+			fillDefaultValues();
+		}
+	}
+
+	override function onClose() {
+		editingEventId = -1;
+		pendingEventId = -1;
+	}
+
+	/** Opens the window bound to the event object with this id. */
+	function openForEvent(id:Int) {
+		pendingEventId = id;
+		if (opened) {
+			var pending = pendingEventId;
+			pendingEventId = -1;
+			loadEventIntoRows(pending);
+			rebuildBody();
+			updateVisibleRows();
+			flush();
+			return;
+		}
+		open();
+	}
+
+	function loadEventIntoRows(id:Int) {
+		var si = parent.strumlineInput;
+		var ev = si != null ? si.getEventById(id) : null;
+		if (ev == null) {
+			editingEventId = -1;
+			setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
+			return;
+		}
+		editingEventId = id;
+		initialized = true;
+		var idx = EVENT_TYPES.indexOf(ev.name);
+		if (idx < 0) {
+			EVENT_TYPES.push(ev.name);
+			idx = EVENT_TYPES.length - 1;
+		}
+		eventTypeIndex = idx;
+		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
+		setRowValue(ROW_VALUE1, ev.value1 != null ? ev.value1 : "");
+		setRowValue(ROW_VALUE2, ev.value2 != null ? ev.value2 : "");
+	}
+
+	/** Writes the current row values back to the event object being edited. */
+	function applySelectedEventChanges() {
+		if (editingEventId < 0)
+			return;
+		var si = parent.strumlineInput;
+		if (si == null)
+			return;
+		var name = EVENT_TYPES[eventTypeIndex];
+		var v1 = getRowValue(ROW_VALUE1).trim();
+		var v2 = getRowValue(ROW_VALUE2).trim();
+		if (si.updateEventById(editingEventId, name, v1, v2))
+			parent.field.reloadEventSystem();
+	}
+
+	override function onRowTextChanged(i:Int, text:String) {
+		if (i == ROW_VALUE1 || i == ROW_VALUE2)
+			applySelectedEventChanges();
 	}
 
 	override function isTextRow(i:Int):Bool {
@@ -63,13 +139,14 @@ class EditorEventPopup extends EditorFormPopup {
 		return i == ROW_ADD || i == ROW_REMOVE;
 	}
 
-	override function cycleRow(i:Int, dir:Int) {
+override function cycleRow(i:Int, dir:Int) {
 		if (i != ROW_TYPE)
 			return;
 		var count = EVENT_TYPES.length;
 		eventTypeIndex = (eventTypeIndex + dir + count) % count;
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
 		fillDefaultValues();
+		applySelectedEventChanges();
 		Main.current.playScrollSound();
 	}
 
@@ -143,6 +220,11 @@ class EditorEventPopup extends EditorFormPopup {
 		}
 		var timeMs = si.snapTime(rawTimeMs);
 		si.addEventWith(name, v1, v2, timeMs);
+		// Keep the values as the template for the next added event, and stop
+		// editing the previously selected event object.
+		setRowValue(ROW_VALUE1, v1);
+		setRowValue(ROW_VALUE2, v2);
+		editingEventId = -1;
 		parent.field.reloadEventSystem();
 		Main.current.playScrollSound();
 		return true;
@@ -154,6 +236,8 @@ class EditorEventPopup extends EditorFormPopup {
 			return;
 		var timeMs = si.snapTime(parent.smoothPosition);
 		if (si.removeEventNear(timeMs)) {
+			if (editingEventId >= 0 && si.getEventById(editingEventId) == null)
+				editingEventId = -1;
 			parent.field.reloadEventSystem();
 			Main.current.playScrollSound();
 		}

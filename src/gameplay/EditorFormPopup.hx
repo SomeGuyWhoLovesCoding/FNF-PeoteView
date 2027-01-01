@@ -44,6 +44,10 @@ class EditorFormPopup {
 	var closeButton:RepeatSprite;
 	var minButton:RepeatSprite;
 	var maxButton:RepeatSprite;
+	var minIcons:Array<RepeatSprite> = [];
+	var maxIcons:Array<RepeatSprite> = [];
+	var closeIcons:Array<RepeatSprite> = [];
+	var iconElements:Array<RepeatSprite> = [];
 	var title:Text;
 	var body:Text;
 	var buf:Buffer<RepeatSprite>;
@@ -88,7 +92,7 @@ class EditorFormPopup {
 		for (i in 0...rowLabels.length)
 			rowValues.push("");
 
-		buf = new Buffer<RepeatSprite>(8, 2, true);
+		buf = new Buffer<RepeatSprite>(32, 2, true);
 		prog = new CustomProgram(buf);
 
 		backdrop = new RepeatSprite(0, 0, Main.INITIAL_WIDTH, Main.INITIAL_HEIGHT);
@@ -146,6 +150,13 @@ class EditorFormPopup {
 
 		maxButton = new RepeatSprite(0, 0, CLOSE_SZ, CLOSE_SZ);
 		maxButton.c = 0x8A6A2AFF;
+
+		minIcons = PopupIcons.createMinus();
+		maxIcons = PopupIcons.createMaximize(0x8A6A2AFF);
+		closeIcons = PopupIcons.createClose();
+		for (group in [minIcons, maxIcons, closeIcons])
+			for (iconBar in group)
+				iconElements.push(iconBar);
 
 		layout();
 		setSelectedColors();
@@ -268,6 +279,8 @@ class EditorFormPopup {
 		buf.addElement(closeButton);
 		buf.addElement(minButton);
 		buf.addElement(maxButton);
+		for (iconBar in iconElements)
+			buf.addElement(iconBar);
 		title.addProgram();
 		body.addProgram();
 		layout();
@@ -291,6 +304,8 @@ class EditorFormPopup {
 			buf.removeElement(closeButton);
 			buf.removeElement(minButton);
 			buf.removeElement(maxButton);
+			for (iconBar in iconElements)
+				buf.removeElement(iconBar);
 		} catch (e:Dynamic) {}
 		title.removeProgram();
 		body.removeProgram();
@@ -582,11 +597,14 @@ class EditorFormPopup {
 			dragOffY = Std.int(ly) - panel.y;
 			return;
 		}
-		// Rows (visible window only, never while minimized).
+	// Rows (visible window only, never while minimized, and only inside
+		// the window's horizontal bounds so the text hitbox stays on the menu).
 		var rowEnd = scrollRow + visibleRows;
 		if (rowEnd > rowLabels.length || visibleRows <= 0)
 			rowEnd = rowLabels.length;
-		if (!minimized) for (i in scrollRow...rowEnd) {
+		var inRowArea = !minimized && lx >= panel.x && lx <= panel.x + panel.w
+			&& ly >= panel.y && ly <= panel.y + panel.h;
+		if (inRowArea) for (i in scrollRow...rowEnd) {
 			var ry = rowY(i);
 			if (ly >= ry && ly < ry + rowH * 2) {
 				selectRow(i);
@@ -690,6 +708,10 @@ class EditorFormPopup {
 		maxButton.y = closeButton.y;
 		minButton.x = maxButton.x - CLOSE_SZ - 4;
 		minButton.y = closeButton.y;
+		var iconCy = closeButton.y + CLOSE_SZ * 0.5;
+		PopupIcons.layoutMinus(minIcons, minButton.x + CLOSE_SZ * 0.5, iconCy);
+		PopupIcons.layoutMaximize(maxIcons, maxButton.x + CLOSE_SZ * 0.5, iconCy);
+		PopupIcons.layoutClose(closeIcons, closeButton.x + CLOSE_SZ * 0.5, iconCy);
 		title.x = px + PAD_X;
 		title.y = py + 9;
 		body.x = px + PAD_X;
@@ -712,6 +734,8 @@ class EditorFormPopup {
 			buf.updateElement(closeButton);
 			buf.updateElement(minButton);
 			buf.updateElement(maxButton);
+			for (iconBar in iconElements)
+				buf.updateElement(iconBar);
 			buf.update();
 		} catch (e:Dynamic) {}
 	}
@@ -737,5 +761,9 @@ class EditorFormPopup {
 		closeButton = null;
 		minButton = null;
 		maxButton = null;
+		minIcons = [];
+		maxIcons = [];
+		closeIcons = [];
+		iconElements = [];
 	}
 }

@@ -36,6 +36,7 @@ class EditorInstructionsPopup {
 	var panel:RepeatSprite;
 	var titleBar:RepeatSprite;
 	var closeButton:RepeatSprite;
+	var closeIcons:Array<RepeatSprite> = [];
 	var title:Text;
 	var body:Text;
 	var buf:Buffer<RepeatSprite>;
@@ -117,7 +118,7 @@ class EditorInstructionsPopup {
 		this.parent = parent;
 		var display = parent.field.display;
 
-		buf = new Buffer<RepeatSprite>(5, 2, true);
+		buf = new Buffer<RepeatSprite>(16, 2, true);
 		prog = new CustomProgram(buf);
 
 		backdrop = new RepeatSprite(0, 0, Main.INITIAL_WIDTH, Main.INITIAL_HEIGHT);
@@ -170,6 +171,8 @@ class EditorInstructionsPopup {
 		// The close corner (top-right of the title bar).
 		closeButton = new RepeatSprite(panel.x + panelW - CLOSE_SZ - 6, panel.y + 6, CLOSE_SZ, CLOSE_SZ);
 		closeButton.c = 0x882020FF;
+		closeIcons = PopupIcons.createClose();
+		PopupIcons.layoutClose(closeIcons, closeButton.x + CLOSE_SZ * 0.5, closeButton.y + CLOSE_SZ * 0.5);
 
 		title.x = panel.x + PAD_X;
 		title.y = panel.y + PAD_Y;
@@ -192,6 +195,8 @@ class EditorInstructionsPopup {
 		buf.addElement(panel);
 		buf.addElement(titleBar);
 		buf.addElement(closeButton);
+		for (iconBar in closeIcons)
+			buf.addElement(iconBar);
 		title.addProgram();
 		body.addProgram();
 		flush();
@@ -208,6 +213,8 @@ class EditorInstructionsPopup {
 			buf.removeElement(panel);
 			buf.removeElement(titleBar);
 			buf.removeElement(closeButton);
+			for (iconBar in closeIcons)
+				buf.removeElement(iconBar);
 		} catch (e:Dynamic) {}
 		title.removeProgram();
 		body.removeProgram();
@@ -284,6 +291,7 @@ class EditorInstructionsPopup {
 		titleBar.y = ny;
 		closeButton.x = nx + panel.w - CLOSE_SZ - 6;
 		closeButton.y = ny + 6;
+		PopupIcons.layoutClose(closeIcons, closeButton.x + CLOSE_SZ * 0.5, closeButton.y + CLOSE_SZ * 0.5);
 		title.x += dx;
 		title.y += dy;
 		body.x += dx;
@@ -317,6 +325,8 @@ class EditorInstructionsPopup {
 			buf.updateElement(panel);
 			buf.updateElement(titleBar);
 			buf.updateElement(closeButton);
+			for (iconBar in closeIcons)
+				buf.updateElement(iconBar);
 			buf.update();
 		} catch (e:Dynamic) {}
 	}

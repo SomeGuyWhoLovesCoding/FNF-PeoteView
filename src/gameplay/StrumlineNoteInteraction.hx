@@ -8,6 +8,14 @@ import lime.ui.MouseWheelMode;
 import sprites.text.Text;
 using StringTools;
 
+typedef EditorEvent = {
+	name:String,
+	value1:String,
+	value2:String,
+	time:Float,
+	id:Int
+};
+
 @:publicFields
 class StrumlineNoteInteraction {
 	static inline var CLICK_SLOP:Float = 8.0;
@@ -62,7 +70,9 @@ class StrumlineNoteInteraction {
 	var tripleLastX:Float = 0;
 	var tripleLastY:Float = 0;
 
-	var editorEvents:Array<{name:String, value1:String, value2:String, time:Float}> = [];
+	var editorEvents:Array<EditorEvent> = [];
+	var eventMarkerIds:Array<Int> = [];
+	var nextEventId:Int = 1;
 	var hoverEventLane:Bool = false;
 	var hoverEventTimeMs:Float = 0;
 	var hoverEventMarker:Int = -1;
@@ -782,7 +792,8 @@ class StrumlineNoteInteraction {
 					name: Std.string(ev.evName),
 					value1: ev.value1 != null ? Std.string(ev.value1) : "",
 					value2: ev.value2 != null ? Std.string(ev.value2) : "",
-					time: Std.parseFloat(Std.string(ev.evTime))
+					time: Std.parseFloat(Std.string(ev.evTime)),
+					id: nextEventId++
 				});
 			}
 		} catch (e:Dynamic) {
@@ -863,9 +874,10 @@ class StrumlineNoteInteraction {
 		parent.reloadEventSystem();
 	}
 
-	function addEventWith(name:String, value1:String, value2:String, timeMs:Float) {
+	function addEventWith(name:String, value1:String, value2:String, timeMs:Float):Int {
 		loadEvents();
-		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs});
+		var id = nextEventId++;
+		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs, id: id});
 		editorEvents.sort(function(a, b) {
 			if (a.time < b.time)
 				return -1;
@@ -876,6 +888,35 @@ class StrumlineNoteInteraction {
 		saveEvents();
 		Main.current.playScrollSound();
 		rebuildEventMarkers();
+		return id;
+	}
+
+	/** Returns the event object with this id, or null. **/
+	function getEventById(id:Int):EditorEvent {
+		loadEvents();
+		for (ev in editorEvents) {
+			if (ev.id == id)
+				return ev;
+		}
+		return null;
+	}
+
+	/** Updates the stored event object with this id and saves it. Returns true on change. **/
+	function updateEventById(id:Int, name:String, value1:String, value2:String):Bool {
+		loadEvents();
+		for (ev in editorEvents) {
+			if (ev.id != id)
+				continue;
+			if (ev.name == name && ev.value1 == value1 && ev.value2 == value2)
+				return false;
+			ev.name = name;
+			ev.value1 = value1;
+			ev.value2 = value2;
+			saveEvents();
+			rebuildEventMarkers();
+			return true;
+		}
+		return false;
 	}
 
 	/** Drops the cached event list and re-reads eventList.json. **/
@@ -919,6 +960,7 @@ class StrumlineNoteInteraction {
 		eventMarkers = [];
 		eventMarkerTimes = [];
 		eventMarkerLabels = [];
+		eventMarkerIds = [];
 		hideEventLabels();
 
 		editorEvents.sort(function(a, b) {
@@ -952,6 +994,7 @@ class StrumlineNoteInteraction {
 			eventMarkers.push(m);
 			eventMarkerTimes.push(ev.time);
 			eventMarkerLabels.push(formatEventLabel(ev.name, ev.value1, ev.value2));
+			eventMarkerIds.push(ev.id);
 			try
 				eventMarkerBuf.addElement(m)
 			catch (e) {}
@@ -1150,8 +1193,13 @@ class StrumlineNoteInteraction {
 		if (detectEventLane(local.x, local.y)) {
 			if (button == MouseButton.LEFT) {
 				if (hoverEventMarker >= 0) {
-					if (em != null && em.eventPopup != null)
-						em.eventPopup.open();
+					if (em != null && em.eventPopup != null) {
+						var evId = hoverEventMarker < eventMarkerIds.length ? eventMarkerIds[hoverEventMarker] : -1;
+						if (evId >= 0)
+							em.eventPopup.openForEvent(evId);
+						else
+							em.eventPopup.open();
+					}
 				} else {
 					addEventAt(hoverEventTimeMs);
 				}
