@@ -203,8 +203,10 @@ class BPMChangeArray {
 		if (denominator <= 0)
 			denominator = 4;
 		var stepCrochet = 15000 / bpm;
-		var crochet = stepCrochet * numerator;
-		var measureCrochet = crochet * denominator;
+		// Denominator is the note value of one beat: 4 = quarter = 4 steps.
+		var stepsPerBeat = 16 / denominator;
+		var crochet = stepCrochet * stepsPerBeat;
+		var measureCrochet = crochet * numerator;
 		return {
 			time: time,
 			bpm: bpm,

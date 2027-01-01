@@ -89,6 +89,8 @@ class StrumlineNoteInteraction {
 	static inline var EVENT_MAX_LABELS:Int = 32;
 	static inline var EVENT_GAP_PX:Float = 30.0;
 	static inline var EVENT_MAX_MARKERS:Int = 256;
+	/** Events within this many ms of each other are one chained event object. */
+	static inline var EVENT_CHAIN_TOLERANCE:Float = 0.5;
 
 	/** Full width of all strumlines together: {left, right} in display pixels. */
 	function strumlineSpan():Null<{left:Float, right:Float}> {
@@ -801,14 +803,23 @@ class StrumlineNoteInteraction {
 		}
 	}
 
-	function saveEvents() {
+	/** Sorts events by time, then by id so chained events keep their order. **/
+	function sortEditorEvents() {
 		editorEvents.sort(function(a, b) {
 			if (a.time < b.time)
 				return -1;
 			if (a.time > b.time)
 				return 1;
+			if (a.id < b.id)
+				return -1;
+			if (a.id > b.id)
+				return 1;
 			return 0;
 		});
+	}
+
+	function saveEvents() {
+		sortEditorEvents();
 		var out = {events: [for (ev in editorEvents) {evName: ev.name, value1: ev.value1, value2: ev.value2, evTime: ev.time}]};
 		try {
 			sys.io.File.saveContent('${chartPath}/eventList.json', haxe.Json.stringify(out, "\t"));
@@ -878,13 +889,7 @@ class StrumlineNoteInteraction {
 		loadEvents();
 		var id = nextEventId++;
 		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs, id: id});
-		editorEvents.sort(function(a, b) {
-			if (a.time < b.time)
-				return -1;
-			if (a.time > b.time)
-				return 1;
-			return 0;
-		});
+		sortEditorEvents();
 		saveEvents();
 		Main.current.playScrollSound();
 		rebuildEventMarkers();
@@ -899,6 +904,48 @@ class StrumlineNoteInteraction {
 				return ev;
 		}
 		return null;
+	}
+
+	/** All events chained on the same event object as `id`, in chain order. **/
+	function getEventChain(id:Int):Array<EditorEvent> {
+		loadEvents();
+		var target:EditorEvent = null;
+		for (ev in editorEvents) {
+			if (ev.id == id) {
+				target = ev;
+				break;
+			}
+		}
+		var chain:Array<EditorEvent> = [];
+		if (target == null)
+			return chain;
+		for (ev in editorEvents) {
+			if (Math.abs(ev.time - target.time) <= EVENT_CHAIN_TOLERANCE)
+				chain.push(ev);
+		}
+		chain.sort(function(a, b) {
+			if (a.id < b.id)
+				return -1;
+			if (a.id > b.id)
+				return 1;
+			return 0;
+		});
+		return chain;
+	}
+
+	/** Removes only the event with this id from its chain. **/
+	function removeEventById(id:Int):Bool {
+		loadEvents();
+		for (i in 0...editorEvents.length) {
+			if (editorEvents[i].id == id) {
+				editorEvents.splice(i, 1);
+				saveEvents();
+				Main.current.playScrollSound();
+				rebuildEventMarkers();
+				return true;
+			}
+		}
+		return false;
 	}
 
 	/** Updates the stored event object with this id and saves it. Returns true on change. **/
@@ -963,13 +1010,7 @@ class StrumlineNoteInteraction {
 		eventMarkerIds = [];
 		hideEventLabels();
 
-		editorEvents.sort(function(a, b) {
-			if (a.time < b.time)
-				return -1;
-			if (a.time > b.time)
-				return 1;
-			return 0;
-		});
+		sortEditorEvents();
 		var noteSystem = parent.noteSystem;
 		if (noteSystem == null || noteSystem.strumlines.length == 0)
 			return;
@@ -982,9 +1023,20 @@ class StrumlineNoteInteraction {
 		var cx = eventLaneX();
 		var size = eventObjectSize();
 
-		for (ev in editorEvents) {
+		// Events at the same time are chained into ONE event object.
+		var i = 0;
+		while (i < editorEvents.length) {
 			if (eventMarkers.length >= EVENT_MAX_MARKERS)
 				break;
+			var ev = editorEvents[i];
+			var chainTime = ev.time;
+			var labels:Array<String> = [];
+			var j = i;
+			while (j < editorEvents.length && Math.abs(editorEvents[j].time - chainTime) <= EVENT_CHAIN_TOLERANCE) {
+				var member = editorEvents[j];
+				labels.push(formatEventLabel(member.name, member.value1, member.value2));
+				j++;
+			}
 			var m = new RepeatSprite(0, 0, size, size);
 			m.x = Std.int(cx - size * 0.5);
 			m.y = -1000;
@@ -992,12 +1044,13 @@ class StrumlineNoteInteraction {
 			m.c.aF = 0.6;
 			m.r = 45;
 			eventMarkers.push(m);
-			eventMarkerTimes.push(ev.time);
-			eventMarkerLabels.push(formatEventLabel(ev.name, ev.value1, ev.value2));
+			eventMarkerTimes.push(chainTime);
+			eventMarkerLabels.push(labels.join(" + "));
 			eventMarkerIds.push(ev.id);
 			try
 				eventMarkerBuf.addElement(m)
 			catch (e) {}
+			i = j;
 		}
 		updateEventMarkers();
 	}

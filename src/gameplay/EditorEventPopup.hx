@@ -1,5 +1,6 @@
 package gameplay;
 
+import gameplay.StrumlineNoteInteraction.EditorEvent;
 using StringTools;
 
 /**
@@ -16,8 +17,11 @@ class EditorEventPopup extends EditorFormPopup {
 	static final ROW_TYPE = 0;
 	static final ROW_VALUE1 = 1;
 	static final ROW_VALUE2 = 2;
-	static final ROW_ADD = 3;
-	static final ROW_REMOVE = 4;
+	static final ROW_CHAIN = 3;
+	static final ROW_ADD = 4;
+	static final ROW_CHAIN_ADD = 5;
+	static final ROW_REMOVE_ONE = 6;
+	static final ROW_REMOVE = 7;
 
 	static var EVENT_TYPES:Array<String> = [
 		"BPM Change",
@@ -37,13 +41,18 @@ class EditorEventPopup extends EditorFormPopup {
 	var pendingEventId:Int = -1;
 	/** True after the first open filled the default values. */
 	var initialized:Bool = false;
+	/** Every event chained on the selected event object (same timestamp). */
+	var chain:Array<EditorEvent> = [];
 
 	function new(parent:PlayFieldEditorMode) {
 		super(parent, "CHART EVENTS", [
 			"Event Type",
 			"Value 1",
 			"Value 2",
+			"Chain",
 			"Add Event at Playhead",
+			"Add Chained Event",
+			"Remove Chained Event",
 			"Remove Events at Playhead"
 		]);
 		hintText = HINTS;
@@ -60,6 +69,7 @@ class EditorEventPopup extends EditorFormPopup {
 			return;
 		}
 		editingEventId = -1;
+		refreshChain();
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
 		if (!initialized) {
 			initialized = true;
@@ -70,6 +80,7 @@ class EditorEventPopup extends EditorFormPopup {
 	override function onClose() {
 		editingEventId = -1;
 		pendingEventId = -1;
+		chain = [];
 	}
 
 	/** Opens the window bound to the event object with this id. */
@@ -92,6 +103,7 @@ class EditorEventPopup extends EditorFormPopup {
 		var ev = si != null ? si.getEventById(id) : null;
 		if (ev == null) {
 			editingEventId = -1;
+			refreshChain();
 			setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
 			return;
 		}
@@ -106,6 +118,33 @@ class EditorEventPopup extends EditorFormPopup {
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
 		setRowValue(ROW_VALUE1, ev.value1 != null ? ev.value1 : "");
 		setRowValue(ROW_VALUE2, ev.value2 != null ? ev.value2 : "");
+		refreshChain();
+	}
+
+	/** Re-reads the chain of events that share the selected event's timestamp. */
+	function refreshChain() {
+		var si = parent.strumlineInput;
+		var id = editingEventId;
+		chain = (si != null && id >= 0) ? si.getEventChain(id) : [];
+		updateChainRow();
+	}
+
+	function chainIndex():Int {
+		for (i in 0...chain.length) {
+			if (chain[i].id == editingEventId)
+				return i;
+		}
+		return -1;
+	}
+
+	function updateChainRow() {
+		var value = "-";
+		if (chain.length > 0 && editingEventId >= 0) {
+			var idx = chainIndex();
+			if (idx >= 0)
+				value = '${idx + 1}/${chain.length} ${chain[idx].name}';
+		}
+		setRowValue(ROW_CHAIN, value);
 	}
 
 	/** Writes the current row values back to the event object being edited. */
@@ -132,14 +171,26 @@ class EditorEventPopup extends EditorFormPopup {
 	}
 
 	override function isCycleRow(i:Int):Bool {
-		return i == ROW_TYPE;
+		return i == ROW_TYPE || i == ROW_CHAIN;
 	}
 
 	override function isActionRow(i:Int):Bool {
-		return i == ROW_ADD || i == ROW_REMOVE;
+		return i == ROW_ADD || i == ROW_CHAIN_ADD || i == ROW_REMOVE_ONE || i == ROW_REMOVE;
 	}
 
 override function cycleRow(i:Int, dir:Int) {
+		if (i == ROW_CHAIN) {
+			refreshChain();
+			if (chain.length <= 1)
+				return;
+			var idx = chainIndex();
+			if (idx < 0)
+				idx = 0;
+			idx = (idx + dir + chain.length) % chain.length;
+			loadEventIntoRows(chain[idx].id);
+			Main.current.playScrollSound();
+			return;
+		}
 		if (i != ROW_TYPE)
 			return;
 		var count = EVENT_TYPES.length;
@@ -147,6 +198,7 @@ override function cycleRow(i:Int, dir:Int) {
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
 		fillDefaultValues();
 		applySelectedEventChanges();
+		updateChainRow();
 		Main.current.playScrollSound();
 	}
 
@@ -177,9 +229,60 @@ override function cycleRow(i:Int, dir:Int) {
 	override function onRowActivated(i:Int):Bool {
 		if (i == ROW_ADD)
 			addEvent();
+		else if (i == ROW_CHAIN_ADD)
+			addChainedEvent();
+		else if (i == ROW_REMOVE_ONE)
+			removeSelectedEvent();
 		else if (i == ROW_REMOVE)
 			removeNearPlayhead();
 		return false;
+	}
+
+	/** Duplicates the selected event into its chain and selects the copy. */
+	function addChainedEvent() {
+		var si = parent.strumlineInput;
+		if (si == null)
+			return;
+		var ev = editingEventId >= 0 ? si.getEventById(editingEventId) : null;
+		if (ev == null) {
+			addEventAtTime(parent.smoothPosition);
+			return;
+		}
+		var newId = si.addEventWith(ev.name, ev.value1, ev.value2, ev.time);
+		loadEventIntoRows(newId);
+		parent.field.reloadEventSystem();
+	}
+
+	/** Removes only the selected event from its chain. */
+	function removeSelectedEvent() {
+		if (editingEventId < 0)
+			return;
+		var si = parent.strumlineInput;
+		if (si == null)
+			return;
+		var oldId = editingEventId;
+		var oldChain = si.getEventChain(oldId);
+		var oldIndex = -1;
+		var remaining:Array<Int> = [];
+		for (i in 0...oldChain.length) {
+			if (oldChain[i].id == oldId)
+				oldIndex = i;
+			else
+				remaining.push(oldChain[i].id);
+		}
+		if (!si.removeEventById(oldId))
+			return;
+		parent.field.reloadEventSystem();
+		if (remaining.length == 0) {
+			editingEventId = -1;
+			refreshChain();
+			return;
+		}
+		if (oldIndex < 0)
+			oldIndex = 0;
+		if (oldIndex >= remaining.length)
+			oldIndex = remaining.length - 1;
+		loadEventIntoRows(remaining[oldIndex]);
 	}
 
 	function addEvent() {
@@ -225,6 +328,7 @@ override function cycleRow(i:Int, dir:Int) {
 		setRowValue(ROW_VALUE1, v1);
 		setRowValue(ROW_VALUE2, v2);
 		editingEventId = -1;
+		refreshChain();
 		parent.field.reloadEventSystem();
 		Main.current.playScrollSound();
 		return true;
@@ -238,6 +342,7 @@ override function cycleRow(i:Int, dir:Int) {
 		if (si.removeEventNear(timeMs)) {
 			if (editingEventId >= 0 && si.getEventById(editingEventId) == null)
 				editingEventId = -1;
+			refreshChain();
 			parent.field.reloadEventSystem();
 			Main.current.playScrollSound();
 		}
