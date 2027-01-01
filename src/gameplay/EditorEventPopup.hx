@@ -12,9 +12,8 @@ using StringTools;
 	eventList.json and the EventSystem is reloaded so the new tempo applies to
 	the conductor (and the editor grid) right away.
 
-	"Add Chained Event" stages a NEW event at the selected event object's
-	timestamp. You pick its Event Type and values, then "Chain Current Event"
-	adds it to the chain and keeps the window open with the updated chain.
+	"Chain Current Event" adds the current event to the chain at the selected
+	event object's timestamp and keeps the window open with the updated chain.
 	@since Development
 **/
 @:publicFields
@@ -23,11 +22,8 @@ class EditorEventPopup extends EditorFormPopup {
 	static final ROW_VALUE1 = 1;
 	static final ROW_VALUE2 = 2;
 	static final ROW_CHAIN = 3;
-	static final ROW_ADD = 4;
-	static final ROW_CHAIN_ADD = 5;
-	static final ROW_CHAIN_NOW = 6;
-	static final ROW_REMOVE_ONE = 7;
-	static final ROW_REMOVE = 8;
+	static final ROW_CHAIN_NOW = 4;
+	static final ROW_REMOVE_ONE = 5;
 
 	static var EVENT_TYPES:Array<String> = [
 		"BPM Change",
@@ -64,11 +60,8 @@ class EditorEventPopup extends EditorFormPopup {
 			"Value 1",
 			"Value 2",
 			"Chain",
-			"Add Event",
-			"Add Chained Event",
 			"Chain Current Event",
-			"Remove Chained Event",
-			"Remove Events"
+			"Remove Chained Event"
 		]);
 		hintText = HINTS;
 		// Floating: no dim backdrop, stays open when you click elsewhere.
@@ -117,16 +110,10 @@ class EditorEventPopup extends EditorFormPopup {
 	override function descriptionText():String {
 		if (rowSelected == ROW_CHAIN)
 			return "Chain: every event at this time. LEFT/RIGHT selects an event.";
-		if (rowSelected == ROW_ADD)
-			return "Add Event: adds an event with the current Event Type and values.";
-		if (rowSelected == ROW_CHAIN_ADD)
-			return "Add Chained Event: stages a new event at the selected event's time.";
 		if (rowSelected == ROW_CHAIN_NOW)
-			return "Chain Current Event: adds the current or staged event to the chain.";
+			return "Chain Current Event: adds the current event to the chain at the same time.";
 		if (rowSelected == ROW_REMOVE_ONE)
 			return "Remove Chained Event: removes only the selected event.";
-		if (rowSelected == ROW_REMOVE)
-			return "Remove Events: removes nearby events.";
 		switch (EVENT_TYPES[eventTypeIndex]) {
 			case "BPM Change":
 				return "BPM Change: Value 1 = new BPM. Value 2 = ms until transition (0 = at once).";
@@ -281,7 +268,7 @@ class EditorEventPopup extends EditorFormPopup {
 	}
 
 	override function isActionRow(i:Int):Bool {
-		return i == ROW_ADD || i == ROW_CHAIN_ADD || i == ROW_CHAIN_NOW || i == ROW_REMOVE_ONE || i == ROW_REMOVE;
+		return i == ROW_CHAIN_NOW || i == ROW_REMOVE_ONE;
 	}
 
 	/** ENTER acts like a mouse click on the selected row and keeps the window open. */
@@ -357,39 +344,11 @@ class EditorEventPopup extends EditorFormPopup {
 	}
 
 	override function onRowActivated(i:Int):Bool {
-		if (i == ROW_ADD)
-			addEvent();
-		else if (i == ROW_CHAIN_ADD)
-			startChainDraft();
-		else if (i == ROW_CHAIN_NOW)
+		if (i == ROW_CHAIN_NOW)
 			chainCurrentEvent();
 		else if (i == ROW_REMOVE_ONE)
 			removeSelectedEvent();
-		else if (i == ROW_REMOVE)
-			removeNearPlayhead();
 		return false;
-	}
-
-	/**
-	 * Starts a new chained event at the selected event object's timestamp.
-	 * The row values become the draft: they no longer change the selected
-	 * event, so you can pick the new event's type and values freely.
-	 */
-	function startChainDraft() {
-		var si = parent.strumlineInput;
-		if (si == null || hasDraft)
-			return;
-		var anchor = editingEventId >= 0 ? si.getEventById(editingEventId) : null;
-		draftAnchorId = anchor != null ? anchor.id : -1;
-		draftTimeMs = anchor != null ? anchor.time : si.snapTime(parent.smoothPosition);
-		hasDraft = true;
-		editingEventId = -1;
-		statusText = "";
-		if (getRowValue(ROW_VALUE1).trim() == "")
-			fillDefaultValues();
-		refreshChain();
-		refreshHint();
-		Main.current.playScrollSound();
 	}
 
 	/**
@@ -462,10 +421,6 @@ class EditorEventPopup extends EditorFormPopup {
 			oldIndex = remaining.length - 1;
 		loadEventIntoRows(remaining[oldIndex]);
 		refreshHint();
-	}
-
-	function addEvent() {
-		addEventAtTime(parent.smoothPosition);
 	}
 
 	/** Validates the current rows into an event definition, or null when invalid. */
