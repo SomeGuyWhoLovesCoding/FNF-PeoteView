@@ -2448,31 +2448,31 @@ private class NoteskinEditorRenderer {
 
 	static function initStaticTexts(display:Display) {
 		if (NoteskinEditor.saveButtonText == null) {
-			NoteskinEditor.saveButtonText = new Text("SAVE_NOTESKIN_BTN", 0, 0, display, "SAVE NOTESKIN", "vcr");
+			NoteskinEditor.saveButtonText = TextPool.acquire("SAVE_NOTESKIN_BTN", 0, 0, display, "SAVE NOTESKIN", "vcr");
 			NoteskinEditor.saveButtonText.scale = 0.5;
 			NoteskinEditor.saveButtonText.alpha = 0;
 		}
 
 		if (NoteskinEditor.importButtonText == null) {
-			NoteskinEditor.importButtonText = new Text("IMPORT_ATLAS_BTN", 0, 0, display, "IMPORT VANILLA XML", "vcr");
+			NoteskinEditor.importButtonText = TextPool.acquire("IMPORT_ATLAS_BTN", 0, 0, display, "IMPORT VANILLA XML", "vcr");
 			NoteskinEditor.importButtonText.scale = 0.5;
 			NoteskinEditor.importButtonText.alpha = 0;
 		}
 
 		if (NoteskinEditor.importButton18KText == null) {
-			NoteskinEditor.importButton18KText = new Text("IMPORT_ATLAS_18K_BTN", 0, 0, display, "IMPORT LETTERED XML", "vcr");
+			NoteskinEditor.importButton18KText = TextPool.acquire("IMPORT_ATLAS_18K_BTN", 0, 0, display, "IMPORT LETTERED XML", "vcr");
 			NoteskinEditor.importButton18KText.scale = 0.5;
 			NoteskinEditor.importButton18KText.alpha = 0;
 		}
 
 		if (NoteskinEditor.switchNoteskinButtonText == null) {
-			NoteskinEditor.switchNoteskinButtonText = new Text("SWITCH_NOTESKIN_BTN", 0, 0, display, "SWITCH NOTESKIN", "vcr");
+			NoteskinEditor.switchNoteskinButtonText = TextPool.acquire("SWITCH_NOTESKIN_BTN", 0, 0, display, "SWITCH NOTESKIN", "vcr");
 			NoteskinEditor.switchNoteskinButtonText.scale = 0.5;
 			NoteskinEditor.switchNoteskinButtonText.alpha = 0;
 		}
 
 		if (NoteskinEditor.guiStateText == null) {
-			NoteskinEditor.guiStateText = new Text("GUI_STATE_READOUT", 0, 0, display, "", "vcr");
+			NoteskinEditor.guiStateText = TextPool.acquire("GUI_STATE_READOUT", 0, 0, display, "", "vcr");
 			NoteskinEditor.guiStateText.scale = NoteskinEditorUI.STATE_SCALE;
 			NoteskinEditor.guiStateText.alpha = 0;
 			NoteskinEditor.guiStateText.multiline = true;
@@ -2484,7 +2484,7 @@ private class NoteskinEditorRenderer {
 		}
 
 		if (NoteskinEditor.instructionsText == null) {
-			NoteskinEditor.instructionsText = new Text("NOTESKIN_EDITOR_INSTRUCTIONS", 0, 0, display, "", "vcr");
+			NoteskinEditor.instructionsText = TextPool.acquire("NOTESKIN_EDITOR_INSTRUCTIONS", 0, 0, display, "", "vcr");
 			NoteskinEditor.instructionsText.scale = 0.7;
 			NoteskinEditor.instructionsText.alpha = 0;
 			NoteskinEditor.instructionsText.multiline = true;

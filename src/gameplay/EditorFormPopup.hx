@@ -95,12 +95,12 @@ class EditorFormPopup {
 		backdrop.c = 0x000000FF;
 		backdrop.c.aF = 0.55;
 
-		title = new Text('formTitle' + titleText, 0, 0, display, titleText);
+		title = TextPool.acquire('formTitle' + titleText, 0, 0, display, titleText);
 		title.scale = 0.75;
 		title.outlineColor = 0x000000FF;
 		title.outlineSize = 1;
 
-		body = new Text('formBody' + titleText, 0, 0, display, "");
+		body = TextPool.acquire('formBody' + titleText, 0, 0, display, "");
 		body.multiline = true;
 		body.scale = BODY_SCALE;
 		body.color = 0xFFFFFFFF;
@@ -721,9 +721,9 @@ class EditorFormPopup {
 	function dispose() {
 		close();
 		if (title != null)
-			title.dispose();
+			TextPool.release(title);
 		if (body != null)
-			body.dispose();
+			TextPool.release(body);
 		title = null;
 		body = null;
 		try

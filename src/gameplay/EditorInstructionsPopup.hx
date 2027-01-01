@@ -91,7 +91,7 @@ class EditorInstructionsPopup {
 		"Any plain click (no SHIFT/CTRL) or ESC - clear everything",
 		"",
 		"EVENT LANE (the left column)",
-		"Left Mouse Button - add a placeholder event",
+		"Left Mouse Button - add the event set in F4 (F4 to edit)",
 		"Right Mouse Button - remove one near it",
 		"",
 		"TRANSPORT & VIEW",
@@ -124,7 +124,7 @@ class EditorInstructionsPopup {
 		backdrop.c = 0x000000FF;
 		backdrop.c.aF = 0.6;
 
-		title = new Text('instructionsTitle', 0, 0, display, "EDITOR INPUTS");
+		title = TextPool.acquire('instructionsTitle', 0, 0, display, "EDITOR INPUTS");
 		title.scale = 0.75;
 		title.outlineColor = 0x000000FF;
 		title.outlineSize = 1;
@@ -132,7 +132,7 @@ class EditorInstructionsPopup {
 		// The per-line body: one Text per line so each line is its own
 		// sprite — easy to look at specific lines at full quality, and
 		// section headers get their own accent.
-		body = new Text('instructionsBody', 0, 0, display, BODY_LINES.join("\n"));
+		body = TextPool.acquire('instructionsBody', 0, 0, display, BODY_LINES.join("\n"));
 		body.multiline = true;
 		body.scale = 0.55;
 		body.outlineColor = 0x000000FF;
@@ -145,7 +145,8 @@ class EditorInstructionsPopup {
 		var maxBodyH = Main.INITIAL_HEIGHT - 20 - PAD_Y * 2 - TITLE_H - title.height;
 		if (body.height > maxBodyH && body.height > 0) {
 			var bodyScale = 0.55 * (maxBodyH / body.height);
-			body = new Text('instructionsBodySmall', 0, 0, display, BODY_LINES.join("\n"));
+			TextPool.release(body);
+			body = TextPool.acquire('instructionsBodySmall', 0, 0, display, BODY_LINES.join("\n"));
 			body.multiline = true;
 			body.scale = bodyScale;
 			body.outlineColor = 0x000000FF;
@@ -325,8 +326,8 @@ class EditorInstructionsPopup {
 
 	function dispose() {
 		close();
-		title.dispose();
-		body.dispose();
+		TextPool.release(title);
+		TextPool.release(body);
 		title = null;
 		body = null;
 		try

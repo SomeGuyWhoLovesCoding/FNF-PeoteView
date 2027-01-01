@@ -78,7 +78,7 @@ class EditorMenu extends MenuInput {
 
 		if (optionTexts.length == 0) {
 			for (i in 0...optionLabels.length) {
-				var txt = new Text('editorMenuOpt$i', 0, 0, display, optionLabels[i]);
+				var txt = TextPool.acquire('editorMenuOpt$i', 0, 0, display, optionLabels[i]);
 				txt.scale = 4;
 				txt.multiline = true;
 				txt.outlineColor = 0x000000FF;
@@ -92,7 +92,7 @@ class EditorMenu extends MenuInput {
 		// ── Grayish-gold markup indicator (cached, created once) ──────────
 
 		if (markupTxt == null) {
-			markupTxt = new Text('editorMenuMarkup', 0, 0, display, '>');
+			markupTxt = TextPool.acquire('editorMenuMarkup', 0, 0, display, '>');
 			markupTxt.scale = 4;
 			markupTxt.multiline = true;
 			markupTxt.color = 0xB8A960FF; // grayish gold

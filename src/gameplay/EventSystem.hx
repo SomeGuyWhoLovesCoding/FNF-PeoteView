@@ -162,7 +162,10 @@ class EventSystem {
 	var persistentShake:Vec2;
 
 	function triggerEvent(ev:EventObject) {
-		Sys.println('${ev.evName} triggered [${ev.value1}, ${ev.value2}]');
+		var v1 = ev.value1 != null ? ev.value1 : "";
+		var v2 = ev.value2 != null ? ev.value2 : "";
+		var props = (v1 == "" && v2 == "") ? "no properties" : 'value1="$v1", value2="$v2"';
+		Sys.println('[ Event System ] ${ev.evName} triggered ($props)');
 		var value1 = Std.parseFloat(ev.value1.trim());
 		var value2 = Std.parseFloat(ev.value2.trim());
 

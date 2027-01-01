@@ -78,7 +78,7 @@ class EditorExitPopup {
 		// uses), centered on each bar. Their program is added/removed with
 		// the popup's open/close so they never draw while closed.
 		for (i in 0...optionTexts.length) {
-			var label = new Text('exitPopupLabel$i', 0, 0, display, optionTexts[i]);
+			var label = TextPool.acquire('exitPopupLabel$i', 0, 0, display, optionTexts[i]);
 			label.x = (Main.INITIAL_WIDTH - label.width) * 0.5;
 			label.y = y0 + i * (BAR_H + BAR_GAP) + (BAR_H - label.height) * 0.5;
 			label.outlineColor = 0x000000FF;
@@ -242,7 +242,7 @@ class EditorExitPopup {
 	function dispose() {
 		close();
 		for (label in labels)
-			label.dispose();
+			TextPool.release(label);
 		labels = [];
 		try
 			buf.clear()

@@ -47,7 +47,7 @@ class OptionsDisplay {
                 sharedAlphabet.addPrograms();
 
                 // Create the shared info text and add it once.
-                infoText = new Text("FUNKIN_OPTIONS_INFO", 0, 0, display, "", "vcr");
+                infoText = TextPool.acquire("FUNKIN_OPTIONS_INFO", 0, 0, display, "", "vcr");
                 infoText.multiline = true;
                 infoText.alignment = RIGHT;
                 infoText.alpha = 0; // initially hidden
@@ -154,6 +154,7 @@ class OptionsDisplay {
 
                 // Remove shared infoText
                 hidePrograms();
+                TextPool.release(infoText);
                 infoText = null;
                 // Do not dispose sharedAlphabet – it is reused.
         }

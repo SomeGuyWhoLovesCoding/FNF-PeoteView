@@ -705,6 +705,29 @@ class Text {
 		set_text(_rawText);
 	}
 
+	/** Clears the widget back to defaults so TextPool can reuse it. */
+	function resetForPool() {
+		for (pair in markerPairs)
+			pair._onChange = null;
+		markerPairs = [];
+		colorSpans = [];
+		multiline = false;
+		lineSpacing = 0;
+		maxWidth = 0;
+		alignment = LEFT;
+		spacerPercent = 0.0;
+		text = "";
+		x = 0;
+		y = 0;
+		scale = 1.0;
+		alpha = 1.0;
+		color = 0xFFFFFFFF;
+		outlineColor = 0x000000FF;
+		outlineSize = 0.0;
+		_lastRenderedText = null;
+		_dirty = false;
+	}
+
 	function dispose() {
 		for (pair in markerPairs)
 			pair._onChange = null;

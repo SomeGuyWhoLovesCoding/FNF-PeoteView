@@ -76,7 +76,7 @@ class MainMenu extends MenuInput {
 		var watermarkText = 'Press 7 (DEBUG) to test the Noteskin Editor and be surprised\nFunkin\' View - Version $fnfpVer';
 
 		if (watermarkTxt == null) {
-			watermarkTxt = new Text("mainMenuWatermarkTxt", 0, 0, display, watermarkText);
+			watermarkTxt = TextPool.acquire("mainMenuWatermarkTxt", 0, 0, display, watermarkText);
 			watermarkTxt.scale = 0.667;
 			watermarkTxt.multiline = true;
 			watermarkTxt.x = 3;

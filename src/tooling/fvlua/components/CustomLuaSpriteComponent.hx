@@ -80,7 +80,7 @@ class CustomLuaSpriteComponent extends LuaComponentObject {
 						FunkinViewLua.error("Display not found: " + toDisplay.toLowerCase());
 						return FunkinViewLua.Function_Stop;
 					}
-					var sprite = new Text(textElem, x, y, display, text, font);
+					var sprite = TextPool.acquire(textElem, x, y, display, text, font);
 
 					sprite.color = FunkinViewLua.colorFromStringUtil(color);
 					sprite.outlineSize = outlineSize;
@@ -855,7 +855,7 @@ class CustomLuaSpriteComponent extends LuaComponentObject {
 		for (customText in customTexts) {
 			if (customText != null
 				&& (customText != customTexts.get(GLOBAL_SCORE_TXT) && customText != customTexts.get(GLOBAL_WATMK_TXT))) {
-				customText.dispose();
+				TextPool.release(customText);
 				customText = null;
 			}
 		}

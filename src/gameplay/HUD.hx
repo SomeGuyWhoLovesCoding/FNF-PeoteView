@@ -99,7 +99,7 @@ class HUD {
 		// TEXT SETUP
 
 		if (watermarkTxt == null) {
-			watermarkTxt = new Text("watermarkTxtPF", 0, 0, display, 'FV v${MainMenu.fnfpVer}');
+			watermarkTxt = TextPool.acquire("watermarkTxtPF", 0, 0, display, 'FV v${MainMenu.fnfpVer}');
 			watermarkTxt.outlineColor = 0x000000FF;
 			watermarkTxt.outlineSize = 1;
 		}
@@ -128,7 +128,7 @@ class HUD {
 		watermarkTxt.addProgram();
 
 		if (timeBarTxt == null) {
-			timeBarTxt = new Text("timeBarTxt", 0, 0, display, Tools.formatTime(Mixer.length - Math.max(parent.songPosition, 0)));
+			timeBarTxt = TextPool.acquire("timeBarTxt", 0, 0, display, Tools.formatTime(Mixer.length - Math.max(parent.songPosition, 0)));
 			timeBarTxt.x = (Main.INITIAL_WIDTH - timeBarTxt.width) * 0.5;
 			timeBarTxt.y = timeBarBG.y - 2;
 			timeBarTxt.scale = 1.15;
@@ -140,7 +140,7 @@ class HUD {
 		updateTimeBarText();
 
 		if (scoreTxt == null) {
-			scoreTxt = new Text("scoreTxt", 0, 0, display, "", "inconsolata");
+			scoreTxt = TextPool.acquire("scoreTxt", 0, 0, display, "", "inconsolata");
 			scoreTxt.outlineColor = 0x000000FF;
 			scoreTxt.outlineSize = 1.25;
 		}

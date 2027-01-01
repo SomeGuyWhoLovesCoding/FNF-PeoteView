@@ -19,7 +19,14 @@ class EditorEventPopup extends EditorFormPopup {
 	static final ROW_ADD = 3;
 	static final ROW_REMOVE = 4;
 
-	static var EVENT_TYPES:Array<String> = ["BPM Change", "Time Signature", "Change Scroll Speed", "Placeholder"];
+	static var EVENT_TYPES:Array<String> = [
+		"BPM Change",
+		"Time Signature",
+		"Change Scroll Speed",
+		"Camera Zoom",
+		"Add Camera Zoom",
+		"Screen Shake"
+	];
 
 	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | click row to add/remove | ESC close";
 
@@ -78,6 +85,12 @@ class EditorEventPopup extends EditorFormPopup {
 			case "Change Scroll Speed":
 				setRowValue(ROW_VALUE1, formatFloat(parent.field.scrollSpeed));
 				setRowValue(ROW_VALUE2, "");
+			case "Camera Zoom" | "Add Camera Zoom":
+				setRowValue(ROW_VALUE1, "0.015");
+				setRowValue(ROW_VALUE2, "0.003");
+			case "Screen Shake":
+				setRowValue(ROW_VALUE1, "0, 0.05");
+				setRowValue(ROW_VALUE2, "0.5, 0.03");
 			default:
 				setRowValue(ROW_VALUE1, "");
 				setRowValue(ROW_VALUE2, "");
@@ -93,32 +106,46 @@ class EditorEventPopup extends EditorFormPopup {
 	}
 
 	function addEvent() {
+		addEventAtTime(parent.smoothPosition);
+	}
+
+	/** Adds the event set in this window at `rawTimeMs`. Returns true on success. */
+	function addEventAtTime(rawTimeMs:Float):Bool {
 		var si = parent.strumlineInput;
 		if (si == null)
-			return;
+			return false;
+		if (getRowValue(ROW_VALUE1).trim() == "")
+			fillDefaultValues();
 		var name = EVENT_TYPES[eventTypeIndex];
 		var v1 = getRowValue(ROW_VALUE1).trim();
 		var v2 = getRowValue(ROW_VALUE2).trim();
 		if (name == "BPM Change") {
 			var bpm = Std.parseFloat(v1);
 			if (Math.isNaN(bpm) || bpm <= 0)
-				return;
+				return false;
 			v1 = formatFloat(bpm);
 		} else if (name == "Time Signature") {
 			var parsed = parseTimeSig(v1);
 			if (parsed == null)
-				return;
+				return false;
 			v1 = '${parsed[0]}/${parsed[1]}';
 		} else if (name == "Change Scroll Speed") {
 			var sp = Std.parseFloat(v1);
 			if (Math.isNaN(sp) || sp <= 0)
-				return;
+				return false;
 			v1 = formatFloat(sp);
+		} else if (name == "Camera Zoom" || name == "Add Camera Zoom") {
+			if (Math.isNaN(Std.parseFloat(v1)))
+				return false;
+		} else if (name == "Screen Shake") {
+			if (v1.split(",").length < 2 || v2.split(",").length < 2)
+				return false;
 		}
-		var timeMs = si.snapTime(parent.smoothPosition);
+		var timeMs = si.snapTime(rawTimeMs);
 		si.addEventWith(name, v1, v2, timeMs);
 		parent.field.reloadEventSystem();
 		Main.current.playScrollSound();
+		return true;
 	}
 
 	function removeNearPlayhead() {

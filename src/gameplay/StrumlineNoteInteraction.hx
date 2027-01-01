@@ -6,6 +6,7 @@ import lime.ui.MouseButton;
 import lime.ui.MouseCursor;
 import lime.ui.MouseWheelMode;
 import sprites.text.Text;
+using StringTools;
 
 @:publicFields
 class StrumlineNoteInteraction {
@@ -73,6 +74,9 @@ class StrumlineNoteInteraction {
 	var eventMarkerProg:CustomProgram;
 	var eventMarkers:Array<RepeatSprite> = [];
 	var eventMarkerTimes:Array<Float> = [];
+	var eventMarkerLabels:Array<String> = [];
+	var eventLabels:Array<Text> = [];
+	static inline var EVENT_MAX_LABELS:Int = 32;
 	static inline var EVENT_GAP_PX:Float = 30.0;
 	static inline var EVENT_MAX_MARKERS:Int = 256;
 
@@ -802,7 +806,54 @@ class StrumlineNoteInteraction {
 	}
 
 	function addEventAt(timeMs:Float) {
-		addEventWith("Placeholder", "", "", timeMs);
+		var em = parent.editorMode;
+		if (em != null && em.eventPopup != null) {
+			em.eventPopup.addEventAtTime(timeMs);
+			return;
+		}
+		addEventWith("Camera Zoom", "0.015", "0.003", timeMs);
+		syncEventsToConductor();
+	}
+
+	/** Label shown next to an event object: name + its properties. */
+	static function formatEventLabel(name:String, value1:String, value2:String):String {
+		var n = name != null && name != "" ? name : "Event";
+		var v1 = value1 != null ? StringTools.trim(value1) : "";
+		var v2 = value2 != null ? StringTools.trim(value2) : "";
+		if (v1 != "" && v2 != "")
+			return '$n ($v1, $v2)';
+		if (v1 != "")
+			return '$n $v1';
+		if (v2 != "")
+			return '$n $v2';
+		return n;
+	}
+
+	function ensureEventLabel(index:Int):Text {
+		while (eventLabels.length <= index && eventLabels.length < EVENT_MAX_LABELS) {
+			var label = TextPool.acquire('eventLabel${eventLabels.length}', 0, 0, display, "", "vcr");
+			label.scale = 0.5;
+			label.outlineColor = 0x000000FF;
+			label.outlineSize = 1;
+			label.alpha = 0;
+			label.addProgram();
+			eventLabels.push(label);
+		}
+		return index < eventLabels.length ? eventLabels[index] : null;
+	}
+
+	function hideEventLabels() {
+		for (label in eventLabels) {
+			if (label != null && label.alpha != 0)
+				label.alpha = 0;
+		}
+	}
+
+	function releaseEventLabels() {
+		for (label in eventLabels)
+			TextPool.release(label);
+		eventLabels = [];
+		eventMarkerLabels = [];
 	}
 
 	/** Rebuilds the conductor BPM map after an event was added or removed. **/
@@ -867,6 +918,8 @@ class StrumlineNoteInteraction {
 		}
 		eventMarkers = [];
 		eventMarkerTimes = [];
+		eventMarkerLabels = [];
+		hideEventLabels();
 
 		editorEvents.sort(function(a, b) {
 			if (a.time < b.time)
@@ -898,6 +951,7 @@ class StrumlineNoteInteraction {
 			m.r = 45;
 			eventMarkers.push(m);
 			eventMarkerTimes.push(ev.time);
+			eventMarkerLabels.push(formatEventLabel(ev.name, ev.value1, ev.value2));
 			try
 				eventMarkerBuf.addElement(m)
 			catch (e) {}
@@ -907,14 +961,20 @@ class StrumlineNoteInteraction {
 
 	/** Moves the event objects to their time positions every frame (same curve as notes). */
 	function updateEventMarkers() {
-		if (eventMarkerBuf == null || eventMarkers.length == 0)
+		if (eventMarkerBuf == null || eventMarkers.length == 0) {
+			hideEventLabels();
 			return;
+		}
 		var noteSystem = parent.noteSystem;
-		if (noteSystem == null || noteSystem.strumlines.length == 0)
+		if (noteSystem == null || noteSystem.strumlines.length == 0) {
+			hideEventLabels();
 			return;
+		}
 		var strumline = noteSystem.strumlines[0];
-		if (strumline == null || strumline.length == 0 || strumline.receptors[0] == null)
+		if (strumline == null || strumline.length == 0 || strumline.receptors[0] == null) {
+			hideEventLabels();
 			return;
+		}
 		var anchor = strumline.receptors[0].note;
 		var lut = (noteSystem.movementLUTs != null && noteSystem.movementLUTs.length > 0 && noteSystem.movementLUTs[0].length > 0) ? noteSystem.movementLUTs[0][0] : null;
 		var renderPos = playheadMs();
@@ -922,9 +982,12 @@ class StrumlineNoteInteraction {
 		var size = eventObjectSize();
 		var cx = eventLaneX();
 		var span = strumlineSpan();
-			if (span == null)
-				return;
+		if (span == null) {
+			hideEventLabels();
+			return;
+		}
 
+		var labelUsed = 0;
 		for (i in 0...eventMarkers.length) {
 			var m = eventMarkers[i];
 			var timeMs = eventMarkerTimes[i];
@@ -940,6 +1003,28 @@ class StrumlineNoteInteraction {
 			m.h = size;
 			m.x = Std.int(cx - size * 0.5);
 			m.y = Std.int(y - size * 0.5);
+
+			if (labelUsed < EVENT_MAX_LABELS) {
+				var label = ensureEventLabel(labelUsed);
+				if (label != null) {
+					var labelStr = i < eventMarkerLabels.length ? eventMarkerLabels[i] : "";
+					if (label.text != labelStr)
+						label.text = labelStr;
+					var lx = m.x - label.width - 8;
+					if (lx < 2)
+						lx = m.x + size + 8;
+					label.x = lx;
+					label.y = m.y + (size - label.height) * 0.5;
+					if (label.alpha != 1)
+						label.alpha = 1;
+					labelUsed++;
+				}
+			}
+		}
+		for (i in labelUsed...eventLabels.length) {
+			var label = eventLabels[i];
+			if (label != null && label.alpha != 0)
+				label.alpha = 0;
 		}
 		try
 			eventMarkerBuf.update()
@@ -1564,6 +1649,7 @@ class StrumlineNoteInteraction {
 			catch (e) {}
 		}
 		eventMarkers = [];
+		releaseEventLabels();
 		if (squareProg.isIn(display))
 			display.removeProgram(squareProg);
 		if (eventMarkerProg.isIn(display))
