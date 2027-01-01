@@ -13,6 +13,9 @@ class Conductor
 
 	var onMeasure:Event<Float->Void> = new Event<Float->Void>();
 
+	/** The complete BPM / time signature change map of the song. **/
+	var bpmChanges(default, null):BPMChangeArray;
+
 	var stepCrochet(default, null):Float = 150;
 
 	var crochet(default, null):Float = 600;
@@ -28,13 +31,8 @@ class Conductor
 	function set_time(value:Float):Float
 	{
 		time = value;
-
-		var calc = (time + offset) - offsetTime;
-		var calcUnoffsetted = time - offsetTime;
-		_stepTracker = Math.ffloor(stepOffset + calc / stepCrochet);
-		_beatTracker = Math.ffloor(beatOffset + calc / crochet);
-		_beatTrackerUnoffsetted = Math.ffloor(beatOffset + calcUnoffsetted / crochet);
-		_measureTracker = Math.ffloor(measureOffset + calc / measureCrochet);
+		updateCurrentValues(time + offset);
+		computeTrackers();
 
 		if (active) {
 			if (curStep != _stepTracker)
@@ -84,39 +82,47 @@ class Conductor
 	private var _beatTrackerUnoffsetted(default, null):Float = 0;
 	private var _measureTracker(default, null):Float = 0;
 
-	private var stepOffset(default, null):Float = 0;
-	private var beatOffset(default, null):Float = 0;
-	private var measureOffset(default, null):Float = 0;
-
-	private var offsetTime(default, null):Float = 0;
-
 	var numerator:Float = 4;
 
 	var denominator:Float = 4;
 
+	/** Reads the active tempo/signature values for the given map time. **/
+	function updateCurrentValues(mapTime:Float):Void
+	{
+		if (bpmChanges == null || bpmChanges.pointCount() == 0)
+			return;
+		var p = bpmChanges.pointAt(mapTime);
+		bpm = p.bpm;
+		stepCrochet = p.stepCrochet;
+		crochet = p.crochet;
+		measureCrochet = p.measureCrochet;
+		numerator = p.numerator;
+		denominator = p.denominator;
+	}
+
+	function computeTrackers():Void
+	{
+		if (bpmChanges == null)
+			return;
+		var t = time + offset;
+		_stepTracker = Math.ffloor(bpmChanges.stepAt(t));
+		_beatTracker = Math.ffloor(bpmChanges.beatAt(t));
+		_beatTrackerUnoffsetted = Math.ffloor(bpmChanges.beatAt(time));
+		_measureTracker = Math.ffloor(bpmChanges.measureAt(t));
+	}
+
 	inline function changeBpmAt(position:Float, newBpm:Float = 0, newNumerator:Float = 4, newDenominator:Float = 4):Void
 	{
-		var calc = (position - offsetTime);
-		stepOffset += calc / stepCrochet;
-		beatOffset += calc / crochet;
-		measureOffset += calc / measureCrochet;
-		offsetTime = position;
-
-		if (newBpm > 0) {
-			bpm = newBpm;
-			stepCrochet = (15000 / bpm);
-		}
-
-		crochet = stepCrochet * newNumerator;
-		measureCrochet = crochet * newDenominator;
-
-		numerator = newNumerator;
-		denominator = newDenominator;
+		var num = newNumerator > 0 ? newNumerator : 4;
+		var den = newDenominator > 0 ? newDenominator : 4;
+		bpmChanges.add(position, newBpm > 0 ? newBpm : 0, num, den);
+		updateCurrentValues(time + offset);
+		recomputeTrackers();
 	}
 
 	/**
-		Resets the conductor to a clean base tempo and time signature.
-		Used before replaying BPM / time signature events on a seek or edit.
+		Resets the conductor to a clean base tempo and time signature and drops
+		every BPM / time signature change.
 	**/
 	function resetToBase(baseBpm:Float, baseNumerator:Float, baseDenominator:Float):Void
 	{
@@ -126,13 +132,8 @@ class Conductor
 			baseNumerator = 4;
 		if (baseDenominator <= 0)
 			baseDenominator = 4;
-		stepOffset = beatOffset = measureOffset = offsetTime = 0.0;
-		bpm = baseBpm;
-		stepCrochet = 15000 / bpm;
-		numerator = baseNumerator;
-		denominator = baseDenominator;
-		crochet = stepCrochet * numerator;
-		measureCrochet = crochet * denominator;
+		bpmChanges.setBase(baseBpm, baseNumerator, baseDenominator);
+		updateCurrentValues(time + offset);
 		recomputeTrackers();
 	}
 
@@ -141,7 +142,9 @@ class Conductor
 	{
 		if (newBpm <= 0)
 			return;
-		changeBpmAt(position, newBpm, numerator, denominator);
+		bpmChanges.addBpm(position, newBpm);
+		updateCurrentValues(time + offset);
+		recomputeTrackers();
 	}
 
 	/** Changes only the time signature from `position` on, keeping the BPM. **/
@@ -149,17 +152,15 @@ class Conductor
 	{
 		if (newNumerator <= 0 || newDenominator <= 0)
 			return;
-		changeBpmAt(position, 0, newNumerator, newDenominator);
+		bpmChanges.addTimeSig(position, newNumerator, newDenominator);
+		updateCurrentValues(time + offset);
+		recomputeTrackers();
 	}
 
+	/** Recomputes the trackers and snaps the current step/beat/measure to them. **/
 	function recomputeTrackers():Void
 	{
-		var calc = (time + offset) - offsetTime;
-		var calcUnoffsetted = time - offsetTime;
-		_stepTracker = Math.ffloor(stepOffset + calc / stepCrochet);
-		_beatTracker = Math.ffloor(beatOffset + calc / crochet);
-		_beatTrackerUnoffsetted = Math.ffloor(beatOffset + calcUnoffsetted / crochet);
-		_measureTracker = Math.ffloor(measureOffset + calc / measureCrochet);
+		computeTrackers();
 		curStep = _stepTracker;
 		curBeat = _beatTracker;
 		curBeatUnoffsetted = _beatTrackerUnoffsetted;
@@ -168,30 +169,47 @@ class Conductor
 
 	inline function stepAt(songTime:Float):Float
 	{
-		var calc = (songTime + offset) - offsetTime;
-		return stepOffset + calc / stepCrochet;
+		return bpmChanges.stepAt(songTime + offset);
 	}
 
 	inline function beatAt(songTime:Float):Float
 	{
-		var calc = (songTime + offset) - offsetTime;
-		return beatOffset + calc / crochet;
+		return bpmChanges.beatAt(songTime + offset);
+	}
+
+	inline function measureAt(songTime:Float):Float
+	{
+		return bpmChanges.measureAt(songTime + offset);
 	}
 
 	inline function stepTime(step:Float):Float
 	{
-		return offsetTime - offset + (step - stepOffset) * stepCrochet;
+		return bpmChanges.stepTime(step) - offset;
+	}
+
+	inline function beatTime(beat:Float):Float
+	{
+		return bpmChanges.beatTime(beat) - offset;
+	}
+
+	inline function measureTime(measure:Float):Float
+	{
+		return bpmChanges.measureTime(measure) - offset;
 	}
 
 	inline function reset():Void
 	{
-		stepOffset = beatOffset = measureOffset = offsetTime = time = 0.0;
-		changeBpmAt(0);
+		time = 0;
+		bpmChanges.setBase(bpm, 4, 4);
+		updateCurrentValues(offset);
+		recomputeTrackers();
 	}
 
 	inline function new(initialBpm:Float = 100, initialNumerator:Float = 4, initialDenominator:Float = 4):Void
 	{
-		changeBpmAt(0, initialBpm, initialNumerator, initialDenominator);
+		bpmChanges = new BPMChangeArray(initialBpm, initialNumerator, initialDenominator);
+		updateCurrentValues(offset);
+		recomputeTrackers();
 		active = true;
 	}
 }

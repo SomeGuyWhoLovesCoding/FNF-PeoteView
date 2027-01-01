@@ -21,7 +21,7 @@ class EditorEventPopup extends EditorFormPopup {
 
 	static var EVENT_TYPES:Array<String> = ["BPM Change", "Time Signature", "Change Scroll Speed", "Placeholder"];
 
-	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | ENTER adds at playhead | ESC close";
+	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | click row to add/remove | ESC close";
 
 	var eventTypeIndex:Int = 0;
 
@@ -82,11 +82,6 @@ class EditorEventPopup extends EditorFormPopup {
 				setRowValue(ROW_VALUE1, "");
 				setRowValue(ROW_VALUE2, "");
 		}
-	}
-
-	override function onConfirm():Bool {
-		addEvent();
-		return false;
 	}
 
 	override function onRowActivated(i:Int):Bool {

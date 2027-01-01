@@ -134,7 +134,8 @@ class StrumlineNoteInteraction {
 	var gridLastAlpha:Float = -1;
 	var gridLastStep:Float = -1;
 	var gridLastMeasure:Float = -1;
-	static inline var GRID_MAX_ROWS:Int = 64;
+	var gridLastVersion:Int = -1;
+	static inline var GRID_MAX_ROWS:Int = 256;
 
 	var marqueeing:Bool = false;
 	var marqueeX0:Float = 0;
@@ -804,6 +805,13 @@ class StrumlineNoteInteraction {
 		addEventWith("Placeholder", "", "", timeMs);
 	}
 
+	/** Rebuilds the conductor BPM map after an event was added or removed. **/
+	function syncEventsToConductor() {
+		if (parent == null || parent.disposed)
+			return;
+		parent.reloadEventSystem();
+	}
+
 	function addEventWith(name:String, value1:String, value2:String, timeMs:Float) {
 		loadEvents();
 		editorEvents.push({name: name, value1: value1, value2: value2, time: timeMs});
@@ -1063,10 +1071,9 @@ class StrumlineNoteInteraction {
 					addEventAt(hoverEventTimeMs);
 				}
 			} else if (button == MouseButton.RIGHT) {
-				if (hoverEventMarker >= 0)
-					removeEventNear(hoverEventMarkerTimeMs);
-				else
-					removeEventNear(hoverEventTimeMs);
+				var removed = hoverEventMarker >= 0 ? removeEventNear(hoverEventMarkerTimeMs) : removeEventNear(hoverEventTimeMs);
+				if (removed)
+					syncEventsToConductor();
 			}
 			return;
 		}
@@ -1206,6 +1213,8 @@ class StrumlineNoteInteraction {
 			var acted = false;
 			if (detectEventLane(local.x, local.y)) {
 				acted = removeEventNear(hoverEventMarker >= 0 ? hoverEventMarkerTimeMs : hoverEventTimeMs);
+				if (acted)
+					syncEventsToConductor();
 			}
 			if (!acted && detectHitbox(local.x, local.y) && hoverLane >= 0) {
 				var ids = findNotesNear(hoverLane, hoverStrumline, hoverTimeMs);
@@ -1399,14 +1408,16 @@ class StrumlineNoteInteraction {
 
 		var stepCrochet = conductor.stepCrochet;
 		var measureCrochet = conductor.measureCrochet;
+		var mapVersion = conductor.bpmChanges != null ? conductor.bpmChanges.version : 0;
 		if (gridActive && renderPos == gridLastPos && scrollSpeed == gridLastSpeed && alpha == gridLastAlpha
-			&& stepCrochet == gridLastStep && measureCrochet == gridLastMeasure)
+			&& stepCrochet == gridLastStep && measureCrochet == gridLastMeasure && mapVersion == gridLastVersion)
 			return;
 		gridLastPos = renderPos;
 		gridLastSpeed = scrollSpeed;
 		gridLastAlpha = alpha;
 		gridLastStep = stepCrochet;
 		gridLastMeasure = measureCrochet;
+		gridLastVersion = mapVersion;
 
 		for (si in 0...noteSystem.strumlines.length) {
 			var strumline = noteSystem.strumlines[si];
