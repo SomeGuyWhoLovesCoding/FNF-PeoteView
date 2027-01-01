@@ -896,25 +896,30 @@ class StrumlineNoteInteraction {
 		syncEventsToConductor();
 	}
 
-	/** Label shown next to an event object: name + its properties. */
-	static function formatEventLabel(name:String, value1:String, value2:String):String {
+	/** Event properties formatted without the event name. */
+	static function formatEventValue(name:String, value1:String, value2:String):String {
 		var n = name != null && name != "" ? name : "Event";
 		var v1 = value1 != null ? StringTools.trim(value1) : "";
 		var v2 = value2 != null ? StringTools.trim(value2) : "";
 		var lower = n.toLowerCase();
 		if (BPMChangeArray.isTimeSigEventName(lower) && v1 != "" && v2 != "")
-			return '$n $v1/$v2';
-		if (BPMChangeArray.isBpmEventName(lower) && v1 != "" && v2 != "" && v2 != "0")
-			return '$n $v1 (in $v2 s)';
-		if (lower == "change scroll speed" && v1 != "" && v2 != "" && v2 != "0")
-			return '$n $v1 (in $v2 s)';
+			return '$v1/$v2';
+		if ((BPMChangeArray.isBpmEventName(lower) || lower == "change scroll speed") && v1 != "" && v2 != "" && v2 != "0")
+			return '$v1 (in $v2 s)';
 		if (v1 != "" && v2 != "")
-			return '$n ($v1, $v2)';
+			return '($v1, $v2)';
 		if (v1 != "")
-			return '$n $v1';
+			return v1;
 		if (v2 != "")
-			return '$n $v2';
-		return n;
+			return v2;
+		return "";
+	}
+
+	/** Label shown next to an event object: name + its properties. */
+	static function formatEventLabel(name:String, value1:String, value2:String):String {
+		var n = name != null && name != "" ? name : "Event";
+		var value = formatEventValue(name, value1, value2);
+		return value != "" ? '$n $value' : n;
 	}
 
 	function ensureEventLabel(index:Int):Text {
@@ -1108,11 +1113,13 @@ class StrumlineNoteInteraction {
 				break;
 			var ev = editorEvents[i];
 			var chainTime = ev.time;
-			var labels:Array<String> = [];
-			var j = i;
+			var labels:Array<String> = [formatEventLabel(ev.name, ev.value1, ev.value2)];
+			var j = i + 1;
 			while (j < editorEvents.length && Math.abs(editorEvents[j].time - chainTime) <= EVENT_CHAIN_TOLERANCE) {
 				var member = editorEvents[j];
-				labels.push(formatEventLabel(member.name, member.value1, member.value2));
+				var memberValue = formatEventValue(member.name, member.value1, member.value2);
+				if (memberValue != "")
+					labels.push(memberValue);
 				j++;
 			}
 			var m = new RepeatSprite(0, 0, size, size);
@@ -1123,6 +1130,7 @@ class StrumlineNoteInteraction {
 			m.r = 45;
 			eventMarkers.push(m);
 			eventMarkerTimes.push(chainTime);
+			// Chained events contribute their values only, without their names.
 			eventMarkerLabels.push(labels.join(" + "));
 			eventMarkerIds.push(ev.id);
 			try

@@ -386,14 +386,16 @@ class PlayField {
 		onKeyRelease = new Event<KeyCode->Void>();
 
 		var timeSig = Chart.header.timeSig;
-		changeBpmAt(0, Chart.header.bpm, timeSig[0], timeSig[1]);
 
 		onStartSong.add(startSong);
 		onStopSong.add(stopSong);
 		onDeath.add(gameOver);
 
+		// Reset the tempo map before sizing the countdown. Leftover BPM changes
+		// from the editor or a previous song must not change the header crochet.
 		var conductor = Main.conductor;
 		conductor.offset = 0;
+		conductor.resetToBase(Chart.header.bpm, timeSig[0], timeSig[1]);
 		songPosition = -conductor.crochet * 4.5;
 
 		HUD.init();

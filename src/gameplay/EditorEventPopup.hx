@@ -391,14 +391,16 @@ class EditorEventPopup extends EditorFormPopup {
 		refreshHint();
 	}
 
-	/** Removes only the selected event from its chain. */
+	/** Removes only the currently selected event from its chain. */
 	function removeSelectedEvent() {
-		if (editingEventId < 0)
-			return;
 		var si = parent.strumlineInput;
 		if (si == null)
 			return;
-		var oldId = editingEventId;
+		refreshChain();
+		var selectedIndex = chainIndex();
+		var oldId = selectedIndex >= 0 ? chain[selectedIndex].id : editingEventId;
+		if (oldId < 0)
+			return;
 		var oldChain = si.getEventChain(oldId);
 		var oldIndex = -1;
 		var remaining:Array<Int> = [];
@@ -408,6 +410,8 @@ class EditorEventPopup extends EditorFormPopup {
 			else
 				remaining.push(oldChain[i].id);
 		}
+		if (oldIndex < 0)
+			return;
 		if (!si.removeEventById(oldId))
 			return;
 		parent.field.reloadEventSystem();
@@ -416,8 +420,6 @@ class EditorEventPopup extends EditorFormPopup {
 			close();
 			return;
 		}
-		if (oldIndex < 0)
-			oldIndex = 0;
 		if (oldIndex >= remaining.length)
 			oldIndex = remaining.length - 1;
 		loadEventIntoRows(remaining[oldIndex]);
