@@ -116,11 +116,11 @@ class EditorEventPopup extends EditorFormPopup {
 			return "Remove Chained Event: removes only the selected event.";
 		switch (EVENT_TYPES[eventTypeIndex]) {
 			case "BPM Change":
-				return "BPM Change: Value 1 = new BPM. Value 2 = ms until transition (0 = at once).";
+				return "BPM Change: Value 1 = new BPM. Value 2 = seconds until transition (0 = at once).";
 			case "Time Signature":
 				return "Time Signature: Value 1 = first half of slash (top). Value 2 = second half (bottom).";
 			case "Change Scroll Speed":
-				return "Scroll Speed: Value 1 = new scroll speed.";
+				return "Scroll Speed: Value 1 = new scroll speed. Value 2 = seconds until transition (0 = at once).";
 			case "Camera Zoom" | "Add Camera Zoom":
 				return "Camera Zoom: Value 1 = game zoom. Value 2 = HUD zoom.";
 			case "Screen Shake":
@@ -178,6 +178,9 @@ class EditorEventPopup extends EditorFormPopup {
 				v2 = Std.string(sig[1]);
 			}
 		} else if (BPMChangeArray.isBpmEventName(lower)) {
+			if (v2 == "")
+				v2 = "0";
+		} else if (lower == "change scroll speed") {
 			if (v2 == "")
 				v2 = "0";
 		}
@@ -330,7 +333,7 @@ class EditorEventPopup extends EditorFormPopup {
 				setRowValue(ROW_VALUE2, Std.string(ts[1]));
 			case "Change Scroll Speed":
 				setRowValue(ROW_VALUE1, formatFloat(parent.field.scrollSpeed));
-				setRowValue(ROW_VALUE2, "");
+				setRowValue(ROW_VALUE2, "0");
 			case "Camera Zoom" | "Add Camera Zoom":
 				setRowValue(ROW_VALUE1, "0.015");
 				setRowValue(ROW_VALUE2, "0.003");
@@ -444,7 +447,11 @@ class EditorEventPopup extends EditorFormPopup {
 			var sp = Std.parseFloat(v1);
 			if (Math.isNaN(sp) || sp <= 0)
 				return null;
+			var transition = v2 == "" ? 0 : Std.parseFloat(v2);
+			if (Math.isNaN(transition) || transition < 0)
+				return null;
 			v1 = formatFloat(sp);
+			v2 = formatFloat(transition);
 		} else if (name == "Camera Zoom" || name == "Add Camera Zoom") {
 			if (Math.isNaN(Std.parseFloat(v1)))
 				return null;
@@ -490,7 +497,9 @@ class EditorEventPopup extends EditorFormPopup {
 		if (BPMChangeArray.isTimeSigEventName(lower) && v1 != "" && v2 != "")
 			return '$n $v1/$v2';
 		if (BPMChangeArray.isBpmEventName(lower) && v1 != "" && v2 != "" && v2 != "0")
-			return '$n $v1 (in $v2 ms)';
+			return '$n $v1 (in $v2 s)';
+		if (lower == "change scroll speed" && v1 != "" && v2 != "" && v2 != "0")
+			return '$n $v1 (in $v2 s)';
 		if (v1 != "" && v2 != "")
 			return '$n ($v1, $v2)';
 		if (v1 != "")

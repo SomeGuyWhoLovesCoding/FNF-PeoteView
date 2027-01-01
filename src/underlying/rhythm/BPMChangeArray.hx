@@ -142,9 +142,9 @@ class BPMChangeArray {
 		if (isBpmEventName(name)) {
 			var bpmVal = parseFirstFloat(value1);
 			if (bpmVal != null && bpmVal > 0) {
-				// Value 2 = time in ms until the new BPM starts (empty or 0 = at once).
+				// Value 2 = time in seconds until the new BPM starts (empty or 0 = at once).
 				var transition = parseFirstFloat(value2);
-				var delay = transition != null && transition > 0 ? transition : 0;
+				var delay = transition != null && transition > 0 ? transition * 1000.0 : 0;
 				add(time + delay, bpmVal, 0, 0);
 				return true;
 			}

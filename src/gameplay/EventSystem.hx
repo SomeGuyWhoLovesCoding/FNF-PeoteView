@@ -94,6 +94,27 @@ class EventSystem {
 				continue;
 			processEventTimer(timer);
 		}
+
+		updateScrollTween(deltaTime);
+	}
+
+	// Change Scroll Speed value 2 is a transition time in seconds.
+	var scrollTweenActive:Bool = false;
+	var scrollTweenElapsedMs:Float = 0;
+	var scrollTweenDurationMs:Float = 0;
+	var scrollTweenFrom:Float = 1;
+	var scrollTweenTo:Float = 1;
+
+	function updateScrollTween(deltaTime:Float) {
+		if (!scrollTweenActive)
+			return;
+		scrollTweenElapsedMs += deltaTime;
+		var t = scrollTweenDurationMs > 0 ? scrollTweenElapsedMs / scrollTweenDurationMs : 1;
+		if (t >= 1) {
+			t = 1;
+			scrollTweenActive = false;
+		}
+		parent.scrollSpeed = scrollTweenFrom + (scrollTweenTo - scrollTweenFrom) * t;
 	}
 
 	/**
@@ -151,9 +172,9 @@ class EventSystem {
 		if (BPMChangeArray.isBpmEventName(name)) {
 			var bpmVal = BPMChangeArray.parseFirstFloat(ev.value1);
 			if (bpmVal != null && bpmVal > 0) {
-				// Value 2 = time in ms until the new BPM starts (empty or 0 = at once).
+				// Value 2 = time in seconds until the new BPM starts (empty or 0 = at once).
 				var transition = BPMChangeArray.parseFirstFloat(ev.value2);
-				var delay = transition != null && transition > 0 ? transition : 0;
+				var delay = transition != null && transition > 0 ? transition * 1000.0 : 0;
 				conductor.bpmChangeAt(ev.evTime + delay, bpmVal);
 			}
 		} else if (BPMChangeArray.isTimeSigEventName(name)) {
@@ -193,7 +214,17 @@ class EventSystem {
 			case 'Change Scroll Speed':
 				if (Math.isNaN(value1))
 					value1 = 1;
-				parent.scrollSpeed = value1;
+				var transition = Std.parseFloat(ev.value2.trim());
+				if (Math.isNaN(transition) || transition <= 0) {
+					scrollTweenActive = false;
+					parent.scrollSpeed = value1;
+				} else {
+					scrollTweenFrom = parent.scrollSpeed;
+					scrollTweenTo = value1;
+					scrollTweenElapsedMs = 0;
+					scrollTweenDurationMs = transition * 1000.0;
+					scrollTweenActive = true;
+				}
 
 			case "Screen Shake":
 				// if (Math.isNaN(value1)) value1 = 0;

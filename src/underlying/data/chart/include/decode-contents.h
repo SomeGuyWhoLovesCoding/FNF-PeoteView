@@ -78,6 +78,7 @@ public:
 				transpileJsonToFvc(pathStr.c_str());
 			}
 		}
+		generateEventJsonFromDir(songDir);
 #endif
 
 		if (!loadFromFvc(filename.c_str())) {

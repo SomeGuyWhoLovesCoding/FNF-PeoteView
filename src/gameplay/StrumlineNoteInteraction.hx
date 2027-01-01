@@ -78,6 +78,12 @@ class StrumlineNoteInteraction {
 	var hoverEventTimeMs:Float = 0;
 	var hoverEventMarker:Int = -1;
 	var hoverEventMarkerTimeMs:Float = 0;
+	var eventPressActive:Bool = false;
+	var eventDragging:Bool = false;
+	var eventPressMarker:Int = -1;
+	var eventPressId:Int = -1;
+	var eventPressDownX:Float = 0;
+	var eventPressDownY:Float = 0;
 	var eventsLoaded:Bool = false;
 	var chartPath:String = "";
 
@@ -643,6 +649,18 @@ class StrumlineNoteInteraction {
 				moved = true;
 		}
 
+		if (eventPressActive) {
+			var edx = local.x - eventPressDownX;
+			var edy = local.y - eventPressDownY;
+			if (!eventDragging && edx * edx + edy * edy >= CLICK_SLOP * CLICK_SLOP) {
+				eventDragging = true;
+				haltPlaybackForScroll();
+			}
+			if (eventDragging)
+				updateEventDragFromCursor(local.y);
+			return;
+		}
+
 		if (marqueeing && isDown) {
 			marqueeX1 = local.x;
 			marqueeY1 = local.y;
@@ -847,7 +865,9 @@ class StrumlineNoteInteraction {
 		if (BPMChangeArray.isTimeSigEventName(lower) && v1 != "" && v2 != "")
 			return '$n $v1/$v2';
 		if (BPMChangeArray.isBpmEventName(lower) && v1 != "" && v2 != "" && v2 != "0")
-			return '$n $v1 (in $v2 ms)';
+			return '$n $v1 (in $v2 s)';
+		if (lower == "change scroll speed" && v1 != "" && v2 != "" && v2 != "0")
+			return '$n $v1 (in $v2 s)';
 		if (v1 != "" && v2 != "")
 			return '$n ($v1, $v2)';
 		if (v1 != "")
@@ -1061,6 +1081,52 @@ class StrumlineNoteInteraction {
 		updateEventMarkers();
 	}
 
+	/** Moves the pressed event object (all chained events) to the snapped cursor time. */
+	function updateEventDragFromCursor(y:Float) {
+		if (!eventPressActive || eventPressId < 0)
+			return;
+		var noteSystem = parent.noteSystem;
+		if (noteSystem == null || noteSystem.strumlines.length == 0)
+			return;
+		var strumline = noteSystem.strumlines[0];
+		if (strumline.length == 0 || strumline.receptors[0] == null)
+			return;
+		var anchor = strumline.receptors[0].note;
+		var luts = noteSystem.movementLUTs;
+		if (luts != null && luts.length > 0 && luts[0].length > 0) {
+			lutCtx = luts[0][0];
+			lutCtxNoteY = anchor.y;
+			lutCtxNoteH = anchor.h;
+			lutCtxScale = anchor.scale;
+		} else {
+			lutCtx = null;
+		}
+		var timeMs = snapTime(yToTimeMs(y, anchor.y));
+		if (timeMs < 0)
+			timeMs = 0;
+		var anchorEv = getEventById(eventPressId);
+		if (anchorEv == null || Math.abs(anchorEv.time - timeMs) < 0.0001)
+			return;
+		var chain = getEventChain(eventPressId);
+		var chainTime = anchorEv.time;
+		var delta = timeMs - chainTime;
+		for (ev in chain)
+			ev.time += delta;
+		if (eventPressMarker >= 0 && eventPressMarker < eventMarkerTimes.length)
+			eventMarkerTimes[eventPressMarker] = timeMs;
+		hoverEventMarkerTimeMs = timeMs;
+		updateEventMarkers();
+	}
+
+	/** Saves the dragged event chain time and re-syncs the event system. */
+	function finishEventDrag() {
+		loadEvents();
+		saveEvents();
+		rebuildEventMarkers();
+		syncEventsToConductor();
+		Main.current.playScrollSound();
+	}
+
 	/** Moves the event objects to their time positions every frame (same curve as notes). */
 	function updateEventMarkers() {
 		if (eventMarkerBuf == null || eventMarkers.length == 0) {
@@ -1252,13 +1318,13 @@ class StrumlineNoteInteraction {
 		if (detectEventLane(local.x, local.y)) {
 			if (button == MouseButton.LEFT) {
 				if (hoverEventMarker >= 0) {
-					if (em != null && em.eventPopup != null) {
-						var evId = hoverEventMarker < eventMarkerIds.length ? eventMarkerIds[hoverEventMarker] : -1;
-						if (evId >= 0)
-							em.eventPopup.openForEvent(evId);
-						else
-							em.eventPopup.open();
-					}
+					var evId = hoverEventMarker < eventMarkerIds.length ? eventMarkerIds[hoverEventMarker] : -1;
+					eventPressActive = true;
+					eventDragging = false;
+					eventPressMarker = hoverEventMarker;
+					eventPressId = evId;
+					eventPressDownX = local.x;
+					eventPressDownY = local.y;
 				} else {
 					addEventAt(hoverEventTimeMs);
 				}
@@ -1355,6 +1421,29 @@ class StrumlineNoteInteraction {
 		}
 
 		if (button == MouseButton.LEFT) {
+			if (eventPressActive) {
+				var wasDragging = eventDragging;
+				var evId = eventPressId;
+				eventPressActive = false;
+				eventDragging = false;
+				eventPressMarker = -1;
+				eventPressId = -1;
+				if (wasDragging) {
+					finishEventDrag();
+				} else {
+					var em = parent.editorMode;
+					if (em != null && em.eventPopup != null) {
+						if (evId >= 0)
+							em.eventPopup.openForEvent(evId);
+						else
+							em.eventPopup.open();
+					}
+				}
+				var localE = toLocal(x, y);
+				detectEventLane(localE.x, localE.y);
+				updateSquareVisual();
+				return;
+			}
 			if (!isDown)
 				return;
 			isDown = false;
@@ -1756,6 +1845,10 @@ class StrumlineNoteInteraction {
 			catch (e) {}
 		}
 		eventMarkers = [];
+		eventPressActive = false;
+		eventDragging = false;
+		eventPressMarker = -1;
+		eventPressId = -1;
 		releaseEventLabels();
 		if (squareProg.isIn(display))
 			display.removeProgram(squareProg);

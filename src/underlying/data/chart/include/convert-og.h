@@ -71,12 +71,163 @@
 		out.close();
 	}
 
-	void generateEventJson(const std::string& songDir, const rapidjson::Document& doc) {
+	/** Text for an event value: strings stay untouched, numbers use the shortest JSON form. */
+	std::string eventValueString(const rapidjson::Value& value) {
+		if (value.IsString())
+			return std::string(value.GetString(), value.GetStringLength());
+		if (value.IsNumber() || value.IsBool()) {
+			// rapidjson writes the shortest text that parses back to the same
+			// number, so values like Screen Shake durations in floating-point
+			// seconds round-trip exactly.
+			rapidjson::StringBuffer sb;
+			rapidjson::Writer<rapidjson::StringBuffer> writer(sb);
+			value.Accept(writer);
+			return std::string(sb.GetString(), sb.GetSize());
+		}
+		return "";
+	}
+
+	void appendEventObject(const rapidjson::Value& evNameValue, const rapidjson::Value* value1, const rapidjson::Value* value2,
+		double time_ms, rapidjson::Value& eventsArray, rapidjson::Document::AllocatorType& allocator) {
+		if (!evNameValue.IsString())
+			return;
+		std::string evName = evNameValue.GetString();
+		std::string val1 = value1 != nullptr ? eventValueString(*value1) : "";
+		std::string val2 = value2 != nullptr ? eventValueString(*value2) : "";
+		rapidjson::Value newEventObj(rapidjson::kObjectType);
+		newEventObj.AddMember("evName", rapidjson::Value(evName.c_str(), (rapidjson::SizeType)evName.size(), allocator).Move(), allocator);
+		newEventObj.AddMember("value1", rapidjson::Value(val1.c_str(), (rapidjson::SizeType)val1.size(), allocator).Move(), allocator);
+		newEventObj.AddMember("value2", rapidjson::Value(val2.c_str(), (rapidjson::SizeType)val2.size(), allocator).Move(), allocator);
+		newEventObj.AddMember("evTime", time_ms, allocator);
+		eventsArray.PushBack(newEventObj, allocator);
+	}
+
+	void appendFlatEventObject(const rapidjson::Value& entry, double fallbackTimeMs,
+		rapidjson::Value& eventsArray, rapidjson::Document::AllocatorType& allocator) {
+		if (!entry.IsObject())
+			return;
+		double time_ms = fallbackTimeMs;
+		if (entry.HasMember("t") && entry["t"].IsNumber()) time_ms = entry["t"].GetDouble();
+		else if (entry.HasMember("time") && entry["time"].IsNumber()) time_ms = entry["time"].GetDouble();
+		else if (entry.HasMember("strumTime") && entry["strumTime"].IsNumber()) time_ms = entry["strumTime"].GetDouble();
+
+		const rapidjson::Value* nameValue = nullptr;
+		if (entry.HasMember("name") && entry["name"].IsString()) nameValue = &entry["name"];
+		else if (entry.HasMember("event") && entry["event"].IsString()) nameValue = &entry["event"];
+		if (nameValue == nullptr)
+			return;
+
+		const rapidjson::Value* val1 = nullptr;
+		const rapidjson::Value* val2 = nullptr;
+		if (entry.HasMember("values") && entry["values"].IsArray()) {
+			const auto& values = entry["values"];
+			if (values.Size() > 0) val1 = &values[0];
+			if (values.Size() > 1) val2 = &values[1];
+		} else if (entry.HasMember("v1") || entry.HasMember("v2")) {
+			if (entry.HasMember("v1")) val1 = &entry["v1"];
+			if (entry.HasMember("v2")) val2 = &entry["v2"];
+		} else if (entry.HasMember("value1") || entry.HasMember("value2")) {
+			if (entry.HasMember("value1")) val1 = &entry["value1"];
+			if (entry.HasMember("value2")) val2 = &entry["value2"];
+		} else if (entry.HasMember("v") && entry["v"].IsObject()) {
+			const auto& v = entry["v"];
+			if (v.HasMember("value1")) val1 = &v["value1"];
+			else if (v.HasMember("val1")) val1 = &v["val1"];
+			if (v.HasMember("value2")) val2 = &v["value2"];
+			else if (v.HasMember("val2")) val2 = &v["val2"];
+		} else if (entry.HasMember("v") && entry["v"].IsArray()) {
+			const auto& v = entry["v"];
+			if (v.Size() > 0) val1 = &v[0];
+			if (v.Size() > 1) val2 = &v[1];
+		}
+		appendEventObject(*nameValue, val1, val2, time_ms, eventsArray, allocator);
+	}
+
+	void appendPsychEventsArray(const rapidjson::Value& psychEvents, rapidjson::Value& eventsArray,
+		rapidjson::Document::AllocatorType& allocator) {
+		if (!psychEvents.IsArray())
+			return;
+		for (rapidjson::SizeType i = 0; i < psychEvents.Size(); i++) {
+			const rapidjson::Value& eventGroup = psychEvents[i];
+			if (eventGroup.IsObject()) {
+				appendFlatEventObject(eventGroup, 0.0, eventsArray, allocator);
+				continue;
+			}
+			if (!eventGroup.IsArray() || eventGroup.Size() < 2)
+				continue;
+			double time_ms = eventGroup[0].IsNumber() ? eventGroup[0].GetDouble() : 0.0;
+			const rapidjson::Value& packed = eventGroup[1];
+			if (packed.IsArray()) {
+				for (rapidjson::SizeType j = 0; j < packed.Size(); j++) {
+					const rapidjson::Value& subEvent = packed[j];
+					if (subEvent.IsArray()) {
+						if (subEvent.Size() < 1)
+							continue;
+						appendEventObject(subEvent[0], subEvent.Size() > 1 ? &subEvent[1] : nullptr,
+							subEvent.Size() > 2 ? &subEvent[2] : nullptr, time_ms, eventsArray, allocator);
+					} else if (subEvent.IsObject()) {
+						appendFlatEventObject(subEvent, time_ms, eventsArray, allocator);
+					}
+				}
+			} else if (packed.IsString()) {
+				appendEventObject(packed, eventGroup.Size() > 2 ? &eventGroup[2] : nullptr,
+					eventGroup.Size() > 3 ? &eventGroup[3] : nullptr, time_ms, eventsArray, allocator);
+			}
+		}
+	}
+
+	void appendPsychEventNotes(const rapidjson::Value& notes, rapidjson::Value& eventsArray,
+		rapidjson::Document::AllocatorType& allocator) {
+		if (!notes.IsArray())
+			return;
+		for (rapidjson::SizeType s = 0; s < notes.Size(); s++) {
+			const rapidjson::Value& section = notes[s];
+			if (!section.IsObject() || !section.HasMember("sectionNotes") || !section["sectionNotes"].IsArray())
+				continue;
+			const rapidjson::Value& sectionNotes = section["sectionNotes"];
+			for (rapidjson::SizeType n = 0; n < sectionNotes.Size(); n++) {
+				const rapidjson::Value& note = sectionNotes[n];
+				if (!note.IsArray() || note.Size() < 3)
+					continue;
+				if (!note[1].IsNumber() || note[1].GetDouble() != -1.0)
+					continue;
+				double time_ms = note[0].IsNumber() ? note[0].GetDouble() : 0.0;
+				appendEventObject(note[2], note.Size() > 3 ? &note[3] : nullptr,
+					note.Size() > 4 ? &note[4] : nullptr, time_ms, eventsArray, allocator);
+			}
+		}
+	}
+
+	/** Reads events from a Psych chart or events.json document.
+		Supports legacy `{ song: { events, notes } }`, modern `{ events, format }`,
+		a bare array, and psych_v2 flat event objects. */
+	void appendDocumentEvents(const rapidjson::Value& doc, rapidjson::Value& eventsArray,
+		rapidjson::Document::AllocatorType& allocator, bool includeNoteEvents) {
+		if (doc.IsArray()) {
+			appendPsychEventsArray(doc, eventsArray, allocator);
+			return;
+		}
+		if (!doc.IsObject())
+			return;
+		if (doc.HasMember("song") && doc["song"].IsObject()) {
+			const auto& song = doc["song"];
+			if (song.HasMember("events"))
+				appendPsychEventsArray(song["events"], eventsArray, allocator);
+			if (includeNoteEvents && song.HasMember("notes"))
+				appendPsychEventNotes(song["notes"], eventsArray, allocator);
+		}
+		if (doc.HasMember("events"))
+			appendPsychEventsArray(doc["events"], eventsArray, allocator);
+		if (includeNoteEvents && doc.HasMember("notes"))
+			appendPsychEventNotes(doc["notes"], eventsArray, allocator);
+	}
+
+	bool writeEventList(const std::string& songDir, const rapidjson::Value* chartDoc, const rapidjson::Value* eventsDoc) {
 		std::string eventsPath = songDir + "/eventList.json";
 		std::ifstream test(eventsPath);
 		if (test.good()) {
 			test.close();
-			return;
+			return false;
 		}
 		test.close();
 
@@ -84,68 +235,65 @@
 		outDoc.SetObject();
 		rapidjson::Document::AllocatorType& allocator = outDoc.GetAllocator();
 		rapidjson::Value eventsArray(rapidjson::kArrayType);
-
-		if (doc.IsObject() && doc.HasMember("song") && doc["song"].IsObject()) {
-			const auto& song = doc["song"];
-			if (song.HasMember("events") && song["events"].IsArray()) {
-				const auto& psychEvents = song["events"];
-				for (auto& eventGroup : psychEvents.GetArray()) {
-					if (!eventGroup.IsArray() || eventGroup.Size() < 2) continue;
-					double time_ms = 0.0;
-					if (eventGroup[0].IsNumber()) time_ms = eventGroup[0].GetDouble();
-					if (!eventGroup[1].IsArray()) continue;
-					for (auto& subEvent : eventGroup[1].GetArray()) {
-						if (!subEvent.IsArray() || subEvent.Size() < 1) continue;
-						std::string evName = subEvent[0].IsString() ? subEvent[0].GetString() : "";
-						std::string val1 = "";
-						std::string val2 = "";
-						if (subEvent.Size() > 1 && subEvent[1].IsString()) val1 = subEvent[1].GetString();
-						else if (subEvent.Size() > 1 && subEvent[1].IsNumber()) {
-							val1 = subEvent[1].IsInt() ? std::to_string(subEvent[1].GetInt()) : std::to_string(subEvent[1].GetDouble());
-						}
-						if (subEvent.Size() > 2 && subEvent[2].IsString()) val2 = subEvent[2].GetString();
-						else if (subEvent.Size() > 2 && subEvent[2].IsNumber()) {
-							val2 = subEvent[2].IsInt() ? std::to_string(subEvent[2].GetInt()) : std::to_string(subEvent[2].GetDouble());
-						}
-						rapidjson::Value newEventObj(rapidjson::kObjectType);
-						newEventObj.AddMember("evName", rapidjson::Value(evName.c_str(), allocator).Move(), allocator);
-						newEventObj.AddMember("value1", rapidjson::Value(val1.c_str(), allocator).Move(), allocator);
-						newEventObj.AddMember("value2", rapidjson::Value(val2.c_str(), allocator).Move(), allocator);
-						newEventObj.AddMember("evTime", time_ms, allocator);
-						eventsArray.PushBack(newEventObj, allocator);
-					}
-				}
-			}
-
-			if (song.HasMember("notes") && song["notes"].IsArray()) {
-				for (auto& section : song["notes"].GetArray()) {
-					if (!section.IsObject() || !section.HasMember("sectionNotes") || !section["sectionNotes"].IsArray()) continue;
-					for (auto& note : section["sectionNotes"].GetArray()) {
-						if (!note.IsArray() || note.Size() < 3) continue;
-						if (note[1].IsNumber() && note[1].GetDouble() == -1.0) {
-							double time_ms = note[0].IsNumber() ? note[0].GetDouble() : 0.0;
-							std::string evName = note[2].IsString() ? note[2].GetString() : "";
-							std::string val1 = (note.Size() > 3 && note[3].IsString()) ? note[3].GetString() : "";
-							std::string val2 = (note.Size() > 4 && note[4].IsString()) ? note[4].GetString() : "";
-							rapidjson::Value newEventObj(rapidjson::kObjectType);
-							newEventObj.AddMember("evName", rapidjson::Value(evName.c_str(), allocator).Move(), allocator);
-							newEventObj.AddMember("value1", rapidjson::Value(val1.c_str(), allocator).Move(), allocator);
-							newEventObj.AddMember("value2", rapidjson::Value(val2.c_str(), allocator).Move(), allocator);
-							newEventObj.AddMember("evTime", time_ms, allocator);
-							eventsArray.PushBack(newEventObj, allocator);
-						}
-					}
-				}
-			}
-		}
-
+		if (chartDoc != nullptr)
+			appendDocumentEvents(*chartDoc, eventsArray, allocator, true);
+		if (eventsDoc != nullptr)
+			appendDocumentEvents(*eventsDoc, eventsArray, allocator, true);
 		outDoc.AddMember("events", eventsArray, allocator);
 		std::ofstream ofs(eventsPath);
-		if (!ofs) return;
+		if (!ofs) return false;
 		rapidjson::OStreamWrapper osw(ofs);
 		rapidjson::PrettyWriter<rapidjson::OStreamWrapper> writer(osw);
 		outDoc.Accept(writer);
 		ofs.close();
+		return true;
+	}
+
+	void generateEventJson(const std::string& songDir, const rapidjson::Document& doc) {
+		rapidjson::Document evtDoc;
+		const rapidjson::Document* evtPtr = nullptr;
+		std::ifstream evtIn(songDir + "/events.json");
+		if (evtIn) {
+			rapidjson::IStreamWrapper evtWrap(evtIn);
+			evtDoc.ParseStream(evtWrap);
+			evtIn.close();
+			if (!evtDoc.HasParseError())
+				evtPtr = &evtDoc;
+		}
+		writeEventList(songDir, &doc, evtPtr);
+	}
+
+	/** Converts a standalone events.json when no eventList.json exists yet. */
+	void generateEventJsonFromDir(const std::string& songDir) {
+		std::string eventsPath = songDir + "/eventList.json";
+		std::ifstream existing(eventsPath);
+		if (existing.good()) {
+			existing.close();
+			return;
+		}
+		existing.close();
+
+		std::ifstream evtIn(songDir + "/events.json");
+		if (!evtIn)
+			return;
+		rapidjson::Document evtDoc;
+		rapidjson::IStreamWrapper evtWrap(evtIn);
+		evtDoc.ParseStream(evtWrap);
+		evtIn.close();
+		if (evtDoc.HasParseError())
+			return;
+
+		rapidjson::Document chartDoc;
+		const rapidjson::Document* chartPtr = nullptr;
+		std::ifstream chartIn(songDir + "/chart.json");
+		if (chartIn) {
+			rapidjson::IStreamWrapper chartWrap(chartIn);
+			chartDoc.ParseStream(chartWrap);
+			chartIn.close();
+			if (!chartDoc.HasParseError())
+				chartPtr = &chartDoc;
+		}
+		writeEventList(songDir, chartPtr, &evtDoc);
 	}
 
 	inline bool writeNote(ChartNote& outNote, double time_ms, int lane, double sustain_ms, bool mustHitSection, bool isPsychV1, bool isVSlice, int totalColumns) {
@@ -278,21 +426,7 @@
 
 		writeHeaderFile(songDir, doc, totalColumns);
 
-		std::string evtPath = songDir + "/events.json";
-		std::ifstream ifs_(evtPath);
-		if (!ifs_) {
-			generateEventJson(songDir, doc);
-		}
-		else {
-			rapidjson::IStreamWrapper jsw(ifs_);
-			rapidjson::Document evtDoc;
-			evtDoc.ParseStream(jsw);
-			ifs_.close();
-			if (evtDoc.HasParseError()) {
-				return;
-			}
-			generateEventJson(songDir, evtDoc);
-		}
+		generateEventJson(songDir, doc);
 		filename = fvcPath;
 	}
 
