@@ -38,7 +38,7 @@ class EditorEventPopup extends EditorFormPopup {
 		"Screen Shake"
 	];
 
-	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | click row to add/remove | ESC close";
+	static final HINTS = "UP/DOWN select | LEFT/RIGHT cycle/adjust | ENTER/click row to use | ESC close";
 
 	var eventTypeIndex:Int = 0;
 	/** Event object being edited when the window was opened by clicking it, or -1. */
@@ -64,11 +64,11 @@ class EditorEventPopup extends EditorFormPopup {
 			"Value 1",
 			"Value 2",
 			"Chain",
-			"Add Event at Playhead",
+			"Add Event",
 			"Add Chained Event",
 			"Chain Current Event",
 			"Remove Chained Event",
-			"Remove Events at Playhead"
+			"Remove Events"
 		]);
 		hintText = HINTS;
 		// Floating: no dim backdrop, stays open when you click elsewhere.
@@ -118,15 +118,15 @@ class EditorEventPopup extends EditorFormPopup {
 		if (rowSelected == ROW_CHAIN)
 			return "Chain: every event at this time. LEFT/RIGHT selects an event.";
 		if (rowSelected == ROW_ADD)
-			return "Add Event: places the current Event Type at the playhead.";
+			return "Add Event: adds an event with the current Event Type and values.";
 		if (rowSelected == ROW_CHAIN_ADD)
-			return "Add Chained Event: starts a new event at the selected event's time.";
+			return "Add Chained Event: stages a new event at the selected event's time.";
 		if (rowSelected == ROW_CHAIN_NOW)
-			return "Chain Current Event: adds the staged event to the chain.";
+			return "Chain Current Event: adds the current or staged event to the chain.";
 		if (rowSelected == ROW_REMOVE_ONE)
 			return "Remove Chained Event: removes only the selected event.";
 		if (rowSelected == ROW_REMOVE)
-			return "Remove Events: removes events at the playhead.";
+			return "Remove Events: removes nearby events.";
 		switch (EVENT_TYPES[eventTypeIndex]) {
 			case "BPM Change":
 				return "BPM Change: Value 1 = new BPM. Value 2 = ms until transition (0 = at once).";
@@ -284,6 +284,23 @@ class EditorEventPopup extends EditorFormPopup {
 		return i == ROW_ADD || i == ROW_CHAIN_ADD || i == ROW_CHAIN_NOW || i == ROW_REMOVE_ONE || i == ROW_REMOVE;
 	}
 
+	/** ENTER acts like a mouse click on the selected row and keeps the window open. */
+	override function onConfirm():Bool {
+		if (isTextRow(rowSelected)) {
+			editingTextRow = rowSelected;
+			rebuildBody();
+			setSelectedColors();
+			flush();
+		} else if (isActionRow(rowSelected)) {
+			onRowActivated(rowSelected);
+		} else if (isCycleRow(rowSelected)) {
+			cycleRow(rowSelected, 1);
+		} else if (isNumericRow(rowSelected)) {
+			adjustRow(rowSelected, 1, false);
+		}
+		return false;
+	}
+
 	override function cycleRow(i:Int, dir:Int) {
 		if (i == ROW_CHAIN) {
 			// While staging a new chained event the Chain row is a preview only.
@@ -383,10 +400,13 @@ class EditorEventPopup extends EditorFormPopup {
 		var si = parent.strumlineInput;
 		if (si == null)
 			return;
-		if (!hasDraft) {
-			// Nothing staged yet: start the draft at the selected object's time.
-			startChainDraft();
-			return;
+		var timeMs:Float;
+		if (hasDraft)
+			timeMs = draftTimeMs;
+		else {
+			// Nothing staged: chain the current rows at the selected event's time.
+			var anchor = editingEventId >= 0 ? si.getEventById(editingEventId) : null;
+			timeMs = anchor != null ? anchor.time : si.snapTime(parent.smoothPosition);
 		}
 		if (getRowValue(ROW_VALUE1).trim() == "")
 			fillDefaultValues();
@@ -396,10 +416,10 @@ class EditorEventPopup extends EditorFormPopup {
 			refreshHint();
 			return;
 		}
-		var timeMs = draftTimeMs;
 		var newId = si.addEventWith(resolved.name, resolved.v1, resolved.v2, timeMs);
 		hasDraft = false;
 		draftAnchorId = -1;
+		draftTimeMs = 0;
 		setRowValue(ROW_VALUE1, resolved.v1);
 		setRowValue(ROW_VALUE2, resolved.v2);
 		parent.field.reloadEventSystem();
