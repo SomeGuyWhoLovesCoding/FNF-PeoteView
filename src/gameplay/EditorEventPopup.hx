@@ -385,7 +385,6 @@ class EditorEventPopup extends EditorFormPopup {
 		loadEventIntoRows(newId);
 		statusText = 'Chained ${eventSummary(resolved.name, resolved.v1, resolved.v2)} at ${formatFloat(timeMs)} ms';
 		refreshHint();
-		Main.current.playScrollSound();
 	}
 
 	/** Removes only the selected event from its chain. */
@@ -410,9 +409,7 @@ class EditorEventPopup extends EditorFormPopup {
 		parent.field.reloadEventSystem();
 		statusText = "";
 		if (remaining.length == 0) {
-			editingEventId = -1;
-			refreshChain();
-			refreshHint();
+			close();
 			return;
 		}
 		if (oldIndex < 0)
@@ -481,24 +478,7 @@ class EditorEventPopup extends EditorFormPopup {
 		refreshChain();
 		refreshHint();
 		parent.field.reloadEventSystem();
-		Main.current.playScrollSound();
 		return true;
-	}
-
-	function removeNearPlayhead() {
-		var si = parent.strumlineInput;
-		if (si == null)
-			return;
-		var timeMs = si.snapTime(parent.smoothPosition);
-		if (si.removeEventNear(timeMs)) {
-			if (editingEventId >= 0 && si.getEventById(editingEventId) == null)
-				editingEventId = -1;
-			statusText = "";
-			refreshChain();
-			refreshHint();
-			parent.field.reloadEventSystem();
-			Main.current.playScrollSound();
-		}
 	}
 
 	/** Name plus properties, e.g. "Time Signature 6/4". */
