@@ -179,6 +179,9 @@ class EditorFormPopup {
 			// Extra newline for style: one blank line between rows.
 			lines.push("");
 		}
+		var description = descriptionText();
+		if (description != null && description != "")
+			lines.push(description);
 		if (hintText != null && hintText != "")
 			lines.push(hintText);
 		return lines.join("\n");
@@ -212,6 +215,11 @@ class EditorFormPopup {
 	/** Column width of one row label in characters; the row value starts after it. */
 	function rowLabelPad(i:Int):Int {
 		return 24;
+	}
+
+	/** Short description of the selected row or event, shown above the hint line. */
+	function descriptionText():String {
+		return "";
 	}
 
 	/** LEFT/RIGHT or wheel on a numeric row. */

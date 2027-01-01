@@ -142,7 +142,10 @@ class BPMChangeArray {
 		if (isBpmEventName(name)) {
 			var bpmVal = parseFirstFloat(value1);
 			if (bpmVal != null && bpmVal > 0) {
-				add(time, bpmVal, 0, 0);
+				// Value 2 = time in ms until the new BPM starts (empty or 0 = at once).
+				var transition = parseFirstFloat(value2);
+				var delay = transition != null && transition > 0 ? transition : 0;
+				add(time + delay, bpmVal, 0, 0);
 				return true;
 			}
 		} else if (isTimeSigEventName(name)) {

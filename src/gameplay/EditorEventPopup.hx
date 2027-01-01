@@ -1,6 +1,7 @@
 package gameplay;
 
 import gameplay.StrumlineNoteInteraction.EditorEvent;
+import underlying.rhythm.BPMChangeArray;
 using StringTools;
 
 /**
@@ -113,6 +114,35 @@ class EditorEventPopup extends EditorFormPopup {
 		return i == ROW_CHAIN ? 8 : 24;
 	}
 
+	override function descriptionText():String {
+		if (rowSelected == ROW_CHAIN)
+			return "Chain: every event at this time. LEFT/RIGHT selects an event.";
+		if (rowSelected == ROW_ADD)
+			return "Add Event: places the current Event Type at the playhead.";
+		if (rowSelected == ROW_CHAIN_ADD)
+			return "Add Chained Event: starts a new event at the selected event's time.";
+		if (rowSelected == ROW_CHAIN_NOW)
+			return "Chain Current Event: adds the staged event to the chain.";
+		if (rowSelected == ROW_REMOVE_ONE)
+			return "Remove Chained Event: removes only the selected event.";
+		if (rowSelected == ROW_REMOVE)
+			return "Remove Events: removes events at the playhead.";
+		switch (EVENT_TYPES[eventTypeIndex]) {
+			case "BPM Change":
+				return "BPM Change: Value 1 = new BPM. Value 2 = ms until transition (0 = at once).";
+			case "Time Signature":
+				return "Time Signature: Value 1 = first half of slash (top). Value 2 = second half (bottom).";
+			case "Change Scroll Speed":
+				return "Scroll Speed: Value 1 = new scroll speed.";
+			case "Camera Zoom" | "Add Camera Zoom":
+				return "Camera Zoom: Value 1 = game zoom. Value 2 = HUD zoom.";
+			case "Screen Shake":
+				return "Screen Shake: Value 1 = game shake. Value 2 = seconds, HUD shake.";
+			default:
+				return "Value 1 and Value 2 are event parameters.";
+		}
+	}
+
 	/** Opens the window bound to the event object with this id. */
 	function openForEvent(id:Int) {
 		pendingEventId = id;
@@ -151,8 +181,21 @@ class EditorEventPopup extends EditorFormPopup {
 		}
 		eventTypeIndex = idx;
 		setRowValue(ROW_TYPE, EVENT_TYPES[eventTypeIndex]);
-		setRowValue(ROW_VALUE1, ev.value1 != null ? ev.value1 : "");
-		setRowValue(ROW_VALUE2, ev.value2 != null ? ev.value2 : "");
+		var v1 = ev.value1 != null ? ev.value1.trim() : "";
+		var v2 = ev.value2 != null ? ev.value2.trim() : "";
+		var lower = ev.name != null ? ev.name.toLowerCase() : "";
+		if (BPMChangeArray.isTimeSigEventName(lower)) {
+			var sig = parseTimeSig(v1, v2);
+			if (sig != null) {
+				v1 = Std.string(sig[0]);
+				v2 = Std.string(sig[1]);
+			}
+		} else if (BPMChangeArray.isBpmEventName(lower)) {
+			if (v2 == "")
+				v2 = "0";
+		}
+		setRowValue(ROW_VALUE1, v1);
+		setRowValue(ROW_VALUE2, v2);
 		refreshChain();
 	}
 
@@ -207,10 +250,10 @@ class EditorEventPopup extends EditorFormPopup {
 		var si = parent.strumlineInput;
 		if (si == null)
 			return;
-		var name = EVENT_TYPES[eventTypeIndex];
-		var v1 = getRowValue(ROW_VALUE1).trim();
-		var v2 = getRowValue(ROW_VALUE2).trim();
-		if (si.updateEventById(editingEventId, name, v1, v2))
+		var resolved = resolveRowEvent();
+		if (resolved == null)
+			return;
+		if (si.updateEventById(editingEventId, resolved.name, resolved.v1, resolved.v2))
 			parent.field.reloadEventSystem();
 		refreshChain();
 	}
@@ -276,11 +319,11 @@ class EditorEventPopup extends EditorFormPopup {
 		switch (EVENT_TYPES[eventTypeIndex]) {
 			case "BPM Change":
 				setRowValue(ROW_VALUE1, formatFloat(Chart.header != null ? Chart.header.bpm : 100));
-				setRowValue(ROW_VALUE2, "");
+				setRowValue(ROW_VALUE2, "0");
 			case "Time Signature":
 				var ts = Chart.header != null && Chart.header.timeSig != null ? Chart.header.timeSig : [4, 4];
-				setRowValue(ROW_VALUE1, '${ts[0]}/${ts[1]}');
-				setRowValue(ROW_VALUE2, "");
+				setRowValue(ROW_VALUE1, Std.string(ts[0]));
+				setRowValue(ROW_VALUE2, Std.string(ts[1]));
 			case "Change Scroll Speed":
 				setRowValue(ROW_VALUE1, formatFloat(parent.field.scrollSpeed));
 				setRowValue(ROW_VALUE2, "");
@@ -414,12 +457,17 @@ class EditorEventPopup extends EditorFormPopup {
 			var bpm = Std.parseFloat(v1);
 			if (Math.isNaN(bpm) || bpm <= 0)
 				return null;
+			var delay = v2 == "" ? 0 : Std.parseFloat(v2);
+			if (Math.isNaN(delay) || delay < 0)
+				return null;
 			v1 = formatFloat(bpm);
+			v2 = formatFloat(delay);
 		} else if (name == "Time Signature") {
-			var parsed = parseTimeSig(v1);
+			var parsed = parseTimeSig(v1, v2);
 			if (parsed == null)
 				return null;
-			v1 = '${parsed[0]}/${parsed[1]}';
+			v1 = Std.string(parsed[0]);
+			v2 = Std.string(parsed[1]);
 		} else if (name == "Change Scroll Speed") {
 			var sp = Std.parseFloat(v1);
 			if (Math.isNaN(sp) || sp <= 0)
@@ -483,6 +531,11 @@ class EditorEventPopup extends EditorFormPopup {
 		var n = name != null && name != "" ? name : "Event";
 		var v1 = value1 != null ? value1.trim() : "";
 		var v2 = value2 != null ? value2.trim() : "";
+		var lower = n.toLowerCase();
+		if (BPMChangeArray.isTimeSigEventName(lower) && v1 != "" && v2 != "")
+			return '$n $v1/$v2';
+		if (BPMChangeArray.isBpmEventName(lower) && v1 != "" && v2 != "" && v2 != "0")
+			return '$n $v1 (in $v2 ms)';
 		if (v1 != "" && v2 != "")
 			return '$n ($v1, $v2)';
 		if (v1 != "")
@@ -492,17 +545,31 @@ class EditorEventPopup extends EditorFormPopup {
 		return n;
 	}
 
-	static function parseTimeSig(text:String):Array<Int> {
-		if (text == null)
-			return null;
-		var parts = text.trim().split("/");
-		if (parts.length != 2)
-			return null;
-		var n = Std.parseInt(parts[0].trim());
-		var d = Std.parseInt(parts[1].trim());
-		if (n == null || d == null || n <= 0 || d <= 0)
+	/** Reads Value 1 (top) and Value 2 (bottom), or an old single "6/4" value. */
+	static function parseTimeSig(text1:String, text2:String):Array<Int> {
+		var a = text1 != null ? text1.trim() : "";
+		var b = text2 != null ? text2.trim() : "";
+		if (b == "" && a.indexOf("/") >= 0) {
+			var parts = a.split("/");
+			if (parts.length != 2)
+				return null;
+			a = parts[0].trim();
+			b = parts[1].trim();
+		}
+		var n = parsePositiveInt(a);
+		var d = parsePositiveInt(b);
+		if (n == null || d == null)
 			return null;
 		return [n, d];
+	}
+
+	static function parsePositiveInt(text:String):Null<Int> {
+		if (text == null || text.trim() == "")
+			return null;
+		var v = Std.parseFloat(text.trim());
+		if (Math.isNaN(v) || v <= 0 || v != Math.floor(v))
+			return null;
+		return Std.int(v);
 	}
 
 	static function formatFloat(v:Float):String {

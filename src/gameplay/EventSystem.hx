@@ -150,8 +150,12 @@ class EventSystem {
 		var name = ev.evName != null ? ev.evName.trim().toLowerCase() : "";
 		if (BPMChangeArray.isBpmEventName(name)) {
 			var bpmVal = BPMChangeArray.parseFirstFloat(ev.value1);
-			if (bpmVal != null && bpmVal > 0)
-				conductor.bpmChangeAt(ev.evTime, bpmVal);
+			if (bpmVal != null && bpmVal > 0) {
+				// Value 2 = time in ms until the new BPM starts (empty or 0 = at once).
+				var transition = BPMChangeArray.parseFirstFloat(ev.value2);
+				var delay = transition != null && transition > 0 ? transition : 0;
+				conductor.bpmChangeAt(ev.evTime + delay, bpmVal);
+			}
 		} else if (BPMChangeArray.isTimeSigEventName(name)) {
 			var sig = BPMChangeArray.parseTimeSig(ev.value1, ev.value2);
 			if (sig != null)

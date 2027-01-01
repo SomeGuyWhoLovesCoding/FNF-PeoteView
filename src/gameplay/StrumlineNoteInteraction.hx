@@ -6,6 +6,7 @@ import lime.ui.MouseButton;
 import lime.ui.MouseCursor;
 import lime.ui.MouseWheelMode;
 import sprites.text.Text;
+import underlying.rhythm.BPMChangeArray;
 using StringTools;
 
 typedef EditorEvent = {
@@ -842,6 +843,11 @@ class StrumlineNoteInteraction {
 		var n = name != null && name != "" ? name : "Event";
 		var v1 = value1 != null ? StringTools.trim(value1) : "";
 		var v2 = value2 != null ? StringTools.trim(value2) : "";
+		var lower = n.toLowerCase();
+		if (BPMChangeArray.isTimeSigEventName(lower) && v1 != "" && v2 != "")
+			return '$n $v1/$v2';
+		if (BPMChangeArray.isBpmEventName(lower) && v1 != "" && v2 != "" && v2 != "0")
+			return '$n $v1 (in $v2 ms)';
 		if (v1 != "" && v2 != "")
 			return '$n ($v1, $v2)';
 		if (v1 != "")
