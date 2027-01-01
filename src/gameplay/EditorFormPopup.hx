@@ -169,7 +169,8 @@ class EditorFormPopup {
 			end = rowLabels.length;
 		for (i in scrollRow...end) {
 			var label = rowLabels[i];
-			while (label.length < 24)
+			var pad = rowLabelPad(i);
+			while (label.length < pad)
 				label += " ";
 			var line = '$label ${rowValues[i]}';
 			if (i == rowSelected)
@@ -206,6 +207,11 @@ class EditorFormPopup {
 
 	function isActionRow(i:Int):Bool {
 		return false;
+	}
+
+	/** Column width of one row label in characters; the row value starts after it. */
+	function rowLabelPad(i:Int):Int {
+		return 24;
 	}
 
 	/** LEFT/RIGHT or wheel on a numeric row. */
